@@ -1,0 +1,402 @@
+// Port of tests/extremities/wrist-relief.test.mjs fixtures and assertions.
+namespace humanoit.hands
+
+priv struct WrFixture {
+    positions: Vec<f64>
+    joints: Vec<f64>
+    rotations: Vec<f64>
+}
+
+priv struct WrOutcome {
+    ok: bool
+    positions: Vec<f64>
+}
+
+priv fn wr_identity_quat() -> ReliefQuat {
+    ReliefQuat { x: 0.0, y: 0.0, z: 0.0, w: 1.0 }
+}
+
+priv fn wr_axis_quat(x: f64, y: f64, z: f64, angle: f64) -> ReliefQuat {
+    let n = (x * x + y * y + z * z).sqrt()
+    let half = angle * 0.5
+    let s = half.sin() / n
+    ReliefQuat { x: x * s, y: y * s, z: z * s, w: half.cos() }
+}
+
+priv fn wr_rotate_point(v: Point, q: ReliefQuat) -> Point {
+    let ix = q.w * v.x + q.y * v.z - q.z * v.y
+    let iy = q.w * v.y + q.z * v.x - q.x * v.z
+    let iz = q.w * v.z + q.x * v.y - q.y * v.x
+    let iw = -q.x * v.x - q.y * v.y - q.z * v.z
+    point(ix * q.w + iw * (-q.x) + iy * (-q.z) - iz * (-q.y),
+          iy * q.w + iw * (-q.y) + iz * (-q.x) - ix * (-q.z),
+          iz * q.w + iw * (-q.z) + ix * (-q.y) - iy * (-q.x))
+}
+
+priv fn wr_push_point(mut values: Vec<f64>, p: Point) {
+    values.push(p.x)
+    values.push(p.y)
+    values.push(p.z)
+}
+
+priv fn wr_push_quat(mut values: Vec<f64>, q: ReliefQuat) {
+    values.push(q.x)
+    values.push(q.y)
+    values.push(q.z)
+    values.push(q.w)
+}
+
+priv fn wr_placed(x: f64, y: f64, z: f64, sign: f64, center: Point, q: ReliefQuat,
+               scale: f64) -> Point {
+    let local = point((x * sign + center.x) * scale, (y * sign + center.y) * scale,
+        (z * sign + center.z) * scale)
+    wr_rotate_point(local, q)
+}
+
+priv fn wr_fixture_pose(bend: f64, tilt: f64, q: ReliefQuat, scale: f64) -> WrFixture {
+    let positions = Vec.new<f64>()
+    let joints = Vec.new<f64>()
+    let rotations = Vec.new<f64>()
+    let samples: [f64; 21] = [0.0, -0.009, 0.021, 0.0, 0.0, 0.0, 0.0, -0.009, -0.021,
+        0.08, 0.0, 0.02, -0.11, 0.0, 0.02, 0.024, 0.010, -0.036, 0.081, 0.032, -0.06]
+    let along = (1.0 - bend * bend - tilt * tilt).sqrt()
+    for s in 0..2 {
+        let sign = if s == 0 { 1.0 } else { -1.0 }
+        let center = point(0.26 * sign, 1.1, 0.12)
+        wr_push_point(mut joints, wr_placed(0.0, 0.0, 0.0, sign, center, q, scale))
+        wr_push_point(mut joints,
+            wr_placed(-0.22 * along, -0.22 * bend, 0.22 * tilt, sign, center, q, scale))
+        wr_push_quat(mut rotations, q)
+        wr_push_quat(mut rotations, q)
+        for i in 0..7 {
+            wr_push_point(mut positions, wr_placed(samples[3 * i], samples[3 * i + 1],
+                samples[3 * i + 2], sign, center, q, scale))
+        }
+    }
+    WrFixture { positions, joints, rotations }
+}
+
+priv fn wr_fixture(bend: f64, tilt: f64) -> WrFixture {
+    wr_fixture_pose(bend, tilt, wr_identity_quat(), 1.0)
+}
+
+priv fn wr_thumb_pose(bend: f64, adduction: f64) -> WrFixture {
+    let pose = wr_fixture(bend, 0.0)
+    let z = -0.55 + adduction
+    for s in 0..2 {
+        let sign = if s == 0 { 1.0 } else { -1.0 }
+        let base = point(sign * 0.28, 1.11, 0.1)
+        let axis = point((1.0 - z * z).sqrt(), 0.0, z).times(sign * 0.045)
+        let tip = base.plus(axis)
+        pose.joints.push(base.x)
+        pose.joints.push(base.y)
+        pose.joints.push(base.z)
+        pose.joints.push(tip.x)
+        pose.joints.push(tip.y)
+        pose.joints.push(tip.z)
+    }
+    pose
+}
+
+priv fn wr_run(rest: WrFixture, posed: WrFixture, thumb: bool, shared: f64,
+            left_present: bool, left: f64, right_present: bool, right: f64) -> WrOutcome {
+    let hand: [i32; 2] = [0, 2]
+    let forearm: [i32; 2] = [1, 3]
+    let cmc: [i32; 2] = if thumb { [4, 6] } else { [-1, -1] }
+    let mcp: [i32; 2] = if thumb { [5, 7] } else { [-1, -1] }
+    let signs: [f64; 2] = [1.0, -1.0]
+    let amounts: [f64; 2] = [wrist_support(shared, left_present, left),
+        wrist_support(shared, right_present, right)]
+    let out = Vec.filled<f64>(posed.positions.len(), 0.0)
+    let ok = relieve_into(rest.positions, rest.joints, rest.rotations,
+        posed.positions, posed.joints, posed.rotations, hand, forearm, cmc, mcp,
+        signs, amounts, mut out)
+    WrOutcome { ok, positions: out }
+}
+
+priv fn wr_run_shared(rest: WrFixture, posed: WrFixture, thumb: bool, amount: f64) -> WrOutcome {
+    wr_run(rest, posed, thumb, amount, false, 0.0, false, 0.0)
+}
+
+priv fn wr_same(a: [f64], b: [f64]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn wr_same_fixture(a: WrFixture, b: WrFixture) -> bool {
+    wr_same(a.positions, b.positions) && wr_same(a.joints, b.joints) && wr_same(a.rotations, b.rotations)
+}
+
+priv fn wr_offset(a: [f64], b: [f64], vertex: u64) -> Point {
+    let k = 3 * vertex
+    point(a[k] - b[k], a[k + 1] - b[k + 1], a[k + 2] - b[k + 2])
+}
+
+test "wrist support is an optional surface action and adds no bone rotation" {
+    let posed = wr_fixture(0.5, 0.5)
+    assert wrist_support(44.0, false, -5.0) == 44.0
+    assert wrist_support(44.0, true, 0.0) == 0.0
+    // undefined, zero, negative, string ("44" maps to NaN at the typed
+    // boundary), NaN and Infinity all disable support.
+    let bad: [f64; 4] = [0.0, -5.0, std.f64.NAN, std.f64.INFINITY]
+    for amount in bad {
+        let rest = wr_fixture(0.0, 0.0)
+        let out = wr_run_shared(rest, wr_fixture(0.5, 0.5), false, amount)
+        assert out.ok && wr_same(out.positions, posed.positions)
+    }
+    let none = wr_run(wr_fixture(0.0, 0.0), wr_fixture(0.5, 0.5), false, std.f64.NAN,
+        false, 0.0, false, 0.0)
+    assert none.ok && wr_same(none.positions, posed.positions)
+    let pairs: [f64; 10] = [0.0, 0.0, 0.5, 0.0, 0.0, 0.5, -0.5, 0.5, 0.5, -0.5]
+    for i in 0..5 {
+        let rest = wr_fixture(0.0, 0.0)
+        let target = wr_fixture(pairs[2 * i], pairs[2 * i + 1])
+        let out = wr_run_shared(rest, target, false, 100.0)
+        assert out.ok && wr_same(out.positions, target.positions)
+    }
+}
+
+test "combined bends preserve binds, joints, fingers and the opposite wrist when overridden" {
+    let rest = wr_fixture(0.0, 0.0)
+    let before = wr_fixture(0.5, 0.5)
+    let result = wr_run_shared(rest, before, false, 100.0)
+    assert result.ok
+    assert wr_same_fixture(rest, wr_fixture(0.0, 0.0))
+    assert wr_same(before.joints, wr_fixture(0.5, 0.5).joints)
+    assert wr_same(before.rotations, wr_fixture(0.5, 0.5).rotations)
+    let shift = wr_offset(result.positions, before.positions, 0)
+    // Reference displacement from src/extremities/wrist-relief.js in f64.
+    assert (shift.x - 0.0017722968318792942).abs() < 1e-15
+    assert (shift.y - 0.0008190382669381879).abs() < 1e-15
+    assert (shift.z - 0.002254097421722945).abs() < 1e-15
+    assert shift.z > 0.001 && shift.length() < 0.004
+    let opposite = wr_offset(result.positions, before.positions, 7)
+    assert opposite.plus(shift).length() < 1e-12
+    for i in 0..14 {
+        if i != 0 && i != 7 {
+            assert wr_offset(result.positions, before.positions, i).length() == 0.0
+        }
+    }
+    let local = wr_run(rest, before, false, 50.0, false, 0.0, true, 0.0)
+    assert local.ok
+    let local_shift = wr_offset(local.positions, before.positions, 0)
+    assert local_shift.times(2.0).minus(shift).length() < 1e-12
+    assert wr_offset(local.positions, before.positions, 7).length() == 0.0
+    let capped = wr_run_shared(rest, before, false, 200.0)
+    assert capped.ok && wr_same(capped.positions, result.positions)
+    let both = wr_run_shared(rest, before, false, 100.0)
+    assert both.ok && wr_same(both.positions, result.positions)
+}
+
+test "the displacement follows arm rotation, fitted scale and the continuous bend transition" {
+    let rest = wr_fixture(0.0, 0.0)
+    let before = wr_fixture(0.5, 0.5)
+    let shifted = wr_run_shared(rest, before, false, 100.0)
+    assert shifted.ok
+    let shift = wr_offset(shifted.positions, before.positions, 0)
+    let midway_pose = wr_fixture(0.32, 0.5)
+    let midway_out = wr_run_shared(rest, midway_pose, false, 100.0)
+    assert midway_out.ok
+    let midway = wr_offset(midway_out.positions, midway_pose.positions, 0)
+    assert midway.length() > 0.4 * shift.length() && midway.length() < 0.6 * shift.length()
+    let q = wr_axis_quat(1.0, 2.0, 3.0, 1.2)
+    let at_scale = wr_fixture_pose(0.5, 0.5, q, 1.25)
+    let scaled_rest = wr_fixture_pose(0.0, 0.0, wr_identity_quat(), 1.25)
+    let posed = wr_run_shared(scaled_rest, at_scale, false, 100.0)
+    assert posed.ok
+    let expected = wr_rotate_point(shift, q).times(1.25)
+    assert wr_offset(posed.positions, at_scale.positions, 0).minus(expected).length() < 1e-12
+    let tilted = wr_fixture_pose(0.0, 0.0, q, 1.0)
+    let turned_pose = wr_fixture(0.5, 0.5)
+    let turned_out = wr_run_shared(tilted, turned_pose, false, 100.0)
+    assert turned_out.ok
+    let turned = wr_offset(turned_out.positions, turned_pose.positions, 0)
+    assert turned.minus(shift).length() < 1e-12
+}
+
+test "the thumb pad tucks only during adduction and extension, without moving the tip" {
+    let rest = wr_thumb_pose(0.0, 0.0)
+    let before = wr_thumb_pose(0.5, 0.3)
+    let none = wr_run(rest, before, true, std.f64.NAN, false, 0.0, false, 0.0)
+    assert none.ok && wr_same(none.positions, before.positions)
+    let cases: [f64; 8] = [0.0, 0.3, 0.5, -0.2, 0.5, 0.0, 0.5, 0.1]
+    for i in 0..4 {
+        let posed = wr_thumb_pose(cases[2 * i], cases[2 * i + 1])
+        let out = wr_run_shared(rest, posed, true, 100.0)
+        assert out.ok && wr_same(out.positions, posed.positions)
+    }
+    let result = wr_run_shared(rest, before, true, 100.0)
+    assert result.ok
+    let delta = wr_offset(result.positions, before.positions, 5)
+    assert delta.y > 0.001 && delta.z > 0.001 && delta.length() < 0.004
+    assert wr_offset(result.positions, before.positions, 12).plus(delta).length() < 1e-12
+    let unchanged: [u64; 5] = [0, 1, 3, 4, 6]
+    for i in unchanged {
+        assert wr_offset(result.positions, before.positions, i).length() == 0.0
+    }
+    let partial_pose = wr_thumb_pose(0.5, 0.185)
+    let partial = wr_run(rest, partial_pose, true, std.f64.NAN, true, 100.0, false, 0.0)
+    assert partial.ok
+    let partial_delta = wr_offset(partial.positions, partial_pose.positions, 5)
+    assert partial_delta.times(2.0).minus(delta).length() < 1e-12
+    assert wr_offset(partial.positions, partial_pose.positions, 12).length() == 0.0
+    assert wr_same(rest.joints, wr_thumb_pose(0.0, 0.0).joints)
+    assert wr_same(rest.positions, wr_thumb_pose(0.0, 0.0).positions)
+}
+
+test "missing joints, invalid frames and aliased bind positions disable support safely" {
+    let posed = wr_fixture(0.5, 0.5)
+    let empty = WrFixture { positions: Vec.new<f64>(), joints: Vec.new<f64>(),
+        rotations: Vec.new<f64>() }
+    let missing = wr_run_shared(empty, posed, false, 100.0)
+    assert !missing.ok && wr_same(missing.positions, Vec.filled<f64>(posed.positions.len(), 0.0))
+
+    let invalid = wr_fixture(0.0, 0.0)
+    for i in 0..invalid.joints.len() { invalid.joints[i] = std.f64.NAN }
+    let flat = wr_fixture(0.0, 0.0)
+    for i in 0..flat.rotations.len() { flat.rotations[i] = 0.0 }
+    let collapsed = wr_fixture(0.0, 0.0)
+    for i in 0..collapsed.joints.len() { collapsed.joints[i] = 0.0 }
+    let invalid_out = wr_run_shared(invalid, posed, false, 100.0)
+    assert invalid_out.ok && wr_same(invalid_out.positions, posed.positions)
+    let flat_out = wr_run_shared(flat, posed, false, 100.0)
+    assert flat_out.ok && wr_same(flat_out.positions, posed.positions)
+    let collapsed_out = wr_run_shared(collapsed, posed, false, 100.0)
+    assert collapsed_out.ok && wr_same(collapsed_out.positions, posed.positions)
+
+    let only_positions = WrFixture { positions: wr_fixture(0.0, 0.0).positions,
+        joints: Vec.new<f64>(), rotations: Vec.new<f64>() }
+    let partial = wr_run_shared(only_positions, posed, false, 100.0)
+    assert partial.ok && wr_same(partial.positions, posed.positions)
+
+    let rest = wr_fixture(0.0, 0.0)
+    let out = Vec.filled<f64>(posed.positions.len(), 7.0)
+    let hand: [i32; 2] = [0, 2]
+    let forearm: [i32; 2] = [1, 3]
+    let cmc: [i32; 2] = [-1, -1]
+    let mcp: [i32; 2] = [-1, -1]
+    let signs: [f64; 2] = [1.0, -1.0]
+    let amounts: [f64; 2] = [100.0, 100.0]
+    let ok = relieve_into(rest.positions, rest.joints, rest.rotations,
+        posed.positions, posed.joints, posed.rotations, hand, forearm, cmc, mcp,
+        signs, amounts, mut out)
+    assert ok && wr_same(rest.positions, wr_fixture(0.0, 0.0).positions)
+    assert wr_same(rest.joints, wr_fixture(0.0, 0.0).joints)
+
+    // Empty side list mirrors createWristRelief({jointNames: []}).
+    let no_hand: [i32] = []
+    let no_forearm: [i32] = []
+    let no_cmc: [i32] = []
+    let no_mcp: [i32] = []
+    let no_signs: [f64] = []
+    let no_amounts: [f64] = []
+    let untouched = Vec.filled<f64>(posed.positions.len(), 0.0)
+    assert relieve_into(rest.positions, rest.joints, rest.rotations,
+        posed.positions, posed.joints, posed.rotations, no_hand, no_forearm,
+        no_cmc, no_mcp, no_signs, no_amounts, mut untouched)
+    assert wr_same(untouched, posed.positions)
+}
+
+test "malformed typed buffers and out-of-range indices fail or skip without traps" {
+    let rest = wr_fixture(0.0, 0.0)
+    let posed = wr_fixture(0.5, 0.5)
+    let out = Vec.filled<f64>(posed.positions.len(), 7.0)
+    let hand: [i32; 2] = [0, 2]
+    let forearm: [i32; 2] = [1, 3]
+    let cmc: [i32; 2] = [-1, -1]
+    let mcp: [i32; 2] = [-1, -1]
+    let signs: [f64; 2] = [1.0, -1.0]
+    let amounts: [f64; 2] = [100.0, 100.0]
+
+    // Structural mismatches return false and leave output untouched.
+    assert !relieve_into(rest.positions, rest.joints, rest.rotations,
+        posed.positions, posed.joints, posed.rotations, hand[0..1], forearm, cmc,
+        mcp, signs, amounts, mut out)
+    assert wr_same(out, Vec.filled<f64>(posed.positions.len(), 7.0))
+    let short_signs: [f64; 1] = [1.0]
+    assert !relieve_into(rest.positions, rest.joints, rest.rotations,
+        posed.positions, posed.joints, posed.rotations, hand, forearm, cmc, mcp,
+        short_signs, amounts, mut out)
+    let bad_signs: [f64; 2] = [0.0, -1.0]
+    assert !relieve_into(rest.positions, rest.joints, rest.rotations,
+        posed.positions, posed.joints, posed.rotations, hand, forearm, cmc, mcp,
+        bad_signs, amounts, mut out)
+    assert wr_same(out, Vec.filled<f64>(posed.positions.len(), 7.0))
+    let short_out = Vec.filled<f64>(posed.positions.len() - 1, 7.0)
+    assert !relieve_into(rest.positions, rest.joints, rest.rotations,
+        posed.positions, posed.joints, posed.rotations, hand, forearm, cmc, mcp,
+        signs, amounts, mut short_out)
+    assert wr_same(short_out, Vec.filled<f64>(posed.positions.len() - 1, 7.0))
+    let ragged = Vec.filled<f64>(posed.positions.len() - 1, 0.0)
+    assert !relieve_into(rest.positions[0..(posed.positions.len() - 1)], rest.joints,
+        rest.rotations, posed.positions, posed.joints, posed.rotations, hand, forearm,
+        cmc, mcp, signs, amounts, mut ragged)
+
+    // Out-of-range, negative and missing joints skip only the affected site.
+    let far_hand: [i32; 2] = [99, 2]
+    let far_forearm: [i32; 2] = [1, 99]
+    let far_cmc: [i32; 2] = [4, 6]
+    let far_mcp: [i32; 2] = [5, 7]
+    let neither = Vec.filled<f64>(posed.positions.len(), 0.0)
+    assert relieve_into(rest.positions, rest.joints, rest.rotations,
+        posed.positions, posed.joints, posed.rotations, far_hand, far_forearm,
+        far_cmc, far_mcp, signs, amounts, mut neither)
+    assert wr_same(neither, posed.positions)
+
+    let negative_hand: [i32; 2] = [-1, -2]
+    let same_again = Vec.filled<f64>(posed.positions.len(), 0.0)
+    assert relieve_into(rest.positions, rest.joints, rest.rotations,
+        posed.positions, posed.joints, posed.rotations, negative_hand, forearm,
+        cmc, mcp, signs, amounts, mut same_again)
+    assert wr_same(same_again, posed.positions)
+
+    // Out-of-range thumb joints leave the outer wrist relief intact.
+    let thumb_models = WrFixture { positions: posed.positions.clone(),
+        joints: posed.joints.clone(), rotations: posed.rotations.clone() }
+    let no_thumb = wr_run_shared(rest, posed, false, 100.0)
+    let broken = Vec.filled<f64>(posed.positions.len(), 0.0)
+    assert relieve_into(rest.positions, rest.joints, rest.rotations,
+        thumb_models.positions, thumb_models.joints, thumb_models.rotations,
+        hand, forearm, far_cmc, far_mcp, signs, amounts, mut broken)
+    assert no_thumb.ok && wr_same(broken, no_thumb.positions)
+
+    // Frames with truncated or non-finite rotation/joint buffers are skipped.
+    let truncated_joints = rest.joints.slice(0, 3)
+    let truncated = wr_run_shared(WrFixture { positions: rest.positions.clone(),
+        joints: truncated_joints, rotations: rest.rotations.clone() }, posed,
+        false, 100.0)
+    assert truncated.ok && wr_same(truncated.positions, posed.positions)
+    let nonfinite_rotations = WrFixture { positions: rest.positions.clone(),
+        joints: rest.joints.clone(), rotations: rest.rotations.clone() }
+    for i in 0..nonfinite_rotations.rotations.len() {
+        nonfinite_rotations.rotations[i] = std.f64.INFINITY
+    }
+    let leak = wr_run_shared(nonfinite_rotations, posed, false, 100.0)
+    assert leak.ok && wr_same(leak.positions, posed.positions)
+}
+
+test "prepared wrist deltas match the complete pass for one active side" {
+    let rest = wr_fixture(0.0, 0.0)
+    let pose = wr_fixture(0.5, 0.5)
+    let expected = wr_run(rest, pose, false, 100.0, false, 0.0, true, 0.0)
+    let ids = [0i32, 1, -1, -1]
+    let rows = Vec.new<f64>()
+    let n = wrist_bind(rest.positions, rest.joints, rest.rotations, ids, 1.0, mut rows)
+    assert n > 0 && n % 5 == 0
+    rows = Vec.filled<f64>(n, 0.0)
+    assert wrist_bind(rest.positions, rest.joints, rest.rotations, ids, 1.0, mut rows) == n
+    let shifts = Vec.filled<f64>(3 * (n / 5), 0.0)
+    assert wrist_deltas(rows, rest.joints, rest.rotations, pose.joints, pose.rotations, ids, 1.0, 100.0, mut shifts)
+    let changed = pose.positions.clone()
+    for i in 0..n / 5 {
+        let k = rows[i * 5].to_u64()
+        for j in 0..3 { changed[k + j] += shifts[3 * i + j] }
+    }
+    assert wr_same(changed, expected.positions)
+    assert !wrist_deltas(rows[1..n], rest.joints, rest.rotations, pose.joints, pose.rotations, ids, 1.0, 100.0, mut shifts)
+    assert !wrist_deltas(rows, rest.joints, rest.rotations, pose.joints, pose.rotations, ids, 1.0, 0.0, mut shifts)
+    assert wrist_bind(rest.positions, rest.joints, rest.rotations, [], 1.0, mut rows) == 0
+}

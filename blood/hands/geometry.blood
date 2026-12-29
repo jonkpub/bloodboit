@@ -1,0 +1,176 @@
+// X points toward the little finger of a right hand, Y toward the fingertips,
+// Z toward the nails. Mirror after posing to preserve local joint signs.
+namespace humanoit.hands
+
+@derive(Copy, std.Json)
+pub struct Point {
+    pub x: f64
+    pub y: f64
+    pub z: f64
+}
+
+pub fn point(x: f64, y: f64, z: f64) -> Point {
+    Point { x, y, z }
+}
+
+pub fn Point.plus(a: Point, b: Point) -> Point {
+    point(a.x + b.x, a.y + b.y, a.z + b.z)
+}
+
+pub fn Point.minus(a: Point, b: Point) -> Point {
+    point(a.x - b.x, a.y - b.y, a.z - b.z)
+}
+
+pub fn Point.times(a: Point, s: f64) -> Point {
+    point(a.x * s, a.y * s, a.z * s)
+}
+
+pub fn Point.dot(a: Point, b: Point) -> f64 {
+    a.x * b.x + a.y * b.y + a.z * b.z
+}
+
+pub fn Point.cross(a: Point, b: Point) -> Point {
+    point(a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x)
+}
+
+pub fn Point.length(a: Point) -> f64 {
+    a.dot(a).sqrt()
+}
+
+pub fn Point.unit(a: Point) -> Point {
+    let n = a.length()
+    if n > 1e-14 { a.times(1.0 / n) } else { point(0.0, 0.0, 0.0) }
+}
+
+pub fn Point.along(a: Point, direction: Point, distance: f64) -> Point {
+    a.plus(direction.times(distance))
+}
+
+priv fn origin() -> Point { point(0.0, 0.0, 0.0) }
+
+priv fn radians(degrees: f64) -> f64 { degrees * (std.f64.PI / 180.0) }
+
+priv fn mix(a: f64, b: f64, t: f64) -> f64 { a + (b - a) * t }
+
+priv fn coordinates(values: [f32], id: u64) -> Point {
+    let i = 3 * id
+    point(values[i].to_f64(), values[i + 1].to_f64(), values[i + 2].to_f64())
+}
+
+priv fn push_point(mut values: Vec<f32>, p: Point) {
+    values.push(p.x.to_f32())
+    values.push(p.y.to_f32())
+    values.push(p.z.to_f32())
+}
+
+priv fn write_point(mut values: Vec<f32>, id: u64, p: Point) {
+    values[3 * id] = p.x.to_f32()
+    values[3 * id + 1] = p.y.to_f32()
+    values[3 * id + 2] = p.z.to_f32()
+}
+
+@derive(std.Json)
+pub struct Mesh {
+    pub positions: Vec<f32> = []
+    pub normals: Vec<f32> = []
+    pub indices: Vec<u32> = []
+}
+
+@derive(std.Json)
+pub struct Hand {
+    pub skin: Mesh
+    pub nails: Mesh
+    pub joints: Vec<Point>
+    pub names: Vec<str>
+    pub low: Point
+    pub high: Point
+}
+
+priv fn face(mut mesh: Mesh, a: u32, b: u32, c: u32) {
+    mesh.indices.push(a)
+    mesh.indices.push(b)
+    mesh.indices.push(c)
+}
+
+priv fn quad(mut mesh: Mesh, a: u32, b: u32, c: u32, d: u32) {
+    face(mut mesh, a, b, c)
+    face(mut mesh, a, c, d)
+}
+
+priv fn accumulate(mut output: Vec<f32>, id: u32, n: Point) {
+    let k = 3 * id.to_u64()
+    output[k] += n.x.to_f32()
+    output[k + 1] += n.y.to_f32()
+    output[k + 2] += n.z.to_f32()
+}
+
+priv fn surface_normals(mut mesh: Mesh) {
+    let count = mesh.positions.len() / 3
+    let normals = Vec.filled<f32>(count * 3, 0.0)
+    // Each of the two triangles in a quad contributes to a shared face
+    // normal. This removes the visible bias of the triangulation on the
+    // rim of a curved nail, where the two sides meet at a steep angle.
+    for f in 0..mesh.indices.len() / 6 {
+        let a = mesh.indices[6 * f]
+        let b = mesh.indices[6 * f + 1]
+        let c = mesh.indices[6 * f + 2]
+        let d = mesh.indices[6 * f + 5]
+        let u = coordinates(mesh.positions, c.to_u64()).minus(coordinates(mesh.positions, a.to_u64()))
+        let v = coordinates(mesh.positions, d.to_u64()).minus(coordinates(mesh.positions, b.to_u64()))
+        let n = u.cross(v).unit()
+        accumulate(mut normals, a, n)
+        accumulate(mut normals, b, n)
+        accumulate(mut normals, c, n)
+        accumulate(mut normals, d, n)
+    }
+    for i in 0..count {
+        let n = coordinates(normals, i).unit()
+        write_point(mut normals, i, n)
+    }
+    mesh.normals = normals
+}
+
+priv struct Wrist {
+    x: Point
+    y: Point
+    z: Point
+}
+
+priv fn wrist_frame(c: Map<str, f64>, sign: f64, scale: f64) -> Wrist {
+    let pitch = -radians(gesture(c, "wristFlex"))
+    let yaw = radians(gesture(c, "wristTurn"))
+    let tilt = radians(gesture(c, "wristDeviation"))
+    let x = point(yaw.cos() * sign, 0.0, -yaw.sin())
+    let y = point(0.0, 1.0, 0.0)
+    let z = point(yaw.sin() * sign, 0.0, yaw.cos())
+    let rx = x.times(tilt.cos()).plus(y.times(tilt.sin()))
+    let ry = y.times(tilt.cos()).minus(x.times(tilt.sin()))
+    let unit = scale * 0.001
+    Wrist { x: rx.times(unit), y: ry.times(pitch.cos()).along(z, pitch.sin()).times(unit),
+            z: z.times(pitch.cos()).along(ry, -pitch.sin()).times(unit) }
+}
+
+priv fn place(r: Wrist, p: Point) -> Point {
+    r.x.times(p.x).along(r.y, p.y).along(r.z, p.z)
+}
+
+priv fn finish_mesh(mut m: Mesh, r: Wrist, mirror: bool, mut low: Point, mut high: Point) {
+    for i in 0..m.positions.len() / 3 {
+        let p = place(r, coordinates(m.positions, i))
+        low.x = low.x.minimum(p.x)
+        low.y = low.y.minimum(p.y)
+        low.z = low.z.minimum(p.z)
+        high.x = high.x.maximum(p.x)
+        high.y = high.y.maximum(p.y)
+        high.z = high.z.maximum(p.z)
+        write_point(mut m.positions, i, p)
+    }
+    if mirror {
+        for f in 0..m.indices.len() / 6 {
+            let b = m.indices[6 * f + 1]
+            m.indices[6 * f + 1] = m.indices[6 * f + 5]
+            m.indices[6 * f + 5] = b
+        }
+    }
+    surface_normals(mut m)
+}

@@ -4,6 +4,7 @@
 
 <p align="center">
   <a href="docs/blood.md">Blood engine and CLI</a> ·
+  <a href="docs/hands.md">Hand Studio</a> ·
   <a href="#run-locally">Run the editor</a> ·
   <a href="docs/editor.md">Editor guide</a> ·
   <a href="CONTRIBUTING.md">Contribute</a>
@@ -19,6 +20,7 @@ The editor runs Blood code through WebAssembly. A native executable uses the sam
 
 | What you can use | Where it runs |
 | --- | --- |
+| Pose, sculpt and export a standalone hand for Blood or Bloodshot | [Hand Studio and native CLI](docs/hands.md) |
 | Create, inspect and edit projects, change a pose, undo edits and validate GLB files | [Native CLI](docs/blood.md#work-with-local-files) |
 | Load and save project archives, recover drafts, manage history and preview edits | [Browser editor](src/app/) with the [Blood engine](blood/) |
 | Apply character controls, morph shapes, calculate skin weights, read DNA and rig data, and run measurement, skirt and lip tools | [WebAssembly bindings](blood/wasm/) |
@@ -39,6 +41,21 @@ output/humanoit inspect after.humanoit
 ```
 
 The CLI creates a new file for each write and refuses to overwrite existing projects. See the [command examples](docs/blood.md#work-with-local-files) for measurements, JSON and joint edits.
+
+## Make a hand
+
+The standalone hand generator runs in Blood with no character download.
+After building the CLI, create an editable pinch pose and a project ZIP:
+
+```sh
+output/humanoit hand new pinch.hand.json --preset pinch --set indexLength 6
+output/humanoit hand bundle pinch.hand.json pinch_study.zip
+```
+
+The ZIP includes typed Blood constructors, a Bloodshot film with a posed GLB,
+and a Bloodshot timeline with a transparent still. For a visual editor,
+open **Hand Studio** from the project launcher or visit `/hands.html`.
+See [Hand Studio](docs/hands.md) for file layouts, integration and rendering.
 
 ## The editor
 

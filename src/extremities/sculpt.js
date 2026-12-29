@@ -3,7 +3,7 @@
 import {Quaternion,Vector3} from 'three'
 import {digitSmoothing} from './smoothing.js'
 import {clamp,smooth,topology,normals} from '../math/mesh.js'
-import {fingerProportions,fingerSections,thumbWeb} from './finger-shape.js'
+import {bindHand} from './hand-sculpt.js'
 import {footProportions,footPadding} from './foot-shape.js'
 import {shapeCalves} from './lower-leg.js'
 import {applyToeGaps} from './foot-shape-gaps.js'
@@ -40,7 +40,7 @@ function domain(data,hand,sign){
     const parts=[]
     for(let d=0;d<5;d++)if(influence[d]>.0001){
       parts.push([d,influence[d]])
-      if(influence[d]>.55)pieces[d].push(k)
+      if(!hand&&influence[d]>.55)pieces[d].push(k)
     }
     const x=Math.abs(anchor[k]),z=anchor[k+2]
     const crease=hand?0:band(z+.66*(x-.152),.103,.131,.168,.187)*smooth(.038,.019,anchor[k+1])
@@ -73,20 +73,21 @@ function domain(data,hand,sign){
     }
   }
   const controls=digitControls.filter(c=>c.kind==='shape'&&c.group!=='Lower leg'&&c.area===(hand?'Hands':'Feet')).map(c=>c.id)
-  return {hand,sign,names,bone,root,vertices,joints,pieces,web,controls}
+  const site={hand,sign,names,bone,root,vertices,joints,pieces,web,controls}
+  if(hand)site.sculpt=bindHand(site)
+  return site
 }
 
-function digitFrame(rest,domain,d,controls,adjacency,acrossAxis){
-  const {hand,sign,bone,names,pieces}=domain,id=names[d]
-  const finger=hand&&d>0
-  const ids=finger?[1,2,3]:hand?[2,3]:[1,2]
+function toeFrame(rest,domain,d,controls,adjacency,acrossAxis){
+  const {sign,bone,names,pieces}=domain,id=names[d]
+  const ids=[1,2]
   const chain=ids.map(i=>bone(id+'_0'+i))
   const points=chain.map(i=>point(rest.joints,i*3))
   const last=points.at(-1)
   const q=new Quaternion().fromArray(rest.rotations,4*chain.at(-1)).normalize()
   const lateral=unit(q,2,sign)
   const tangent=unit(q,0,sign)
-  const normal=unit(q,1,hand?sign:-sign)
+  const normal=unit(q,1,-sign)
   const lines=[]
   let start=0
   for(let k=0;k<points.length;k++){
@@ -95,7 +96,7 @@ function digitFrame(rest,domain,d,controls,adjacency,acrossAxis){
     v.normalize()
     // The cross product of two signed local axes loses the mirror sign.
     // Restore it so the right side uses the same normal as the pad center.
-    const n=new Vector3().crossVectors(lateral,v).normalize().multiplyScalar(hand?sign:-sign)
+    const n=new Vector3().crossVectors(lateral,v).normalize().multiplyScalar(-sign)
     lines.push({origin,v,n,length,start})
     start+=length
   }
@@ -118,14 +119,9 @@ function digitFrame(rest,domain,d,controls,adjacency,acrossAxis){
   const ry=Math.max(.003,(high-low)*.5),rx=Math.max(.003,(right-left)*.5)
   const total=lines.at(-1).start+maxT
   const near=points[0]
-  const proportions=hand&&fingerProportions(lines,maxT,len,c(finger?'PipPosition':'IpPosition'),c('DipPosition'))
-  const sections=hand?
-    fingerSections(rest.positions,pieces[d],adjacency,lines,lateral,maxT,
-      c('ShaftWidth'),c('JointWidth'),c('DistalJointWidth'),c('JointBias'),c('PipDefinition')):
-    toeSections(rest.positions,pieces[d],adjacency,near,last,tangent,acrossAxis,sign,
+  const sections=toeSections(rest.positions,pieces[d],adjacency,near,last,tangent,acrossAxis,sign,
       c('ShaftWidth'),c('JointWidth'),c('PulpWidth'),c('PulpBias'),
       {height:c('JointHeight'),shift:c('JointShift'),tilt:c('JointTilt')})
-  const knob=hand?controls.knuckleHeight*.001:0
   const center=new Vector3()
   function apply(p,delta,alpha,across,space,mesh){
     // A continuous medial axis, extending past the final joint, drives
@@ -144,23 +140,22 @@ function digitFrame(rest,domain,d,controls,adjacency,acrossAxis){
     const axial=seg.start+u
     const t=axial/total
     const progress=dot(p,lines[0].v,near)
-    const root=smooth(hand?-.021:-.012,hand?.013:.012,progress)
-    const growth=id==='littletoe'?smooth(.009,.028,progress):smooth(-.003,hand?.014:.021,progress)
+    const root=smooth(-.012,.012,progress)
+    const growth=id==='littletoe'?smooth(.009,.028,progress):smooth(-.003,.021,progress)
     const x=dot(p,lateral,last)-cx
     const y=dot(p,seg.n,seg.origin)-cy
     const tip=smooth(.48,.98,t)
     const shapeWeight=alpha*root
     if(len){
       center.copy(seg.origin).addScaledVector(seg.v,u).sub(near)
-      if(!hand)center.y=0
+      center.y=0
       delta.addScaledVector(center,len*growth*alpha)
     }
-    if(space||offset)delta.addScaledVector(across,(space+offset)*alpha*smooth(hand?-.045:-.018,.021,progress))
+    if(space||offset)delta.addScaledVector(across,(space+offset)*alpha*smooth(-.018,.021,progress))
     if(width||taper)delta.addScaledVector(lateral,x*(width-taper*tip)*shapeWeight)
     if(depth)delta.addScaledVector(seg.n,y*depth*shapeWeight)
-    if(proportions)proportions(p,delta,alpha)
     if(mesh&&sections)sections(p,delta,alpha)
-    if(!hand&&mesh&&controls.toeJointFullness){
+    if(mesh&&controls.toeJointFullness){
       // Center each small mound over its own joint, well behind the plate.
       // Preserve the sole, side walls, rest pivots and distal nail frame.
       const span=lines[1].start
@@ -168,10 +163,7 @@ function digitFrame(rest,domain,d,controls,adjacency,acrossAxis){
       const crown=bell(x,0,rx*1.05)*smooth(.36,.08,(progress-span)/maxT)
       delta.addScaledVector(normal,-controls.toeJointFullness*.001*alpha*knuckle*crown)
     }
-    if(knob){
-      const b=bell(axial,lines[1].start,.009)+.67*bell(axial,lines.at(-1).start,.007)+.8*bell(progress,0,.012)
-      delta.addScaledVector(seg.n,-knob*b*smooth(.05,.75,-y/ry)*alpha)
-    }
+
     if(t<.4)return
     const z=dot(p,tangent,last)/maxT
     const dorsal=-dot(p,normal,last)+cy
@@ -188,39 +180,6 @@ function digitFrame(rest,domain,d,controls,adjacency,acrossAxis){
     }
   }
   return {apply,rx,width,offset}
-}
-
-function handWarp(rest,domain,c){
-  const wrist=point(rest.joints,3*domain.root)
-  const q=new Quaternion().fromArray(rest.rotations,4*domain.root).normalize()
-  const axis=unit(q,0,domain.sign),across=unit(q,2,-domain.sign),pad=unit(q,1,domain.sign)
-  const length=dot(point(rest.joints,3*domain.bone('middle_01')),axis,wrist)
-  // Scale the outer pad to the little finger's metacarpal and limit
-  // compression on small hands. The wrist and finger roots stay fixed.
-  const span=c.hypothenarWidth&&-dot(point(rest.joints,3*domain.bone('pinky_01')),across,wrist)
-  const width=span>1e-5?clamp(c.hypothenarWidth*.001,-.08*span,.1*span):0
-  const web=c.thumbWebDepth&&thumbWeb(point(rest.joints,3*domain.bone('index_01')),
-    point(rest.joints,3*domain.bone('thumb_02')),point(rest.joints,3*domain.bone('thumb_03')),
-    axis,across,pad,c.thumbWebDepth)
-  return {across,apply(p,delta,mesh){
-    const t=dot(p,axis,wrist)/length,u=dot(p,across,wrist),v=dot(p,pad,wrist)
-    if(t< -1.12)return
-    const wristMask=bell(t,-.04,.41)*smooth(-1.12,-.5,t)
-    const palm=smooth(-.27,.69,t)
-    const depth=band(t,-.19,.42,.79,1.3)
-    const thenar=bell(t,.48,.39)*bell(u,.022,.022)*smooth(-.006,.012,v)
-    const outer=bell(t,.56,.42)*bell(u,-.025,.023)*smooth(-.006,.012,v)
-    delta.addScaledVector(across,u*.01*(c.wristWidth*wristMask+c.palmWidth*palm))
-    delta.addScaledVector(pad,v*.01*(c.wristDepth*wristMask+c.palmDepth*depth)+(c.thenar*thenar+c.hypothenar*outer)*.001)
-    delta.addScaledVector(axis,c.palmLength*.01*length*smooth(.02,1.0,t))
-    if(mesh&&width){
-      const rim=width*band(t,.12,.54,.54,.73)*smooth(.58,1,-u/span)
-      delta.addScaledVector(across,-rim)
-      // Round the palm-facing edge without lifting the back of the hand.
-      delta.addScaledVector(pad,.7*rim*smooth(-.3,.15,v/span))
-    }
-    if(mesh&&web)web(p,delta)
-  },axis}
 }
 
 function footWarp(rest,domain,c){
@@ -388,12 +347,14 @@ export function createDigitSculpt(data){
       for(const site of sites[h]){
         if(!site.controls.some(id=>c[id]))continue
         const {hand}=site
-        const frame=hand?handWarp(rest,site,c):footWarp(rest,site,c)
-        const columns=site.names.map((_,i)=>digitFrame(rest,site,i,c,adjacency,frame.across))
-        const spacing=(hand?c.fingerSpacing:c.toeSpacing-.004*c.toePacking)*.001
-        const spread=hand?[.95,1.5,.5,-.5,-1.5]:[-2,-1,0,1,2]
-        const spaces=spread.map(v=>v*spacing)
-        if(!hand){
+        let frame
+        if(hand){
+          site.sculpt(rest,c,adjacency,positions,joints)
+        }else{
+          frame=footWarp(rest,site,c)
+          const columns=site.names.map((_,i)=>toeFrame(rest,site,i,c,adjacency,frame.across))
+          const spacing=(c.toeSpacing-.004*c.toePacking)*.001
+          const spaces=[-2,-1,0,1,2].map(v=>v*spacing)
           // Thickening an individual toe displaces both neighbours. Preserve
           // the requested offset and let the remaining rays yield outward.
           const pad=columns.map(({rx,width,offset},d)=>{
@@ -424,22 +385,16 @@ export function createDigitSculpt(data){
             for(let j=0;j<5;j++)per[j]+=(j<i?-fraction:1-fraction)*deficit
           }
           for(let i=0;i<5;i++)spaces[i]+=per[i]-raw[i]
-        }
-        function move(src,dest,{k,parts},mesh){
-          p.fromArray(src,k);delta.set(0,0,0)
-          frame.apply(p,delta,mesh)
-          for(const [d,w] of parts){
-            columns[d].apply(p,delta,w,frame.across,spaces[d],mesh)
-            if(hand&&d===0){
-              delta.addScaledVector(frame.across,w*c.thumbPlacement*.001)
-              delta.addScaledVector(frame.axis,w*c.thumbReach*.001)
-            }
+          function move(src,dest,{k,parts},mesh){
+            p.fromArray(src,k);delta.set(0,0,0)
+            frame.apply(p,delta,mesh)
+            for(const [d,w] of parts)columns[d].apply(p,delta,w,frame.across,spaces[d],mesh)
+            if(mesh&&delta.y<0)delta.y*=smooth(0,.007,p.y)
+            dest[k]=p.x+delta.x;dest[k+1]=p.y+delta.y;dest[k+2]=p.z+delta.z
           }
-          if(!hand&&mesh&&delta.y<0)delta.y*=smooth(0,.007,p.y)
-          dest[k]=p.x+delta.x;dest[k+1]=p.y+delta.y;dest[k+2]=p.z+delta.z
+          for(const v of site.vertices)move(rest.positions,positions,v,true)
+          for(const b of site.joints)move(rest.joints,joints,b,false)
         }
-        for(const v of site.vertices)move(rest.positions,positions,v,true)
-        for(const b of site.joints)move(rest.joints,joints,b,false)
         // Smooth only the displacement, never the high-frequency source.
         const src=rest.positions
         for(const {k} of site.vertices){

@@ -1,0 +1,261 @@
+// Wrist support relief in the mirrored wrist frame of
+// src/extremities/wrist-relief.js. All buffers and math stay in f64.
+namespace humanoit.hands
+
+@derive(Copy)
+pub struct ReliefQuat {
+    pub x: f64
+    pub y: f64
+    pub z: f64
+    pub w: f64
+}
+
+pub struct ReliefFrame {
+    pub origin: Point
+    pub rotation: ReliefQuat
+    pub inverse: ReliefQuat
+    pub axis: Point
+    pub length: f64
+    pub thumb: Option<f64>
+}
+
+@derive(Copy)
+priv struct ReliefShift {
+    index: u64
+    x: f64
+    y: f64
+    z: f64
+}
+
+priv struct ReliefPatch {
+    outer: Vec<ReliefShift>
+    thenar: Vec<ReliefShift>
+}
+
+priv fn relief_active(value: f64) -> bool {
+    value != 0.0 && !value.is_nan()
+}
+
+priv fn relief_apply_quaternion(v: Point, q: ReliefQuat) -> Point {
+    fitted_rotate(FittedRotation { vector: point(q.x, q.y, q.z), w: q.w }, v)
+}
+priv fn relief_bell(x: f64, y: f64, a: f64, b: f64, w: f64, h: f64) -> f64 {
+    let dx = (x - a) / w
+    let dy = (y - b) / h
+    (-0.5 * (dx * dx + dy * dy)).exp()
+}
+
+// Resolve values[side]?.wristSupport ?? values.wristSupport at the typed
+// boundary. Pass side_present only for a non-nullish side wristSupport.
+pub fn wrist_support(shared: f64, side_present: bool, side: f64) -> f64 {
+    if side_present { side } else { shared }
+}
+
+// The direction back to the elbow in the hand frame measures wrist bend
+// independently of rigid arm motion. Invalid or truncated input yields None.
+pub fn wrist_relief_frame(joints: [f64], rotations: [f64], hand: i32, forearm: i32,
+                   cmc: i32, mcp: i32, sign: f64) -> Option<ReliefFrame> {
+    if sign != 1.0 && sign != -1.0 { return .None }
+    if hand < 0 || forearm < 0 { return .None }
+    let h = hand.to_u64()
+    let f = forearm.to_u64()
+    if joints.len() < 3 * h + 3 || joints.len() < 3 * f + 3 { return .None }
+    if rotations.len() < 4 * h + 4 { return .None }
+    let rx = rotations[4 * h]
+    let ry = rotations[4 * h + 1]
+    let rz = rotations[4 * h + 2]
+    let rw = rotations[4 * h + 3]
+    let norm = rx * rx + ry * ry + rz * rz + rw * rw
+    if !norm.is_finite() || norm < 1e-10 { return .None }
+    let inverse_length = 1.0 / norm.sqrt()
+    let rotation = ReliefQuat { x: rx * inverse_length, y: ry * inverse_length,
+        z: rz * inverse_length, w: rw * inverse_length }
+    let origin = point(joints[3 * h], joints[3 * h + 1], joints[3 * h + 2])
+    let direction = point(joints[3 * f], joints[3 * f + 1], joints[3 * f + 2]).minus(origin)
+    let length = direction.length()
+    if !length.is_finite() || length < 1e-6 { return .None }
+    let inverse = ReliefQuat { x: -rotation.x, y: -rotation.y, z: -rotation.z, w: rotation.w }
+    let axis = relief_apply_quaternion(direction, inverse).times(sign / length)
+    let thumb: Option<f64> = .None
+    if cmc >= 0 && mcp >= 0 {
+        let c = cmc.to_u64()
+        let m = mcp.to_u64()
+        if joints.len() >= 3 * c + 3 && joints.len() >= 3 * m + 3 {
+            let ray = point(joints[3 * m], joints[3 * m + 1], joints[3 * m + 2])
+                .minus(point(joints[3 * c], joints[3 * c + 1], joints[3 * c + 2]))
+            let span = ray.length()
+            if span.is_finite() && span > 1e-6 {
+                let turned = relief_apply_quaternion(ray, inverse)
+                thumb = .Some(sign * turned.z / span)
+            }
+        }
+    }
+    .Some(ReliefFrame { origin, rotation, inverse, axis, length, thumb })
+}
+
+priv fn relief_patch(positions: [f64], frame: ReliefFrame, sign: f64) -> ReliefPatch {
+    let scale = 0.105 * frame.length
+    let span = 4.0 * scale
+    let factor = sign / scale
+    let outer = Vec.new<ReliefShift>()
+    let thenar = Vec.new<ReliefShift>()
+    let count = positions.len() / 3
+    for i in 0..count {
+        let k = 3 * i
+        let v = point(positions[k], positions[k + 1], positions[k + 2]).minus(frame.origin)
+        if v.x.abs() > span || v.y.abs() > span || v.z.abs() > span { continue }
+        let local = relief_apply_quaternion(v, frame.inverse).times(factor)
+        let x = local.x
+        let y = local.y
+        let z = local.z
+        if z < -0.20 {
+            // Follow the oblique first metacarpal. Tuck its proximal pad toward
+            // the palm, fading before the thumb hinge and across the palm.
+            let t = (y - 0.54 * x + 0.22) / 0.46
+            let band = (-0.5 * (t * t)).exp()
+            let mask = hand_smooth(-0.30, 1.02, x) * hand_smooth(2.67, 1.90, x) *
+                hand_smooth(-0.49, 1.63, -z - 0.78 * x) * band * hand_smooth(-0.20, -0.65, z)
+            let weight = mask * scale * sign
+            if relief_active(weight) {
+                thenar.push(ReliefShift { index: k, x: 0.08 * weight,
+                    y: 0.13 * weight, z: 0.135 * weight })
+            }
+            continue
+        }
+        let mask = hand_smooth(0.31, 0.90, z) * hand_smooth(1.95, 1.55, z) *
+            hand_smooth(1.08, 0.63, y.abs()) * hand_smooth(2.16, 1.78, x) * hand_smooth(-2.9, -2.15, x)
+        if !relief_active(mask) { continue }
+        // Retain the ulnar head and let soft tissue spread into the shaft,
+        // the palmar pad and the heel of the hand instead of raising a ridge.
+        let head = relief_bell(x, y, -0.02, -0.37, 0.35, 0.36)
+        let shaft = relief_bell(x, y, -0.56, -0.57, 0.53, 0.46)
+        let pad = relief_bell(x, y, -0.23, 0.28, 0.46, 0.38)
+        let heel = relief_bell(x, y, 0.72, -0.13, 0.55, 0.40)
+        let weight = mask * scale * sign
+        outer.push(ReliefShift { index: k,
+            x: weight * (0.10 * head - 0.06 * shaft - 0.10 * pad + 0.08 * heel),
+            y: weight * (0.10 * shaft + 0.035 * pad - 0.07 * heel),
+            z: weight * (0.135 * head - 0.05 * shaft + 0.045 * pad - 0.055 * heel) })
+    }
+    ReliefPatch { outer, thenar }
+}
+
+@derive(Copy)
+priv struct ReliefGain {
+    outer: f64
+    thenar: f64
+}
+
+priv fn relief_gain(base: ReliefFrame, posed: ReliefFrame, amount: f64) -> ReliefGain {
+    // Extension compresses the outer wrist with ulnar deviation. The
+    // opposing pad only needs support when the thumb draws inward.
+    let bend = hand_smooth(0.21, 0.425, base.axis.y - posed.axis.y)
+    let tilt = hand_smooth(0.225, 0.43, posed.axis.z - base.axis.z)
+    let tuck = if base.thumb is .Some(base_thumb) && posed.thumb is .Some(posed_thumb) {
+        hand_smooth(0.135, 0.235, posed_thumb - base_thumb)
+    } else { 0.0 }
+    let gain = bend * 100.0f64.minimum(amount) * 0.01
+    ReliefGain { outer: gain * tilt, thenar: gain * tuck }
+}
+
+// For interactive playback, bind once to a rest mesh and reuse compact
+// [coordinate offset, pad selector, x, y, z] rows instead of transferring
+// the whole character in both directions every frame. Bone ids are in
+// hand, forearm, thumb CMC, thumb MCP order; absent thumb ids are -1.
+pub fn wrist_bind(positions: [f64], joints: [f64], rotations: [f64], ids: [i32], sign: f64,
+                  mut rows: [f64]) -> u64 {
+    if ids.len() != 4 || positions.len() % 3 != 0 { return 0 }
+    let .Some(frame) = wrist_relief_frame(joints, rotations, ids[0], ids[1], ids[2], ids[3], sign) else { return 0 }
+    let patch = relief_patch(positions, frame, sign)
+    let size = 5 * (patch.outer.len() + patch.thenar.len())
+    if rows.len() < size { return size }
+    let j: u64 = 0
+    for group in 0..2 {
+        let values = if group == 0 { patch.outer.view_of() } else { patch.thenar.view_of() }
+        for shift in values {
+            rows[j] = shift.index.to_f64()
+            rows[j + 1] = group.to_f64()
+            rows[j + 2] = shift.x
+            rows[j + 3] = shift.y
+            rows[j + 4] = shift.z
+            j += 5
+        }
+    }
+    size
+}
+
+pub fn wrist_deltas(rows: [f64], rest_joints: [f64], rest_rotations: [f64],
+                    joints: [f64], rotations: [f64], ids: [i32], sign: f64, amount: f64,
+                    mut deltas: [f64]) -> bool {
+    if !amount.is_finite() || amount <= 0.0 || ids.len() != 4 ||
+        rows.len() % 5 != 0 || deltas.len() != 3 * (rows.len() / 5) { return false }
+    let .Some(base) = wrist_relief_frame(rest_joints, rest_rotations, ids[0], ids[1], ids[2], ids[3], sign) else { return false }
+    let .Some(posed) = wrist_relief_frame(joints, rotations, ids[0], ids[1], ids[2], ids[3], sign) else { return false }
+    let gain = relief_gain(base, posed, amount)
+    if !relief_active(gain.outer) && !relief_active(gain.thenar) { return false }
+    for i in 0..rows.len() / 5 {
+        let k = i * 5
+        let m = if rows[k + 1] == 0.0 { gain.outer } else { gain.thenar }
+        let p = point(rows[k + 2], rows[k + 3], rows[k + 4])
+        let delta = relief_apply_quaternion(p, posed.rotation).times(m)
+        deltas[3 * i] = delta.x
+        deltas[3 * i + 1] = delta.y
+        deltas[3 * i + 2] = delta.z
+    }
+    true
+}
+
+// Port of relieve(out, values, rest) for disjoint typed arrays. Each site is
+// one side; signs are +1 for left and -1 for right. amounts holds the already
+// resolved wristSupport per site (see wrist_support). On structural errors
+// this returns false and leaves output untouched. Invalid frames, negative
+// or out-of-range joint indices and non-finite/non-positive amounts skip only
+// the affected part. The host should apply the original JS alias guard before
+// calling (p === rest.positions or shared ArrayBuffer returns unchanged).
+pub fn relieve_into(rest_positions: [f64], rest_joints: [f64], rest_rotations: [f64],
+                    posed_positions: [f64], posed_joints: [f64], posed_rotations: [f64],
+                    hand: [i32], forearm: [i32], cmc: [i32], mcp: [i32],
+                    signs: [f64], amounts: [f64], mut output: [f64]) -> bool {
+    if rest_positions.len() != posed_positions.len() ||
+       output.len() != posed_positions.len() || posed_positions.len() % 3 != 0 { return false }
+    let count = hand.len()
+    if forearm.len() != count || cmc.len() != count || mcp.len() != count ||
+       signs.len() != count || amounts.len() != count { return false }
+    for i in 0..count {
+        if signs[i] != 1.0 && signs[i] != -1.0 { return false }
+    }
+    let pending = Vec.new<ReliefShift>()
+    for i in 0..count {
+        let sign = signs[i]
+        let amount = amounts[i]
+        if !amount.is_finite() || amount <= 0.0 { continue }
+        let .Some(base) = wrist_relief_frame(rest_joints, rest_rotations, hand[i], forearm[i],
+            cmc[i], mcp[i], sign) else { continue }
+        let .Some(posed) = wrist_relief_frame(posed_joints, posed_rotations, hand[i], forearm[i],
+            cmc[i], mcp[i], sign) else { continue }
+        let gain = relief_gain(base, posed, amount)
+        if !relief_active(gain.outer) && !relief_active(gain.thenar) { continue }
+        let points = relief_patch(rest_positions, base, sign)
+        let outer_gain = gain.outer
+        if relief_active(outer_gain) {
+            for p in points.outer {
+                let delta = relief_apply_quaternion(point(p.x, p.y, p.z), posed.rotation).times(outer_gain)
+                pending.push(ReliefShift { index: p.index, x: delta.x, y: delta.y, z: delta.z })
+            }
+        }
+        let thenar_gain = gain.thenar
+        if relief_active(thenar_gain) {
+            for p in points.thenar {
+                let delta = relief_apply_quaternion(point(p.x, p.y, p.z), posed.rotation).times(thenar_gain)
+                pending.push(ReliefShift { index: p.index, x: delta.x, y: delta.y, z: delta.z })
+            }
+        }
+    }
+    for i in 0..posed_positions.len() { output[i] = posed_positions[i] }
+    for shift in pending {
+        output[shift.index] += shift.x
+        output[shift.index + 1] += shift.y
+        output[shift.index + 2] += shift.z
+    }
+    true
+}

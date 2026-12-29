@@ -180,6 +180,7 @@ export function launcher({closed=false,open,graphicsOption}){
     div('pg-welcome-start',span('pg-welcome-section-label','Start'),
       start('New Project','Start with a fresh character','FilePlus2',()=>run(create),true),
       start('Open Project','Browse for a .humanoit file','FileBox',()=>run(()=>pickFile(projectTypes))),
+      start('Hand Studio','Pose and export a standalone hand','Hand',()=>window.open('./hands.html','_blank','noopener')),
       directory,templates,recent),
     div('pg-welcome-more',button('Import file',()=>run(()=>pickFile(projectTypes+',.zip,.json')),'FileUp','link'),library),
     graphicsOption,

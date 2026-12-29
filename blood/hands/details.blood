@@ -1,0 +1,104 @@
+// Secondary forms displace the existing surface, preserving its connectivity.
+// Mask creases by normal direction so they do not run around the silhouette.
+namespace humanoit.hands
+
+priv fn relief_band(distance: f64, radius: f64) -> f64 {
+    let q = distance / radius
+    if q.abs() >= 3.2 { 0.0 } else { (-q * q).exp() }
+}
+
+priv fn palm_relief(p: Point, n: Point, width: f64, length: f64, depth: f64) -> f64 {
+    let x = p.x / width
+    let y = p.y / length
+    let z = p.z / depth
+    if y > 94.0 || y < -16.0 || x.abs() > 43.0 { return 0.0 }
+    let palm = hand_smooth(-0.18, -0.82, n.z) * hand_smooth(-3.0, -10.0, z)
+    let back = hand_smooth(0.24, 0.83, n.z) * hand_smooth(3.0, 9.0, z)
+    let center = hand_smooth(39.0, 26.0, x.abs())
+    let effect = -0.66 * palm * center * (relief_band(y + 3.2 + 0.095 * x, 1.32) +
+        0.56 * relief_band(y - 4.0 - 0.004 * x * x, 1.25))
+    if palm > 0.0 && y > 5.0 {
+        let head = 62.0 - 0.0048 * x * x - 0.32 * x
+        let heart = 65.0 + 0.004 * x * x + 0.27 * x
+        let thenar = -9.0 - 0.018 * (y - 38.0) * (y - 38.0)
+        let line = 0.80 * relief_band(y - head, 1.6) * hand_smooth(26.0, -10.0, x)
+        let arc = 0.81 * relief_band(y - heart, 1.5) * hand_smooth(-18.0, 4.0, x)
+        let base = 0.84 * relief_band(x - thenar, 1.8) * hand_smooth(8.0, 30.0, y) * hand_smooth(66.0, 45.0, y)
+        effect -= (line + arc + base) * palm * center
+    }
+    if back > 0.0 {
+        let blend = hand_smooth(-11.0, 27.0, y) * hand_smooth(83.0, 62.0, y) * back
+        let s = 0.39 + 0.61 * y / 80.0
+        for offset in [-26.4f64, -7.4, 12.1, 29.0] {
+            let d = x - s * offset + 1.2 * (1.0 - y / 80.0)
+            effect += blend * (0.61 * relief_band(d, 2.7) - 0.10 * relief_band(d - 4.6, 3.6))
+        }
+    }
+    effect
+}
+
+priv struct Fold {
+    anchor: Point
+    forward: Point
+    dorsal: Point
+    side: Point
+    radius: f64
+    depth: f64
+}
+
+priv fn fold_frame(prev: Point, pivot: Point, next: Point, f: Digit, radius: f64, depth: f64) -> Fold {
+    let axis = pivot.minus(prev).unit().plus(next.minus(pivot).unit()).unit()
+    let back = f.side.cross(axis).unit()
+    Fold { anchor: pivot, forward: axis, dorsal: back, side: axis.cross(back), radius, depth }
+}
+
+priv fn hand_folds(digits: [Digit], c: Map<str, f64>) -> Vec<Fold> {
+    let result = Vec.new<Fold>()
+    let ids = digit_ids()
+    for i in 0..5 {
+        let f = digits[i]
+        if i != 0 {
+            let shape = 1.1 + 0.006 * gesture(c, "${ids[i]}PipDefinition")
+            result.push(fold_frame(f.root, f.hinge, f.joint, f, f.width, 0.62 * shape))
+        }
+        result.push(fold_frame(f.hinge, f.joint, f.tip, f, f.width * 0.92, 0.47))
+    }
+    result
+}
+
+priv fn joint_relief(p: Point, n: Point, fold: Fold) -> f64 {
+    let v = p.minus(fold.anchor)
+    if v.dot(v) > 2.7 * fold.radius * fold.radius { return 0.0 }
+    let x = v.dot(fold.side) / fold.radius
+    let y = v.dot(fold.forward)
+    let z = v.dot(fold.dorsal)
+    let facing = n.dot(fold.dorsal)
+    let width = hand_smooth(1.07, 0.24, x.abs())
+    if z < -1.0 && facing < -0.2 {
+        let bend = y + 1.7 * x * x
+        return -fold.depth * width * hand_smooth(-0.22, -0.86, facing) *
+            (relief_band(bend, 1.05) + 0.46 * relief_band(bend + 3.2, 0.89))
+    }
+    if z < 1.0 || facing < 0.1 { return 0.0 }
+    let dome = 0.66 * relief_band(y, 4.0)
+    let ridge = 0.52 * relief_band(y - 2.7 + 1.1 * x * x, 0.98) +
+                0.42 * relief_band(y + 2.6 - 0.89 * x * x, 1.0)
+    fold.depth * width * hand_smooth(0.1, 0.90, facing) * (dome - ridge)
+}
+
+priv fn surface_details(mut mesh: Mesh, digits: [Digit], c: Map<str, f64>, pitch: f64) {
+    let folds = hand_folds(digits, c)
+    let width = palm_span(c)
+    let length = palm_length(c)
+    let depth = palm_thickness(c)
+    // A coarse preview cannot resolve creases narrower than one cell.
+    let gain = mix(0.48, 1.0, hand_smooth(3.0, 1.3, pitch))
+    surface_normals(mut mesh)
+    for i in 0..mesh.positions.len() / 3 {
+        let p = coordinates(mesh.positions, i)
+        let n = coordinates(mesh.normals, i)
+        let effect = palm_relief(p, n, width, length, depth)
+        for fold in folds { effect += joint_relief(p, n, fold) }
+        write_point(mut mesh.positions, i, p.along(n, effect * gain))
+    }
+}

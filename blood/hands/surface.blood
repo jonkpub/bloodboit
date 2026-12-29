@@ -1,0 +1,177 @@
+// Dual grid surface extraction: each sign-changing cell contributes one
+// vertex. Every crossed edge owns exactly one outward-facing quad. The
+// previous two slices are sufficient to resolve all four incident cells.
+namespace humanoit.hands
+
+priv fn intersection(mut sum: Point, mut count: u64, a: f32, b: f32, p: Point, dir: Point) {
+    if (a < 0.0) == (b < 0.0) { return }
+    let t = hand_clamp(a.to_f64() / (a.to_f64() - b.to_f64()), 0.001, 0.999)
+    sum = sum.plus(p.along(dir, t))
+    count += 1
+}
+
+priv fn cell_center(v: [f32; 8]) -> Point {
+    let sum = origin()
+    let count: u64 = 0
+    let x = point(1.0, 0.0, 0.0)
+    let y = point(0.0, 1.0, 0.0)
+    let z = point(0.0, 0.0, 1.0)
+    intersection(mut sum, mut count, v[0], v[1], origin(), x)
+    intersection(mut sum, mut count, v[2], v[3], y, x)
+    intersection(mut sum, mut count, v[4], v[5], z, x)
+    intersection(mut sum, mut count, v[6], v[7], y.plus(z), x)
+    intersection(mut sum, mut count, v[0], v[2], origin(), y)
+    intersection(mut sum, mut count, v[1], v[3], x, y)
+    intersection(mut sum, mut count, v[4], v[6], z, y)
+    intersection(mut sum, mut count, v[5], v[7], x.plus(z), y)
+    intersection(mut sum, mut count, v[0], v[4], origin(), z)
+    intersection(mut sum, mut count, v[1], v[5], x, z)
+    intersection(mut sum, mut count, v[2], v[6], y, z)
+    intersection(mut sum, mut count, v[3], v[7], x.plus(y), z)
+    sum.times(1.0 / count.to_f64())
+}
+
+priv fn cell_quad(mut mesh: Mesh, cells: [u32], k: u64, u: u64, v: u64, inside: bool) {
+    let a = cells[k]
+    let b = cells[k - u]
+    let c = cells[k - u - v]
+    let d = cells[k - v]
+    if inside { quad(mut mesh, a, b, c, d) } else { quad(mut mesh, a, d, c, b) }
+}
+
+// A checkerboard of signs would make two quads share the same dual edge
+// twice. Bridge the shallowest outside corner, never deleting material.
+priv fn resolve_face(mut values: Vec<f32>, k: u64, a: u64, b: u64) -> bool {
+    let inside = values[k] < 0.0
+    if (values[k + a] < 0.0) == inside || (values[k + b] < 0.0) == inside ||
+        (values[k + a + b] < 0.0) != inside { return false }
+    let i = if inside { k + a } else { k }
+    let j = if inside { k + b } else { k + a + b }
+    let fill = if values[i] < values[j] { i } else { j }
+    values[fill] = -0.025
+    true
+}
+
+// Two opposite corners sharing a single dual vertex would join unrelated
+// fans at a point. Resolve that body diagonal as well as face diagonals.
+// Each repair adds material at one lattice sample, so it cannot oscillate.
+priv fn resolve_body(mut field: Vec<f32>, k: u64, row: u64, plane: u64) -> bool {
+    let steps = [0u64, 1, row, row + 1, plane, plane + 1, plane + row, plane + row + 1]
+    let bits: u64 = 0
+    for i in 0..8 {
+        if field[k + steps[i]] < 0.0 { bits += 1u64 << i }
+    }
+    // Opposites: (0,7), (1,6), (2,5), (3,4), and their complements.
+    if !(bits == 129 || bits == 66 || bits == 36 || bits == 24 ||
+         bits == 126 || bits == 189 || bits == 219 || bits == 231) { return false }
+    let best: u64 = 0
+    let low: f32 = 1001.0
+    for i in 0..8 {
+        let value = field[k + steps[i]]
+        if value >= 0.0 && value < low {
+            best = steps[i]
+            low = value
+        }
+    }
+    field[k + best] = -0.025
+    true
+}
+
+priv fn resolve_saddles(mut values: Vec<f32>, grid: Grid) {
+    let row = grid.nx
+    let plane = grid.nx * grid.ny
+    for _ in 0..12 {
+        let changed = false
+        for z in 1..grid.nz - 1 {
+            for y in 1..grid.ny - 1 {
+                let start = z * plane + y * row
+                for k in start + 1..start + row - 1 {
+                    let inside = values[k] < 0.0
+                    // Opposing signs occur on at least one of the six edges
+                    // next to the first or last corner of a split cell.
+                    if inside != (values[k + 1] < 0.0) || inside != (values[k + row] < 0.0) ||
+                        inside != (values[k + plane] < 0.0) || inside != (values[k + plane + row + 1] < 0.0) {
+                        if resolve_body(mut values, k, row, plane) { changed = true }
+                    }
+                    if (values[k + 1] < 0.0) != inside {
+                        if resolve_face(mut values, k, 1, row) { changed = true }
+                        if resolve_face(mut values, k, 1, plane) { changed = true }
+                    }
+                    if (values[k + row] < 0.0) != inside && resolve_face(mut values, k, row, plane) {
+                        changed = true
+                    }
+                }
+            }
+        }
+        if !changed { break }
+    }
+}
+
+priv fn extract_skin(g: Grid, values: [f32]) -> Mesh {
+    let mesh = Mesh {}
+    let row = g.nx
+    let plane = row * g.ny
+    let cells = Vec.filled<u32>(2 * plane, 0)
+    for z in 0..g.nz - 1 {
+        if z > 0 {
+            for i in 0..plane { cells[i] = cells[plane + i] }
+        }
+        for y in 0..g.ny - 1 {
+            for x in 0..row - 1 {
+                let base = y * row + x
+                let k = base + z * plane
+                let a = values[k]
+                let inside = a < 0.0
+                if (values[k + 1] < 0.0) == inside && (values[k + row] < 0.0) == inside &&
+                    (values[k + plane] < 0.0) == inside && (values[k + row + 1] < 0.0) == inside &&
+                    (values[k + plane + 1] < 0.0) == inside && (values[k + plane + row] < 0.0) == inside &&
+                    (values[k + plane + row + 1] < 0.0) == inside { continue }
+                let center = cell_center([a, values[k + 1], values[k + row], values[k + row + 1],
+                    values[k + plane], values[k + plane + 1], values[k + plane + row], values[k + plane + row + 1]])
+                let p = point(x.to_f64(), y.to_f64(), z.to_f64()).plus(center)
+                let dst = plane + base
+                cells[dst] = (mesh.positions.len() / 3).to_u32()
+                push_point(mut mesh.positions, g.origin.along(p, g.pitch))
+                if y > 0 && z > 0 && (values[k + 1] < 0.0) != inside {
+                    cell_quad(mut mesh, cells, dst, row, plane, inside)
+                }
+                if z > 0 && x > 0 && (values[k + row] < 0.0) != inside {
+                    cell_quad(mut mesh, cells, dst, plane, 1, inside)
+                }
+                if x > 0 && y > 0 && (values[k + plane] < 0.0) != inside {
+                    cell_quad(mut mesh, cells, dst, 1, row, inside)
+                }
+            }
+        }
+    }
+    mesh
+}
+
+// Smooth the dual grid without favouring the diagonals used for rendering.
+priv fn relax_skin(mut mesh: Mesh) {
+    let n = mesh.positions.len() / 3
+    let sums = Vec.filled<f32>(3 * n, 0.0)
+    let degree = Vec.filled<u32>(n, 0)
+    for amount in [0.49f64, -0.41, 0.49, -0.40, 0.36] {
+        for i in 0..n {
+            degree[i] = 0
+            write_point(mut sums, i, origin())
+        }
+        for i in 0..mesh.indices.len() / 6 {
+            let j = i * 6
+            let ids = [mesh.indices[j], mesh.indices[j + 1], mesh.indices[j + 2], mesh.indices[j + 5]]
+            for side in 0..4 {
+                let node = ids[side]
+                let other = ids[(side + 1) % 4]
+                accumulate(mut sums, node, coordinates(mesh.positions, other.to_u64()))
+                degree[node.to_u64()] += 1
+            }
+        }
+        for i in 0..n {
+            if degree[i] == 0 { continue }
+            let center = coordinates(sums, i).times(1.0 / degree[i].to_f64())
+            let p = lerp_point(coordinates(mesh.positions, i), center, amount)
+            write_point(mut mesh.positions, i, p)
+        }
+    }
+}

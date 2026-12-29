@@ -1,0 +1,304 @@
+// Fitted character sculpt. Buffers contain the original (unposed) surface
+// and skeleton in metres. Compute all deltas from that single snapshot.
+namespace humanoit.hands
+
+@derive(Copy)
+priv struct FittedRotation {
+    vector: Point
+    w: f64
+}
+
+priv fn fitted_rotation(values: [f64], bone: u64) -> FittedRotation {
+    let k = 4 * bone
+    let xyz = point(values[k], values[k + 1], values[k + 2])
+    let w = values[k + 3]
+    let len = (xyz.dot(xyz) + w * w).sqrt()
+    if len == 0.0 { return FittedRotation { vector: origin(), w: 1.0 } }
+    let inverse = 1.0 / len
+    FittedRotation { vector: xyz.times(inverse), w: w * inverse }
+}
+
+priv fn fitted_rotate(q: FittedRotation, v: Point) -> Point {
+    let a = q.vector
+    let t = a.cross(v).times(2.0)
+    point(v.x + q.w * t.x + a.y * t.z - a.z * t.y,
+          v.y + q.w * t.y + a.z * t.x - a.x * t.z,
+          v.z + q.w * t.z + a.x * t.y - a.y * t.x)
+}
+
+priv fn fitted_bell(x: f64, center: f64, radius: f64) -> f64 {
+    let d = x - center
+    (-(d * d) / (radius * radius)).exp()
+}
+
+priv struct FittedPalm {
+    wrist: Point
+    axis: Point
+    across: Point
+    pad: Point
+    length: f64
+    span: f64
+    width: f64
+    web: Option<Web>
+    wrist_width: f64
+    wrist_depth: f64
+    palm_width: f64
+    palm_depth: f64
+    palm_length: f64
+    thenar: f64
+    hypothenar: f64
+    thumb_placement: f64
+    thumb_reach: f64
+}
+
+priv fn fitted_palm(joints: [f64], rotations: [f64], bones: [u32], sign: f64, c: Map<str, f64>) -> Option<FittedPalm> {
+    let wrist = fitted_at(joints, bones[0].to_u64())
+    let q = fitted_rotation(rotations, bones[0].to_u64())
+    let axis = fitted_rotate(q, point(sign, 0.0, 0.0))
+    let across = fitted_rotate(q, point(0.0, 0.0, -sign))
+    let pad = fitted_rotate(q, point(0.0, sign, 0.0))
+    let length = fitted_at(joints, bones[6].to_u64()).minus(wrist).dot(axis)
+    if !(length.abs() > 1e-12) { return .None }
+    let span = -fitted_at(joints, bones[12].to_u64()).minus(wrist).dot(across)
+    let width = if span > 1e-5 {
+        hand_clamp(gesture(c, "hypothenarWidth") * 0.001, -0.08 * span, 0.1 * span)
+    } else { 0.0 }
+    let web = thumb_web(fitted_at(joints, bones[3].to_u64()), fitted_at(joints, bones[1].to_u64()),
+        fitted_at(joints, bones[2].to_u64()), axis, across, pad, gesture(c, "thumbWebDepth"))
+    .Some(FittedPalm { wrist, axis, across, pad, length, span, width, web,
+        wrist_width: gesture(c, "wristWidth"), wrist_depth: gesture(c, "wristDepth"),
+        palm_width: gesture(c, "palmWidth"), palm_depth: gesture(c, "palmDepth"),
+        palm_length: gesture(c, "palmLength"), thenar: gesture(c, "thenar"),
+        hypothenar: gesture(c, "hypothenar"), thumb_placement: gesture(c, "thumbPlacement"),
+        thumb_reach: gesture(c, "thumbReach") })
+}
+
+priv fn palm_delta(m: FittedPalm, p: Point, mesh: bool) -> Point {
+    let d = p.minus(m.wrist)
+    let t = d.dot(m.axis) / m.length
+    if t < -1.12 { return origin() }
+    let u = d.dot(m.across)
+    let v = d.dot(m.pad)
+    let wrist = fitted_bell(t, -0.04, 0.41) * hand_smooth(-1.12, -0.5, t)
+    let palm = hand_smooth(-0.27, 0.69, t)
+    let depth = fitted_band(t, -0.19, 0.42, 0.79, 1.3)
+    let thenar = fitted_bell(t, 0.48, 0.39) * fitted_bell(u, 0.022, 0.022) * hand_smooth(-0.006, 0.012, v)
+    let outer = fitted_bell(t, 0.56, 0.42) * fitted_bell(u, -0.025, 0.023) * hand_smooth(-0.006, 0.012, v)
+    let delta = m.across.times(u * 0.01 * (m.wrist_width * wrist + m.palm_width * palm))
+        .along(m.pad, v * 0.01 * (m.wrist_depth * wrist + m.palm_depth * depth) +
+            (m.thenar * thenar + m.hypothenar * outer) * 0.001)
+        .along(m.axis, m.palm_length * 0.01 * m.length * hand_smooth(0.02, 1.0, t))
+    if mesh && m.width != 0.0 {
+        let rim = m.width * fitted_band(t, 0.12, 0.54, 0.54, 0.73) * hand_smooth(0.58, 1.0, -u / m.span)
+        delta = delta.along(m.across, -rim).along(m.pad, 0.7 * rim * hand_smooth(-0.3, 0.15, v / m.span))
+    }
+    if mesh && m.web is .Some(web) { return web.apply(p, delta) }
+    delta
+}
+
+priv struct FittedFinger {
+    lines: Vec<Line>
+    lateral: Point
+    tangent: Point
+    normal: Point
+    reach: f64
+    total: f64
+    cx: f64
+    cy: f64
+    rx: f64
+    ry: f64
+    width: f64
+    depth: f64
+    taper: f64
+    pad: f64
+    nail_length: f64
+    nail_width: f64
+    offset: f64
+    spacing: f64
+    growth: f64
+    knob: f64
+    shifts: Vec<Shift>
+    sections: Option<Sections>
+}
+
+priv fn fitted_finger(joints: [f64], rotations: [f64], bones: [u32], sign: f64, index: u64,
+                      positions: [f64], piece: [u32], offsets: [u32], neighbors: [u32],
+                      c: Map<str, f64>) -> FittedFinger {
+    let id = digit_ids()[index]
+    let last = bones[bones.len() - 1].to_u64()
+    let tip = fitted_at(joints, last)
+    let rotation = fitted_rotation(rotations, last)
+    let lateral = fitted_rotate(rotation, point(0.0, 0.0, sign))
+    let tangent = fitted_rotate(rotation, point(sign, 0.0, 0.0))
+    let normal = fitted_rotate(rotation, point(0.0, sign, 0.0))
+    let lines = Vec.new<Line>()
+    let start = 0.0f64
+    for k in 0..bones.len() {
+        let p = fitted_at(joints, bones[k].to_u64())
+        let more = k + 1 < bones.len()
+        let v = if more { fitted_at(joints, bones[k + 1].to_u64()).minus(p) } else { tangent }
+        let length = if more { v.length() } else { 1.0e30 }
+        let axis = v.unit()
+        let n = lateral.cross(axis).unit().times(sign)
+        lines.push(Line { origin: p, axis, length, start, normal: n })
+        start += length
+    }
+    let reach = 0.005f64
+    let low = 1.0e30f64
+    let high = -1.0e30f64
+    let left = low
+    let right = high
+    for i in piece {
+        let d = fitted_at(positions, i.to_u64()).minus(tip)
+        let t = d.dot(tangent)
+        reach = reach.maximum(t)
+        if t <= 0.006 { continue }
+        let x = d.dot(lateral)
+        let y = d.dot(normal)
+        left = left.minimum(x)
+        right = right.maximum(x)
+        low = low.minimum(y)
+        high = high.maximum(y)
+    }
+    let cx = (left + right) * 0.5
+    let cy = (low + high) * 0.5
+    let rx = 0.003f64.maximum((right - left) * 0.5)
+    let ry = 0.003f64.maximum((high - low) * 0.5)
+    let total = lines[lines.len() - 1].start + reach
+    let growth = gesture(c, "${id}Length") * 0.01
+    let key = if index == 0 { "thumbIpPosition" } else { "${id}PipPosition" }
+    let shifts = proportions(lines, reach, growth, gesture(c, key), gesture(c, "${id}DipPosition"))
+    let width_controls = SectionControls {
+        shaft: gesture(c, "${id}ShaftWidth"), joint: gesture(c, "${id}JointWidth"),
+        distal: gesture(c, "${id}DistalJointWidth"), bias: gesture(c, "${id}JointBias"),
+        definition: gesture(c, "${id}PipDefinition")
+    }
+    let fit = sections(positions, piece, offsets, neighbors, lines, lateral, reach, width_controls)
+    let stride = [0.95f64, 1.5, 0.5, -0.5, -1.5]
+    FittedFinger { lines, lateral, tangent, normal, reach, total, cx, cy, rx, ry, growth, shifts,
+        sections: fit, width: gesture(c, "${id}Width") * 0.01, depth: gesture(c, "${id}Depth") * 0.01,
+        taper: gesture(c, "${id}Taper") * 0.01, pad: gesture(c, "${id}Pad") * 0.001,
+        nail_length: gesture(c, "${id}NailLength") * 0.01, nail_width: gesture(c, "${id}NailWidth") * 0.01,
+        offset: gesture(c, "${id}Offset") * 0.001, spacing: stride[index] * (gesture(c, "fingerSpacing") * 0.001),
+        knob: gesture(c, "knuckleHeight") * 0.001 }
+}
+
+priv fn finger_delta(f: FittedFinger, p: Point, initial: Point, alpha: f64, across: Point, mesh: bool) -> Point {
+    let query = p
+    // A half-angle helper just inside its hinge uses the hinge's frame but
+    // keeps its own surface coordinate for the width/depth displacement.
+    if !mesh {
+        for line in f.lines {
+            let d = p.minus(line.origin)
+            if d.dot(d) < 2.5e-13 {
+                query = line.origin
+                break
+            }
+        }
+    }
+    let closest = 1.0e60f64
+    let at: u64 = 0
+    let u = 0.0f64
+    for k in 0..f.lines.len() {
+        let line = f.lines[k]
+        let dir = query.minus(line.origin)
+        let v = hand_clamp(dir.dot(line.axis), 0.0, line.length)
+        let diff = dir.along(line.axis, -v)
+        let distance = diff.dot(diff)
+        if distance < closest {
+            closest = distance
+            at = k
+            u = v
+        }
+    }
+    let seg = f.lines[at]
+    let last = f.lines[f.lines.len() - 1]
+    let near = f.lines[0].origin
+    let axial = seg.start + u
+    let t = axial / f.total
+    let progress = p.minus(near).dot(f.lines[0].axis)
+    let growth = hand_smooth(-0.003, 0.014, progress)
+    let x = p.minus(last.origin).dot(f.lateral) - f.cx
+    let y = p.minus(seg.origin).dot(seg.normal) - f.cy
+    let shape = alpha * hand_smooth(-0.021, 0.013, progress)
+    let center = seg.origin.along(seg.axis, u).minus(near)
+    let delta = initial.along(center, f.growth * growth * alpha)
+        .along(across, (f.spacing + f.offset) * alpha * hand_smooth(-0.045, 0.021, progress))
+        .along(f.lateral, x * (f.width - f.taper * hand_smooth(0.48, 0.98, t)) * shape)
+        .along(seg.normal, y * f.depth * shape)
+    delta = redistribute(f.shifts, p, delta, alpha)
+    if mesh && f.sections is .Some(s) { delta = s.apply(p, delta, alpha) }
+    if f.knob != 0.0 {
+        let b = fitted_bell(axial, f.lines[1].start, 0.009) + 0.67 * fitted_bell(axial, last.start, 0.007) +
+            0.8 * fitted_bell(progress, 0.0, 0.012)
+        delta = delta.along(seg.normal, -f.knob * b * hand_smooth(0.05, 0.75, -y / f.ry) * alpha)
+    }
+    if t < 0.4 { return delta }
+    let z = p.minus(last.origin).dot(f.tangent) / f.reach
+    let dorsal = -p.minus(last.origin).dot(f.normal) + f.cy
+    if f.pad != 0.0 {
+        let mask = fitted_bell(z, 0.67, 0.36) * hand_smooth(0.0, 0.78, -dorsal / f.ry) * fitted_bell(x, 0.0, f.rx * 0.94)
+        delta = delta.along(f.normal, f.pad * mask * shape)
+    }
+    if f.nail_length != 0.0 || f.nail_width != 0.0 {
+        let bed = fitted_band(z, 0.14, 0.52, 0.90, 1.02) * hand_smooth(0.11, 0.6, dorsal / f.ry) *
+            hand_smooth(1.02, 0.58, (x / f.rx).abs())
+        delta = delta.along(f.tangent, (z - 0.92) * f.reach * f.nail_length * shape * bed)
+            .along(f.lateral, x * f.nail_width * shape * bed)
+    }
+    delta
+}
+
+// `bones` contains the wrist, thumb 02/03, then 01/02/03 for each long
+// finger. `ids` lists vertices followed by joints. Five summed skin weights
+// in thumb-to-pinky order accompany every row. The caller retains its mesh.
+pub fn sculpt_into(positions: [f64], joints: [f64], rotations: [f64], offsets: [u32], neighbors: [u32],
+                   bones: [u32], ids: [u32], weights: [f32], vertices: u64, sign: f64,
+                   controls: [f64], mut output: [f64]) -> bool {
+    if (sign != 1.0 && sign != -1.0) || bones.len() != 15 || vertices > ids.len() ||
+       positions.len() % 3 != 0 || joints.len() % 3 != 0 || rotations.len() != 4 * (joints.len() / 3) ||
+       weights.len() != 5 * ids.len() || output.len() != 3 * ids.len() { return false }
+    for bone in bones { if bone.to_u64() >= joints.len() / 3 { return false } }
+    let rules = shape_limits()
+    if controls.len() != rules.len() { return false }
+    let c = Map.new<str, f64>()
+    for i in 0..controls.len() {
+        if !controls[i].is_finite() { return false }
+        c.insert(rules[i].id.clone(), hand_clamp(controls[i], rules[i].low, rules[i].high))
+    }
+    let .Some(palm) = fitted_palm(joints, rotations, bones, sign, c) else { return false }
+    let columns = Vec.new<FittedFinger>()
+    let piece = Vec.new<u32>()
+    for d in 0..5 {
+        piece.clear()
+        for i in 0..vertices {
+            if ids[i].to_u64() >= positions.len() / 3 { return false }
+            if weights[5 * i + d].to_f64() > 0.55 { piece.push(ids[i]) }
+        }
+        let start = if d == 0 { 1 } else { 3 * d }
+        columns.push(fitted_finger(joints, rotations, bones[start..3 * (d + 1)], sign, d,
+            positions, piece, offsets, neighbors, c))
+    }
+    for i in 0..ids.len() {
+        let mesh = i < vertices
+        let id = ids[i].to_u64()
+        if !mesh && id >= joints.len() / 3 { return false }
+        let p = if mesh { fitted_at(positions, id) } else { fitted_at(joints, id) }
+        let delta = palm_delta(palm, p, mesh)
+        for d in 0..5 {
+            let alpha = weights[5 * i + d].to_f64()
+            if !(alpha > 0.0001) { continue }
+            delta = finger_delta(columns[d], p, delta, alpha, palm.across, mesh)
+            if d == 0 {
+                delta = delta.along(palm.across, alpha * palm.thumb_placement * 0.001)
+                    .along(palm.axis, alpha * palm.thumb_reach * 0.001)
+            }
+        }
+        let value = p.plus(delta)
+        if !value.x.is_finite() || !value.y.is_finite() || !value.z.is_finite() { return false }
+        output[3 * i] = value.x
+        output[3 * i + 1] = value.y
+        output[3 * i + 2] = value.z
+    }
+    true
+}

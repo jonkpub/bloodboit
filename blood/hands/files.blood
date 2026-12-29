@@ -1,0 +1,65 @@
+// The saved recipe and the data embedded in a GLB have the same schema.
+// Be strict on read: a typo must never silently discard an artist's edit.
+namespace humanoit.hands
+
+pub const RECIPE_LIMIT: u64 = 65536
+pub const HAND_FILE_LIMIT: u64 = 33554432
+
+priv fn design_fields(doc: std.json.Cursor, controls: bool) -> bool fails { std.json.Bad } {
+    if !(doc.kind()? is .Object) { return false }
+    let seen = Set.new<str>()
+    let fields = doc
+    while fields.next_field()? is .Some(field) {
+        let name = field.key_str()?
+        if name.len() > 64 || seen.len() >= 128 || !seen.insert(name.clone()) { return false }
+        if controls { continue }
+        match name {
+            "format" | "side" | "preset" | "scale" | "resolution" | "skin" | "polish" |
+            "nails" | "nail_edge" | "nail_taper" => {},
+            "controls" => { if !design_fields(field.value, true)? { return false } },
+            _ => return false,
+        }
+    }
+    controls || seen.contains("format")
+}
+
+pub fn decode_design(bytes: [u8]) -> Option<Design> {
+    if bytes.is_empty() || bytes.len() > RECIPE_LIMIT { return .None }
+    let doc = std.json.Cursor.new(bytes)
+    if !(design_fields(doc, false) ?? false) { return .None }
+    let data = std.json.decode_bytes<Design>(bytes) ?? return .None
+    if design_problem(data) is .Some(_) { return .None }
+    .Some(data)
+}
+
+pub fn encode_design(d: Design) -> Option<str> {
+    if design_problem(d) is .Some(_) { return .None }
+    let s = std.json.format_pretty(std.json.encode(d)) ?? return .None
+    .Some("$s\n")
+}
+
+priv fn embedded_design(bytes: [u8]) -> Option<Design> fails { std.json.Bad } {
+    let doc = std.json.Cursor.new(bytes)
+    let .Some(_) = doc.next_doc()? else { return .None }
+    if !doc.at_end() { return .None }
+    let root = std.json.Cursor.new(bytes)
+    if root.field("asset")?.field("version")?.as_str()? != "2.0" { return .None }
+    decode_design(root.field("extras")?.field("bloodboit")?.raw()?)
+}
+
+// Only recover the editable recipe from our own GLB extras. Never load an
+// external URI, execute source, or trust the geometry as a new definition.
+pub fn read_hand(bytes: [u8]) -> Option<Design> {
+    if bytes.len() > HAND_FILE_LIMIT { return .None }
+    if bytes.len() < 4 || std.bytes.load_u32_le(bytes, 0) != 0x46546c67 { return decode_design(bytes) }
+    if bytes.len() < 32 || std.bytes.load_u32_le(bytes, 4) != 2 ||
+        std.bytes.load_u32_le(bytes, 8).to_u64() != bytes.len() ||
+        std.bytes.load_u32_le(bytes, 16) != 0x4e4f534a { return .None }
+    let size = std.bytes.load_u32_le(bytes, 12).to_u64()
+    if size > 4 * RECIPE_LIMIT || size % 4 != 0 || size + 28 >= bytes.len() { return .None }
+    let end = 20 + size
+    if std.bytes.load_u32_le(bytes, end + 4) != 0x004e4942 ||
+        std.bytes.load_u32_le(bytes, end).to_u64() != bytes.len() - end - 8 ||
+        bytes.len() % 4 != 0 { return .None }
+    embedded_design(bytes[20..end]) ?? .None
+}

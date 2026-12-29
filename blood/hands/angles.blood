@@ -1,0 +1,202 @@
+// Finger motion in the mirrored joint frames of src/extremities/angles.js.
+// Degrees are local deltas. The host may add them to an existing pose.
+namespace humanoit.hands
+
+@derive(std.Json)
+pub struct Pose {
+    pub pose: str = ""
+    pub amount: f64 = 1.0
+    pub shared: Map<str, f64> = Map.new()
+    pub left: Map<str, f64> = Map.new()
+    pub right: Map<str, f64> = Map.new()
+}
+
+priv fn add_rotation(mut result: Map<str, Vec<f64>>, tag: str, name: str, x: f64, y: f64, z: f64) {
+    if x != 0.0 || y != 0.0 || z != 0.0 {
+        result.insert("$name$tag", [x, y, z])
+    }
+}
+
+// Inward splay pushes neighbouring unkeyed fingers. A user-set finger
+// stops the propagation. Length compensation keeps the gap at the tips.
+pub fn finger_support(angles: [f64; 4]) -> [f64; 4] {
+    let lengths = [88.0f64, 96.0, 92.0, 70.0]
+    let result = angles
+    for index in 0..4 {
+        let value = angles[index]
+        if value == 0.0 { continue }
+        let sign: i64 = if value > 0.0 { 1 } else { -1 }
+        let displacement = value.abs() * lengths[index]
+        let at = index.to_i64() + sign
+        while at >= 0 && at < 4 {
+            let i = at.to_u64()
+            if angles[i] != 0.0 { break }
+            displacement -= 1.85 * lengths[i].minimum(lengths[index])
+            if displacement <= 0.0 { break }
+            if result[i].abs() * lengths[i] < displacement {
+                result[i] = sign.to_f64() * displacement / lengths[i]
+            }
+            at += sign
+        }
+    }
+    result
+}
+
+pub fn toe_support(angles: [f64; 5]) -> [f64; 5] {
+    let result = angles
+    for i in 0..5 {
+        let value = angles[i]
+        if value == 0.0 { continue }
+        let sign: i64 = if value > 0.0 { 1 } else { -1 }
+        let opposing: f64 = 0.0
+        let j = i.to_i64() + sign
+        while j >= 0 && j < 5 {
+            opposing = opposing.maximum(-sign.to_f64() * angles[j.to_u64()])
+            j += sign
+        }
+        result[i] = value * hand_smooth(value.abs(), 0.0, opposing)
+    }
+    for i in 1..5 {
+        if result[i - 1] > 0.0 { result[i] = result[i].maximum(1.23 * result[i - 1]) }
+    }
+    for k in 0..4 {
+        let i = 3 - k
+        if result[i + 1] < 0.0 { result[i] = result[i].minimum(1.30 * result[i + 1]) }
+    }
+    result
+}
+
+priv fn pose_ease(pose: str) -> f64 {
+    match pose {
+        "t" => 0.88,
+        "study" | "relaxed" => 0.38,
+        "reach" => 0.75,
+        "squat" => 0.56,
+        "contrapposto" => 0.21,
+        _ => 0.0,
+    }
+}
+
+priv fn gesture(values: Map<str, f64>, key: str) -> f64 {
+    values.lookup(key) ?? 0.0
+}
+
+priv fn pinch_amount(key: str) -> f64 {
+    match key {
+        "thumbSpread" | "thumbIp" => 7.0,
+        "thumbRoll" => -15.0,
+        "thumbBase" | "thumbMcp" => 9.0,
+        "indexMcp" => 30.0,
+        "indexPip" => 53.0,
+        "indexDip" => 17.0,
+        "middleMcp" => 10.0,
+        "ringMcp" => 14.0,
+        "pinkyMcp" => 18.0,
+        "palmCup" => 24.0,
+        _ => 0.0,
+    }
+}
+
+priv fn hand_angles(mut result: Map<str, Vec<f64>>, tag: str, controls: Map<str, f64>, ease: f64) {
+    add_rotation(mut result, tag, "hand", gesture(controls, "wristTurn"),
+        gesture(controls, "wristDeviation"), gesture(controls, "wristFlex"))
+    let grip = gesture(controls, "grip") / 100.0
+    let spread = gesture(controls, "fingerSpread") / 100.0
+    let cup = gesture(controls, "palmCup") / 100.0
+    let opp = (gesture(controls, "opposition") / 100.0).maximum(0.90 * grip)
+    let arc = 4.25 * hand_smooth(0.59, 0.76, grip) * hand_smooth(0.99, 0.87, grip)
+    add_rotation(mut result, tag, "thumb_01", gesture(controls, "thumbRoll") - 24.0 * opp,
+        gesture(controls, "thumbSpread") + 19.0 * opp + 4.2 * grip * grip + arc,
+        gesture(controls, "thumbBase") + 14.0 * opp)
+    add_rotation(mut result, tag, "thumb_02", 0.0, 0.0, gesture(controls, "thumbMcp") + 9.0 * grip + 13.0 * opp)
+    add_rotation(mut result, tag, "thumb_03", 0.0, 0.0, gesture(controls, "thumbIp") + 14.0 * grip + 5.0 * opp)
+    let close = hand_smooth(0.74, 1.0, grip)
+    let ids = ["index", "middle", "ring", "pinky"]
+    let tilts = finger_support([-gesture(controls, "indexSpread"), -gesture(controls, "middleSpread"),
+                                -gesture(controls, "ringSpread"), -gesture(controls, "pinkySpread")])
+    for i in 0..4 {
+        let id = ids[i]
+        let mcp = gesture(controls, "${id}Mcp")
+        let pip = gesture(controls, "${id}Pip")
+        let dip = gesture(controls, "${id}Dip")
+        let opening = ease * (grip * 3.0).maximum(mcp.abs() / 18.0).maximum(pip.abs() / 22.0).minimum(1.0)
+        let curl = [0.0f64, 1.0, 6.0, 11.0]
+        let rolls = [-1.0f64, 0.0, 1.0, 6.0]
+        let fans = [11.0f64, 3.0, -5.0, -15.0]
+        let knuckles = [45.0f64, 45.0, 43.0, 42.0]
+        let tips = [40.0f64, 44.0, 42.0, 41.0]
+        let bends = [62.0f64, 57.0, 53.0, 57.0]
+        let closed = [4.0f64, 5.0, 4.0, 4.0]
+        let proximal = [10.0f64, 15.0, 18.0, 12.0]
+        let middle = [15.0f64, 20.0, 25.0, 20.0]
+        let distal = [3.0f64, 4.0, 5.0, 4.0]
+        add_rotation(mut result, tag, "${id}_metacarpal", 0.0, 0.0, gesture(controls, "${id}Base") + curl[i] * cup)
+        add_rotation(mut result, tag, "${id}_01", gesture(controls, "${id}Roll") + rolls[i] * close,
+            -tilts[i] + fans[i] * (spread + grip * 0.46 + 0.08 * close),
+            mcp + knuckles[i] * grip + closed[i] * close + opening * proximal[i])
+        add_rotation(mut result, tag, "${id}_02", 0.0, 0.0, pip + bends[i] * grip + 16.0 * close + opening * middle[i])
+        add_rotation(mut result, tag, "${id}_03", 0.0, 0.0, dip + tips[i] * grip + 16.0 * close + opening * distal[i])
+    }
+}
+
+priv fn foot_angles(mut result: Map<str, Vec<f64>>, tag: str, c: Map<str, f64>) {
+    add_rotation(mut result, tag, "foot", gesture(c, "ankleTurn"), gesture(c, "ankleRoll"), gesture(c, "ankleFlex"))
+    add_rotation(mut result, tag, "ball", gesture(c, "ballRoll"), gesture(c, "ballTurn"), gesture(c, "ballFlex"))
+    let curl = gesture(c, "toeCurl") / 100.0
+    let fan = gesture(c, "toeFan") / 100.0
+    let lift = gesture(c, "toeLift") / 100.0
+    let toes = ["bigtoe", "indextoe", "middletoe", "ringtoe", "littletoe"]
+    let values = [0.0f64, 0.0, 0.0, 0.0, 0.0]
+    let flex: f64 = 0.0
+    for i in 0..5 {
+        let id = toes[i]
+        values[i] = gesture(c, "${id}Spread")
+        let base = gesture(c, "${id}Mtp").abs()
+        let tip = gesture(c, "${id}Ip").abs()
+        let action = hand_smooth(11.0, 18.0, base.maximum(tip)) * (base / 42.0).maximum(tip / 30.0)
+        flex = flex.maximum(action).maximum(gesture(c, "${id}Roll").abs() / 12.0)
+    }
+    let splays = toe_support(values)
+    let room = 0.62 * flex.minimum(1.0)
+    let lifts = [37.0f64, 35.0, 32.0, 28.0, 24.0]
+    let curls = [16.0f64, 20.0, 21.0, 22.0, 23.0]
+    let bends = [20.0f64, 30.0, 33.0, 35.0, 35.0]
+    let fans = [-9.0f64, -4.0, 0.0, 5.0, 11.0]
+    let limits = [60.0f64, 43.0, 43.0, 42.0, 37.0]
+    for i in 0..5 {
+        let id = toes[i]
+        let mtp = gesture(c, "${id}Mtp") + lifts[i] * lift - curls[i] * curl
+        let ip = gesture(c, "${id}Ip") + bends[i] * curl - 4.0 * lift
+        add_rotation(mut result, tag, "${id}_01", gesture(c, "${id}Roll"),
+            splays[i] + fans[i] * (fan + 0.33 * curl.abs() + 0.45 * lift + room).maximum(0.0),
+            hand_clamp(mtp, if i == 0 { -32.0 } else { -23.0 }, 63.0))
+        add_rotation(mut result, tag, "${id}_02", 0.0, 0.0, -hand_clamp(ip, -20.0, limits[i]))
+    }
+}
+
+priv fn side_controls(shared: Map<str, f64>, local: Map<str, f64>) -> Map<str, f64> {
+    let controls = Map.new<str, f64>()
+    let pinch = hand_clamp(local.lookup("pinch") ?? shared.lookup("pinch") ?? 0.0, 0.0, 100.0)
+    for rule in pose_limits() {
+        let value = local.lookup(rule.id) ?? shared.lookup(rule.id) ?? 0.0
+        let delta = hand_clamp(value, rule.low, rule.high) + pinch_amount(rule.id) * pinch * 0.01
+        if delta != 0.0 { controls.insert(rule.id.clone(), delta) }
+    }
+    controls
+}
+
+pub fn rotations(settings: Pose) -> Map<str, Vec<f64>> {
+    let result = Map.new<str, Vec<f64>>()
+    let ease = pose_ease(settings.pose) * settings.amount
+    let left = side_controls(settings.shared, settings.left)
+    let right = side_controls(settings.shared, settings.right)
+    if !left.is_empty() {
+        hand_angles(mut result, "_l", left, ease)
+        foot_angles(mut result, "_l", left)
+    }
+    if !right.is_empty() {
+        hand_angles(mut result, "_r", right, ease)
+        foot_angles(mut result, "_r", right)
+    }
+    result
+}

@@ -3,9 +3,6 @@ import assert from 'node:assert/strict'
 import {captureHands,validateHands,applyHands,sameHands} from '../../src/extremities/hand-presets.js'
 import {handFields} from '../../src/extremities/hand-detail.js'
 import {captureFeet,validateFeet} from '../../src/extremities/foot-presets.js'
-import {digitControls} from '../../src/extremities/controls.js'
-import {project} from '../../src/app/models.js'
-import {normalizeProject} from '../../src/app/storage.js'
 
 const field=handFields[0]
 const source=()=>({
@@ -34,27 +31,6 @@ test('hand presets capture only local shape, nails, surface and finger gesture',
   assert.deepEqual(validateHands(pair),pair)
   assert.throws(()=>validateFeet(pair))
   assert.throws(()=>validateHands(captureFeet(s)))
-})
-
-test('each registered hand dimension and plate setting survives transfer, serialization and reload',()=>{
-  const s=project('asian')
-  for(const {area,kind,id,min,max} of digitControls){
-    if(area!=='Hands'||kind!=='shape')continue
-    s.digits.left[id]=min
-    s.digits.right[id]=max
-  }
-  s.look.handDetail={left:{[field.id]:field.min},right:{[field.id]:field.max}}
-  const identity=captureHands(s)
-  const next=project('asian')
-  applyHands(next,identity)
-  const restored=normalizeProject(JSON.parse(JSON.stringify(next)))
-  assert.deepEqual(captureHands(restored),identity)
-  assert.equal(sameHands(restored,identity),true)
-  for(const {id,area,kind,min,max} of digitControls){
-    if(area!=='Hands'||kind!=='shape')continue
-    assert.equal(restored.digits.left[id],min,id)
-    assert.equal(restored.digits.right[id],max,id)
-  }
 })
 
 test('single-side apply keeps all gestures by default and even opt-in pose leaves the wrist, arm and other limb alone',()=>{

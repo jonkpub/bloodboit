@@ -1,0 +1,186 @@
+# Hand Studio
+
+[Build Bloodboit](blood.md#build) · [Native package](../blood/hands/) · [CLI](../blood/cli/hands.blood)
+
+Create a left or right hand without downloading a character pack. The native
+CLI and browser use the same Blood model, with 21 landmarks, 122 controls,
+eight starting poses and separate skin and nail materials.
+
+| Goal | File to use |
+| --- | --- |
+| Keep editing a hand | `name.hand.json` or a Bloodboit hand `.glb` |
+| Generate or change the mesh in a Blood program | `native/blood/studio/name.blood` and `humanoit.hands` |
+| Light a 3D hand and animate the camera in Bloodshot | `bloodshot/src/examples/studies/name.blood` and `name.glb` |
+| Composite a still on a Bloodshot timeline | `bloodshot/name.json` and `name.png` |
+| Take all of these together | The ZIP from **Export → Blood + Bloodshot** or `hand bundle` |
+
+## In the browser
+
+After [local setup](blood.md#build), choose **Hand Studio** on the project
+launcher or visit `/hands.html`. The page works independently of Companion.
+Choose a side and pose, then filter the adjustments by finger, label or
+control ID. Enter an exact value beside a slider. The circular arrow removes
+its override; entering zero sets an explicit value. Choosing a pose clears
+pose overrides and keeps proportions, materials and nail settings.
+
+Drag the hand to orbit or use the camera buttons. With the canvas focused,
+arrow keys rotate, **+** and **−** zoom, and **Home** resets the camera.
+**Joints** shows the landmarks and **Wire** shows the triangle edges.
+Without WebGL 2 the editor renders a dorsal still in Blood. Preview camera
+and overlay settings affect only the viewport.
+
+Use **Save recipe** to download your edits. **Open** and drag-and-drop
+accept recipes and GLBs that contain Bloodboit hand settings. Reopening a
+GLB rebuilds the hand from those settings. Edits to its triangles in another
+application do not transfer. **Export** also offers an editable `.blood`
+file, a `.glb`, a transparent PNG or the complete ZIP.
+
+## From the command line
+
+Run these examples from the Bloodboit root after building the native CLI.
+Use a new output name for each write. The destination directory must exist.
+
+```sh
+output/humanoit hand new right.hand.json --preset pinch --side right \
+  --set indexLength 6 --set thumbReach -1.2 --nail-edge 1.5
+output/humanoit hand inspect right.hand.json
+output/humanoit hand export right.hand.json right.glb
+output/humanoit hand edit right.glb left.hand.json --side left \
+  --reset indexLength --skin '#9d5d47' --nails off
+output/humanoit hand bundle right.hand.json hand_study.zip
+```
+
+`hand controls` lists IDs and bounds. `hand --help` lists all file commands
+and options. For labels, units and grouping use
+`output/humanoit invoke hands.editor '{}'`. The hand controls are in `hands`
+and `fingers`. Use `--set ID VALUE` more than once to combine changes.
+`hand edit --preset` keeps existing overrides; remove unwanted ones with
+`--reset ID`. The CLI refuses to overwrite a file, including a companion
+GLB or PNG.
+
+The preset names are `neutral`, `relaxed`, `open`, `fan`, `pinch`, `point`,
+`hold` and `fist`. Make a copy of a recipe before changing it in a text
+editor. This minimal example produces a left hand:
+
+```json
+{
+  "format": "bloodboit.hand/1",
+  "side": "left",
+  "preset": "fan",
+  "controls": { "fingerSpread": 68, "indexPip": 7 }
+}
+```
+
+The [design](../blood/hands/design.blood) defines defaults and validation.
+Angles use degrees, lengths and offsets use the units shown by each control.
+`resolution` is the cell size in millimetres before scaling, from 1 to 3.
+Smaller cells give more detail. `scale` ranges from 0.25 to 4. `skin` and
+`polish` are sRGB `#RRGGBB` colors. `nails` toggles the plates, `nail_edge`
+is in millimetres (−2 to 12), and `nail_taper` ranges from 0 to 0.8.
+The [reader](../blood/hands/files.blood) accepts up to 64 KiB of recipe
+JSON or a 32 MiB GLB and rejects duplicate and unknown recipe fields.
+
+## In a Blood project
+
+Use Blood 0.0.25. The [hands package](../blood/hands/package.blood) has no
+host capabilities or external dependencies. For the ZIP example, unpack
+`hand_study.zip` in its own directory. Copy this checkout's `blood/hands/`
+directory to `native/blood/hands/` there. Run `blood check` from `native/`.
+The ZIP supplies a workspace and a `studio` package with three functions:
+
+- `hand_study_design()` returns the typed settings.
+- `hand_study_model()` returns `Option<humanoit.hands.Hand>` with skin,
+  nails, bounds, landmark names and coordinates.
+- `hand_study_glb()` returns `Option<Vec<u8>>` for writing a GLB directly.
+
+For an existing workspace, add `"blood/hands"` to its members, copy the
+package there, and add `Dep { name: "humanoit.hands", caps: [] }` to the
+receiving package's dependencies. Generate the file using its real namespace:
+
+```sh
+output/humanoit hand blood right.hand.json hand_study.blood studio
+```
+
+Place `hand_study.blood` in the receiving package. In another file in that
+package, change the settings before building:
+
+```blood
+namespace studio
+
+pub fn larger_grip() -> Option<humanoit.hands.Hand> {
+    let d = hand_study_design()
+    d.controls.insert("grip", 44.0)
+    humanoit.hands.model(d)
+}
+```
+
+`humanoit.hands.joints(d)` evaluates landmarks without constructing a mesh.
+`encode_design`, `decode_design`, `read_hand`, `glb` and `png` support
+direct file integration. The [GLB writer](../blood/hands/glb.blood) emits
+an indexed posed mesh with normals and PBR materials. Positions and
+landmarks are in metres. In the default right hand +Y points toward the
+fingertips, +Z toward the nails, +X toward the little finger. Root `extras`
+holds `bloodboit`, `landmarkNames` and `landmarks`. The mesh has a fixed pose;
+the landmarks are reference points, without a skinning rig or keyframes.
+
+## In Bloodshot
+
+Use a configured Bloodshot checkout and its own pinned compiler. The film
+uses Bloodshot's `Geometry3D.glb` loader and has no Bloodboit package
+dependency. Copy the ZIP's `bloodshot/src/examples/studies/` pair into the
+matching directory in Bloodshot. Alternatively, from the Bloodboit root
+with Bloodshot in a sibling directory, generate the pair directly:
+
+```sh
+output/humanoit hand shot right.hand.json ../bloodshot/src/examples/studies/hand_study.blood
+```
+
+Use a lowercase asset name beginning with a letter and containing only
+letters, digits and underscores. Keep the `.blood` and `.glb` names together.
+Run these commands from the **Bloodshot root**:
+
+```sh
+./scripts/bloodshot verify hand_study --json
+./target/hand_study --scout
+./target/hand_study --still target/back.png --at f72 --size 960x768
+./target/hand_study --still target/palm.png --at f72 --size 960x768 --set yaw=180
+```
+
+The silent film orbits the posed hand for 144 frames at 60 fps. `yaw`
+turns the subject in degrees. `orbit` sets camera travel; zero locks the
+camera. The study normalizes display size while preserving the GLB's scale.
+
+For a **timeline**, use the ZIP's `bloodshot/hand_study.json` beside
+`hand_study.png`. This is a 1024 × 1024 transparent still placed on track 0
+for 144 frames. You can also make this pair with `hand timeline`:
+
+```sh
+output/humanoit hand timeline right.hand.json ../bloodshot/target/plate.json
+cd ../bloodshot
+./scripts/bloodshot project validate target/plate.json --preflight
+./scripts/bloodshot project still target/plate.json --at f72 -o target/frame.png
+```
+
+## Verification and limits
+
+[Native tests](../blood/hands/) use synthetic meshes and procedural hands.
+[Interoperability tests](../tests/platform/blood-hands.test.mjs) exercise
+the CLI, browser engine, GLB topology, ZIP members, PNG data and history.
+The browser check needs a built `output/web` and a Playwright Chromium
+installation. Use a separate `HUMANOIT_HOME` when testing local Companion
+staging.
+
+```sh
+blood --frozen test blood/hands --all-reaching --engine native
+npm run build:blood
+npm run test:hands
+npm run build:web
+npm run test:hands:browser
+```
+
+The standalone generator produces a procedural hand. Character editing
+uses the fitted character's own mesh. Both paths share control names;
+there is no automatic conversion between a `.humanoit` project and a
+standalone recipe. Extreme settings can cause finger contact, merged
+surfaces or nail intersections. Inspect contact and silhouette from
+several angles before using a pose in a close-up.

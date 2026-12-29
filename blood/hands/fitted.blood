@@ -1,0 +1,243 @@
+// Local deformations for a fitted character. Distances here are in metres;
+// the shape controls use millimetres or percentages as in the editor.
+namespace humanoit.hands
+
+@derive(std.Json)
+pub struct Line {
+    pub origin: Point
+    pub axis: Point
+    pub length: f64
+    pub normal: Point = Point { x: 0.0, y: 0.0, z: 0.0 }
+    pub start: f64 = 0.0
+}
+
+@derive(std.Json)
+pub struct Web {
+    index: Point
+    thumb: Point
+    axis: Point
+    across: Point
+    pad: Point
+    finger: Point
+    width: f64
+    length: f64
+    height: f64
+    amount: f64
+}
+
+priv fn fitted_band(x: f64, a: f64, b: f64, c: f64, d: f64) -> f64 {
+    hand_smooth(a, b, x) * hand_smooth(d, c, x)
+}
+
+pub fn thumb_web(index: Point, thumb: Point, ip: Point, axis: Point, across: Point, pad: Point, depth: f64) -> Option<Web> {
+    if depth == 0.0 { return .None }
+    let delta = thumb.minus(index)
+    let finger = ip.minus(thumb)
+    let length = -delta.dot(axis)
+    let width = delta.dot(across)
+    let height = delta.dot(pad)
+    let span = length.minimum(width).minimum(height).minimum(finger.length())
+    if !(span > 0.0) { return .None }
+    .Some(Web { index, thumb, axis, across, pad, finger: finger.times(1.0 / finger.dot(finger)),
+        length, width, height, amount: hand_clamp(depth * 0.001, -0.1 * span, 0.18 * span) })
+}
+
+pub fn Web.apply(web: Web, p: Point, delta: Point) -> Point {
+    let q = p.minus(web.index)
+    let t = 1.0 + q.dot(web.axis) / web.length
+    let s = q.dot(web.across) / web.width
+    if t <= -0.65 || t >= 1.2 || s <= -0.1 || s >= 1.15 { return delta }
+    let h = q.dot(web.pad) / web.height
+    let shift = web.amount * hand_smooth(0.65, 0.3, p.minus(web.thumb).dot(web.finger))
+    let margin = fitted_band(t, -0.6, 0.0, 0.4, 1.0) * fitted_band(s, -0.1, 0.35, 0.5, 1.1) *
+        fitted_band(h, -0.2, 0.9, 1.1, 1.8)
+    let fold = fitted_band(t, -0.65, -0.08, 0.25, 1.2) * fitted_band(s, 0.0, 0.45, 0.72, 1.15) *
+        fitted_band(h, -0.45, 0.1, 0.42, 1.0)
+    delta.along(web.axis, -shift * margin).along(web.across, shift * (0.45 * margin + 0.5 * fold))
+}
+
+@derive(std.Json)
+pub struct Shift {
+    origin: Point
+    axis: Point
+    span: f64
+    amount: f64
+    factor: f64
+    low: f64
+    high: f64
+}
+
+// Split the request proportionally if two opposing shifts would collapse the
+// middle phalanx. Keep the original total length, including on a short thumb.
+pub fn proportions(lines: [Line], reach: f64, growth: f64, first: f64, last: f64) -> Vec<Shift> {
+    let out = Vec.new<Shift>()
+    let n = lines.len()
+    if n < 2 || n > 3 || first == 0.0 && last == 0.0 { return out }
+    let shifts = if n == 2 { [first, -first, 0.0] } else { [first, last - first, -last] }
+    let factor = 0.001f64
+    for i in 0..n {
+        if shifts[i] == 0.0 { continue }
+        let span = if i + 1 == n { reach } else { lines[i].length }
+        let room = span * (1.0 + growth) * (if shifts[i] < 0.0 { 0.30 } else { 0.45 })
+        factor = factor.minimum(room / shifts[i].abs())
+    }
+    if !(factor > 0.0) { return out }
+    for i in 0..n {
+        if shifts[i] == 0.0 { continue }
+        let span = if i + 1 == n { reach } else { lines[i].length }
+        out.push(Shift { origin: lines[i].origin, axis: lines[i].axis, span,
+            amount: shifts[i], factor, low: if i == 0 { 0.17 } else { 0.07 },
+            high: if i + 1 == n { 1.0 } else { 0.93 } })
+    }
+    out
+}
+
+pub fn redistribute(shifts: [Shift], p: Point, delta: Point, weight: f64) -> Point {
+    let result = delta
+    for s in shifts {
+        let u = hand_smooth(s.low, s.high, p.minus(s.origin).dot(s.axis) / s.span)
+        result = result.along(s.axis, weight * s.factor * s.amount * u)
+    }
+    result
+}
+
+@derive(Copy, std.Json)
+pub struct SectionControls {
+    pub shaft: f64 = 0.0
+    pub joint: f64 = 0.0
+    pub distal: f64 = 0.0
+    pub bias: f64 = 0.0
+    pub definition: f64 = 0.0
+}
+
+@derive(Copy, std.Json)
+priv struct Section {
+    z: f64
+    width: f64
+    skew: f64
+    center: f64 = 0.0
+    radius: f64 = 0.0
+    mid: f64 = 0.0
+    height: f64 = 0.0
+}
+
+@derive(std.Json)
+pub struct Sections {
+    base: Point
+    axis: Point
+    side: Point
+    dorsal: Point
+    pip: f64
+    dip: f64
+    relief: f64
+    rows: Vec<Section>
+}
+
+priv fn fitted_at(values: [f64], i: u64) -> Point {
+    point(values[i * 3], values[i * 3 + 1], values[i * 3 + 2])
+}
+
+priv fn section_plane(z: f64, width: f64, skew: f64) -> Section {
+    Section { z, width, skew, center: 1.0e30, radius: -1.0e30, mid: 1.0e30, height: -1.0e30 }
+}
+
+// Use actual edge crossings rather than vertex rows. Mesh density can differ
+// on either side of the hinge and the skin is rarely centered on the bone.
+// `piece` and `neighbors` both use vertex indices, never byte offsets.
+pub fn sections(positions: [f64], piece: [u32], offsets: [u32], neighbors: [u32], lines: [Line],
+                lateral: Point, reach: f64, control: SectionControls) -> Option<Sections> {
+    if lines.len() < 2 || lines.len() > 3 || piece.is_empty() { return .None }
+    let thumb = lines.len() == 2
+    let relief = if thumb { 0.0 } else { 0.18 * hand_clamp(control.definition * 0.01, 0.0, 1.0) }
+    if control.shaft == 0.0 && control.joint == 0.0 && control.distal == 0.0 &&
+        control.bias == 0.0 && relief == 0.0 { return .None }
+    let last = lines.len() - 1
+    let base = lines[0].origin
+    let end_axis = lines[last].axis
+    let axis = lines[last].origin.minus(base).along(end_axis, 0.3 * reach).unit()
+    let side = lateral.along(axis, -axis.dot(lateral)).unit()
+    let dorsal = axis.cross(side)
+    let pip = lines[1].origin.minus(base).dot(axis)
+    let dip = lines[last].origin.minus(base).dot(axis)
+    let end = dip + 0.3 * reach * end_axis.dot(axis)
+    if !(pip > 0.001 && (thumb || dip > pip + 0.001) && end > dip + 0.001) { return .None }
+    let start = pip * (if thumb { 0.12 } else { 0.25 })
+    let rows = Vec.new<Section>()
+    rows.push(Section { z: start, width: 0.0, skew: 0.0 })
+    rows.push(section_plane(pip * (if thumb { 0.5 } else { 0.62 }), control.shaft, 0.0))
+    rows.push(section_plane(pip, control.joint, control.bias))
+    if !thumb {
+        rows.push(section_plane(pip + 0.55 * (dip - pip), control.shaft, 0.0))
+        rows.push(section_plane(dip, control.distal, control.bias))
+    }
+    for vertex in piece {
+        let i = vertex.to_u64()
+        if i >= positions.len() / 3 || i + 1 >= offsets.len() { return .None }
+        let a = fitted_at(positions, i).minus(base)
+        let z = a.dot(axis)
+        if z > dip { continue }
+        let from = offsets[i].to_u64()
+        let to = offsets[i + 1].to_u64()
+        if from > to || to > neighbors.len() { return .None }
+        for j in from..to {
+            let other = neighbors[j].to_u64()
+            if other >= positions.len() / 3 { return .None }
+            let b = fitted_at(positions, other).minus(base)
+            let w = b.dot(axis)
+            if w <= z || w < rows[1].z { continue }
+            for k in 1..rows.len() {
+                let s = rows[k]
+                if z > s.z || w < s.z { continue }
+                let t = (s.z - z) / (w - z)
+                let x = (1.0 - t) * a.dot(side) + t * b.dot(side)
+                rows[k].center = s.center.minimum(x)
+                rows[k].radius = s.radius.maximum(x)
+                if relief > 0.0 {
+                    let y = (1.0 - t) * a.dot(dorsal) + t * b.dot(dorsal)
+                    rows[k].mid = s.mid.minimum(y)
+                    rows[k].height = s.height.maximum(y)
+                }
+            }
+        }
+    }
+    for k in 1..rows.len() {
+        let s = rows[k]
+        if !(s.radius > s.center) { return .None }
+        rows[k].center = (s.radius + s.center) * 0.5
+        rows[k].radius = (s.radius - s.center) * 0.5
+        rows[k].mid = if relief > 0.0 { (s.height + s.mid) * 0.5 } else { 0.0 }
+        rows[k].height = if relief > 0.0 { (s.height - s.mid) * 0.5 } else { 0.0 }
+    }
+    rows[0] = Section { z: start, width: 0.0, skew: 0.0, ..rows[1] }
+    let tail = Section { z: end, width: 0.0, skew: 0.0, ..rows[rows.len() - 1] }
+    rows.push(tail)
+    .Some(Sections { base, axis, side, dorsal, pip, dip, relief, rows })
+}
+
+pub fn Sections.apply(s: Sections, p: Point, delta: Point, weight: f64) -> Point {
+    let q = p.minus(s.base)
+    let z = q.dot(s.axis)
+    let n = s.rows.len()
+    if n < 2 || z <= s.rows[0].z || z >= s.rows[n - 1].z { return delta }
+    let i: u64 = 1
+    while i < n - 1 && z > s.rows[i].z { i += 1 }
+    let lo = s.rows[i - 1]
+    let hi = s.rows[i]
+    let t = hand_smooth(lo.z, hi.z, z)
+    let x = q.dot(s.side) - mix(lo.center, hi.center, t)
+    let width = mix(lo.width, hi.width, t)
+    let skew = mix(lo.skew, hi.skew, t)
+    let radius = mix(lo.radius, hi.radius, t)
+    let u = hand_clamp(x / radius, -1.0, 1.0)
+    let scale = width + skew * u
+    let result = delta.along(s.side, 0.01 * weight * x * scale)
+    let height = mix(lo.height, hi.height, t)
+    if s.relief <= 0.0 || z >= s.dip || height <= 0.0 { return result }
+    let y = q.dot(s.dorsal) - mix(lo.mid, hi.mid, t)
+    let v = hand_clamp(y / height, -1.0, 1.0)
+    let fraction = (z - s.pip) / (s.dip - s.pip)
+    let f = weight * s.relief * hand_smooth(0.25 * s.pip, 0.75 * s.pip, z) * hand_smooth(0.9, 0.18, fraction)
+    let ratio = (fraction - 0.25) / 0.25
+    let shoulder = 0.32 * (-(ratio * ratio)).exp()
+    result.along(s.side, f * x * (shoulder - v * v)).along(s.dorsal, -f * y * u * u)
+}

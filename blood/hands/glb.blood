@@ -1,0 +1,146 @@
+// GLB 2.0, one mesh with a skin primitive and optional raised enamel.
+// Use aligned, dense float and unsigned index streams for Geometry3D.glb.
+namespace humanoit.hands
+
+@derive(Copy, std.Json)
+priv struct GlbView {
+    buffer: u64 = 0
+    byteOffset: u64
+    byteLength: u64
+    target: u64
+}
+
+@derive(std.Json)
+priv struct GlbAccessor {
+    bufferView: u64
+    componentType: u64
+    count: u64
+    type: str
+    @std.Json(omit_empty)
+    min: Vec<f32> = []
+    @std.Json(omit_empty)
+    max: Vec<f32> = []
+}
+
+@derive(Copy, std.Json)
+priv struct GlbAttributes {
+    POSITION: u64
+    NORMAL: u64
+}
+
+@derive(Copy, std.Json)
+priv struct GlbPrimitive {
+    attributes: GlbAttributes
+    indices: u64
+    material: u64
+}
+
+@derive(std.Json)
+priv struct GlbPbr {
+    baseColorFactor: Vec<f64>
+    metallicFactor: f64 = 0.0
+    roughnessFactor: f64
+}
+
+@derive(std.Json)
+priv struct GlbMaterial {
+    name: str
+    pbrMetallicRoughness: GlbPbr
+}
+
+priv struct GlbData {
+    bytes: std.bytes.Bytes
+    views: Vec<GlbView> = []
+    accessors: Vec<GlbAccessor> = []
+    primitives: Vec<GlbPrimitive> = []
+    materials: Vec<GlbMaterial> = []
+}
+
+priv fn hex_digit(c: u8) -> u64 {
+    if c <= 57 { return c.to_u64() - 48 }
+    if c <= 70 { return c.to_u64() - 55 }
+    c.to_u64() - 87
+}
+
+priv fn linear_rgb(color: str) -> Vec<f64> {
+    let result = Vec.new<f64>()
+    for i in 0..3 {
+        let code = 16 * hex_digit(color.byte(2 * i + 1)) + hex_digit(color.byte(2 * i + 2))
+        let u = code.to_f64() / 255.0
+        result.push(if u <= 0.04045 { u / 12.92 } else { ((u + 0.055) / 1.055).pow(2.4) })
+    }
+    result.push(1.0)
+    result
+}
+
+priv fn float_stream(mut out: GlbData, values: [f32], bounds: bool) {
+    let offset = out.bytes.len()
+    let accessor = GlbAccessor { bufferView: out.views.len(), componentType: 5126,
+                                 count: values.len() / 3, type: "VEC3" }
+    if bounds {
+        accessor.min = [1.0, 1.0, 1.0]
+        accessor.max = [-1.0, -1.0, -1.0]
+    }
+    for i in 0..values.len() {
+        let x = values[i]
+        if bounds {
+            let j = i % 3
+            accessor.min[j] = accessor.min[j].minimum(x)
+            accessor.max[j] = accessor.max[j].maximum(x)
+        }
+        out.bytes.push_u32_le(x.to_bits())
+    }
+    out.views.push(GlbView { byteOffset: offset, byteLength: values.len() * 4, target: 34962 })
+    out.accessors.push(accessor)
+}
+
+priv fn add_primitive(mut out: GlbData, m: Mesh, name: str, color: str, roughness: f64) {
+    let start = out.accessors.len()
+    float_stream(mut out, m.positions, true)
+    float_stream(mut out, m.normals, false)
+    let offset = out.bytes.len()
+    for i in m.indices { out.bytes.push_u32_le(i) }
+    out.accessors.push(GlbAccessor { bufferView: out.views.len(), componentType: 5125,
+        count: m.indices.len(), type: "SCALAR" })
+    out.views.push(GlbView { byteOffset: offset, byteLength: m.indices.len() * 4, target: 34963 })
+    let attrs = GlbAttributes { POSITION: start, NORMAL: start + 1 }
+    out.primitives.push(GlbPrimitive { attributes: attrs, indices: start + 2, material: out.materials.len() })
+    let pbr = GlbPbr { baseColorFactor: linear_rgb(color), roughnessFactor: roughness }
+    out.materials.push(GlbMaterial { name: name.clone(), pbrMetallicRoughness: pbr })
+}
+
+priv fn glb_manifest(data: GlbData, d: Design, hand: Hand) -> str {
+    let manifest = r#"{"asset":{"generator":"Bloodboit","version":"2.0"},"scene":0,"scenes":[{"nodes":[0]}],"nodes":[{"name":"Hand","mesh":0}],"#
+    manifest.push("\"meshes\":[{\"name\":\"Hand\",\"primitives\":${std.json.encode(data.primitives)}}],")
+    manifest.push("\"materials\":${std.json.encode(data.materials)},")
+    manifest.push("\"buffers\":[{\"byteLength\":${data.bytes.len()}}],")
+    manifest.push("\"bufferViews\":${std.json.encode(data.views)},\"accessors\":${std.json.encode(data.accessors)},")
+    manifest.push("\"extras\":{\"bloodboit\":${std.json.encode(d)},\"landmarkNames\":${std.json.encode(hand.names)},")
+    manifest.push("\"landmarks\":${std.json.encode(hand.joints)}}}")
+    while manifest.len() % 4 != 0 { manifest.push(" ") }
+    manifest
+}
+
+priv fn glb_bytes(d: Design, hand: Hand) -> Vec<u8> {
+    let data = GlbData { bytes: std.bytes.Bytes.new() }
+    add_primitive(mut data, hand.skin, "Skin", d.skin, 0.51)
+    if !hand.nails.indices.is_empty() { add_primitive(mut data, hand.nails, "Nails", d.polish, 0.24) }
+    let manifest = glb_manifest(data, d, hand)
+    let total = 28 + manifest.len() + data.bytes.len()
+    let buffer = std.bytes.Bytes.with_capacity(total)
+    buffer.push_u32_le(0x46546c67)
+    buffer.push_u32_le(2)
+    buffer.push_u32_le(total.to_u32())
+    buffer.push_u32_le(manifest.len().to_u32())
+    buffer.push_u32_le(0x4e4f534a)
+    buffer.push_str(manifest)
+    buffer.push_u32_le(data.bytes.len().to_u32())
+    buffer.push_u32_le(0x004e4942)
+    buffer.push_bytes(data.bytes.view_of())
+    std.bytes.Bytes.into_vec(move buffer)
+}
+
+pub fn glb(d: Design) -> Option<Vec<u8>> {
+    let .Some(hand) = model(d) else { return .None }
+    .Some(glb_bytes(d, hand))
+}

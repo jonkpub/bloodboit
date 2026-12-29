@@ -1,0 +1,130 @@
+// Sample only the affected box of each soft-tissue primitive. Grid units and
+// blend distances are in millimetres regardless of the final model scale.
+namespace humanoit.hands
+
+@derive(Copy)
+priv struct Grid {
+    origin: Point
+    pitch: f64
+    nx: u64
+    ny: u64
+    nz: u64
+}
+
+priv fn hand_grid(parts: [Sweep], pitch: f64) -> Grid {
+    let low = point(-54.0, -34.0, -27.0)
+    let high = point(54.0, 104.0, 27.0)
+    for part in parts {
+        let pad = part.width_a.maximum(part.width_b).maximum(part.depth_a).maximum(part.depth_b) + 4.5
+        for p in [part.a, part.b] {
+            low.x = low.x.minimum(p.x - pad)
+            low.y = low.y.minimum(p.y - pad)
+            low.z = low.z.minimum(p.z - pad)
+            high.x = high.x.maximum(p.x + pad)
+            high.y = high.y.maximum(p.y + pad)
+            high.z = high.z.maximum(p.z + pad)
+        }
+    }
+    let a = point((low.x / pitch).floor() - 2.0, (low.y / pitch).floor() - 2.0, (low.z / pitch).floor() - 2.0)
+    let size = high.times(1.0 / pitch).minus(a)
+    Grid { origin: a.times(pitch), pitch, nx: size.x.ceil().to_u64() + 4,
+           ny: size.y.ceil().to_u64() + 4, nz: size.z.ceil().to_u64() + 4 }
+}
+
+priv fn grid_index(g: Grid, x: u64, y: u64, z: u64) -> u64 {
+    (z * g.ny + y) * g.nx + x
+}
+
+priv fn grid_span(low: f64, high: f64, origin: f64, pitch: f64, count: u64) -> (u64, u64) {
+    let first = hand_clamp(((low - origin) / pitch).floor(), 0.0, count.to_f64())
+    let last = hand_clamp(((high - origin) / pitch).ceil() + 1.0, 0.0, count.to_f64())
+    (first.to_u64(), last.to_u64())
+}
+
+priv fn union_distance(x: f64, y: f64, k: f64) -> f64 {
+    let overlap = (k - (x - y).abs()).maximum(0.0)
+    x.minimum(y) - 0.25 * overlap * overlap / k
+}
+
+priv fn palm_field(mut field: Vec<f32>, g: Grid, c: Map<str, f64>) {
+    let wrist_x = 1.0 + 0.01 * gesture(c, "wristWidth")
+    let wrist_z = 1.0 + 0.01 * gesture(c, "wristDepth")
+    let width = palm_span(c)
+    let length = palm_length(c)
+    let depth = palm_thickness(c)
+    let cup = 0.01 * gesture(c, "palmCup")
+    let (x0, x1) = grid_span(-55.0, 55.0, g.origin.x, g.pitch, g.nx)
+    let (y0, y1) = grid_span(-35.0, 104.0, g.origin.y, g.pitch, g.ny)
+    let (z0, z1) = grid_span(-30.0, 30.0, g.origin.z, g.pitch, g.nz)
+    for y in y0..y1 {
+        let mm = g.origin.y + g.pitch * y.to_f64()
+        let t = mm / length
+        let arm = hand_smooth(5.0, -32.0, mm)
+        let palm = hand_smooth(0.0, 57.0, t)
+        let wide = mix((27.1 + 4.3 * arm) * wrist_x, 39.0 * width, palm)
+        let thick = mix((15.8 + 3.3 * arm) * wrist_z, 13.6 * depth, hand_smooth(0.0, 68.0, t))
+        let cx = 1.1 * palm - 1.9 * arm
+        for x in x0..x1 {
+            let u = (g.origin.x + g.pitch * x.to_f64() - cx) / wide
+            if u.abs() > 1.35 { continue }
+            let u2 = u * u
+            let top = (79.3 - 9.0 * u2 - 4.2 * u) * length
+            let dome = -1.0 + palm * (1.5 - 3.6 * u2 - 4.0 * cup * u2)
+            let round = 0.31 * palm
+            let end = ((mm - top + 9.5) / 9.5).maximum(0.0)
+            for z in z0..z1 {
+                let v = (g.origin.z + g.pitch * z.to_f64() - dome) / thick
+                let q = u2 + v * v
+                let shaped = q - round * u2 * v * v
+                let distance = (shaped.maximum(0.0).sqrt() - 1.0) * thick
+                let final = -union_distance(-distance, -(end - 1.0) * 9.5, 8.5)
+                field[grid_index(g, x, y, z)] = (-union_distance(-final, mm + 28.5, 3.6)).to_f32()
+            }
+        }
+    }
+}
+
+priv fn sweep_field(mut field: Vec<f32>, g: Grid, s: Sweep) {
+    let delta = s.b.minus(s.a)
+    let length = delta.length()
+    if length < 1e-8 { return }
+    let axis = delta.times(1.0 / length)
+    let across = if s.side.cross(axis).length() > 1e-7 { s.side } else { point(0.0, 0.0, 1.0) }
+    let dorsal = across.cross(axis).unit()
+    let side = axis.cross(dorsal)
+    let pad = s.width_a.maximum(s.width_b).maximum(s.depth_a).maximum(s.depth_b) + s.blend + 2.0 * g.pitch
+    let (x0, x1) = grid_span(s.a.x.minimum(s.b.x) - pad, s.a.x.maximum(s.b.x) + pad, g.origin.x, g.pitch, g.nx)
+    let (y0, y1) = grid_span(s.a.y.minimum(s.b.y) - pad, s.a.y.maximum(s.b.y) + pad, g.origin.y, g.pitch, g.ny)
+    let (z0, z1) = grid_span(s.a.z.minimum(s.b.z) - pad, s.a.z.maximum(s.b.z) + pad, g.origin.z, g.pitch, g.nz)
+    let base = g.origin.minus(s.a)
+    for z in z0..z1 {
+        let dz = base.z + z.to_f64() * g.pitch
+        for y in y0..y1 {
+            let dy = base.y + y.to_f64() * g.pitch
+            let start = grid_index(g, 0, y, z)
+            for x in x0..x1 {
+                let p = point(base.x + x.to_f64() * g.pitch, dy, dz)
+                let along = axis.dot(p)
+                let t = hand_clamp(along / length, 0.0, 1.0)
+                let width = mix(s.width_a, s.width_b, t)
+                let height = mix(s.depth_a, s.depth_b, t)
+                let cap = along - length * t
+                let u = side.dot(p) / width
+                let v = dorsal.dot(p) / height
+                let radius = width.minimum(height)
+                let distance = (u * u + v * v + cap * cap / (radius * radius)).sqrt() * radius - radius
+                let prev = field[start + x].to_f64()
+                if distance < prev + s.blend {
+                    field[start + x] = union_distance(prev, distance, s.blend).to_f32()
+                }
+            }
+        }
+    }
+}
+
+priv fn sample_field(g: Grid, parts: [Sweep], c: Map<str, f64>) -> Vec<f32> {
+    let field = Vec.filled<f32>(g.nx * g.ny * g.nz, 1000.0)
+    palm_field(mut field, g, c)
+    for part in parts { sweep_field(mut field, g, part) }
+    field
+}

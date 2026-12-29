@@ -46,6 +46,16 @@ produces a local web artifact in `dist/`. See [local setup](local-setup.md)
 for licensed character data and [Companion](companion.md) before staging
 a local release with `build:web`.
 
+## Standalone hands
+
+[Hand Studio](hands.md) and `output/humanoit hand` create and edit hands
+independently of character packages. The CLI accepts a `.hand.json` recipe
+or a generated GLB with embedded controls. Use `hand bundle` for Blood
+source, a Bloodshot 3D film, a posed GLB, a timeline and a PNG in one ZIP.
+The native and browser paths call the same [library](../blood/hands/).
+The [character editor](../src/extremities/) also uses Blood for mirrored
+digit rotations, finger sections, hand sculpting and wrist support.
+
 ## Work with local files
 
 ```sh
@@ -93,6 +103,7 @@ changing a shared library.
 | Path under `blood/` | Responsibility |
 | --- | --- |
 | `cli/`, `project/` | Native file operations, project and ZIP codecs, attachment checks, project edits and bounded history. |
+| `hands/` | [Procedural hands and fitted sculpting](hands.md), control limits, gesture and wrist math, file codecs and Bloodshot exports. |
 | `editor/`, `workspace/` | Presets, saved controls, gestures, navigation, undo and redo decisions, autosave, recovery, catalogs and development settings. |
 | `commands/`, `wasm/` | JSON dispatch and typed-array exports. The [host loader](../src/blood.js) allocates temporary buffers per call. |
 | `math/`, `body/`, `character/` | Mesh operations, body controls, fitted origins, morphs, age, expression calibration, skin weights and subdivision. |
