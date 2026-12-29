@@ -1,0 +1,945 @@
+// Port of src/app/auto-align/drawing-hand-detail.js
+// Profile targets, pose probes, saved gesture replay, index seed and polish.
+namespace humanoit.handalign
+
+priv fn crop_at(crop: Crop, col: i64, row: i64) -> bool {
+    let left = crop.left
+    let top = crop.top
+    let width = crop.width.to_i64()
+    let height = crop.height.to_i64()
+    if col < left || row < top { return false }
+    let x = col - left
+    let y = row - top
+    if x < 0 || y < 0 || x >= width || y >= height { return false }
+    let idx = (y * width + x).to_u64()
+    if idx >= crop.pixels.len() { return false }
+    crop.pixels[idx] != 0
+}
+
+priv fn ink_at(ink: Ink, col: i64, row: i64) -> Option<u8> {
+    if col < 0 || row < 0 { return .None }
+    let cu = col.to_u64()
+    let ru = row.to_u64()
+    if cu >= ink.w || ru >= ink.h { return .None }
+    let idx = ru * ink.w + cu
+    if idx >= ink.g.len() { return .None }
+    .Some(ink.g[idx])
+}
+
+priv fn profile_x(ink: Ink, placement: Placement, step: f64, u: f64) -> f64 {
+    ink.w.to_f64() / 2.0 + (ink.origin.x + u - placement.x) / step
+}
+
+priv fn row_center(ink: Ink, placement: Placement, step: f64, r: Row) -> f64 {
+    (profile_x(ink, placement, step, r.lo) + profile_x(ink, placement, step, r.hi)) / 2.0
+}
+
+pub fn profile_targets(view: View, trace: Trace, crop: Crop) -> Vec<Option<Target>> {
+    let ink = match view.ink { .Some(v) => v, .None => return Vec.new<Option<Target>>() }
+    let placement = view.placement
+    let step = trace.step
+    if !(step > 0.0) || trace.rows.len() == 0 { return Vec.new<Option<Target>>() }
+    let size = ink.stature / step
+    let row_count = trace.rows.len()
+    let wrist = js_round(0.092 * size).to_i64()
+    if wrist < 0 || wrist.to_u64() >= row_count { return Vec.new<Option<Target>>() }
+    let r = trace.rows[wrist.to_u64()]
+    let targets = Vec.filled<Option<Target>>(6, .None)
+    let left_col = profile_x(ink, placement, step, r.lo)
+    let right_col = profile_x(ink, placement, step, r.hi)
+    let seam: Vec<i64> = []
+    let start_i = left_col.ceil() + 2.0
+    let upper_i = right_col - 2.0
+    let mut_i = start_i
+    while mut_i < upper_i {
+        let i = mut_i.to_i64()
+        let darkest = 145u8
+        let line: Option<i64> = .None
+        let j_start = wrist - js_round(size * 0.012).to_i64()
+        let j_end = wrist.to_f64() + size * 0.012
+        let mut_j = j_start
+        while mut_j.to_f64() <= j_end {
+            let row = trace.bottom.to_i64() - 1 - mut_j
+            if ink_at(ink, i, row) is .Some(v) {
+                if v < darkest {
+                    darkest = v
+                    line = .Some(mut_j)
+                }
+            }
+            mut_j += 1
+        }
+        if line is .Some(v) {
+            seam.push(v)
+        }
+        mut_i += 1.0
+    }
+    if seam.len().to_f64() > (right_col - left_col) * 0.5 && seam.len() > 0 {
+        seam.sort()
+        let j = seam[seam.len() / 2]
+        if j >= 0 && j.to_u64() < row_count {
+            targets[0] = .Some(Target { x: row_center(ink, placement, step, trace.rows[j.to_u64()]), y: trace.bottom - 0.5 - j.to_f64() })
+        }
+    }
+    targets[3] = .Some(Target { x: row_center(ink, placement, step, trace.rows[0]), y: trace.bottom - 0.5 })
+    let start_outer = js_round(size * 0.018).to_i64()
+    let end_outer = size * 0.05
+    let outer_i = start_outer
+    while outer_i.to_f64() < end_outer && outer_i.to_u64() < row_count {
+        if outer_i >= 1 {
+            let row = trace.rows[outer_i.to_u64()]
+            let prev = trace.rows[(outer_i - 1).to_u64()]
+            let lo = profile_x(ink, placement, step, row.lo)
+            if profile_x(ink, placement, step, prev.lo) - lo >= size * 0.004 {
+                let y_i = trace.bottom.to_i64() - 1 - outer_i
+                let a = lo.floor().to_i64()
+                let b = a
+                while crop_at(crop, a - 1, y_i) { a -= 1 }
+                let mut_a = a
+                let mut_b2 = b
+                while crop_at(crop, mut_b2 + 1, y_i) { mut_b2 += 1 }
+                if (mut_b2 - mut_a).to_f64() < size * 0.012 {
+                    targets[1] = .Some(Target { x: (mut_a + mut_b2 + 1).to_f64() / 2.0, y: y_i.to_f64() + 0.5 })
+                    break
+                }
+            }
+        }
+        outer_i += 1
+    }
+    for k in 0..trace.ends.len() {
+        if trace.ends[k] is .Some(level) {
+            let need: u64 = if k + 1 > 3 { k + 1 } else { 3 }
+            let found: Option<u64> = .None
+            for ri in 0..row_count {
+                if trace.rows[ri].centers.len() >= need {
+                    found = .Some(ri)
+                    break
+                }
+            }
+            if found is .Some(ri) {
+                let row = trace.rows[ri]
+                if k < row.centers.len() {
+                    let mid = profile_x(ink, placement, step, row.centers[k])
+                    let j = (trace.bottom - 1.0 - js_round((level - trace.tip) / step)).to_i64()
+                    let mut_y = std.num.min(trace.bottom.to_i64() - 1, j + 3)
+                    let lower_y = j - 3
+                    let placed = false
+                    while mut_y >= lower_y && !placed {
+                        let columns: Vec<i64> = []
+                        let col_start = (mid - size * 0.002).floor().to_i64()
+                        let col_end = mid + size * 0.002
+                        let mut_col = col_start
+                        while mut_col.to_f64() <= col_end {
+                            if crop_at(crop, mut_col, mut_y) { columns.push(mut_col) }
+                            mut_col += 1
+                        }
+                        if columns.len() > 0 {
+                            let first = columns[0]
+                            let last = columns[columns.len() - 1]
+                            let idx = k + 2
+                            if idx < targets.len() {
+                                targets[idx] = .Some(Target {
+                                    x: (first + last + 1).to_f64() / 2.0,
+                                    y: mut_y.to_f64() + 0.5,
+                                })
+                            }
+                            placed = true
+                        }
+                        mut_y -= 1
+                    }
+                }
+            }
+        }
+    }
+    targets
+}
+
+// A second rounded tip beside the longest digit makes the projected
+// index visible. A smooth edge could belong to any finger.
+pub fn outer_tip(trace: Trace, height: f64) -> Option<Target> {
+    let rows = trace.rows
+    if rows.len() < 5 || !(trace.step > 0.0) { return .None }
+    let j: u64 = 2
+    while j + 2 < rows.len() && j.to_f64() * trace.step < height * 0.014 {
+        let edge = rows[j].hi
+        let jump = edge - rows[j - 1].hi
+        if jump >= height * 0.004 && jump <= height * 0.015 {
+            if (edge - rows[j + 2].hi).abs() <= height * 0.003 {
+                return .Some(Target { x: edge - trace.step * 0.5, y: trace.tip + j.to_f64() * trace.step })
+            }
+        }
+        j += 1
+    }
+    .None
+}
+
+pub fn pose_change(state: HandState, name: str, axis: Option<u64>, delta: f64) -> Option<HandState> {
+    match axis {
+        .None => {
+            let control = match hand_limit(name) { .Some(c) => c, .None => return .None }
+            if !control.pose { return .None }
+            let base = named_get(state.digits.global, name) ?? 0.0
+            let value = fixed2(base + delta)
+            if !value.is_finite() || value < control.min || value > control.max { return .None }
+            if digit_local(state.digits, name) { return .None }
+            let next = state.clone()
+            next.digits = digits_with_global(state.digits, name, value)
+            .Some(next)
+        }
+        .Some(ax) => {
+            let next = state.clone()
+            let angles = next.angles.clone()
+            for tag in ["_l", "_r"] {
+                let key = "${name}${tag}"
+                let values = match angles_get(next.angles, key) {
+                    .Some(v) => v,
+                    .None => Vec.filled<f64>(3, 0.0),
+                }
+                if ax >= values.len() { return .None }
+                let value = fixed2(values[ax] + delta)
+                if !value.is_finite() || value.abs() > 360.0 { return .None }
+                values[ax] = value
+                angles = angles_set(angles, key, values)
+            }
+            next.angles = angles
+            .Some(next)
+        }
+    }
+}
+
+priv fn is_arm_key(name: str) -> bool {
+    name == "upperarm_l" || name == "upperarm_r"
+        || name == "lowerarm_l" || name == "lowerarm_r"
+        || name == "hand_l" || name == "hand_r"
+}
+
+// An old gesture is absolute. Reapply it to the current shape and stance,
+// preserving edits on individual hands, before comparing it with a new fit.
+pub fn saved_arm_state(state: HandState, pose: ArmPose) -> Option<HandState> {
+    for item in pose.angles {
+        if !is_arm_key(item.name) { return .None }
+        if item.values.len() != 3 { return .None }
+        for n in item.values {
+            if !n.is_finite() || n.abs() > 360.0 { return .None }
+        }
+    }
+    for item in pose.digits {
+        let control = match hand_limit(item.name) { .Some(c) => c, .None => return .None }
+        if !control.pose { return .None }
+        if !item.value.is_finite() || item.value < control.min || item.value > control.max { return .None }
+        if digit_local(state.digits, item.name) { return .None }
+    }
+    let next = state.clone()
+    next.angles = angles_merge(state.angles, pose.angles)
+    next.digits = digits_merge_global(state.digits, pose.digits)
+    .Some(next)
+}
+
+priv fn arm_bones() -> Vec<str> {
+    ["upperarm", "lowerarm", "hand"]
+}
+
+priv fn finger_ids() -> Vec<str> {
+    let out: Vec<str> = ["thumbBase", "thumbMcp", "thumbIp", "thumbSpread", "thumbRoll"]
+    for id in ["index", "middle", "ring", "pinky"] {
+        out.push("${id}Spread")
+        out.push("${id}Mcp")
+        out.push("${id}Pip")
+        out.push("${id}Dip")
+    }
+    out
+}
+
+// Keep only the arm angles and gesture controls that changed from state.
+pub fn pose_overrides(state: HandState, fit: HandState) -> Option<StatePatch> {
+    let angles: Vec<NamedAngles> = []
+    for bone in arm_bones() {
+        for tag in ["_l", "_r"] {
+            let key = "${bone}${tag}"
+            if angles_get(fit.angles, key) is .Some(values) {
+                let differs = false
+                for i in 0..values.len() {
+                    if values[i] != angle_component(state.angles, key, i) {
+                        differs = true
+                    }
+                }
+                if differs {
+                    angles.push(NamedAngles { name: key.clone(), values })
+                }
+            }
+        }
+    }
+    let digits: Vec<NamedF64> = []
+    for id in finger_ids() {
+        let fv = named_get(fit.digits.global, id) ?? 0.0
+        let sv = named_get(state.digits.global, id) ?? 0.0
+        if fv != sv {
+            digits.push(NamedF64 { name: id.clone(), value: fv })
+        }
+    }
+    if angles.len() > 0 || digits.len() > 0 {
+        .Some(StatePatch { angles, digits })
+    } else {
+        .None
+    }
+}
+
+priv fn region_value(regions: [Option<f64>], index: u64) -> f64 {
+    if index >= regions.len() { return 0.0 }
+    match regions[index] {
+        .Some(v) => v,
+        .None => 0.0,
+    }
+}
+
+priv fn profile_inspect(overlap: ArmOverlap, view: View, targets: [Option<Target>], tips: [u64], wrist: u64, model: Model) -> Option<PoseResult> {
+    let mask = match view.mask { .Some(m) => m, .None => return .None }
+    let placement = view.placement
+    let score_result = match arm_overlap_eval(overlap, model.positions) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let score = score_result.score
+    let upper = region_value(score_result.regions, 0)
+    let forearm = region_value(score_result.regions, 1)
+    let joint = region_value(score_result.regions, 2)
+    let palm = region_value(score_result.regions, 3)
+    let fingers = region_value(score_result.regions, 4)
+    if !(score > 0.55 && palm > 0.3 && fingers > 0.15) { return .None }
+    let w = mask.w.to_f64()
+    let h = mask.h.to_f64()
+    let px = h / placement.height
+    let error = 0.0
+    let i: u64 = 0
+    while i < targets.len() {
+        if targets[i] is .Some(target) {
+            let projected: Option<(f64, f64)> = if i == 0 {
+                project_view_point(view, model.joints, wrist)
+            } else {
+                let ti = i - 1
+                if ti < tips.len() { project_view_point(view, model.positions, tips[ti]) } else { .None }
+            }
+            match projected {
+                .Some((px_world, py_world)) => {
+                    let dx = w / 2.0 + (px_world - placement.x) * px - target.x
+                    let dy = h - (py_world - placement.y) * px - target.y
+                    error += hypot_f64(dx, dy)
+                }
+                .None => return .None,
+            }
+        }
+        i += 1
+    }
+    let merit = 0.55 * upper + 0.7 * forearm + 0.3 * joint + 0.55 * palm + 0.85 * fingers - 2.2 * error / (px * view.stature)
+    .Some(PoseResult { score, palm, fingers, forearm, joint, upper, merit })
+}
+
+priv fn profile_probe(
+    overlap: ArmOverlap,
+    body: Body,
+    view: View,
+    targets: [Option<Target>],
+    tips: [u64],
+    wrist: u64,
+    far_wrist: Option<u64>,
+    initial: PoseResult,
+    model: Model,
+    merit: f64,
+) -> Option<PoseResult> {
+    let clearance = view.stature * 0.12
+    if 3 * wrist + 3 > model.joints.len() { return .None }
+    if !(model.joints[3 * wrist] >= clearance) { return .None }
+    if far_wrist is .Some(fw) {
+        if 3 * fw + 3 > model.joints.len() { return .None }
+        if !(model.joints[3 * fw] <= -clearance) { return .None }
+    }
+    let result = profile_inspect(overlap, view, targets, tips, wrist, model)?
+    if !(result.merit > merit + 0.00018) { return .None }
+    if result.joint < initial.joint - 0.032 { return .None }
+    if crossed_fingers(body, model.positions) { return .None }
+    .Some(result)
+}
+
+priv fn profile_improves(result: PoseResult, initial: PoseResult) -> bool {
+    result.score > initial.score
+        && result.palm + result.fingers > initial.palm + initial.fingers + 0.005
+        && result.forearm > initial.forearm - 0.012
+}
+
+priv struct MoveSpec {
+    name: str
+    axis: Option<u64>
+    step: f64
+}
+
+priv fn arm_moves() -> Vec<MoveSpec> {
+    [
+        MoveSpec { name: "upperarm", axis: .Some(1), step: 2.5 },
+        MoveSpec { name: "lowerarm", axis: .Some(1), step: 3.5 },
+        MoveSpec { name: "hand", axis: .Some(2), step: 7.0 },
+        MoveSpec { name: "lowerarm", axis: .Some(0), step: 4.0 },
+        MoveSpec { name: "hand", axis: .Some(0), step: 4.0 },
+        MoveSpec { name: "hand", axis: .Some(1), step: 2.0 },
+        MoveSpec { name: "upperarm", axis: .Some(2), step: 0.4 },
+        MoveSpec { name: "lowerarm", axis: .Some(2), step: 0.55 },
+        MoveSpec { name: "upperarm", axis: .Some(0), step: 3.0 },
+    ]
+}
+
+priv fn finger_moves() -> Vec<MoveSpec> {
+    let out: Vec<MoveSpec> = [
+        MoveSpec { name: "thumbBase", axis: .None, step: 3.0 },
+        MoveSpec { name: "thumbMcp", axis: .None, step: 5.0 },
+        MoveSpec { name: "thumbIp", axis: .None, step: 6.0 },
+        MoveSpec { name: "thumbSpread", axis: .None, step: 3.0 },
+        MoveSpec { name: "thumbRoll", axis: .None, step: 6.0 },
+    ]
+    for id in ["index", "middle", "ring", "pinky"] {
+        out.push(MoveSpec { name: "${id}Spread", axis: .None, step: 2.5 })
+        out.push(MoveSpec { name: "${id}Mcp", axis: .None, step: 5.0 })
+        out.push(MoveSpec { name: "${id}Pip", axis: .None, step: 6.0 })
+        out.push(MoveSpec { name: "${id}Dip", axis: .None, step: 4.0 })
+    }
+    out
+}
+
+priv struct SearchOutcome {
+    best: HandState
+    current: PoseResult
+    options: Vec<HandState>
+    versions: Vec<u64>
+    best_version: u64
+}
+
+priv fn profile_search<H: HandHost>(
+    host: H,
+    body: Body,
+    view: View,
+    overlap: ArmOverlap,
+    wrist: u64,
+    far_wrist: Option<u64>,
+    targets: [Option<Target>],
+    tips: [u64],
+    initial: PoseResult,
+    retained: Option<PoseResult>,
+    before: f64,
+    moves: [MoveSpec],
+    steps: [f64],
+    seed: SearchOutcome,
+) -> SearchOutcome {
+    let outcome = seed.clone()
+    for scale in steps {
+        for spec in moves {
+            host.progress("Matching the side arm pose")
+            let start = outcome.best.clone()
+            for d in [-scale * spec.step, scale * spec.step] {
+                if pose_change(start, spec.name, spec.axis, d) is .Some(next) {
+                    let model = host.fit_identity(next.clone())
+                    if profile_probe(overlap, body, view, targets, tips, wrist, far_wrist, initial, model, outcome.current.merit) is .Some(result) {
+                        outcome.best = next
+                        outcome.current = result
+                        outcome.best_version += 1
+                    }
+                }
+            }
+        }
+        let improves = profile_improves(outcome.current, initial)
+        let retained_ok = match retained {
+            .Some(r) => outcome.current.merit > r.merit + 0.00018,
+            .None => true,
+        }
+        let last_version = if outcome.versions.len() > 0 { outcome.versions[outcome.versions.len() - 1] } else { 0 }
+        if improves && retained_ok && outcome.best_version != last_version {
+            outcome.options.push(outcome.best.clone())
+            outcome.versions.push(outcome.best_version)
+        }
+    }
+    outcome
+}
+
+// Profile-only observation pose. All probes are real joint rotations.
+// The returned patch contains absolute angles and gesture controls only.
+pub fn profile_arm_pose<H: HandHost>(host: H, body: Body, state: HandState, view: View, base: Model, trace: Trace) -> Option<StatePatch> {
+    if base.rest_positions is .None || base.rest_joints is .None || base.rest_rotations is .None { return .None }
+    let crop = match profile_mask(view, trace) { .Some(c) => c, .None => return .None }
+    let overlap = match arm_overlap_prepare(body, view, crop, 1) { .Some(o) => o, .None => return .None }
+    let targets = profile_targets(view, trace, crop)
+    let wrist = match joint_index(body.joint_names, "hand_l") { .Some(v) => v, .None => return .None }
+    let far_wrist = joint_index(body.joint_names, "hand_r")
+    let tips = match measure_tips(body, base, "left") { .Some(v) => v, .None => return .None }
+    if view.mask is .None { return .None }
+    let initial = match profile_inspect(overlap, view, targets, tips, wrist, base) { .Some(r) => r, .None => return .None }
+    let before = host.score(view.view_id, base, true)
+    let saved: Option<ArmPose> = match state.attachments {
+        .Some(att) => match att.reference_side {
+            .Some(rs) => rs.arm_pose.clone(),
+            .None => .None,
+        },
+        .None => .None,
+    }
+    let prior: Option<HandState> = match saved {
+        .Some(pose) => saved_arm_state(state, pose),
+        .None => .None,
+    }
+    let retained: Option<PoseResult> = .None
+    if prior is .Some(prior_state) {
+        let model = host.fit_identity(prior_state)
+        if profile_probe(overlap, body, view, targets, tips, wrist, far_wrist, initial, model, initial.merit) is .Some(result) {
+            if profile_improves(result, initial) && host.score(view.view_id, model, true) >= before - 0.0002 {
+                retained = .Some(result)
+            }
+        }
+    }
+    let seed = SearchOutcome {
+        best: state.clone(),
+        current: initial,
+        options: Vec.new<HandState>(),
+        versions: Vec.new<u64>(),
+        best_version: 0,
+    }
+    let arm = arm_moves()
+    let steps1: [f64; 4] = [1.0, 0.7, 0.4, 0.25]
+    let outcome = profile_search(host, body, view, overlap, wrist, far_wrist, targets, tips, initial, retained, before, arm, steps1, seed)
+    let mut_moves: Vec<MoveSpec> = finger_moves()
+    for spec in arm { mut_moves.push(spec.clone()) }
+    let steps2: [f64; 4] = [1.0, 0.65, 0.35, 0.18]
+    let outcome = profile_search(host, body, view, overlap, wrist, far_wrist, targets, tips, initial, retained, before, mut_moves, steps2, outcome)
+    let peak: Option<HandState> = if outcome.options.len() > 0 {
+        .Some(outcome.options[outcome.options.len() - 1].clone())
+    } else {
+        .None
+    }
+    let oi = outcome.options.len()
+    while oi > 0 {
+        oi -= 1
+        let candidate = outcome.options[oi].clone()
+        let model = host.fit_identity(candidate.clone())
+        if host.score(view.view_id, model, true) >= before - 0.0002 {
+            return pose_overrides(state, candidate)
+        }
+    }
+    if retained is .Some(_) {
+        if saved is .Some(pose) {
+            return .Some(StatePatch { angles: pose.angles.clone(), digits: pose.digits.clone() })
+        }
+        return .None
+    }
+    let peak_state = match peak { .Some(v) => v, .None => return .None }
+    let recovered: Option<HandState> = .None
+    let merit = initial.merit
+    for d in [-0.2f64, 0.2, -0.4, 0.4] {
+        host.progress("Checking the side elbow against the outline")
+        if pose_change(peak_state, "upperarm", .Some(2), d) is .Some(shoulder) {
+            if pose_change(shoulder, "lowerarm", .Some(2), -1.5 * d) is .Some(next) {
+                let model = host.fit_identity(next.clone())
+                if profile_probe(overlap, body, view, targets, tips, wrist, far_wrist, initial, model, merit) is .Some(result) {
+                    if profile_improves(result, initial) && host.score(view.view_id, model, true) >= before - 0.0002 {
+                        recovered = .Some(next)
+                        merit = result.merit
+                    }
+                }
+            }
+        }
+    }
+    if recovered is .Some(state_next) {
+        return pose_overrides(state, state_next)
+    }
+    .None
+}
+
+// At the scale of the tips, a small rotation opens or closes gaps in
+// just a handful of pixels. Evaluate those pixels in all three images.
+priv fn detail_moves() -> Vec<(str, f64)> {
+    [
+        ("middleMcp", 1.5), ("ringMcp", 2.0), ("indexDip", 3.0), ("ringDip", 3.0),
+        ("indexDepth", 5.0), ("middleDepth", 6.0), ("ringDepth", 6.0), ("pinkyDepth", 5.0),
+        ("pinkySpread", 1.8), ("ringSpread", 1.7), ("indexSpread", 1.2),
+        ("pinkyLength", 2.0), ("ringLength", 5.0), ("indexLength", 2.0), ("middleLength", 3.0),
+        ("indexMcp", 1.0), ("indexPip", 1.8), ("middlePip", 1.8), ("ringPip", 1.8), ("pinkyMcp", 1.8), ("pinkyPip", 1.5),
+        ("thumbPlacement", 1.8), ("thumbMcp", 4.0), ("thumbIp", 5.0), ("thumbBase", 2.5), ("thumbLength", 4.0),
+        ("thumbDepth", 4.0), ("thumbSpread", 1.5), ("thumbRoll", 5.0), ("thumbWidth", 4.0), ("thumbReach", 1.0),
+        ("thenar", 0.6), ("hypothenar", 0.6), ("wristDepth", 2.0), ("wristWidth", 2.0),
+    ]
+}
+
+priv fn vec_norm(v: [f64]) -> f64 {
+    let total = 0.0
+    for x in v { total += x * x }
+    total
+}
+
+priv fn index_seed_change(seed: HandState, d: [f64]) -> HandState {
+    let fields: [str; 3] = ["indexMcp", "indexSpread", "indexLength"]
+    let steps: [f64; 3] = [4.0, 2.0, 2.0]
+    let next = seed.clone()
+    let digits = seed.digits.clone()
+    for i in 0..3 {
+        let control = match hand_limit(fields[i]) { .Some(c) => c, .None => Limit { min: -1000.0, max: 1000.0, pose: true } }
+        let base = named_get(seed.digits.global, fields[i]) ?? 0.0
+        let raw = fixed2(base + steps[i] * d[i])
+        let value = std.num.max(control.min, std.num.min(control.max, raw))
+        digits = digits_with_global(digits, fields[i], value)
+    }
+    next.digits = digits
+    next
+}
+
+priv fn index_seed_evaluate<H: HandHost>(
+    host: H,
+    state: HandState,
+    tip: u64,
+    front_proj: Projection,
+    profile_proj: Projection,
+    front_angle: str,
+    profile_angle: str,
+    origin_x: f64,
+    origin_y: f64,
+    profile_origin_x: f64,
+    x: f64,
+    y: f64,
+    z: f64,
+) -> (Model, Vec<f64>) {
+    let model = host.fit_identity(state)
+    let p = match project_for(front_proj, front_angle, model.positions, tip) { .Some(v) => v, .None => (std.f64.NAN, std.f64.NAN) }
+    let q = match project_for(profile_proj, profile_angle, model.positions, tip) { .Some(v) => v, .None => (std.f64.NAN, std.f64.NAN) }
+    let residual: Vec<f64> = [
+        (p.0 - origin_x - x) * 900.0,
+        (p.1 - origin_y - y) * 500.0,
+        (q.0 - profile_origin_x - z) * 850.0,
+    ]
+    (model, residual)
+}
+
+priv fn index_seed_params() -> Vec<FitParam> {
+    let names: [str; 3] = ["indexMcp", "indexSpread", "indexLength"]
+    let los: [f64; 3] = [-5.0, -4.0, -4.0]
+    let his: [f64; 3] = [2.0, 4.0, 4.0]
+    let out: Vec<FitParam> = []
+    for i in 0..3 {
+        out.push(FitParam { name: names[i].clone(), axis: Axis.Digit, unit: 1.0, lo: los[i], hi: his[i], start: 0.0 })
+    }
+    out
+}
+
+// The index can fold behind the middle finger in the silhouette solve.
+// Require matching observations on both hands and a visible depth track
+// in profile. Probe the rig for the flexion, splay and length together.
+pub fn index_seed<H: HandHost>(host: H, body: Body, source: HandState, seed: HandState, base: Model, traces: [TraceEntry], profile_index: u64) -> SeedOutcome {
+    if profile_index >= traces.len() { return SeedOutcome { state: seed.clone(), evaluated: false } }
+    let profile_entry = traces[profile_index]
+    let front: Vec<u64> = []
+    for i in 0..traces.len() {
+        if traces[i].view.angle == "Front" { front.push(i) }
+    }
+    if front.len() != 2 { return SeedOutcome { state: seed.clone(), evaluated: false } }
+    if profile_entry.trace.ends.len() == 0 || profile_entry.trace.ends[0] is .None {
+        return SeedOutcome { state: seed.clone(), evaluated: false }
+    }
+    let profile_view = profile_entry.view
+    let targets: Vec<Option<Target>> = []
+    for fi in front {
+        let t = outer_tip(traces[fi].trace, profile_view.stature)
+        if t is .None { return SeedOutcome { state: seed.clone(), evaluated: false } }
+        targets.push(t)
+    }
+    let mut_i: Option<u64> = .None
+    for k in 0..front.len() {
+        if traces[front[k]].sign == 1 { mut_i = .Some(k); break }
+    }
+    let i = match mut_i { .Some(v) => v, .None => return SeedOutcome { state: seed.clone(), evaluated: false } }
+    let t0 = match targets[0] { .Some(v) => v, .None => return SeedOutcome { state: seed.clone(), evaluated: false } }
+    let t1 = match targets[1] { .Some(v) => v, .None => return SeedOutcome { state: seed.clone(), evaluated: false } }
+    if (t0.x - t1.x).abs() > profile_view.stature * 0.005 {
+        return SeedOutcome { state: seed.clone(), evaluated: false }
+    }
+    let target = match targets[i] { .Some(v) => v, .None => return SeedOutcome { state: seed.clone(), evaluated: false } }
+    let front_index = front[i]
+    let front_view = traces[front_index].view
+    let tips = match measure_tips(body, base, "left") { .Some(v) => v, .None => return SeedOutcome { state: seed.clone(), evaluated: false } }
+    if tips.len() < 2 { return SeedOutcome { state: seed.clone(), evaluated: false } }
+    let tip = tips[1]
+    let z: Option<f64> = .None
+    for r in profile_entry.trace.rows {
+        if r.centers.len() == 4 {
+            z = .Some(r.centers[0])
+            break
+        }
+    }
+    let z_value = match z { .Some(v) => v, .None => return SeedOutcome { state: seed.clone(), evaluated: false } }
+    let p0 = match project_for(front_view.projection, front_view.angle, base.positions, tip) {
+        .Some(v) => v,
+        .None => return SeedOutcome { state: seed.clone(), evaluated: false },
+    }
+    if p0.0 - front_view.origin.x >= target.x - front_view.stature * 0.006 {
+        return SeedOutcome { state: seed.clone(), evaluated: false }
+    }
+    let fields: [str; 3] = ["indexMcp", "indexSpread", "indexLength"]
+    for key in fields {
+        if named_get(source.digits.global, key) is .Some(_) || digit_local(source.digits, key) {
+            return SeedOutcome { state: seed.clone(), evaluated: false }
+        }
+    }
+    let params = index_seed_params()
+    let penalty = 0.4
+    let probe = 1.0
+    let iterations: u64 = 3
+    let quantum = 0.02
+    let mut_x: Vec<f64> = [0.0, 0.0, 0.0]
+    let state = index_seed_change(seed, mut_x)
+    let evaluated0 = index_seed_evaluate(
+        host, state.clone(), tip,
+        front_view.projection, profile_view.projection,
+        front_view.angle, profile_view.angle,
+        front_view.origin.x, front_view.origin.y,
+        profile_view.origin.x, target.x, target.y, z_value,
+    )
+    let current = evaluated0.1
+    let start = vec_norm(current)
+    if !start.is_finite() { return SeedOutcome { state: seed.clone(), evaluated: false } }
+    let cost = start + penalty * vec_norm(mut_x)
+    let cols: Option<Vec<Vec<f64>>> = .None
+    let iteration: u64 = 0
+    while iteration < iterations && cost > 0.0001 {
+        if cols is .None {
+            let built: Vec<Vec<f64>> = []
+            for i in 0..params.len() {
+                host.progress("Locating the index fingertips")
+                let y = mut_x.clone()
+                let step = if params[i].hi - y[i] >= probe { probe } else { -probe }
+                y[i] = clamp_f64(y[i] + step, params[i].lo, params[i].hi)
+                let d = y[i] - mut_x[i]
+                if d == 0.0 {
+                    built.push(Vec.filled<f64>(current.len(), 0.0))
+                } else {
+                    let candidate = index_seed_change(seed, y)
+                    let ev = index_seed_evaluate(
+                        host, candidate, tip,
+                        front_view.projection, profile_view.projection,
+                        front_view.angle, profile_view.angle,
+                        front_view.origin.x, front_view.origin.y,
+                        profile_view.origin.x, target.x, target.y, z_value,
+                    )
+                    let f = ev.1
+                    let col = Vec.filled<f64>(current.len(), 0.0)
+                    for k in 0..std.num.min(current.len(), f.len()) {
+                        col[k] = (f[k] - current[k]) / d
+                    }
+                    built.push(col)
+                }
+            }
+            cols = .Some(built)
+        }
+        let cols_value = match cols { .Some(v) => v, .None => Vec.new<Vec<f64>>() }
+        let rhs = Vec.filled<f64>(current.len(), 0.0)
+        for k in 0..current.len() { rhs[k] = -current[k] }
+        let delta = solve_step(cols_value.view_of(), rhs, mut_x, params, penalty)
+        let accepted = for scale in [1.0f64, 0.5, 0.25, 0.125, 0.0625] {
+            let y = Vec.filled<f64>(params.len(), 0.0)
+            let same = true
+            for i in 0..params.len() {
+                let rounded = js_round((mut_x[i] + scale * delta[i]) / quantum) * quantum
+                y[i] = clamp_f64(rounded, params[i].lo, params[i].hi)
+                if y[i] != mut_x[i] { same = false }
+            }
+            if same { continue }
+            let next = index_seed_change(seed, y)
+            let ev = index_seed_evaluate(
+                host, next, tip,
+                front_view.projection, profile_view.projection,
+                front_view.angle, profile_view.angle,
+                front_view.origin.x, front_view.origin.y,
+                profile_view.origin.x, target.x, target.y, z_value,
+            )
+            let residual = ev.1
+            let loss = vec_norm(residual) + penalty * vec_norm(y)
+            if !(loss < cost - 0.00001) { continue }
+            state = next
+            current = residual
+            for i in 0..params.len() { mut_x[i] = y[i] }
+            cost = loss
+            break true
+        } else { false }
+        if !accepted { break }
+        host.progress("Locating the index fingertips")
+        iteration += 1
+    }
+    SeedOutcome { state, evaluated: true }
+}
+
+priv fn polish_measure(
+    side: ArmOverlap,
+    front0: ArmOverlap,
+    front1: ArmOverlap,
+    back0: ArmOverlap,
+    back1: ArmOverlap,
+    model: Model,
+) -> Option<(f64, f64, f64, f64, f64)> {
+    let side_result = arm_overlap_eval(side, model.positions)?
+    let joint = region_value(side_result.regions, 2)
+    let palm = region_value(side_result.regions, 3)
+    let fingers = region_value(side_result.regions, 4)
+    let f0 = arm_overlap_eval(front0, model.positions)?
+    let f1 = arm_overlap_eval(front1, model.positions)?
+    let b0 = arm_overlap_eval(back0, model.positions)?
+    let b1 = arm_overlap_eval(back1, model.positions)?
+    let front_mean = (f0.score + f1.score) / 2.0
+    let back_mean = (b0.score + b1.score) / 2.0
+    .Some((front_mean, back_mean, joint, palm, fingers))
+}
+
+priv fn polish_thumb_error(
+    thumb: Option<Target>,
+    proj: Projection,
+    angle: str,
+    positions: [f64],
+    tip: u64,
+    placement: Placement,
+    mask_w: f64,
+    mask_h: f64,
+    unit: f64,
+    stature: f64,
+) -> f64 {
+    match thumb {
+        .None => 0.0,
+        .Some(t) => match project_for(proj, angle, positions, tip) {
+            .Some(p) => {
+                let dx = p.0 - placement.x + (mask_w / 2.0 - t.x) * unit
+                let dy = p.1 - placement.y - (mask_h - t.y) * unit
+                hypot_f64(dx, dy) / stature
+            }
+            .None => 0.0,
+        },
+    }
+}
+
+priv fn polish_inspect(
+    side: ArmOverlap,
+    front0: ArmOverlap,
+    front1: ArmOverlap,
+    back0: ArmOverlap,
+    back1: ArmOverlap,
+    model: Model,
+    initial: (f64, f64, f64, f64, f64),
+    base_error: f64,
+    thumb_error_value: f64,
+) -> (f64, bool) {
+    match polish_measure(side, front0, front1, back0, back1, model) {
+        .None => (std.f64.NEG_INFINITY, false),
+        .Some((f0, b0, w0, p0, t0)) => {
+            let f = f0 - initial.0
+            let b = b0 - initial.1
+            let w = w0 - initial.2
+            let p = p0 - initial.3
+            let t = t0 - initial.4
+            let loss = 300.0 * (std.num.min(0.0, f) * std.num.min(0.0, f) + std.num.min(0.0, b) * std.num.min(0.0, b))
+            let gain = 1.64 * (base_error - thumb_error_value) + 0.8 * (f + b) + 0.22 * w + 0.73 * p + 0.85 * t - loss
+            let valid = gain > 0.0 && f >= -0.001 && b >= -0.001 && w >= -0.005 && 0.56 * p + 0.44 * t >= 0.0
+            (gain, valid)
+        }
+    }
+}
+
+pub fn polish_hands<H: HandHost>(host: H, body: Body, source: HandState, seed: HandState, traces: [TraceEntry]) -> HandState {
+    let profile_index_option: Option<u64> = .None
+    for i in 0..traces.len() {
+        if traces[i].trace.profile { profile_index_option = .Some(i); break }
+    }
+    let profile_index = match profile_index_option { .Some(v) => v, .None => return seed.clone() }
+    let profile_entry = traces[profile_index]
+    let profile_view = profile_entry.view
+    let profile_trace = profile_entry.trace
+    let crop = match profile_mask(profile_view, profile_trace) { .Some(v) => v, .None => return seed.clone() }
+    let side = match arm_overlap_prepare(body, profile_view, crop, 1) { .Some(v) => v, .None => return seed.clone() }
+    let facing: Vec<u64> = []
+    for i in 0..traces.len() {
+        if !traces[i].trace.profile { facing.push(i) }
+    }
+    if facing.len() != 4 { return seed.clone() }
+    let compare: Vec<ArmOverlap> = []
+    for index in facing {
+        let entry = traces[index]
+        let sign = if entry.view.angle == "Back" { -entry.sign } else { entry.sign }
+        let mask = match facing_mask(entry.view, entry.trace, sign) { .Some(v) => v, .None => return seed.clone() }
+        let overlap = match arm_overlap_prepare(body, entry.view, mask, entry.sign) { .Some(v) => v, .None => return seed.clone() }
+        compare.push(overlap)
+    }
+    let front: Vec<ArmOverlap> = []
+    let back: Vec<ArmOverlap> = []
+    for i in 0..facing.len() {
+        let entry = traces[facing[i]]
+        if entry.view.angle == "Back" { back.push(compare[i].clone()) } else { front.push(compare[i].clone()) }
+    }
+    if front.len() != 2 || back.len() != 2 { return seed.clone() }
+    let view_ids: Vec<u64> = []
+    for i in 0..traces.len() {
+        let id = traces[i].view.view_id
+        if !view_ids.contains(id) { view_ids.push(id) }
+    }
+    let base = host.fit_identity(seed.clone())
+    if base.rest_positions is .None || base.rest_joints is .None || base.rest_rotations is .None { return seed.clone() }
+    let initial = match polish_measure(side, front[0], front[1], back[0], back[1], base) {
+        .Some(v) => v,
+        .None => return seed.clone(),
+    }
+    let full: Vec<f64> = []
+    for id in view_ids {
+        full.push(host.score(id, base, false))
+    }
+    if !(initial.0 > 0.45 && initial.1 > 0.45 && initial.2 > 0.45 && initial.3 > 0.45 && initial.4 > 0.45) { return seed.clone() }
+    let targets = profile_targets(profile_view, profile_trace, crop)
+    let thumb: Option<Target> = if targets.len() > 1 { targets[1] } else { .None }
+    let tips = match measure_tips(body, base, "left") { .Some(v) => v, .None => return seed.clone() }
+    if tips.len() == 0 { return seed.clone() }
+    let tip = tips[0]
+    let mask = match profile_view.mask { .Some(v) => v, .None => return seed.clone() }
+    let placement = profile_view.placement
+    let unit = placement.height / mask.h.to_f64()
+    let seed_outcome = index_seed(host, body, source, seed.clone(), base, traces, profile_index)
+    let best = seed_outcome.state
+    let mask_w = mask.w.to_f64()
+    let mask_h = mask.h.to_f64()
+    let base_error = polish_thumb_error(thumb, profile_view.projection, profile_view.angle, base.positions, tip, placement, mask_w, mask_h, unit, profile_view.stature)
+    let merit = if seed_outcome.evaluated {
+        let m = host.fit_identity(best.clone())
+        let te = polish_thumb_error(thumb, profile_view.projection, profile_view.angle, m.positions, tip, placement, mask_w, mask_h, unit, profile_view.stature)
+        polish_inspect(side, front[0], front[1], back[0], back[1], m, initial, base_error, te).0
+    } else { 0.0 }
+    let options: Vec<HandState> = []
+    for scale in [1.0f64, 0.5] {
+        for (key, step) in detail_moves() {
+            let control = match hand_limit(key) { .Some(c) => c, .None => continue }
+            if named_get(source.digits.global, key) is .Some(_) || digit_local(source.digits, key) { continue }
+            host.progress("Refining finger separation and wrist contours")
+            let start = best.clone()
+            for d in [-scale * step, scale * step] {
+                let value = fixed2((named_get(start.digits.global, key) ?? 0.0) + d)
+                if value < control.min || value > control.max { continue }
+                let next = start.clone()
+                next.digits = digits_with_global(start.digits, key, value)
+                let m = host.fit_identity(next.clone())
+                let te = polish_thumb_error(thumb, profile_view.projection, profile_view.angle, m.positions, tip, placement, mask_w, mask_h, unit, profile_view.stature)
+                let evaluation = polish_inspect(side, front[0], front[1], back[0], back[1], m, initial, base_error, te)
+                if !(evaluation.0 > merit + 0.00003) { continue }
+                if crossed_fingers(body, m.positions) { continue }
+                best = next
+                merit = evaluation.0
+                if evaluation.1 { options.push(best.clone()) }
+            }
+        }
+    }
+    let rest = match base.rest_positions { .Some(v) => v, .None => return seed.clone() }
+    let mut_oi = options.len()
+    while mut_oi > 0 {
+        mut_oi -= 1
+        let s = options[mut_oi].clone()
+        let m = host.fit_identity(s.clone())
+        let rest_candidate = match m.rest_positions { .Some(v) => v, .None => continue }
+        let vertex_count = body.vertex_count ?? 24049
+        if folded(body.triangles, rest, rest_candidate, vertex_count) { continue }
+        if crossed_fingers(body, rest_candidate) { continue }
+        let all_ok = for i in 0..view_ids.len() {
+            if !(host.score(view_ids[i], m, false) >= full[i] - 0.00012) { break false }
+        } else { true }
+        if all_ok { return s }
+    }
+    seed.clone()
+}

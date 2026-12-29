@@ -1,0 +1,596 @@
+// Port of src/extremities/hand-landmarks.js. All coordinates are
+// millimetres on the rest surface once they pass through the chart, while
+// the source buffers stay in their original centimetre/metre units.
+namespace humanoit.hands
+
+@derive(std.Json)
+pub struct HandRay {
+    pub base: Point
+    pub middle: Point
+    pub tip: Point
+    pub thumb: bool
+    pub tangent: Point
+    pub top: Point
+    pub lateral: Point
+    pub axis: Point
+    pub pad: Point
+    pub x: f64
+    pub y: f64
+}
+
+@derive(std.Json)
+pub struct HandFrame {
+    pub ray: Vec<HandRay>
+    pub wrist: Point
+    pub forward: Point
+    pub across: Point
+    pub up: Point
+    pub x_scale: f64
+    pub y_scale: f64
+}
+
+pub fn HandFrame.chart(frame: HandFrame, p: Point) -> Point {
+    let v = p.minus(frame.wrist)
+    point(frame.x_scale * v.dot(frame.across), frame.y_scale * v.dot(frame.forward), v.dot(frame.up))
+}
+
+@derive(Copy)
+pub struct WebProbe {
+    pub x: f64
+    pub y: f64
+    pub z: f64
+    pub distance: f64
+    // Flat anchor offset (three times the vertex index), or -1 before a
+    // sample reaches this probe.
+    pub k: i64
+}
+
+pub struct WebChart {
+    pub thumb: WebProbe
+    pub index: WebProbe
+}
+
+pub struct HandSample {
+    pub i: u64
+    pub k: u64
+    pub x: f64
+    pub y: f64
+    pub nail: f64
+    pub mask: f64
+    pub mcp: f64
+    pub cap: f64
+    pub blanch: f64
+    pub peak: f64
+    pub shoulder: f64
+    pub radial: f64
+    pub outer_head: f64
+    pub sheen: f64
+    pub cleft: f64
+    pub web_tip: f64
+    pub tendon: f64
+    pub contour: f64
+    pub owner: u64
+    pub back: f64
+    pub sweep: f64
+    pub dorsal: f64
+    pub pip: f64
+    pub dip: f64
+    pub tip: f64
+    pub crease: f64
+    pub line: f64
+    pub ridge: f64
+    pub distal: f64
+    pub pulp: f64
+    pub thumb_end: f64
+    pub thumb_side: f64
+    pub pad_light: f64
+    pub pad_color: f64
+    pub pad_density: f64
+    pub thumb: f64
+    pub fold: f64
+    pub wall: f64
+    pub rim: f64
+}
+
+pub struct HandChart {
+    pub samples: Vec<HandSample>
+    pub web: Option<WebChart>
+}
+
+
+priv struct BackProfile {
+    mcp: f64
+    cap: f64
+    blanch: f64
+    peak: f64
+    shoulder: f64
+    radial: f64
+    outer_head: f64
+    sheen: f64
+    cleft: f64
+    web_tip: f64
+    tendon: f64
+    contour: f64
+    owner: u64
+    back: f64
+    sweep: f64
+    dorsal: f64
+}
+
+priv struct FingerProfile {
+    pip: f64
+    dip: f64
+    tip: f64
+    crease: f64
+    line: f64
+    ridge: f64
+    distal: f64
+    pulp: f64
+    thumb_end: f64
+    thumb_side: f64
+    pad_light: f64
+    pad_color: f64
+    pad_density: f64
+}
+
+priv struct WebAperture {
+    valid: bool
+    tx: f64
+    ty: f64
+    ix: f64
+    iy: f64
+    iz: f64
+    dx: f64
+    dy: f64
+    dz: f64
+    chart: WebChart
+}
+
+priv fn lm_bell(x: f64) -> f64 {
+    (-(x * x)).exp()
+}
+
+priv fn lm_unit(v: Point) -> Point {
+    let len = v.length()
+    if len == 0.0 { origin() } else { v.times(1.0 / len) }
+}
+
+priv fn lm_dot(a: Point, b: Point, n: Point) -> f64 {
+    (a.x - b.x) * n.x + (a.y - b.y) * n.y + (a.z - b.z) * n.z
+}
+
+priv fn lm_joint_id(names: [str], name: str) -> Option<u64> {
+    for i in 0..names.len() {
+        if names[i] == name { return .Some(i) }
+    }
+    .None
+}
+
+priv fn lm_joint(base: [f64], id: u64) -> Point {
+    let k = 3 * id
+    point(base[k] * 10.0, base[k + 1] * 10.0, base[k + 2] * 10.0)
+}
+
+priv fn lm_rotation(rotations: [f64], id: u64) -> (f64, f64, f64, f64) {
+    let k = 4 * id
+    let x = rotations[k]
+    let y = rotations[k + 1]
+    let z = rotations[k + 2]
+    let w = rotations[k + 3]
+    let len = (x * x + y * y + z * z + w * w).sqrt()
+    if len == 0.0 { return (0.0, 0.0, 0.0, 1.0) }
+    let inverse = 1.0 / len
+    (x * inverse, y * inverse, z * inverse, w * inverse)
+}
+
+priv fn lm_rotate(q: (f64, f64, f64, f64), v: Point) -> Point {
+    let (qx, qy, qz, qw) = q
+    let vx = v.x
+    let vy = v.y
+    let vz = v.z
+    let tx = 2.0 * (qy * vz - qz * vy)
+    let ty = 2.0 * (qz * vx - qx * vz)
+    let tz = 2.0 * (qx * vy - qy * vx)
+    point(vx + qw * tx + qy * tz - qz * ty,
+          vy + qw * ty + qz * tx - qx * tz,
+          vz + qw * tz + qx * ty - qy * tx)
+}
+
+// Direct array form of handFrame. joint_base is in centimetres and
+// joint_rotation holds xyzw quaternions, exactly like the JS body.
+pub fn hand_frame(joint_names: [str], joint_base: [f64], joint_rotation: [f64], left: bool) -> Option<HandFrame> {
+    if joint_names.is_empty() || joint_base.len() != 3 * joint_names.len() ||
+       joint_rotation.len() != 4 * joint_names.len() { return .None }
+    for value in joint_base {
+        if !value.is_finite() { return .None }
+    }
+    for value in joint_rotation {
+        if !value.is_finite() { return .None }
+    }
+    let sign = if left { 1.0 } else { -1.0 }
+    let tag = if left { "_l" } else { "_r" }
+    let wrist_id = lm_joint_id(joint_names, "hand$tag") ?? return .None
+    let index_id = lm_joint_id(joint_names, "index_01$tag") ?? return .None
+    let little_id = lm_joint_id(joint_names, "pinky_01$tag") ?? return .None
+    let wrist = lm_joint(joint_base, wrist_id)
+    let index = lm_joint(joint_base, index_id)
+    let little = lm_joint(joint_base, little_id)
+    let mid = index.along(little.minus(index), 0.5)
+    let across0 = lm_unit(little.minus(index))
+    let forward = lm_unit(mid.minus(wrist))
+    let up = lm_unit(forward.cross(across0)).times(sign)
+    let across = up.cross(forward).times(sign)
+    let denominator_x = lm_dot(little, index, across)
+    let denominator_y = lm_dot(mid, wrist, forward)
+    if denominator_x == 0.0 || denominator_y == 0.0 ||
+       !denominator_x.is_finite() || !denominator_y.is_finite() { return .None }
+    let x_scale = 60.0 / denominator_x
+    let y_scale = 75.0 / denominator_y
+    if !x_scale.is_finite() || !y_scale.is_finite() { return .None }
+    let fingers = ["thumb", "index", "middle", "ring", "pinky"]
+    let rays = Vec.new<HandRay>()
+    for i in 0..5 {
+        let name = fingers[i]
+        let thumb = i == 0
+        let base_id = lm_joint_id(joint_names, "${name}_01$tag") ?? return .None
+        let middle_id = lm_joint_id(joint_names, "${name}_02$tag") ?? return .None
+        let tip_id = lm_joint_id(joint_names, "${name}_03$tag") ?? return .None
+        let base = lm_joint(joint_base, base_id)
+        let middle = lm_joint(joint_base, middle_id)
+        let tip = lm_joint(joint_base, tip_id)
+        let q = lm_rotation(joint_rotation, tip_id)
+        let pad = lm_rotate(q, point(0.0, -sign, 0.0))
+        let axis = lm_rotate(q, point(sign, 0.0, 0.0))
+        let tangent = lm_unit(tip.minus(if thumb { middle } else { base }))
+        let lateral = lm_unit(tangent.cross(pad))
+        let top = lm_unit(lateral.cross(tangent))
+        let v = base.minus(wrist)
+        let x = x_scale * v.dot(across)
+        let y = y_scale * v.dot(forward)
+        rays.push(HandRay { base, middle, tip, thumb, tangent, top, lateral, axis, pad, x, y })
+    }
+    .Some(HandFrame { ray: rays, wrist, forward, across, up, x_scale, y_scale })
+}
+
+priv fn lm_back_profile(x: f64, y: f64, z: f64, rays: [HandRay]) -> BackProfile {
+    let dorsal = hand_smooth(-1.5, 10.0, z + 0.003 * x * x) * hand_smooth(49.0, 30.0, x.abs())
+    let tendon: f64 = 0.0
+    let contour: f64 = 0.0
+    let mcp: f64 = 0.0
+    let owner: u64 = 0
+    let cap: f64 = 0.0
+    let shoulder: f64 = 0.0
+    let radial: f64 = 0.0
+    let sheen: f64 = 0.0
+    let blanch: f64 = 0.0
+    let peak: f64 = 0.0
+    let outer_head: f64 = 0.0
+    let cleft: f64 = 0.0
+    let web_tip: f64 = 0.0
+    for k in 1..rays.len() {
+        let joint = rays[k]
+        let t = hand_clamp(y / joint.y, 0.0, 1.0)
+        let dx = x - joint.x
+        let dy = y - joint.y
+        let kf = k.to_f64()
+        let axis = joint.x * (0.38 + 0.62 * t) + 1.65 * (t * std.f64.PI + 0.4 * kf).sin() * (1.0 - t)
+        let center = x - axis
+        let radius = 4.8 - 1.55 * t + 0.35 * (kf * 2.0).sin()
+        let strength = hand_smooth(-18.0 + 8.0 * kf, 36.0 + 4.0 * kf, y) *
+            hand_smooth(19.0, -8.0, dy) * lm_bell(center / radius) * dorsal
+        if strength > tendon {
+            tendon = strength
+            owner = k
+        }
+        if dy.abs() > 48.0 || dx.abs() > 42.0 { continue }
+        let width = if k == 4 { 7.5 } else { 9.3 }
+        let mound = lm_bell(dx / (width * 1.27)) * lm_bell((dy - 3.0) / 13.0) * dorsal
+        let crown = lm_bell(dx / 4.5) * lm_bell((dy - 3.1) / 2.4) * dorsal
+        let flank = lm_bell((dx.abs() - 4.0) / 3.0) * lm_bell((dy - 1.0) / 7.0) * dorsal
+        let head = lm_bell(dx / width) * lm_bell((dy - 4.5) / 10.4) * dorsal
+        let crest = lm_bell((dx + 1.6) / 3.45) * lm_bell((dy - 1.0) / 2.9) * dorsal
+        let outer = hand_smooth(1.0, 4.0, kf)
+        let inner = 1.0 - hand_smooth(1.0, 3.0, kf)
+        contour += mound * (0.8 - 0.16 * outer) + crown * (0.73 - 0.11 * hand_smooth(2.0, 4.0, kf)) + 0.12 * flank
+            - 0.22 * lm_bell((dx.abs() - 10.0) / 4.7) * lm_bell((dy + 3.0) / 11.0) * dorsal
+        let flush = lm_bell(dx / (width * 1.11)) * lm_bell((dy - 2.0) / 11.6) * (0.46 + 0.54 * dorsal)
+        mcp = mcp.maximum(flush * (1.0 - 0.35 * mound) + 0.35 * (mound - outer * head))
+        blanch = blanch.maximum(crest * (0.23 + 0.77 * inner))
+        peak = peak.maximum(crest)
+        outer_head = outer_head.maximum(outer * head)
+        cap = cap.maximum(crown * (0.4 + 0.6 * inner))
+        shoulder = shoulder.maximum(mound)
+        let radial_factor = if k == 1 { 1.0 } else if k == 2 { 0.22 } else { 0.0 }
+        radial = radial.maximum(head * radial_factor)
+        sheen += head * (0.35 - 0.12 * outer - 0.15 * inner) - (0.33 + 0.32 * outer) * mound
+            - 0.11 * crown - 0.15 * crest
+        if k == rays.len() - 1 { continue }
+        let next = rays[k + 1]
+        let a = x - 0.5 * (joint.x + next.x)
+        let b = y - 0.5 * (joint.y + next.y)
+        let top = z + 0.002 * x * x
+        let bridge = lm_bell(a / 7.0) * lm_bell((b - 15.0) / 14.5)
+        let edge = lm_bell(a / 3.4) * lm_bell((b - 18.0) / 6.8) * hand_smooth(-5.0, 4.0, top)
+        contour += 0.67 * bridge * hand_smooth(5.0, 12.0, top)
+        cleft += bridge * hand_smooth(-4.0, 8.0, top) * (1.0 + 0.2 * inner)
+        web_tip += edge
+    }
+    tendon *= 1.0 - 0.34 * hand_smooth(46.0, 74.0, y)
+    let middle = rays[2]
+    let back = dorsal * hand_smooth(-12.0, 24.0, y) * hand_smooth(70.0, 48.0, y) *
+        lm_bell((x - middle.x * (0.5 + 0.5 * hand_clamp(y / middle.y, 0.0, 1.0))) / 17.0)
+    let sweep = lm_bell((y - 42.0) / 18.0) * hand_smooth(0.0, 12.0, y) * hand_smooth(76.0, 58.0, y)
+    BackProfile { mcp, cap, blanch, peak, shoulder, radial, outer_head, sheen, cleft, web_tip,
+        tendon, contour, owner, back, sweep, dorsal: dorsal * hand_smooth(84.0, 56.0, y) }
+}
+
+priv fn lm_finger_profile(p: Point, ray: HandRay) -> FingerProfile {
+    let hinge = lm_dot(p, ray.middle, ray.tangent)
+    let end = lm_dot(p, ray.tip, ray.tangent)
+    let u = lm_dot(p, ray.tip, ray.lateral)
+    let index = if ray.thumb { ray.middle } else { ray.base }
+    let above = lm_dot(p, index, ray.top)
+    let height = lm_dot(p, ray.tip, ray.pad)
+    let dorsal = hand_smooth(-2.4, 5.4, above)
+    let exposed = 0.45 + 0.55 * dorsal
+    let shoulder = hand_smooth(1.2, 6.2, u.abs())
+    let pip = lm_bell((hinge - 1.05) / (if ray.thumb { 10.7 } else { 5.9 })) * exposed *
+        (0.85 + 0.25 * shoulder)
+    let dip = lm_bell(end / (if ray.thumb { 6.8 } else { 8.4 })) *
+        (0.52 + 0.48 * hand_smooth(-3.0, 4.0, height)) * (0.93 + 0.11 * shoulder)
+    let n = lm_dot(p, ray.tip, ray.axis)
+    let cap = hand_smooth(2.0, 21.0, n)
+    let arc = 0.01 * u * u - 0.035 * u
+    let first = hinge + arc
+    let second = -end - arc
+    let line = if first < second { first } else { second }
+    let crease = lm_bell(line / 5.2) * dorsal
+    let hood = lm_bell(u / 7.7) * dorsal
+    let ridge = if ray.thumb {
+        hood * (0.65 * lm_bell((hinge + 1.2) / 8.4))
+    } else {
+        hood * lm_bell((hinge + 1.45) / 5.4)
+    }
+    let slope = if ray.thumb {
+        lm_bell((end + 4.5) / 6.25) * hand_smooth(1.0, -3.5, end)
+    } else {
+        lm_bell((end + 7.45) / 11.5) * hand_smooth(2.0, -2.5, end)
+    }
+    let distal = hand_smooth(-0.5, 4.8, height) * lm_bell(u / 6.5) * slope
+    let profile = FingerProfile { pip, dip, tip: cap, crease, line, ridge, distal,
+        pulp: 0.0, thumb_end: 0.0, thumb_side: 0.0, pad_light: 0.0, pad_color: 0.0, pad_density: 0.0 }
+    if ray.thumb {
+        let span = hand_smooth(-16.0, -4.0, n)
+        let back = hand_smooth(-4.0, 4.0, height)
+        profile.pulp = span * 0.29 + cap * (1.4 - 0.65 * back)
+        profile.thumb_end = span * (1.0 + 0.84 * cap)
+        profile.thumb_side = span * (hand_smooth(-2.0, 5.0, u.abs()) - 0.8 * (1.0 - back))
+        let flank = hand_smooth(0.0, 8.0, u.abs())
+        let pad = lm_bell((height - 1.3) / 5.0) * flank
+        let bed = lm_bell((end + 20.0) / 25.0) * hand_smooth(13.0, 0.0, n)
+        let palm = hand_smooth(3.0, -4.0, height)
+        let face = hand_smooth(0.4, 7.4, above)
+        let shaft = hand_smooth(-39.0, -27.0, n) * hand_smooth(15.0, 6.0, n)
+        profile.pad_light = bed * (0.62 * pad - 0.18 * face) + 0.31 * palm * lm_bell((end + 9.0) / 17.0)
+            - 0.19 * face * lm_bell((end - 1.0) / 9.5)
+        profile.pad_color = palm * lm_bell((end + 9.0) / 12.0) - 0.21 * pad * lm_bell((end + 7.0) / 21.0)
+        profile.pad_density = shaft * hand_smooth(1.0, 6.0, above) * hand_smooth(10.0, 1.0, u.abs())
+    }
+    profile
+}
+
+priv fn lm_first_web(frame: HandFrame) -> WebAperture {
+    let tm = frame.chart(frame.ray[0].middle)
+    let ib = frame.chart(frame.ray[1].base)
+    let tx = tm.x
+    let ty = tm.y
+    let tz = tm.z
+    let ix = ib.x
+    let iy = ib.y
+    let iz = ib.z
+    let dx = ix - tx
+    let dy = iy - ty
+    let dz = iz - tz
+    if dx.minimum(dy).minimum(dz) < 2.0 {
+        let empty = WebProbe { x: 0.0, y: 0.0, z: 0.0, distance: std.f64.INFINITY, k: -1 }
+        return WebAperture { valid: false, tx: 0.0, ty: 0.0, ix: 0.0, iy: 0.0, iz: 0.0,
+            dx: 0.0, dy: 0.0, dz: 0.0, chart: WebChart { thumb: empty, index: empty } }
+    }
+    let thumb = WebProbe { x: tx - 0.14 * dx, y: ty + 0.72 * dy, z: tz,
+        distance: std.f64.INFINITY, k: -1 }
+    let index = WebProbe { x: ix - 0.63 * dx, y: iy + 0.14 * dy, z: iz - 0.12 * dz,
+        distance: std.f64.INFINITY, k: -1 }
+    WebAperture { valid: true, tx, ty, ix, iy, iz, dx, dy, dz,
+        chart: WebChart { thumb, index } }
+}
+
+priv fn lm_web_sample(mut aperture: WebAperture, mut sample: HandSample, z: f64) {
+    let x = sample.x
+    let y = sample.y
+    let f = (y - aperture.ty) / aperture.dy
+    if x > aperture.ix + aperture.dx || f < -1.7 || f > 2.0 { return }
+    let thumb_x = x - aperture.chart.thumb.x
+    let thumb_y = y - aperture.chart.thumb.y
+    let thumb_z = z - aperture.chart.thumb.z
+    let thumb_distance = thumb_x * thumb_x + thumb_y * thumb_y + thumb_z * thumb_z
+    if thumb_distance < aperture.chart.thumb.distance {
+        aperture.chart.thumb.distance = thumb_distance
+        aperture.chart.thumb.k = sample.k.to_i64()
+    }
+    let index_x = x - aperture.chart.index.x
+    let index_y = y - aperture.chart.index.y
+    let index_z = z - aperture.chart.index.z
+    let index_distance = index_x * index_x + index_y * index_y + index_z * index_z
+    if index_distance < aperture.chart.index.distance {
+        aperture.chart.index.distance = index_distance
+        aperture.chart.index.k = sample.k.to_i64()
+    }
+    let wall = lm_bell((x - aperture.tx - aperture.dx * (0.37 + 0.66 * f)) / 4.2) *
+        lm_bell((z - aperture.iz + aperture.dz * (0.8 - 0.19 * f)) / 14.0) * lm_bell((f - 0.34) / 0.86)
+    let rim = lm_bell((x - aperture.ix + 0.85 * aperture.dx) / 4.2) *
+        lm_bell((z - aperture.iz + 0.25 * aperture.dz) / 8.0) * lm_bell((f - 0.74) / 0.41)
+    if wall + rim > 0.002 {
+        sample.wall = wall
+        sample.rim = rim
+    }
+}
+
+priv fn lm_finger_id(name: str) -> i64 {
+    let labels = ["thumb", "index", "middle", "ring", "pinky"]
+    for i in 0..5 {
+        let label = labels[i]
+        if name.starts_with("${label}_") { return i.to_i64() }
+    }
+    -1
+}
+
+priv fn lm_valid_mesh(joint_names: [str], anchor: [f64], offsets: [u32], joint_ids: [u32],
+                      weights: [f64], triangles: [u32], nail_mask: [f64]) -> bool {
+    if joint_names.is_empty() || anchor.len() % 3 != 0 { return false }
+    let vertices = anchor.len() / 3
+    if offsets.len() != vertices + 1 || joint_ids.len() != weights.len() { return false }
+    if nail_mask.len() != 0 && nail_mask.len() != vertices { return false }
+    if triangles.len() % 3 != 0 { return false }
+    for value in anchor {
+        if !value.is_finite() { return false }
+    }
+    for value in weights {
+        if !value.is_finite() { return false }
+    }
+    for value in nail_mask {
+        if !value.is_finite() { return false }
+    }
+    let links = joint_ids.len()
+    let previous = offsets[0].to_u64()
+    if previous > links { return false }
+    for i in 0..vertices {
+        let current = offsets[i + 1].to_u64()
+        if current < previous || current > links { return false }
+        previous = current
+    }
+    for id in joint_ids {
+        if id.to_u64() >= joint_names.len() { return false }
+    }
+    for value in triangles {
+        if value.to_u64() >= vertices { return false }
+    }
+    true
+}
+
+priv fn lm_build(frame: HandFrame, joint_names: [str], anchor: [f64], offsets: [u32],
+                 joint_ids: [u32], weights: [f64], triangles: [u32], nail_mask: [f64],
+                 left: bool) -> HandChart {
+    let vertices = anchor.len() / 3
+    let tag = if left { "_l" } else { "_r" }
+    let ids = Vec.filled<i64>(joint_names.len(), -1)
+    for j in 0..joint_names.len() {
+        let name = joint_names[j]
+        if name.ends_with(tag) { ids[j] = lm_finger_id(name) }
+    }
+    let aperture = lm_first_web(frame)
+    let samples = Vec.new<HandSample>()
+    let slots = Vec.filled<i64>(vertices, -1)
+    let has_nails = nail_mask.len() > 0
+    for i in 0..vertices {
+        let k = 3 * i
+        if (anchor[k] > 0.0) != left { continue }
+        let p = point(anchor[k] * 1000.0, anchor[k + 1] * 1000.0, anchor[k + 2] * 1000.0)
+        let offset = p.minus(frame.wrist)
+        if offset.dot(offset) > 245.0 * 245.0 { continue }
+        let c = frame.chart(p)
+        let mask = hand_smooth(-74.0, -15.0, c.y)
+        if !(mask > 0.0) || c.x.abs() > 110.0 || c.z.abs() > 150.0 { continue }
+        let influence: [f32; 5] = [0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+        let start = offsets[i].to_u64()
+        let end = offsets[i + 1].to_u64()
+        let entry = start
+        while entry < end {
+            let fid = ids[joint_ids[entry].to_u64()]
+            if fid >= 0 {
+                let slot = fid.to_u64()
+                influence[slot] = (influence[slot].to_f64() + weights[entry]).to_f32()
+            }
+            entry += 1
+        }
+        let largest = influence[0].to_f64()
+        for d in 1..5 {
+            let value = influence[d].to_f64()
+            if value > largest { largest = value }
+        }
+        let owner: u64 = 0
+        for d in 0..5 {
+            if influence[d].to_f64() == largest {
+                owner = d
+                break
+            }
+        }
+        let back = lm_back_profile(c.x, c.y, c.z, frame.ray)
+        let has_finger = influence[owner].to_f64() > 0.12
+        let profile = if has_finger {
+            lm_finger_profile(p, frame.ray[owner])
+        } else {
+            FingerProfile { pip: 0.0, dip: 0.0, tip: 0.0, crease: 0.0, line: 0.0, ridge: 0.0,
+                distal: 0.0, pulp: 0.0, thumb_end: 0.0, thumb_side: 0.0, pad_light: 0.0,
+                pad_color: 0.0, pad_density: 0.0 }
+        }
+        let nail = if has_nails { nail_mask[i] } else { 0.0 }
+        let thumb = if owner == 0 && has_finger {
+            hand_smooth(0.08, 0.56, influence[0].to_f64())
+        } else { 0.0 }
+        let shaped = HandSample {
+            i, k, x: c.x, y: c.y, nail, mask,
+            mcp: back.mcp, cap: back.cap, blanch: back.blanch, peak: back.peak,
+            shoulder: back.shoulder, radial: back.radial, outer_head: back.outer_head,
+            sheen: back.sheen, cleft: back.cleft, web_tip: back.web_tip,
+            tendon: back.tendon, contour: back.contour, owner: back.owner,
+            back: back.back, sweep: back.sweep, dorsal: back.dorsal,
+            pip: profile.pip, dip: profile.dip, tip: profile.tip, crease: profile.crease,
+            line: profile.line, ridge: profile.ridge, distal: profile.distal,
+            pulp: profile.pulp, thumb_end: profile.thumb_end, thumb_side: profile.thumb_side,
+            pad_light: profile.pad_light, pad_color: profile.pad_color,
+            pad_density: profile.pad_density, thumb, fold: 0.0, wall: 0.0, rim: 0.0
+        }
+        if nail == 0.0 && aperture.valid {
+            lm_web_sample(mut aperture, mut shaped, c.z)
+        }
+        let index = samples.len()
+        samples.push(shaped)
+        if nail == 0.0 { slots[i] = index.to_i64() }
+    }
+    if has_nails {
+        for j in 0..triangles.len() {
+            let value = nail_mask[triangles[j].to_u64()]
+            if value != 0.0 {
+                let start = j - j % 3
+                for c in start..start + 3 {
+                    let slot = slots[triangles[c].to_u64()]
+                    if slot >= 0 {
+                        let candidate = hand_smooth(0.0, 0.48, value)
+                        let index = slot.to_u64()
+                        if candidate > samples[index].fold { samples[index].fold = candidate }
+                    }
+                }
+            }
+        }
+    }
+    let web: Option<WebChart> = if aperture.valid { .Some(aperture.chart) } else { Option.None }
+    HandChart { samples, web }
+}
+
+pub fn hand_chart(joint_names: [str], joint_base: [f64], joint_rotation: [f64],
+                  anchor: [f64], offsets: [u32], joint_ids: [u32], weights: [f64],
+                  triangles: [u32], nail_mask: [f64], left: bool) -> Option<HandChart> {
+    let frame = hand_frame(joint_names, joint_base, joint_rotation, left) ?? return .None
+    if !lm_valid_mesh(joint_names, anchor, offsets, joint_ids, weights, triangles, nail_mask) {
+        return .None
+    }
+    .Some(lm_build(frame, joint_names, anchor, offsets, joint_ids, weights, triangles, nail_mask, left))
+}
+
+pub fn hand_samples(joint_names: [str], joint_base: [f64], joint_rotation: [f64],
+                    anchor: [f64], offsets: [u32], joint_ids: [u32], weights: [f64],
+                    triangles: [u32], nail_mask: [f64], left: bool) -> Option<Vec<HandSample>> {
+    let chart = hand_chart(joint_names, joint_base, joint_rotation, anchor, offsets,
+        joint_ids, weights, triangles, nail_mask, left) ?? return .None
+    .Some(chart.samples)
+}

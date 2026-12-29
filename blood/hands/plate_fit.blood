@@ -1,0 +1,821 @@
+// Fitted finger nail plate. The geometry mirrors src/extremities/finger-nail-plate.js:
+// a single closed enamel shell with a folded cuticle bank, a separate skin
+// group, and all attributes needed by the shader and decoder.
+//
+// Units: bed vertices, surface heights, tip, radius and controls are in
+// millimetres. Output positions and normals are in metres in the bed local
+// frame, as in the three.js geometry. Channels are in the same weights as the
+// JavaScript port. All internal calculations are f64.
+namespace humanoit.hands
+
+// Control slice order. Values are clamped to the editor slider limits.
+// 0  fingerPlateEdge        -5..15 mm
+// 1  fingerPlateTaper       0..100 %
+// 2  fingerPlateArch        -60..80 %
+// 3  fingerPlateCurve       -70..80 %
+// 4  fingerPlateThickness   -0.2..0.6 mm
+// 5  fingerPlateFold        -100..100 %
+// 6  <digit>NailRoot        -2..3.2 mm
+// 7  <digit>NailShoulder    -20..4 %
+// 8  <digit>NailEdge        -4..4 mm
+// 9  <digit>NailTaper       -50..50 %
+// 10 <digit>NailTilt        -12..12 degrees
+pub const FINGER_PLATE_CONTROL_COUNT: u64 = 11
+pub const FINGER_PLATE_EDGE: u64 = 0
+pub const FINGER_PLATE_TAPER: u64 = 1
+pub const FINGER_PLATE_ARCH: u64 = 2
+pub const FINGER_PLATE_CURVE: u64 = 3
+pub const FINGER_PLATE_THICKNESS: u64 = 4
+pub const FINGER_PLATE_FOLD: u64 = 5
+pub const FINGER_PLATE_NAIL_ROOT: u64 = 6
+pub const FINGER_PLATE_NAIL_SHOULDER: u64 = 7
+pub const FINGER_PLATE_NAIL_EDGE: u64 = 8
+pub const FINGER_PLATE_NAIL_TAPER: u64 = 9
+pub const FINGER_PLATE_NAIL_TILT: u64 = 10
+
+pub const FINGER_PLATE_VERTICES: u64 = 1538
+pub const FINGER_PLATE_INDICES: u64 = 9216
+pub const FINGER_PLATE_MAX_QUERIES: u64 = 4096
+
+priv const PLATE_SEGMENTS: u64 = 64
+
+// Identity of the fitted plate. digit: 0 thumb, 1 index, 2 middle, 3 ring,
+// 4 pinky. sign: +1 for a left hand, -1 for a right hand.
+// The fitted bed triangles are expressed in the raw chart used by the
+// surface callback in finger-nail-fit.js, in millimetres. By default the
+// affine local map matches local(a,b) = [offset + cos*a + sin*b,
+// cos*b - sin*a]. For a general affine local callback set affine: true and
+// the five local_* coefficients plus offset/offset_y describe
+// [offset + local_00*a + local_01*b, offset_y + local_10*a + local_11*b].
+pub struct PlateSpec {
+    pub tip: f64
+    pub radius: f64
+    pub digit: u64 = 1
+    pub sign: f64 = 1.0
+    pub offset: f64 = 0.0
+    pub cos: f64 = 1.0
+    pub sin: f64 = 0.0
+    pub offset_y: f64 = 0.0
+    pub local_00: f64 = 1.0
+    pub local_01: f64 = 0.0
+    pub local_10: f64 = 0.0
+    pub local_11: f64 = 1.0
+    pub affine: bool = false
+}
+
+@derive(Copy)
+pub struct PlateGroup {
+    pub start: u64
+    pub count: u64
+    pub material: u64
+}
+
+// Output of one fitted plate. Attribute names follow the three.js geometry:
+// positions/normals are xyz, uv is uv, colors is color, indices is index,
+// nail_gap is nailGap (4 components), nail_fold is nailFold (2 normalized
+// bytes; divide by 255), channels is the four-channel shader array, thick is
+// the plate thickness in millimetres.
+pub struct PlateShape {
+    pub positions: Vec<f32>
+    pub normals: Vec<f32>
+    pub uv: Vec<f32>
+    pub colors: Vec<f32>
+    pub indices: Vec<u32>
+    pub groups: Vec<PlateGroup>
+    pub nail_gap: Vec<f32>
+    pub nail_fold: Vec<u8>
+    pub channels: Vec<f64>
+    pub thick: f64
+}
+
+@derive(Copy)
+priv struct Cross {
+    level: f64
+    rise: f64
+    lean: f64
+}
+
+@derive(Copy)
+priv struct Sample {
+    a: f64
+    t: f64
+    u: f64
+    h: f64
+    roof: f64
+}
+
+@derive(Copy)
+priv struct Spot {
+    x: f64
+    y: f64
+    attached: f64
+    seat: f64
+}
+
+@derive(Copy)
+priv struct BedTriangle {
+    a: f64
+    b: f64
+    c: f64
+}
+
+priv fn plate_clamp(value: f64, low: f64, high: f64) -> f64 {
+    low.maximum(value.minimum(high))
+}
+
+priv fn plate_smooth(a: f64, b: f64, value: f64) -> f64 {
+    let t = plate_clamp((value - a) / (b - a), 0.0, 1.0)
+    t * t * (3.0 - 2.0 * t)
+}
+
+priv fn plate_lift(x: f64) -> f64 {
+    if x < -0.08 { 0.0 } else if x > 0.08 { x } else { (x + 0.08) * (x + 0.08) / 0.32 }
+}
+
+priv fn plate_sign(x: f64) -> f64 {
+    if x > 0.0 { 1.0 } else if x < 0.0 { -1.0 } else { x }
+}
+
+priv fn plate_span(t: f64) -> f64 {
+    plate_smooth(0.57, 0.81, t) * plate_smooth(1.34, 0.95, t)
+}
+
+priv fn plate_truthy(value: f64) -> bool {
+    value != 0.0 && !value.is_nan()
+}
+
+// A fitted-bed triangle ray target. Coordinates are millimetres in the same
+// chart as finger-nail-fit.js bed triangles scaled by 1000. The topmost
+// triangle height is returned, or -Infinity outside the bed.
+priv struct BedSurface {
+    positions: Vec<f64>
+    triangles: Vec<u32>
+    min_x: f64
+    max_x: f64
+    min_y: f64
+    max_y: f64
+    cell: f64
+    nx: u64
+    ny: u64
+    buckets: Vec<Vec<u32>>
+    direct: bool
+}
+
+priv fn bed_triangle(positions: [f64], triangles: [u32], triangle: u64,
+                     x: f64, y: f64, best: f64) -> f64 {
+    let base = 3 * triangle
+    let a = triangles[base].to_u64() * 3
+    let b = triangles[base + 1].to_u64() * 3
+    let c = triangles[base + 2].to_u64() * 3
+    let ax = positions[a]
+    let ay = positions[a + 1]
+    let az = positions[a + 2]
+    let bx = positions[b]
+    let by = positions[b + 1]
+    let bz = positions[b + 2]
+    let cx = positions[c]
+    let cy = positions[c + 1]
+    let cz = positions[c + 2]
+    let ux = bx - ax
+    let uy = by - ay
+    let uz = bz - az
+    let vx = cx - ax
+    let vy = cy - ay
+    let vz = cz - az
+    let det = ux * vy - vx * uy
+    // The JS fitter tests 1e-12 in metres^2; positions here are millimetres.
+    if det.abs() <= 1e-6 { return best }
+    let dx = x - ax
+    let dy = y - ay
+    let l = (dx * vy - dy * vx) / det
+    let m = (dy * ux - dx * uy) / det
+    if l < -1e-7 || m < -1e-7 || l + m > 1.0000001 { return best }
+    let z = az + l * uz + m * vz
+    if z <= best { best } else { z }
+}
+
+priv fn bed_local(bed: BedSurface, x: f64, y: f64) -> f64 {
+    if !x.is_finite() || !y.is_finite() { return std.f64.NEG_INFINITY }
+    let best = std.f64.NEG_INFINITY
+    if bed.direct {
+        for k in 0..bed.triangles.len() / 3 {
+            best = bed_triangle(bed.positions, bed.triangles, k, x, y, best)
+        }
+        return best
+    }
+    if x < bed.min_x || x > bed.max_x || y < bed.min_y || y > bed.max_y { return best }
+    let nx_max = (bed.nx - 1).to_f64()
+    let ny_max = (bed.ny - 1).to_f64()
+    let ix = plate_clamp(((x - bed.min_x) / bed.cell).floor(), 0.0, nx_max).to_u64()
+    let iy = plate_clamp(((y - bed.min_y) / bed.cell).floor(), 0.0, ny_max).to_u64()
+    let bucket = bed.buckets[iy * bed.nx + ix]
+    for t in bucket {
+        best = bed_triangle(bed.positions, bed.triangles, t.to_u64(), x, y, best)
+    }
+    best
+}
+
+priv fn bed_surface(positions: [f64], triangles: [u32]) -> Option<BedSurface> {
+    if positions.len() % 3 != 0 || positions.is_empty() ||
+       triangles.is_empty() || triangles.len() % 3 != 0 { return .None }
+    let vertices = positions.len() / 3
+    for i in 0..positions.len() {
+        if !positions[i].is_finite() { return .None }
+    }
+    for i in 0..triangles.len() {
+        if triangles[i].to_u64() >= vertices { return .None }
+    }
+    let min_x = std.f64.INFINITY
+    let max_x = std.f64.NEG_INFINITY
+    let min_y = std.f64.INFINITY
+    let max_y = std.f64.NEG_INFINITY
+    for i in 0..triangles.len() {
+        let v = triangles[i].to_u64() * 3
+        let x = positions[v]
+        let y = positions[v + 1]
+        min_x = min_x.minimum(x)
+        max_x = max_x.maximum(x)
+        min_y = min_y.minimum(y)
+        max_y = max_y.maximum(y)
+    }
+    let cell = 3.0
+    let direct = false
+    let nx = 0u64
+    let ny = 0u64
+    let buckets = Vec.new<Vec<u32>>()
+    let span_x = max_x - min_x
+    let span_y = max_y - min_y
+    let nxf = (span_x / cell).floor() + 1.0
+    let nyf = (span_y / cell).floor() + 1.0
+    if nxf.is_finite() && nyf.is_finite() && nxf >= 1.0 && nyf >= 1.0 &&
+       nxf <= 1024.0 && nyf <= 1024.0 && nxf * nyf <= 65536.0 &&
+       triangles.len() <= 4294967295 {
+        nx = nxf.to_u64()
+        ny = nyf.to_u64()
+        for _ in 0..nx * ny { buckets.push(Vec.new<u32>()) }
+        for k in 0..triangles.len() / 3 {
+            let ia = triangles[3 * k].to_u64() * 3
+            let ib = triangles[3 * k + 1].to_u64() * 3
+            let ic = triangles[3 * k + 2].to_u64() * 3
+            let x0 = positions[ia].minimum(positions[ib]).minimum(positions[ic])
+            let x1 = positions[ia].maximum(positions[ib]).maximum(positions[ic])
+            let y0 = positions[ia + 1].minimum(positions[ib + 1]).minimum(positions[ic + 1])
+            let y1 = positions[ia + 1].maximum(positions[ib + 1]).maximum(positions[ic + 1])
+            let ix0 = plate_clamp(((x0 - min_x) / cell).floor(), 0.0, (nx - 1).to_f64()).to_u64()
+            let ix1 = plate_clamp(((x1 - min_x) / cell).floor(), 0.0, (nx - 1).to_f64()).to_u64()
+            let iy0 = plate_clamp(((y0 - min_y) / cell).floor(), 0.0, (ny - 1).to_f64()).to_u64()
+            let iy1 = plate_clamp(((y1 - min_y) / cell).floor(), 0.0, (ny - 1).to_f64()).to_u64()
+            for iy in iy0..=iy1 {
+                for ix in ix0..=ix1 {
+                    buckets[iy * nx + ix].push(k.to_u32())
+                }
+            }
+        }
+    } else {
+        direct = true
+    }
+    .Some(BedSurface { positions: positions.to_vec(), triangles: triangles.to_vec(),
+        min_x, max_x, min_y, max_y, cell, nx, ny, buckets, direct })
+}
+
+priv struct PlateBuild {
+    bed: Option<BedSurface>
+    sampler: u64
+    queries: Vec<f64>
+    heights: Vec<f64>
+    height_index: u64
+    height_error: bool
+    offset: f64
+    offset_y: f64
+    axis_cos: f64
+    axis_sin: f64
+    local_00: f64
+    local_01: f64
+    local_10: f64
+    local_11: f64
+    affine: bool
+    digit: u64
+    sign: f64
+    tip: f64
+    radius: f64
+    taper: f64
+    width_scale: f64
+    tilt: f64
+    thick: f64
+    fold: f64
+    arch: f64
+    center: f64
+    base: f64
+    edge: f64
+    end: f64
+    squared: f64
+    root: Cross
+    crown: Cross
+    slope: f64
+    bow: f64
+    enamel_clearance: f64
+    extra_rise: f64
+    extra_lean: f64
+    profile: Vec<Spot>
+    coords: Vec<f64>
+    vertices: Vec<f64>
+    uv: Vec<f64>
+    channels: Vec<f64>
+    gap_field: Vec<f64>
+    fold_field: Vec<u8>
+    blend: Vec<f64>
+    enamel: Vec<u32>
+    skin: Vec<u32>
+    shoulder: u64
+    prev: i64
+    clearance: f64
+}
+
+priv fn PlateBuild.local(b: PlateBuild, a: f64, axial: f64) -> (f64, f64) {
+    if b.affine {
+        (b.offset + b.local_00 * a + b.local_01 * axial,
+         b.offset_y + b.local_10 * a + b.local_11 * axial)
+    } else {
+        (b.offset + b.axis_cos * a + b.axis_sin * axial,
+         b.axis_cos * axial - b.axis_sin * a)
+    }
+}
+
+// sampler: 0 direct triangle bed, 1 record surface queries, 2 replay heights.
+priv fn PlateBuild.surface(mut b: PlateBuild, a: f64, axial: f64) -> f64 {
+    if b.sampler == 0 {
+        let .Some(bed) = b.bed else { return std.f64.NEG_INFINITY }
+        let (x, y) = b.local(a, axial)
+        bed_local(bed, x, y)
+    } else if b.sampler == 1 {
+        b.queries.push(a)
+        b.queries.push(axial)
+        0.0
+    } else {
+        let index = b.height_index
+        if index >= b.heights.len() {
+            b.height_error = true
+            return std.f64.NEG_INFINITY
+        }
+        b.height_index += 1
+        b.heights[index]
+    }
+}
+
+priv fn PlateBuild.distal(b: PlateBuild, t: f64) -> f64 {
+    if b.edge < 0.0 {
+        t * (1.0 + (b.tip / b.end - 1.0) * plate_smooth(0.2, 0.55, t))
+    } else {
+        t
+    }
+}
+
+priv fn PlateBuild.cross(mut b: PlateBuild, t: f64, half: f64) -> Option<Cross> {
+    let level = b.surface(0.0, b.tip * t)
+    let found: Option<Cross> = .None
+    let u = half
+    while u > 0.05 {
+        let left = b.surface(-b.radius * u, b.tip * t)
+        let right = b.surface(b.radius * u, b.tip * t)
+        if found.is_none() && (level + left + right).is_finite() {
+            let rise = plate_clamp((level - 0.5 * (left + right)) / (u * u),
+                0.10 * b.radius, 0.48 * b.radius)
+            let lean = plate_clamp((right - left) / (2.0 * u),
+                -0.09 * b.radius, 0.09 * b.radius)
+            found = .Some(Cross { level, rise, lean })
+        }
+        u *= 0.65
+    }
+    found
+}
+
+priv fn PlateBuild.sample(mut b: PlateBuild, a: f64, axial: f64) -> Sample {
+    let t = axial / b.tip
+    let u = a / b.radius
+    let dy = axial - b.tip * 0.52
+    let h = b.surface(a, axial)
+    let blend = plate_smooth(0.11, 0.52, t)
+    let station = plate_smooth(0.44, 0.78, t)
+    let arch = (b.root.rise + blend * (b.crown.rise - b.root.rise) +
+        station * b.extra_rise) * (1.0 + b.arch * 0.007)
+    let d = b.distal(t)
+    let roll = b.tilt * b.radius * (0.12 + 0.88 * plate_smooth(0.64, 1.15, d))
+    let lean = b.root.lean + blend * (b.crown.lean - b.root.lean) +
+        station * b.extra_lean + roll
+    let curve = b.bow * dy * dy *
+        (if dy < 0.0 { 0.55 } else { 1.0 / (1.0 + dy / (0.48 * b.tip)) })
+    let roof = b.crown.level + b.thick + b.slope * dy + lean * u - arch * u * u - curve
+    Sample { a, t, u, h, roof }
+}
+
+priv fn PlateBuild.point(mut b: PlateBuild, dx: f64, axial: f64, r: f64,
+                         drop: f64, lip: f64, tissue: f64, shade: f64,
+                         attached: f64, seat: f64) {
+    let sampled = b.sample(dx, axial)
+    let a = sampled.a
+    let t = sampled.t
+    let u = sampled.u
+    let pad = sampled.h
+    let roof = sampled.roof
+    let h = if r > 0.96 { pad.maximum(roof + seat) } else { pad }
+    let (lx, ly) = b.local(a, axial)
+    let d = b.distal(t)
+    let contact = plate_smooth(0.83, 0.55, d) * plate_smooth(2.65, 1.4, roof - h) *
+        (1.0 - plate_smooth(0.69, 0.91, r) * (1.0 - attached))
+    let tail = plate_smooth(0.38, 0.74, d)
+    let bank = contact * plate_smooth(0.80 + 0.085 * tail, 0.944 + 0.035 * tail, r)
+    let top = roof + plate_lift(h + b.enamel_clearance - roof) -
+        (if plate_truthy(contact) { contact * plate_lift(roof - h - b.thick - 0.13) } else { 0.0 })
+    let z = if plate_truthy(bank) {
+        top + (h + lip * b.fold * (1.0 - 0.85 * tail) +
+            0.065 * (0.0f64).maximum(1.0 - b.fold) - top) * bank
+    } else {
+        top
+    }
+    let depth = drop * (b.thick +
+        (if plate_truthy(contact) { contact * plate_lift(z - h - b.thick + 0.04) } else { 0.0 }))
+    if drop > 1.0 && pad.is_finite() {
+        let seat_gap = z - depth - pad
+        let seating = plate_smooth(0.90, 0.64, d) * plate_smooth(0.985, 0.92, r) *
+            plate_smooth(1.85, 0.92, seat_gap)
+        depth += seating * (0.34f64).minimum(plate_lift(seat_gap + 0.035))
+        depth += plate_lift(z - depth - roof + 0.24 * b.thick)
+    }
+    b.coords.push(a)
+    b.coords.push(axial)
+    b.vertices.push(0.001 * lx)
+    b.vertices.push(0.001 * ly)
+    b.vertices.push(0.001 * (z - depth))
+    b.uv.push(0.5 + a / 24.0)
+    b.uv.push(0.5 + axial / 24.0)
+    let pale_gap = plate_smooth(0.04, 1.1, top - b.thick - h) *
+        plate_smooth(0.63, 0.82, d)
+    let free = 0.46 * pale_gap + 0.54 * plate_smooth(0.82, 1.18, d + 0.085 * u * u)
+    let moon = plate_smooth(0.31, 0.14, t + 0.15 * u * u) *
+        plate_smooth(0.02, 0.13, t)
+    let support = bank * (1.0 - tail)
+    let occlusion = shade * (1.0 - 0.13 * support * (1.0 - tissue))
+    let skin_weight = tissue * support * (1.0f64).minimum(1.5 * b.fold)
+    b.channels.push(free)
+    b.channels.push(moon)
+    b.channels.push(skin_weight)
+    b.channels.push(occlusion)
+    b.fold_field.push((255.0 * skin_weight).round().to_u8())
+    b.fold_field.push((255.0 * plate_clamp((r - 0.944) / 0.056, 0.0, 1.0)).round().to_u8())
+    let junction = axial - 0.93 * b.tip.minimum(b.end) +
+        0.51 * b.radius * u * u + 0.35 * pale_gap
+    b.gap_field.push(junction)
+    b.gap_field.push(free)
+    b.gap_field.push(occlusion)
+    b.gap_field.push(t)
+    b.blend.push(0.45 * support * plate_smooth(0.6, 0.08, drop))
+}
+
+priv fn PlateBuild.check(mut b: PlateBuild, i: u64, j: u64) {
+    let v = 0.5 * (b.coords[2 * i + 1] + b.coords[2 * j + 1])
+    let t = b.distal(v / b.tip)
+    if t < 0.68 || t > 1.02 { return }
+    let h = b.surface(0.5 * (b.coords[2 * i] + b.coords[2 * j]), v)
+    let z = 500.0 * (b.vertices[3 * i + 2] + b.vertices[3 * j + 2])
+    let candidate = (h + 0.128 - z) / plate_span(t)
+    b.clearance = b.clearance.maximum(candidate)
+}
+
+priv fn PlateBuild.face(mut b: PlateBuild, a: u64, bindex: u64, c: u64) {
+    let weight = b.channels[4 * a + 2] + b.channels[4 * bindex + 2] + b.channels[4 * c + 2]
+    if weight > 1.25 {
+        b.skin.push(a.to_u32())
+        b.skin.push(bindex.to_u32())
+        b.skin.push(c.to_u32())
+    } else {
+        b.enamel.push(a.to_u32())
+        b.enamel.push(bindex.to_u32())
+        b.enamel.push(c.to_u32())
+    }
+}
+
+priv fn PlateBuild.ring(mut b: PlateBuild, r: f64, drop: f64, lip: f64,
+                        tissue: f64, shade: f64) {
+    let first = b.vertices.len() / 3
+    let count = b.profile.len()
+    for k in 0..count {
+        let px = b.profile[k].x
+        let py = b.profile[k].y
+        let attached = b.profile[k].attached
+        let seat = b.profile[k].seat
+        b.point(r * px, b.center + r * (py - b.center), r, drop, lip, tissue,
+            shade, attached, seat)
+    }
+    for i in 0..PLATE_SEGMENTS {
+        let j = (i + 1) % PLATE_SEGMENTS
+        if b.prev >= 0 && r <= 0.96 && drop < 0.1 {
+            let p = b.prev.to_u64()
+            b.check(first + i, first + j)
+            b.check(p + i, first + i)
+            b.check(p + i, first + j)
+        }
+        if b.prev < 0 {
+            b.enamel.push(0)
+            b.enamel.push((first + i).to_u32())
+            b.enamel.push((first + j).to_u32())
+        } else {
+            let p = b.prev.to_u64()
+            b.face(p + i, first + i, first + j)
+            b.face(first + j, p + j, p + i)
+        }
+    }
+    b.prev = first.to_i64()
+}
+
+priv fn plate_normalize(mut normals: Vec<f32>) {
+    let count = normals.len() / 3
+    for i in 0..count {
+        let k = 3 * i
+        let x = normals[k].to_f64()
+        let y = normals[k + 1].to_f64()
+        let z = normals[k + 2].to_f64()
+        let length = (x * x + y * y + z * z).sqrt()
+        let divisor = if length == 0.0 || length.is_nan() { 1.0 } else { length }
+        let scale = 1.0 / divisor
+        normals[k] = (x * scale).to_f32()
+        normals[k + 1] = (y * scale).to_f32()
+        normals[k + 2] = (z * scale).to_f32()
+    }
+}
+
+priv fn plate_normals(positions: [f32], indices: [u32], blend: [f64],
+                      shoulder: u64, n: u64) -> Vec<f32> {
+    let count = positions.len() / 3
+    let normals = Vec.filled<f32>(3 * count, 0.0)
+    for triangle in 0..indices.len() / 3 {
+        let va = indices[3 * triangle].to_u64()
+        let vb = indices[3 * triangle + 1].to_u64()
+        let vc = indices[3 * triangle + 2].to_u64()
+        let ka = 3 * va
+        let kb = 3 * vb
+        let kc = 3 * vc
+        let ax = positions[ka].to_f64()
+        let ay = positions[ka + 1].to_f64()
+        let az = positions[ka + 2].to_f64()
+        let bx = positions[kb].to_f64()
+        let by = positions[kb + 1].to_f64()
+        let bz = positions[kb + 2].to_f64()
+        let cx = positions[kc].to_f64()
+        let cy = positions[kc + 1].to_f64()
+        let cz = positions[kc + 2].to_f64()
+        let cbx = cx - bx
+        let cby = cy - by
+        let cbz = cz - bz
+        let abx = ax - bx
+        let aby = ay - by
+        let abz = az - bz
+        let nx = cby * abz - cbz * aby
+        let ny = cbz * abx - cbx * abz
+        let nz = cbx * aby - cby * abx
+        normals[ka] = (normals[ka].to_f64() + nx).to_f32()
+        normals[ka + 1] = (normals[ka + 1].to_f64() + ny).to_f32()
+        normals[ka + 2] = (normals[ka + 2].to_f64() + nz).to_f32()
+        normals[kb] = (normals[kb].to_f64() + nx).to_f32()
+        normals[kb + 1] = (normals[kb + 1].to_f64() + ny).to_f32()
+        normals[kb + 2] = (normals[kb + 2].to_f64() + nz).to_f32()
+        normals[kc] = (normals[kc].to_f64() + nx).to_f32()
+        normals[kc + 1] = (normals[kc + 1].to_f64() + ny).to_f32()
+        normals[kc + 2] = (normals[kc + 2].to_f64() + nz).to_f32()
+    }
+    plate_normalize(mut normals)
+    for i in shoulder + n..count {
+        let weight = blend[i]
+        if plate_truthy(weight) {
+            let a = 3 * i
+            let b = 3 * (shoulder + (i - shoulder) % n)
+            for j in 0..3 {
+                let current = normals[a + j].to_f64()
+                normals[a + j] = (current +
+                    weight * (normals[b + j].to_f64() - current)).to_f32()
+            }
+        }
+    }
+    plate_normalize(mut normals)
+    normals
+}
+
+// Validate controls and spec, precompute the plate dimensions, and build
+// the sampler context. sampler: 0 direct triangles, 1 query plan, 2 replay.
+priv fn plate_build(controls: [f64], spec: PlateSpec, move bed: Option<BedSurface>,
+                    sampler: u64, heights: [f64]) -> Option<PlateBuild> {
+    if controls.len() != FINGER_PLATE_CONTROL_COUNT { return .None }
+    for value in controls {
+        if !value.is_finite() { return .None }
+    }
+    if spec.digit >= 5 || (spec.sign != 1.0 && spec.sign != -1.0) ||
+       !spec.tip.is_finite() || !(spec.tip > 0.0) ||
+       !spec.radius.is_finite() || !(spec.radius > 0.0) ||
+       !spec.offset.is_finite() { return .None }
+    if spec.affine {
+        if !spec.offset_y.is_finite() || !spec.local_00.is_finite() ||
+           !spec.local_01.is_finite() || !spec.local_10.is_finite() ||
+           !spec.local_11.is_finite() { return .None }
+        let det = spec.local_00 * spec.local_11 - spec.local_01 * spec.local_10
+        if !(det.abs() > 1e-12) { return .None }
+    } else {
+        if !spec.cos.is_finite() || !spec.sin.is_finite() ||
+           !(spec.cos * spec.cos + spec.sin * spec.sin > 1e-12) { return .None }
+    }
+    if sampler == 2 {
+        for height in heights {
+            if !height.is_finite() && height != std.f64.NEG_INFINITY { return .None }
+        }
+    }
+    let shared = plate_clamp(controls[FINGER_PLATE_EDGE], -5.0, 15.0)
+    let adjust = plate_clamp(controls[FINGER_PLATE_NAIL_EDGE], -4.0, 4.0)
+    let length = shared + (if shared < 0.0 && adjust < 0.0 {
+        adjust * (1.0f64).minimum(-shared / 2.0)
+    } else { adjust })
+    let trim = shared < 0.0 && length < 0.0
+    let taper = plate_clamp((plate_clamp(controls[FINGER_PLATE_TAPER], 0.0, 100.0) +
+        plate_clamp(controls[FINGER_PLATE_NAIL_TAPER], -50.0, 50.0)) * 0.01, 0.0, 1.0)
+    let width_scale = 1.0 + 0.01 * plate_clamp(controls[FINGER_PLATE_NAIL_SHOULDER], -20.0, 4.0)
+    let tilt = spec.sign * (plate_clamp(controls[FINGER_PLATE_NAIL_TILT], -12.0, 12.0) *
+        std.f64.PI / 180.0).tan()
+    let thick = (if spec.digit == 0 { 0.54 } else { 0.45 }) +
+        plate_clamp(controls[FINGER_PLATE_THICKNESS], -0.2, 0.6)
+    let fold = 1.0 + plate_clamp(controls[FINGER_PLATE_FOLD], -100.0, 100.0) * 0.01
+    let reach = plate_clamp(controls[FINGER_PLATE_NAIL_ROOT], -2.0, 3.2)
+    let pivot = spec.tip * 0.45
+    let center = pivot - 0.23 * reach
+    let base = spec.tip * 0.044 - reach
+    let edge = if trim {
+        length.maximum((0.55 * spec.tip).maximum(center + 0.2 * spec.tip) - spec.tip)
+    } else {
+        (0.0f64).maximum(length)
+    }
+    let end = spec.tip + edge
+    let squared = if edge < 0.0 { (2.0f64).minimum(-0.6 * edge) } else { 0.0 }
+    let arch = plate_clamp(controls[FINGER_PLATE_ARCH], -60.0, 80.0)
+    let zero = Cross { level: 0.0, rise: 0.0, lean: 0.0 }
+    let saved_heights = if sampler == 2 { heights.to_vec() } else { Vec.new<f64>() }
+    .Some(PlateBuild {
+        bed, sampler, queries: Vec.new<f64>(), heights: saved_heights,
+        height_index: 0, height_error: false,
+        offset: spec.offset, offset_y: spec.offset_y,
+        axis_cos: spec.cos, axis_sin: spec.sin,
+        local_00: spec.local_00, local_01: spec.local_01,
+        local_10: spec.local_10, local_11: spec.local_11, affine: spec.affine,
+        digit: spec.digit, sign: spec.sign, tip: spec.tip, radius: spec.radius,
+        taper, width_scale, tilt, thick, fold, arch, center, base, edge, end, squared,
+        root: zero, crown: zero, slope: 0.0,
+        bow: 0.0045 + plate_clamp(controls[FINGER_PLATE_CURVE], -70.0, 80.0) * 0.00006,
+        enamel_clearance: 0.11 + 0.03 * plate_smooth(22.0, 65.0, arch),
+        extra_rise: 0.0, extra_lean: 0.0,
+        profile: Vec.new<Spot>(), coords: Vec.new<f64>(), vertices: Vec.new<f64>(),
+        uv: Vec.new<f64>(), channels: Vec.new<f64>(), gap_field: Vec.new<f64>(),
+        fold_field: Vec.new<u8>(), blend: Vec.new<f64>(), enamel: Vec.new<u32>(),
+        skin: Vec.new<u32>(), shoulder: 0, prev: -1, clearance: 0.0
+    })
+}
+
+// Run the shared plate algorithm. Query mode records every potential surface
+// argument and uses zero placeholders; replay mode consumes the typed height
+// list in that same order. Every cross alternative and the distal cross are
+// always evaluated so the query and replay streams have one fixed order.
+priv fn plate_shell(mut b: PlateBuild) -> bool {
+    let .Some(root) = b.cross(0.19, 0.62) else { return false }
+    let .Some(crown) = b.cross(0.52, 0.62) else { return false }
+    b.root = root
+    b.crown = crown
+    let first_height = b.surface(0.0, 0.24 * b.tip)
+    let last_height = b.surface(0.0, 0.72 * b.tip)
+    b.slope = plate_clamp((last_height - first_height) / (0.48 * b.tip), -0.09, 0.09)
+    let left = b.sample(-0.78 * b.radius, 0.72 * b.tip)
+    let right = b.sample(0.78 * b.radius, 0.72 * b.tip)
+    let residual = 0.5 * (left.roof - left.h + right.roof - right.h) - b.thick
+    let far = b.cross(0.72, 0.78)
+    if residual.is_finite() && residual > 0.28 {
+        let .Some(distal) = far else { return false }
+        let amount = plate_smooth(0.28, 0.46, residual) * plate_smooth(65.0, 22.0, b.arch)
+        b.extra_rise = amount * plate_clamp(distal.rise - b.crown.rise, 0.0, 0.09 * b.radius)
+        b.extra_lean = amount * 0.55 * (distal.lean - b.crown.lean)
+    }
+    for i in 0..PLATE_SEGMENTS {
+        let angle = i.to_f64() * std.f64.PI * 2.0 / PLATE_SEGMENTS.to_f64()
+        let t = angle.sin()
+        let q = angle.cos()
+        let axial = b.center + t * (if t < 0.0 { b.center - b.base } else { b.end - b.center })
+        let power = if t < 0.0 { 2.04 } else { 4.1 - 2.4 * b.taper + b.squared }
+        let width = (0.0f64).maximum(1.0 - t.abs().pow(power)).sqrt()
+        let narrow = if t > 0.0 { 1.0 - 0.67 * b.taper * t * t } else { 1.0 }
+        let dx = b.radius * b.width_scale * plate_sign(q) * width * narrow
+        let surface_sample = b.sample(dx, axial)
+        let seat = b.sample(0.96 * dx, b.center + 0.96 * (axial - b.center))
+        b.profile.push(Spot { x: dx, y: axial,
+            attached: plate_smooth(2.2, 0.93, surface_sample.roof - surface_sample.h),
+            seat: seat.h - seat.roof })
+    }
+    b.point(0.0, b.center, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, std.f64.NEG_INFINITY)
+    for r in [0.14f64, 0.28, 0.42, 0.55, 0.65, 0.73, 0.79] {
+        b.ring(r, 0.0, 0.2, 0.0, 1.0)
+    }
+    b.shoulder = b.vertices.len() / 3 - PLATE_SEGMENTS
+    b.ring(0.84, 0.0, 0.2, 0.0, 1.0)
+    b.ring(0.88, 0.0, 0.2, 0.0, 1.0)
+    b.ring(0.908, 0.0, 0.14, 0.0, 1.0)
+    b.ring(0.93, 0.0, 0.085, 0.0, 1.0)
+    b.ring(0.943, 0.0, 0.117, 0.4, 1.0)
+    b.ring(0.96, 0.0, 0.255, 1.0, 1.0)
+    b.ring(0.976, 0.016, 0.29, 1.0, 1.0)
+    b.ring(0.99, 0.078, 0.18, 1.0, 1.0)
+    b.ring(0.998, 0.21, 0.0, 1.0, 1.0)
+    b.ring(1.0, 0.48, -0.12, 1.0, 0.96)
+    b.ring(0.998, 0.76, -0.21, 1.0, 0.94)
+    b.ring(0.985, 0.96, -0.25, 1.0, 0.9)
+    for r in [0.95f64, 0.86, 0.7, 0.5, 0.25] {
+        b.ring(r, 1.07, -0.22, 0.0, 0.82)
+    }
+    let back = (b.vertices.len() / 3).to_u32()
+    b.point(0.0, b.center, 0.0, 1.07, 0.0, 0.0, 0.82, 1.0, std.f64.NEG_INFINITY)
+    let prev = b.prev.to_u64()
+    for i in 0..PLATE_SEGMENTS {
+        b.enamel.push(back)
+        b.enamel.push((prev + (i + 1) % PLATE_SEGMENTS).to_u32())
+        b.enamel.push((prev + i).to_u32())
+    }
+    if b.clearance > 0.0 {
+        let count = b.vertices.len() / 3
+        let lift = 0.001 * b.clearance
+        for i in 0..count {
+            let t = b.distal(b.coords[2 * i + 1] / b.tip)
+            let factor = plate_span(t)
+            b.vertices[3 * i + 2] += lift * factor
+        }
+    }
+    if b.sampler == 2 && (b.height_error || b.height_index != b.heights.len()) {
+        return false
+    }
+    true
+}
+
+priv fn plate_finish(move b: PlateBuild) -> Option<PlateShape> {
+    let count = b.vertices.len() / 3
+    let positions = Vec.with_capacity<f32>(3 * count)
+    for i in 0..b.vertices.len() { positions.push(b.vertices[i].to_f32()) }
+    let uv = Vec.with_capacity<f32>(2 * count)
+    for i in 0..b.uv.len() { uv.push(b.uv[i].to_f32()) }
+    let colors = Vec.filled<f32>(3 * count, 0.0)
+    let nail_gap = Vec.with_capacity<f32>(4 * count)
+    for i in 0..b.gap_field.len() { nail_gap.push(b.gap_field[i].to_f32()) }
+    let indices = Vec.with_capacity<u32>(b.enamel.len() + b.skin.len())
+    for i in 0..b.enamel.len() { indices.push(b.enamel[i]) }
+    for i in 0..b.skin.len() { indices.push(b.skin[i]) }
+    for i in 0..positions.len() {
+        if !positions[i].to_f64().is_finite() { return .None }
+    }
+    for i in 0..uv.len() {
+        if !uv[i].to_f64().is_finite() { return .None }
+    }
+    for i in 0..nail_gap.len() {
+        if !nail_gap[i].to_f64().is_finite() { return .None }
+    }
+    for i in 0..b.channels.len() {
+        if !b.channels[i].is_finite() { return .None }
+    }
+    let normals = plate_normals(positions, indices, b.blend, b.shoulder, PLATE_SEGMENTS)
+    let enamel_count = b.enamel.len()
+    let skin_count = b.skin.len()
+    let groups = Vec.new<PlateGroup>()
+    groups.push(PlateGroup { start: 0, count: enamel_count, material: 0 })
+    if skin_count > 0 {
+        groups.push(PlateGroup { start: enamel_count, count: skin_count, material: 1 })
+    }
+    .Some(PlateShape { positions, normals, uv, colors, indices, groups, nail_gap,
+        nail_fold: b.fold_field, channels: b.channels, thick: b.thick })
+}
+
+// Build one fitted nail plate from a triangle bed, a control array and the
+// plate identity. Returns None for malformed geometry, controls or identity,
+// or when the bed cannot support the required dorsal sections.
+pub fn finger_plate(bed_positions: [f64], bed_triangles: [u32], controls: [f64],
+                   spec: PlateSpec) -> Option<PlateShape> {
+    let .Some(bed) = bed_surface(bed_positions, bed_triangles) else { return .None }
+    let .Some(b) = plate_build(controls, spec, .Some(move bed), 0, []) else { return .None }
+    if !plate_shell(mut b) { return .None }
+    plate_finish(move b)
+}
+
+// Return the flat [a,b,a,b,...] surface query list in millimetres for one
+// plate. The coordinates depend on controls and spec (tip, radius, digit,
+// sign), not on any surface heights.
+pub fn finger_plate_queries(controls: [f64], spec: PlateSpec) -> Option<Vec<f64>> {
+    let .Some(b) = plate_build(controls, spec, .None, 1, []) else { return .None }
+    if !plate_shell(mut b) { return .None }
+    .Some(b.queries)
+}
+
+// Replay a plate from the typed height list in the exact order returned by
+// finger_plate_queries. Heights may be finite or -Infinity for missing bed
+// support; any other non-finite value or a length mismatch is rejected.
+pub fn finger_plate_replay(heights: [f64], controls: [f64],
+                           spec: PlateSpec) -> Option<PlateShape> {
+    let .Some(b) = plate_build(controls, spec, .None, 2, heights) else { return .None }
+    if !plate_shell(mut b) { return .None }
+    plate_finish(move b)
+}

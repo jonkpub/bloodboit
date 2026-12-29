@@ -1,0 +1,140 @@
+// Port of src/app/auto-align/drawing-hands.js
+// Generic bounded numerical solver from solve.js with typed problem hooks.
+namespace humanoit.handalign
+
+@derive(std.Json)
+pub struct SolveError {
+    pub kind: str
+}
+
+@derive(std.Json, Copy)
+pub enum SolveFailure {
+    InvalidLandmarks
+}
+
+pub trait SolveProblem {
+    fn params(p: Self) -> Vec<FitParam>;
+    fn initial(p: Self) -> Option<Vec<f64>>;
+    fn penalty(p: Self) -> f64;
+    fn probe(p: Self) -> f64;
+    fn iterations(p: Self) -> u64;
+    fn refresh(p: Self) -> Option<u64>;
+    fn quantum(p: Self) -> f64;
+    fn change(p: Self, x: [f64]) -> HandState;
+    fn evaluate(p: Self, state: HandState) -> (Model, Vec<f64>);
+    fn valid(p: Self, state: HandState, model: Model) -> bool;
+    fn observe(mut p: Self, state: HandState, model: Model, x: [f64], cost: f64);
+    fn progress(mut p: Self, iteration: u64, index: u64, count: u64);
+}
+
+@derive(std.Json)
+pub struct SolveOutcome {
+    pub state: HandState
+    pub changed: u64
+    pub start: f64
+    pub end: f64
+    pub count: u64
+}
+
+priv fn solve_norm(v: [f64]) -> f64 {
+    let total = 0.0
+    for x in v { total += x * x }
+    total
+}
+
+pub fn solve_problem<R: SolveProblem>(mut problem: R) -> Result<SolveOutcome, SolveFailure> {
+    let params = problem.params()
+    let initial = problem.initial()
+    let x = if initial is .Some(values) {
+        let out = Vec.filled<f64>(params.len(), 0.0)
+        for i in 0..std.num.min(params.len(), values.len()) { out[i] = values[i] }
+        out
+    } else {
+        Vec.filled<f64>(params.len(), 0.0)
+    }
+    let penalty = problem.penalty()
+    let probe = problem.probe()
+    let iterations = problem.iterations()
+    let refresh = problem.refresh()
+    let effective_refresh: Option<u64> = match refresh {
+        .Some(r) => .Some(r),
+        .None => if probe == 2.0 { .Some(3) } else { .None },
+    }
+    let quantum = problem.quantum()
+    let state = problem.change(x)
+    let pair0 = problem.evaluate(state.clone())
+    let current = pair0.1
+    let start = solve_norm(current)
+    if !start.is_finite() { return .Err(.InvalidLandmarks) }
+    let cost = start + penalty * solve_norm(x)
+    let cols: Option<Vec<Vec<f64>>> = .None
+    let iteration: u64 = 0
+    while iteration < iterations && params.len() > 0 && cost > 0.0001 {
+        let rebuild = if cols is .None { true } else {
+            match effective_refresh {
+                .Some(r) => iteration % r == 0,
+                .None => false,
+            }
+        }
+        if rebuild {
+            let built: Vec<Vec<f64>> = []
+            for i in 0..params.len() {
+                problem.progress(iteration, i, params.len())
+                let param = params[i]
+                let y = x.clone()
+                let step = if param.hi - y[i] >= probe { probe } else { -probe }
+                y[i] = clamp_f64(y[i] + step, param.lo, param.hi)
+                let d = y[i] - x[i]
+                if d == 0.0 {
+                    built.push(Vec.filled<f64>(current.len(), 0.0))
+                } else {
+                    let candidate = problem.change(y)
+                    let evaluated = problem.evaluate(candidate)
+                    let f = evaluated.1
+                    let col = Vec.filled<f64>(current.len(), 0.0)
+                    for k in 0..std.num.min(current.len(), f.len()) {
+                        col[k] = (f[k] - current[k]) / d
+                    }
+                    built.push(col)
+                }
+            }
+            cols = .Some(built)
+        }
+        let cols_value = match cols { .Some(v) => v, .None => Vec.new<Vec<f64>>() }
+        let rhs = Vec.filled<f64>(current.len(), 0.0)
+        for k in 0..current.len() { rhs[k] = -current[k] }
+        let delta = solve_step(cols_value.view_of(), rhs, x, params, penalty)
+        let accepted = for scale in [1.0f64, 0.5, 0.25, 0.125, 0.0625] {
+            let y = Vec.filled<f64>(params.len(), 0.0)
+            let same = true
+            for i in 0..params.len() {
+                let rounded = js_round((x[i] + scale * delta[i]) / quantum) * quantum
+                y[i] = clamp_f64(rounded, params[i].lo, params[i].hi)
+                if y[i] != x[i] { same = false }
+            }
+            if same { continue }
+            let next = problem.change(y.clone())
+            let evaluated = problem.evaluate(next.clone())
+            let model = evaluated.0
+            let residual = evaluated.1
+            let loss = solve_norm(residual) + penalty * solve_norm(y)
+            if !(loss < cost - 0.00001) { continue }
+            if !problem.valid(next.clone(), model) { continue }
+            state = next
+            current = residual
+            for i in 0..params.len() { x[i] = y[i] }
+            cost = loss
+            problem.observe(state.clone(), model, x.clone(), solve_norm(current))
+            break true
+        } else { false }
+        if !accepted { break }
+        problem.progress(iteration + 1, 0, 0)
+        iteration += 1
+    }
+    let end = solve_norm(current)
+    let changed: u64 = 0
+    for value in x {
+        if value != 0.0 && !value.is_nan() { changed += 1 }
+    }
+    .Ok(SolveOutcome { state, changed, start, end, count: current.len() })
+}

@@ -1,0 +1,171 @@
+// Port of src/app/auto-align/drawing-hand-detail.js
+// Numeric and state helpers shared by the hand alignment modules.
+namespace humanoit.handalign
+
+pub fn js_round(x: f64) -> f64 { (x + 0.5).floor() }
+
+pub fn clamp_f64(x: f64, lo: f64, hi: f64) -> f64 {
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+pub fn hypot_f64(a: f64, b: f64) -> f64 { (a * a + b * b).sqrt() }
+
+// JS Number.prototype.toFixed(2) returns a decimal string and unary + parses
+// it back to the nearest binary64. The parameter deltas here are multiples of
+// hundredths, so half-away-from-zero matches the observable values.
+pub fn fixed2(x: f64) -> f64 {
+    let scaled = x * 100.0
+    let rounded = if scaled >= 0.0 { (scaled + 0.5).floor() } else { -((-scaled + 0.5).floor()) }
+    rounded / 100.0
+}
+
+pub fn finite(x: f64) -> bool { x.is_finite() }
+
+pub fn extent_y(positions: [f64]) -> (f64, f64) {
+    let lo = std.f64.INFINITY
+    let hi = -std.f64.INFINITY
+    let i: u64 = 1
+    while i < positions.len() {
+        if positions[i] < lo { lo = positions[i] }
+        if positions[i] > hi { hi = positions[i] }
+        i += 3
+    }
+    (lo, hi)
+}
+
+// Box-constrained damped least squares from src/precision/solve/step.js.
+pub fn solve_step(cols: [Vec<f64>], rhs: [f64], x: [f64], params: [FitParam], penalty: f64) -> Vec<f64> {
+    let n = x.len()
+    if n > 2_048 || params.len() != n || cols.len() != n || !penalty.is_finite() { return [] }
+    for column in cols { if column.len() != rhs.len() { return [] } }
+    let d = Vec.filled<f64>(n, 0.0)
+    let g = Vec.filled<f64>(n, 0.0)
+    let h = Vec.filled<f64>(n * n, 0.0)
+    for i in 0..n {
+        let gi = 0.0
+        let row = cols[i].view_of()
+        for k in 0..row.len() { gi += row[k] * rhs[k] }
+        g[i] = gi - penalty * x[i]
+        for j in 0..=i {
+            let v = 0.0
+            let rowj = cols[j].view_of()
+            for k in 0..rowj.len() { v += row[k] * rowj[k] }
+            h[i * n + j] = v
+            h[j * n + i] = v
+        }
+        h[i * n + i] += penalty + 0.003
+    }
+    for k in 0..56 {
+        for i in 0..n {
+            let sum = 0.0
+            for j in 0..n { sum += h[i * n + j] * d[j] }
+            let next = d[i] + (g[i] - sum) / h[i * n + i]
+            let low = std.num.max(-24.0, params[i].lo - x[i])
+            let high = std.num.min(24.0, params[i].hi - x[i])
+            d[i] = std.num.min(high, std.num.max(low, next))
+        }
+    }
+    d
+}
+
+// Segment from p[u..u+3] to p[v..v+3] against triangle (a,b,c), both faces.
+// Matches Ray.intersectTriangle(..., false) with the hit strictly before the
+// segment end as used by drawing-intersections.js.
+pub fn segment_hits_triangle(p: [f64], u: u64, v: u64, a: u64, b: u64, c: u64) -> bool {
+    if p.len() < 3 { return false }
+    let last = p.len() - 3
+    if u > last || v > last || a > last || b > last || c > last { return false }
+    let ox = p[u]
+    let oy = p[u + 1]
+    let oz = p[u + 2]
+    let dx = p[v] - ox
+    let dy = p[v + 1] - oy
+    let dz = p[v + 2] - oz
+    let ax = p[a]
+    let ay = p[a + 1]
+    let az = p[a + 2]
+    let e1x = p[b] - ax
+    let e1y = p[b + 1] - ay
+    let e1z = p[b + 2] - az
+    let e2x = p[c] - ax
+    let e2y = p[c + 1] - ay
+    let e2z = p[c + 2] - az
+    // Test signed barycentric numerators before division. Reconstruct the
+    // point just as the editor's ray test does, then exclude the far end.
+    let nx = e1y * e2z - e1z * e2y
+    let ny = e1z * e2x - e1x * e2z
+    let nz = e1x * e2y - e1y * e2x
+    let det = dx * nx + dy * ny + dz * nz
+    if det == 0.0 { return false }
+    let sign = if det < 0.0 { -1.0 } else { 1.0 }
+    let qx = ox - ax
+    let qy = oy - ay
+    let qz = oz - az
+    let rx = qy * e2z - qz * e2y
+    let ry = qz * e2x - qx * e2z
+    let rz = qx * e2y - qy * e2x
+    let u_num = sign * (dx * rx + dy * ry + dz * rz)
+    if u_num < 0.0 { return false }
+    let sx = e1y * qz - e1z * qy
+    let sy = e1z * qx - e1x * qz
+    let sz = e1x * qy - e1y * qx
+    let v_num = sign * (dx * sx + dy * sy + dz * sz)
+    if v_num < 0.0 || u_num + v_num > det.abs() { return false }
+    let distance = -sign * (qx * nx + qy * ny + qz * nz)
+    if distance < 0.0 { return false }
+    let t = distance / det.abs()
+    let hx = ox + t * dx - ox
+    let hy = oy + t * dy - oy
+    let hz = oz + t * dz - oz
+    hx * hx + hy * hy + hz * hz < dx * dx + dy * dy + dz * dz
+}
+// src/precision/solve/step.js folded: detect a triangle whose normal flips or
+// collapses between two poses.
+pub fn folded(triangles: [u64], p: [f64], q: [f64], vertex_count: u64) -> bool {
+    let count = std.num.min(p.len(), q.len()) / 3
+    for i in 0..triangles.len() / 3 {
+        if triangles[3 * i] >= vertex_count || triangles[3 * i] >= count ||
+            triangles[3 * i + 1] >= count || triangles[3 * i + 2] >= count { continue }
+        let a = 3 * triangles[i * 3]
+        let b = 3 * triangles[i * 3 + 1]
+        let c = 3 * triangles[i * 3 + 2]
+        let px1 = p[b] - p[a]
+        let py1 = p[b + 1] - p[a + 1]
+        let pz1 = p[b + 2] - p[a + 2]
+        let px2 = p[c] - p[a]
+        let py2 = p[c + 1] - p[a + 1]
+        let pz2 = p[c + 2] - p[a + 2]
+        let x = py1 * pz2 - pz1 * py2
+        let y = pz1 * px2 - px1 * pz2
+        let z = px1 * py2 - py1 * px2
+        let qx1 = q[b] - q[a]
+        let qy1 = q[b + 1] - q[a + 1]
+        let qz1 = q[b + 2] - q[a + 2]
+        let qx2 = q[c] - q[a]
+        let qy2 = q[c + 1] - q[a + 1]
+        let qz2 = q[c + 2] - q[a + 2]
+        let uu = qy1 * qz2 - qz1 * qy2
+        let vv = qz1 * qx2 - qx1 * qz2
+        let ww = qx1 * qy2 - qy1 * qx2
+        let area = x * x + y * y + z * z
+        if area > 1e-16 && x * uu + y * vv + z * ww < 0.07 * area { return true }
+    }
+    false
+}
+
+@derive(std.Json)
+pub struct FitParam {
+    pub name: str
+    pub axis: Axis
+    pub unit: f64 = 1.0
+    pub lo: f64 = 0.0
+    pub hi: f64 = 0.0
+    pub start: f64 = 0.0
+}
+
+@derive(std.Json, Copy)
+pub enum Axis {
+    Contour
+    Digit
+    Angle(u64)
+}

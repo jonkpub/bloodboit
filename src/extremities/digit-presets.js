@@ -1,98 +1,144 @@
+import {request} from '../blood.js'
 import {digitControls} from './controls.js'
-import {restProfile} from './rest-profile.js'
 
 const sides=['left','right']
-const identityKeys=new Set(['version','left','right'])
-const restKeys=new Set(['enabled','curl','tip'])
-const number=(value,min,max)=>Number.isFinite(value)?Math.min(max,Math.max(min,value)):0
 
-// A portable identity includes only local dimensions, nail settings, skin
-// detail and an optional gesture. Leave the supporting joints, measurements,
-// global materials, accessories and animation tracks on the target character.
-export function digitIdentities(part,fields,defaults,checked){
-  const feet=part==='foot',area=feet?'Feet':'Hands',detailKey=part+'Detail'
-  const support=new Set(feet?['ankleFlex','ankleRoll','ankleTurn','ballFlex','ballRoll','ballTurn','archFlex']:
-    ['wristFlex','wristDeviation','wristTurn'])
-  const controls=digitControls.filter(c=>c.area===area&&!support.has(c.id))
-  const anatomy=controls.filter(c=>c.kind!=='pose'||c.group==='Sole')
-  const bendKeys=new Set(controls.filter(c=>/toe(Mtp|Ip|Dip)$/.test(c.id)).map(c=>c.id))
-  const digitKeys=new Set(controls.map(c=>c.id))
-  const detailKeys=new Set(fields.map(c=>c.id))
-  const sideKeys=new Set(feet?['digits','relax','detail']:['digits','detail'])
+const portable=value=>typeof value==='number'?(Number.isFinite(value)?value:'__nonfinite__'):value
+const numberOrNull=value=>typeof value==='number'&&Number.isFinite(value)?value:null
 
-  function selected(side){
+function pickRelax(relax){
+  if(relax===undefined||relax===null)return undefined
+  if(typeof relax!=='object'||Array.isArray(relax))return undefined
+  const out={}
+  if(relax.enabled!==undefined)out.enabled=relax.enabled
+  if(relax.curl!==undefined)
+    out.curl=Array.isArray(relax.curl)?relax.curl.map(numberOrNull):relax.curl
+  if(relax.tip!==undefined)out.tip=numberOrNull(relax.tip)
+  return out
+}
+
+function pickDigits(digits,part,controls){
+  const view={}
+  if(!digits||typeof digits!=='object')return view
+  for(const {id} of controls){
+    const value=digits[id]
+    if(value!==undefined&&value!==null)view[id]=portable(value)
+  }
+  for(const side of sides){
+    const local=digits[side]
+    if(!local||typeof local!=='object'||Array.isArray(local))continue
+    const picked={}
+    for(const {id} of controls){
+      const value=local[id]
+      if(value!==undefined&&value!==null)picked[id]=portable(value)
+    }
+    if(part==='foot'){
+      const relax=pickRelax(local.relax)
+      if(relax!==undefined)picked.relax=relax
+    }
+    if(Object.keys(picked).length)view[side]=picked
+  }
+  return view
+}
+
+function pickDetail(input,fields){
+  if(!input||typeof input!=='object'||Array.isArray(input))return undefined
+  const out={}
+  for(const side of sides){
+    const d=input[side]
+    if(!d||typeof d!=='object'||Array.isArray(d))continue
+    const picked={}
+    for(const {id} of fields){
+      if(d[id]!==undefined)picked[id]=portable(d[id])
+    }
+    out[side]=picked
+  }
+  return out
+}
+
+// JSON cannot carry prototypes or non-finite numbers. Reject custom objects
+// before dispatch, allow the curl array, and let Blood check the schema.
+function plain(value,depth=0){
+  if(depth>5)return false
+  if(value===null||typeof value!=='object')
+    return !['function','symbol','bigint'].includes(typeof value)
+  if(typeof value.toJSON==='function')return false
+  if(Array.isArray(value))return value.length===5&&value.every(Number.isFinite)
+  const proto=Object.getPrototypeOf(value)
+  if(proto!==Object.prototype&&proto!==null)return false
+  return Object.values(value).every(v=>plain(v,depth+1))
+}
+const strictReplacer=(key,value)=>
+  value===undefined||(typeof value==='number'&&!Number.isFinite(value))?'__identity_nonfinite__':value
+
+// Thin JS adapter. Blood owns parsing, validation, capture, patch calculation
+// and comparison. Only relevant digit values, detail fields and metadata cross
+// the engine boundary; the host applies the returned patch to its own state.
+export function digitIdentities(part,fields,defaults){
+  const feet=part==='foot',detailKey=part+'Detail'
+  const area=feet?'Feet':'Hands'
+  const controls=digitControls.filter(c=>c.area===area).map(c=>{
+    const out={id:c.id,area:c.area,kind:c.kind,group:c.group,min:c.min,max:c.max}
+    if(Number.isFinite(c.default))out.default=c.default
+    return out
+  })
+  const fieldMeta=fields.map(({id,min,max})=>({id,min,max}))
+  const pickDefaults=side=>Object.fromEntries(fields.map(({id})=>[id,defaults[side][id]]))
+  const meta={part,controls,fields:fieldMeta,
+    defaults:{left:pickDefaults('left'),right:pickDefaults('right')}}
+  const invalid=()=>Error(`Invalid ${part} identity.`)
+  const selected=side=>{
     if(side==='both')return sides
-    if(!sides.includes(side))throw Error('Choose left, right or both '+area.toLowerCase()+'.')
-    return [side]
+    if(sides.includes(side))return [side]
+    throw Error(`Choose left, right or both ${area.toLowerCase()}.`)
   }
-  function invalid(){throw Error('Invalid '+part+' identity.')}
-  function checkKeys(record,allowed){
-    if(!record||typeof record!=='object')invalid()
-    const prototype=Object.getPrototypeOf(record)
-    if(prototype!==Object.prototype&&prototype!==null)invalid()
-    for(const key of Object.keys(record))if(!allowed.has(key))invalid()
+  const call=(operation,payload,replacer)=>{
+    try{return request('hands.'+operation,payload,replacer)}
+    catch{throw invalid()}
+  }
+  const slice=state=>{
+    const digits=pickDigits(state?.digits,part,controls)
+    const detail=pickDetail(state?.look?.[detailKey],fields)
+    return detail===undefined?{digits}:{digits,detail}
   }
 
-  function captureSide(source,side,detail){
-    const digits={}
-    // An authored zero bend locks the joint during airborne motion. Keep
-    // the distinction between an unset control and an explicit zero.
-    for(const {id,min,max} of controls){
-      const raw=source?.[side]?.[id]??source?.[id]
-      if(Number.isFinite(raw))digits[id]=number(raw,min,max)
-    }
-    return feet?{digits,relax:restProfile(source,side),detail}:{digits,detail}
-  }
   function capture(state,side='both'){
-    const [first,second]=selected(side)
-    const detail=checked(state.look?.[detailKey])
-    const read=key=>captureSide(state.digits,key,detail[key]??null)
-    // Signed digit controls use mirrored joint-local frames. A single side
-    // transfers to either limb without negating its angles.
-    const left=read(first)
-    return {version:1,left,right:second?read(second):structuredClone(left)}
+    selected(side)
+    return call('identity_capture',{...meta,side,state:slice(state)})
   }
 
-  function validateSide(input,side){
-    checkKeys(input,sideKeys)
-    const {digits,relax,detail}=input
-    checkKeys(digits,digitKeys)
-    for(const value of Object.values(digits))if(!Number.isFinite(value))invalid()
-    if(feet){
-      checkKeys(relax,restKeys)
-      if(typeof relax.enabled!=='boolean'||!Number.isFinite(relax.tip)||!Array.isArray(relax.curl)
-        ||relax.curl.length!==5||!Array.from(relax.curl).every(Number.isFinite))invalid()
-    }
-    if(detail!==null){
-      checkKeys(detail,detailKeys)
-      for(const value of Object.values(detail))if(!Number.isFinite(value))invalid()
-    }
-    return captureSide({[side]:{...digits,relax}},side,checked({[side]:detail})[side]??null)
+  function portableIdentity(identity){
+    if(!plain(identity))throw invalid()
+    if(identity&&typeof identity==='object'&&!Array.isArray(identity)&&identity.version!==1&&
+        Object.keys(identity).every(key=>key==='version'||sides.includes(key)))
+      throw Error(`Unsupported ${part} identity version.`)
+    return identity
   }
   function validate(identity){
-    checkKeys(identity,identityKeys)
-    if(identity.version!==1)throw Error('Unsupported '+part+' identity version.')
-    return {version:1,left:validateSide(identity.left,'left'),right:validateSide(identity.right,'right')}
+    portableIdentity(identity)
+    return call('identity_validate',{...meta,identity},strictReplacer)
   }
 
   function apply(state,identity,side='both',{pose=feet}={}){
     const targets=selected(side)
-    const preset=validate(identity)
+    portableIdentity(identity)
+    const shared=[]
+    if(state?.digits&&typeof state.digits==='object')
+      for(const {id} of controls)if(state.digits[id]!=null)shared.push(id)
+    const patch=call('identity_apply',
+      {...meta,side,pose:Boolean(pose),shared,identity},strictReplacer)
     for(const key of targets){
-      const {digits,relax,detail}=preset[key]
+      const p=patch[key]
+      if(!p)throw invalid()
       const local=state.digits[key]??={}
-      // Legacy shared controls also affect the opposite limb. Override
-      // their values locally instead of deleting them on a one-sided edit.
-      for(const {id,default:initial=0} of pose?controls:anatomy){
-        if(digits[id]!=null)local[id]=digits[id]
-        else if(state.digits[id]!=null)local[id]=initial
-        else delete local[id]
-      }
-      if(feet)local.relax=relax
-      if(detail){
+      for(const id of p.clear)delete local[id]
+      for(const [id,value] of Object.entries(p.set))local[id]=value
+      if(feet)local.relax=p.relax
+      if(p.detail){
+        state.look??={}
         state.look[detailKey]??={}
-        state.look[detailKey][key]=detail
-      }else if(state.look[detailKey]){
+        state.look[detailKey][key]=p.detail
+      }else if(state.look?.[detailKey]){
         delete state.look[detailKey][key]
         if(!Object.keys(state.look[detailKey]).length)delete state.look[detailKey]
       }
@@ -100,28 +146,12 @@ export function digitIdentities(part,fields,defaults,checked){
     return state
   }
 
-  // Compare normalized entries during inspector refresh without copying
-  // the project or materializing a second preset for every visible card.
   function same(state,identity,side='both',{pose=feet}={}){
-    for(const key of selected(side)){
-      const {digits,relax,detail}=identity[key]
-      const local=state.digits?.[key]
-      for(const {id,min,max,default:initial=0} of pose?controls:anatomy){
-        const shared=state.digits?.[id],raw=local?.[id]??shared
-        if(number(raw??initial,min,max)!==(digits[id]??initial))return false
-        if(bendKeys.has(id)&&Number.isFinite(raw)!==(digits[id]!=null||shared!=null))return false
-      }
-      if(feet){
-        const p=restProfile(state.digits,key)
-        if(p.enabled!==relax.enabled||p.tip!==relax.tip||p.curl.some((v,i)=>v!==relax.curl[i]))return false
-      }
-      const current=state.look?.[detailKey]?.[key]
-      if(!!current!==!!detail)return false
-      if(detail)for(const {id} of fields){
-        if((current[id]??defaults[key][id])!==detail[id])return false
-      }
-    }
-    return true
+    selected(side)
+    const result=call('identity_same',
+      {...meta,side,pose:Boolean(pose),identity,state:slice(state)},strictReplacer)
+    return result.same===true
   }
+
   return {capture,validate,apply,same}
 }

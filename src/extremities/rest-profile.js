@@ -1,17 +1,38 @@
-// Resting movement belongs to the character, separate from a keyed pose.
-// The lift tool previews the same defaults before opting into clip motion.
+import {request} from '../blood.js'
+
+const keys=['toePacking','toeGather','toeWebDepth']
+const portable=value=>typeof value==='number'?(Number.isFinite(value)?value:'__nonfinite__'):value
+const numberOrNull=value=>typeof value==='number'&&Number.isFinite(value)?value:null
+
+function pickRelax(relax){
+  if(!relax||typeof relax!=='object'||Array.isArray(relax))return undefined
+  const out={}
+  if(relax.enabled!==undefined)out.enabled=relax.enabled
+  if(relax.curl!==undefined)
+    out.curl=Array.isArray(relax.curl)?relax.curl.map(numberOrNull):relax.curl
+  if(relax.tip!==undefined)out.tip=numberOrNull(relax.tip)
+  return out
+}
+
+// Send only the three shape influences and the selected side's relax block.
 export function restProfile(digits,side){
-  const p=digits?.[side]?.relax
-  const limit=(v,lo,hi,fallback)=>Number.isFinite(v)?Math.max(lo,Math.min(hi,v)):fallback
-  // Close-set toes and deeper webs leave less room for adjacent toes
-  // to swing past one another. Temper the suggested curl only. Authored
-  // angles, including explicit zeros, still take precedence.
-  const value=(key,max)=>limit(digits?.[side]?.[key]??digits?.[key],0,max,0)/max
-  const closure=Math.max(value('toePacking',100),value('toeGather',100))
-  const reserve=1+closure*(1+value('toeWebDepth',7))
-  return {
-    enabled:p?.enabled===true,
-    curl:[4,16,24,28,14].map((v,i)=>limit(p?.curl?.[i],-20,i===4?37:42,v/reserve)),
-    tip:limit(p?.tip,0,100,45)
+  const out={}
+  if(digits&&typeof digits==='object'){
+    for(const key of keys){
+      const value=digits[key]
+      if(value!==undefined&&value!==null)out[key]=portable(value)
+    }
+    const local=digits[side]
+    if(local&&typeof local==='object'&&!Array.isArray(local)){
+      const picked={}
+      for(const key of keys){
+        const value=local[key]
+        if(value!==undefined&&value!==null)picked[key]=portable(value)
+      }
+      const relax=pickRelax(local.relax)
+      if(relax!==undefined)picked.relax=relax
+      if(Object.keys(picked).length)out[side]=picked
+    }
   }
+  return request('hands.identity_rest',{side:typeof side==='string'?side:'',digits:out})
 }

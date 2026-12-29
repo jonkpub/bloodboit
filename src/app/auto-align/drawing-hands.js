@@ -1,37 +1,12 @@
 import {profileArmPose,polishHands} from './drawing-hand-detail.js'
 import {crossedFingers} from './drawing-intersections.js'
-import {handProfile} from './drawing-hand-profile.js'
+import {handTrace,handProfile} from './drawing-hand-profile.js'
 import {extent} from '../../math/mesh.js'
 import {digitSurface} from '../../extremities/measure.js'
 import {solve} from './solve.js'
 import {folded} from '../../precision/solve/step.js'
 
-// On a turnaround the hand is the detached run outside the hip. A thumb
-// can appear as a shorter, separate run inside the four fingers. The
-// profile can supply depth once a frontal or rear view shows this gap.
-export function handTrace(view,sign,height,x,y){
-  const rows=[]
-  // Each scanline votes once, at the centre of its source pixel.
-  const step=view.pixel?view.placement.height/view.pixel:height/1000
-  const floor=view.pixel?view.placement.y-view.origin.y+step*.5:y
-  const center=floor+Math.round((y-floor)/step)*step
-  for(let i=Math.ceil(-.13*height/step);i<=.032*height/step;i++){
-    const level=center+i*step
-    const runs=view.cuts(level/(view.stature??height)).map(([a,b])=>sign>0?[a,b]:[-b,-a])
-      .filter(([a,b])=>a>x-height*.057&&b<x+height*.093).sort(([a],[b])=>a-b)
-    if(!runs.length)continue
-    const [lo,edge]=runs[0],hi=runs.at(-1)[1]
-    const split=runs.length>1&&runs[1][0]-edge>.002&&edge-lo<(hi-lo)*.47&&level<y-.02*height&&level>y-.078*height
-    rows.push({y:level,lo,hi,continuous:runs.length===1,...(split&&{thumb:edge,finger:runs[1][0]})})
-  }
-  if(rows.length*step<.08*height||rows[0].y<y-height*.12||rows[0].y>y-height*.066)return
-  // Do not bridge missing runs across a cropped or obscured palm.
-  if(rows.some((r,i)=>Math.abs(r.y-rows[0].y-step*i)>step*.1))return
-  const gap=rows.filter(r=>r.finger!=null)
-  if(gap.length<3||gap.length*step<.006*height)return
-  return {rows,tip:rows[0].y,thumb:gap[0].y,step}
-}
-
+export {handTrace}
 function handSections(body,side,profile=false){
   const digit=new Int8Array(body.anchor.length/3).fill(-1)
   for(const [i,id] of ['thumb','index','middle','ring','pinky'].entries())

@@ -1,0 +1,167 @@
+// Port of src/app/auto-align/drawing-hands.js
+// Skin ownership, digit tips and quaternion projection from measure.js.
+namespace humanoit.handalign
+
+pub const DIGIT_IDS: [str; 5] = ["thumb", "index", "middle", "ring", "pinky"]
+
+pub fn digit_owner(body: Body, side: str) -> Vec<i64> {
+    let names = body.joint_names
+    let anchor = body.anchor
+    let offsets = body.offsets
+    let weights = body.weights
+    let joint_ids = body.joint_ids
+    let suffix = if side == "left" { "_l" } else { "_r" }
+    let sign = if side == "left" { 1.0 } else { -1.0 }
+    let which = Vec.filled<i64>(names.len(), -1)
+    for i in 0..names.len() {
+        let name = names[i]
+        if name.ends_with(suffix) {
+            let parts = name.split("_")
+            if parts.len() > 0 {
+                let stem = parts[0]
+                for d in 0..5 {
+                    if stem == DIGIT_IDS[d] { which[i] = d.to_i64() }
+                }
+            }
+        }
+    }
+    let verts = anchor.len() / 3
+    let owner = Vec.filled<i64>(verts, -1)
+    for i in 0..verts {
+        let ax = anchor[3 * i]
+        if sign * ax <= 0.0 { continue }
+        if ax.abs() < 0.309 { continue }
+        let sum = Vec.filled<f64>(5, 0.0)
+        if i + 1 < offsets.len() {
+            let start = offsets[i]
+            let end = offsets[i + 1]
+            if end < start || end > joint_ids.len() || end > weights.len() { continue }
+            let k = start
+            while k < end {
+                if k < joint_ids.len() {
+                    let jid = joint_ids[k]
+                    if jid < which.len() {
+                        let d = which[jid]
+                        if d >= 0 && k < weights.len() {
+                            let du = d.to_u64()
+                            if du < 5 { sum[du] = (sum[du] + weights[k]).to_f32().to_f64() }
+                        }
+                    }
+                }
+                k += 1
+            }
+        }
+        let chosen: i64 = -1
+        for d in 0..5 {
+            if sum[d] > 0.55 { chosen = d.to_i64(); break }
+        }
+        owner[i] = chosen
+    }
+    owner
+}
+
+pub fn owner_vertices(owner: [i64], digit: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..owner.len() {
+        if owner[i] == digit.to_i64() { out.push(i) }
+    }
+    out
+}
+
+pub fn digit_vertices(body: Body, side: str, digit: u64) -> Vec<u64> {
+    let owner = digit_owner(body, side)
+    owner_vertices(owner, digit)
+}
+
+priv fn quat_normalize(q: [f64]) -> [f64; 4] {
+    // Three Quaternion.fromArray reads x,y,z,w and normalize() makes 0,0,0,1.
+    if q.len() < 4 { return [0.0, 0.0, 0.0, 1.0] }
+    let x = q[0]
+    let y = q[1]
+    let z = q[2]
+    let w = q[3]
+    let len = (x * x + y * y + z * z + w * w).sqrt()
+    if len == 0.0 { return [0.0, 0.0, 0.0, 1.0] }
+    [x / len, y / len, z / len, w / len]
+}
+
+priv fn quat_rotate(q: [f64], vx: f64, vy: f64, vz: f64) -> [f64; 3] {
+    let qn = quat_normalize(q)
+    let qx = qn[0]
+    let qy = qn[1]
+    let qz = qn[2]
+    let qw = qn[3]
+    let ix = qw * vx + qy * vz - qz * vy
+    let iy = qw * vy + qz * vx - qx * vz
+    let iz = qw * vz + qx * vy - qy * vx
+    let iw = -qx * vx - qy * vy - qz * vz
+    [
+        ix * qw + iw * -qx + iy * -qz - iz * -qy,
+        iy * qw + iw * -qy + iz * -qx - ix * -qz,
+        iz * qw + iw * -qz + ix * -qy - iy * -qx,
+    ]
+}
+
+priv fn digit_chain(body: Body, side: str, digit: u64) -> Option<Vec<u64>> {
+    let suffix = if side == "left" { "_l" } else { "_r" }
+    let id = DIGIT_IDS[digit]
+    let numbers: [u64; 3] = if digit == 0 { [2, 3, 0] } else { [1, 2, 3] }
+    let count: u64 = if digit == 0 { 2 } else { 3 }
+    let chain: Vec<u64> = []
+    for k in 0..count {
+        let n = numbers[k]
+        let bone = "${id}_0${n}${suffix}"
+        match joint_index(body.joint_names, bone) {
+            .Some(index) => chain.push(index),
+            .None => return .None,
+        }
+    }
+    .Some(chain)
+}
+
+pub fn measure_tips(body: Body, model: Model, side: str) -> Option<Vec<u64>> {
+    let rest_positions = match model.rest_positions { .Some(v) => v, .None => return .None }
+    let rest_joints = match model.rest_joints { .Some(v) => v, .None => return .None }
+    let rest_rotations = match model.rest_rotations { .Some(v) => v, .None => return .None }
+    let owner = digit_owner(body, side)
+    let sign = if side == "left" { 1.0 } else { -1.0 }
+    let tips: Vec<u64> = []
+    for d in 0..5 {
+        let chain = match digit_chain(body, side, d) { .Some(c) => c, .None => return .None }
+        let last = chain[chain.len() - 1]
+        let qoff = 4 * last
+        let q: [f64] = if qoff + 4 <= rest_rotations.len() {
+            [
+                rest_rotations[qoff],
+                rest_rotations[qoff + 1],
+                rest_rotations[qoff + 2],
+                rest_rotations[qoff + 3],
+            ]
+        } else {
+            [0.0, 0.0, 0.0, 1.0]
+        }
+        let axis = quat_rotate(q, sign, 0.0, 0.0)
+        if last >= rest_joints.len() / 3 { return .None }
+        let at = axis[0] * rest_joints[3 * last]
+            + axis[1] * rest_joints[3 * last + 1]
+            + axis[2] * rest_joints[3 * last + 2]
+        let vertices = owner_vertices(owner, d)
+        let end = -std.f64.INFINITY
+        let tip: u64 = 0
+        let found = false
+        for i in vertices {
+            if i >= rest_positions.len() / 3 { return .None }
+            let t = axis[0] * rest_positions[3 * i]
+                + axis[1] * rest_positions[3 * i + 1]
+                + axis[2] * rest_positions[3 * i + 2]
+            if t > end {
+                end = t
+                tip = i
+                found = true
+            }
+        }
+        if !found || !(end - at > 0.0) { return .None }
+        tips.push(tip)
+    }
+    .Some(tips)
+}

@@ -1,0 +1,947 @@
+// Synthetic-data parity tests translated from tests/app/drawing-hands.test.mjs.
+namespace humanoit.handalign
+
+priv fn near(a: f64, b: f64, eps: f64) -> bool { (a - b).abs() <= eps }
+
+priv fn must_trace(o: Option<Trace>) -> Trace {
+    match o {
+        .Some(v) => v.clone(),
+        .None => { assert false; Trace {} }
+    }
+}
+
+priv fn signed_run(sign: i64, a: f64, b: f64) -> Run {
+    if sign == 1 { Run { a, b } } else { Run { a: -b, b: -a } }
+}
+
+priv fn synthetic_hand_view(sign: i64, gap: f64, interrupted: bool) -> View {
+    let samples: Vec<CutSample> = []
+    let i: i64 = -140
+    while i <= 40 {
+        let t = (1.0 + i.to_f64() * 0.002) / 2.0
+        let y = 2.0 * t
+        let runs: Vec<Run> = []
+        if interrupted && t > 0.48 && t < 0.49 {
+            samples.push(CutSample { t, runs })
+            i += 1
+            continue
+        }
+        runs.push(signed_run(sign, -0.15, 0.15))
+        if y >= 0.82 { runs.push(signed_run(sign, 0.3, 0.35)) }
+        if y >= 0.88 && y <= 0.94 && gap != 0.0 { runs.push(signed_run(sign, 0.28 - gap, 0.30 - gap)) }
+        samples.push(CutSample { t, runs })
+        i += 1
+    }
+    View {
+        angle: "Front"
+        stature: 2.0
+        placement: Placement { x: 0.0, y: 0.0, height: 2.0 }
+        cuts: samples
+    }
+}
+
+test "traces the wrist and visible thumb on both sides without including the hip" {
+    let trace = must_trace(hand_trace(synthetic_hand_view(1, 0.01, false), 1, 2.0, 0.31, 1.0))
+    let other = must_trace(hand_trace(synthetic_hand_view(-1, 0.01, false), -1, 2.0, 0.31, 1.0))
+    assert trace.rows.len() == other.rows.len() && trace.rows.len() > 0
+    for i in 0..trace.rows.len() {
+        assert near(trace.rows[i].lo, other.rows[i].lo, 1e-12)
+        assert near(trace.rows[i].hi, other.rows[i].hi, 1e-12)
+    }
+    assert near(trace.tip, 0.82, trace.step)
+    let thumb = match trace.thumb { .Some(v) => v, .None => { assert false; 0.0f64 } }
+    assert near(thumb, 0.88, trace.step)
+    for r in trace.rows {
+        assert r.lo > 0.25 && near(r.hi, 0.35, 1e-9)
+    }
+    let found = false
+    for r in trace.rows {
+        if r.thumb is .Some(th) && r.finger is .Some(fi) {
+            assert near(th, 0.29, 1e-9) && near(fi, 0.30, 1e-9)
+            found = true
+        }
+    }
+    assert found
+}
+
+test "rejects a missing, subpixel, or interrupted thumb observation" {
+    assert hand_trace(synthetic_hand_view(1, 0.0, false), 1, 2.0, 0.31, 1.0) is .None
+    assert hand_trace(synthetic_hand_view(1, 0.001, false), 1, 2.0, 0.31, 1.0) is .None
+    assert hand_trace(synthetic_hand_view(1, 0.01, true), 1, 2.0, 0.31, 1.0) is .None
+}
+
+priv fn profile_box(mut g: Vec<u8>, w: u64, x: u64, fingers: bool, connected: bool) -> Vec<u8> {
+    let start: u64 = if connected { 230 } else { 255 }
+    let y = start
+    while y <= 302 {
+        g[w * y + x] = 60
+        g[w * y + x + 15] = 60
+        if fingers && y >= 283 {
+            g[w * y + x + 5] = 60
+            g[w * y + x + 10] = 60
+        }
+        y += 1
+    }
+    for i in x..=x + 15 { g[w * 302 + i] = 60 }
+    g.clone()
+}
+
+priv fn profile_drawing(fingers: bool, pair: bool, connected: bool) -> View {
+    let w: u64 = 512
+    let h: u64 = 512
+    let g = Vec.filled<u8>(w * h, 255)
+    if pair {
+        for x in [230u64, 268] { g = profile_box(mut g, w, x, fingers, connected) }
+    } else {
+        g = profile_box(mut g, w, 249, fingers, connected)
+    }
+    View {
+        ink: .Some(Ink { w, h, g, origin: Origin { x: 0.0, y: 0.0 }, stature: 2.0 })
+        placement: Placement { x: 0.0, y: 0.0, height: 2.048 }
+    }
+}
+
+test "a profile hand can be tracked over the thigh with a different fingertip height" {
+    let trace = must_trace(hand_profile(profile_drawing(true, false, true), 0.0, 1.0, 0.83))
+    assert trace.profile
+    assert near(trace.step, 0.004, 1e-12)
+    assert near(trace.rows[0].y, 0.83, 1e-12)
+    assert near(trace.rows[20].hi - trace.rows[20].lo, 0.06, 1e-8)
+    assert near(trace.rows[20].y, 0.91, 1e-8)
+}
+
+test "a sleeve, disconnected mark or ambiguous pair cannot supply a profile observation" {
+    assert hand_profile(profile_drawing(false, false, true), 0.0, 1.0, 0.83) is .None
+    assert hand_profile(profile_drawing(true, false, false), 0.0, 1.0, 0.83) is .None
+    assert hand_profile(profile_drawing(true, true, true), 0.0, 1.0, 0.83) is .None
+    let empty = View {}
+    assert hand_profile(empty, 0.0, 1.0, 0.83) is .None
+}
+
+priv fn profile_sheet() -> View {
+    let w: u64 = 512
+    let h: u64 = 512
+    let g = Vec.filled<u8>(w * h, 255)
+    for x in [249u64] {
+        let y: u64 = 230
+        while y <= 302 {
+            g[w * y + x] = 60
+            g[w * y + x + 15] = 60
+            y += 1
+        }
+        for i in x..=x + 15 { g[w * 302 + i] = 60 }
+    }
+    let y: u64 = 150
+    while y <= 230 {
+        g[w * y + 249] = 60
+        g[w * y + 264] = 60
+        y += 1
+    }
+    for x in 249..=264 { g[w * 255 + x] = 60 }
+    let yy: u64 = 283
+    while yy < 302 {
+        for x in [253u64, 257, 261] { g[w * yy + x] = 60 }
+        yy += 1
+    }
+    View {
+        ink: .Some(Ink { w, h, g, origin: Origin { x: 0.0, y: 0.0 }, stature: 2.0 })
+        placement: Placement { x: 0.0, y: 0.0, height: 2.048 }
+        mask: .Some(MaskImage { w: 512, h: 512, rows: [] })
+        side: true
+        angle: "Side"
+        stature: 2.0
+        origin: Origin { x: 0.0, y: 0.0 }
+        projection: Projection { elements: [0.0, 0.0, 0.0, 0.0, 0.0, 2.0, 0.0, 0.0, 2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0], ortho: false }
+    }
+}
+
+test "tracks four finger centres and follows the forearm past nearby torso lines" {
+    let view = profile_drawing(false, false, true)
+    let ink = match view.ink { .Some(v) => v, .None => Ink { w: 0, h: 0 } }
+    let g = ink.g.clone()
+    let w = ink.w
+    let y: u64 = 150
+    while y < 230 {
+        g[w * y + 249] = 60
+        g[w * y + 264] = 60
+        if y <= 210 { g[w * y + 268] = 60 }
+        y += 1
+    }
+    for x in 249..=264 { g[w * 282 + x] = 60 }
+    let yy: u64 = 283
+    while yy < 302 {
+        if yy < 296 {
+            for x in [253u64, 257, 261] { g[w * yy + x] = 60 }
+        } else if yy < 300 {
+            for x in [253u64, 258] { g[w * yy + x] = 60 }
+        } else {
+            for x in [253u64, 257] { g[w * yy + x] = 60 }
+        }
+        yy += 1
+    }
+    let modified = View {
+        ink: .Some(Ink { w, h: ink.h, g, origin: ink.origin, stature: ink.stature })
+        placement: view.placement
+    }
+    let trace = must_trace(hand_profile(modified, 0.0, 1.0, 0.83))
+    assert trace.arm
+    let e0 = match trace.ends[0] { .Some(v) => v, .None => { assert false; 0.0f64 } }
+    let e2 = match trace.ends[2] { .Some(v) => v, .None => { assert false; 0.0f64 } }
+    let e3 = match trace.ends[3] { .Some(v) => v, .None => { assert false; 0.0f64 } }
+    assert e0 < e2 && e2 < e3
+    assert near(e3, 0.85, 1e-8)
+    let centers = trace.rows[10].centers
+    assert centers.len() == 4
+    for i in 1..centers.len() { assert centers[i] > centers[i - 1] }
+    let upper = trace.rows[trace.rows.len() - 1]
+    assert near(upper.hi - upper.lo, 0.06, 1e-8)
+    assert upper.y > 1.36
+}
+
+test "profile pixels follow the original ink past the wrist crease, independent of the shared tip" {
+    let view = profile_sheet()
+    let trace = must_trace(hand_profile(view, 0.0, 1.0, 0.83))
+    let crop = match profile_mask(view, trace) { .Some(v) => v, .None => { assert false; Crop {} } }
+    let ys: [i64; 5] = [180, 254, 255, 256, 300]
+    for y in ys {
+        assert !crop_at_test(crop, 245, y)
+        assert crop_at_test(crop, 257, y)
+        assert !crop_at_test(crop, 268, y)
+    }
+    assert !crop_at_test(crop, 257, 304)
+    let targets = profile_targets(view, trace, crop)
+    let target0 = match targets[0] { .Some(v) => v, .None => { assert false; Target { x: 0.0, y: 0.0 } } }
+    assert near(target0.x, 257.0, 1e-9) && near(target0.y, 255.5, 1e-9)
+    let other_trace = must_trace(hand_profile(view, 0.0, 1.0, 0.842))
+    let other_crop = match profile_mask(view, other_trace) { .Some(v) => v, .None => { assert false; Crop {} } }
+    assert crop.pixels.view_of() == other_crop.pixels.view_of()
+    let mut_trace = trace.clone()
+    mut_trace.arm = false
+    assert profile_mask(view, mut_trace) is .None
+}
+
+priv fn crop_at_test(crop: Crop, x: i64, y: i64) -> bool {
+    if x < crop.left || y < crop.top { return false }
+    let cx = x - crop.left
+    let cy = y - crop.top
+    if cx < 0 || cy < 0 || cx >= crop.width.to_i64() || cy >= crop.height.to_i64() { return false }
+    let idx = (cy * crop.width.to_i64() + cx).to_u64()
+    idx < crop.pixels.len() && crop.pixels[idx] == 1
+}
+
+test "the facing crop honours the signed image side, registration and native pixel scale" {
+    let rows = Vec.filled<Vec<Run>>(512, Vec.new<Run>())
+    for i in 0..512 {
+        rows[i] = [Run { a: 149.0, b: 158.0 }, Run { a: 190.0, b: 324.0 }, Run { a: 354.0, b: 368.0 }]
+    }
+    let v = View {
+        mask: .Some(MaskImage { w: 512, h: 512, rows })
+        origin: Origin { x: 0.01, y: 0.01 }
+        stature: 2.0
+        placement: Placement { x: 0.01, y: 0.01, height: 2.048 }
+    }
+    let t = Trace { rows: [Row { y: 0.0, lo: 0.39, hi: 0.45 }], tip: 0.83 }
+    let positive = match facing_mask(v, t, 1) { .Some(c) => c, .None => { assert false; Crop {} } }
+    let negative = match facing_mask(v, t, -1) { .Some(c) => c, .None => { assert false; Crop {} } }
+    let ps = 0u64
+    for p in positive.pixels { ps += p.to_u64() }
+    let ns = 0u64
+    for p in negative.pixels { ns += p.to_u64() }
+    assert ps == 14 * positive.height
+    assert ns == 9 * negative.height
+    assert positive.top == negative.top
+}
+
+priv fn edge_trace(edges: [f64; 7]) -> Trace {
+    let rows: Vec<Row> = []
+    for e in edges { rows.push(Row { y: 0.0, lo: 0.0, hi: e }) }
+    Trace { rows, tip: 0.83, step: 0.002 }
+}
+
+test "a distinct outer fingertip is visible beyond the longest finger but a smooth or isolated edge is inconclusive" {
+    let found = match outer_tip(edge_trace([0.30, 0.302, 0.304, 0.306, 0.321, 0.322, 0.324]), 2.0) { .Some(v) => v, .None => { assert false; Target { x: 0.0, y: 0.0 } } }
+    assert near(found.x, 0.320, 1e-6)
+    assert near(found.y, 0.838, 1e-6)
+    assert outer_tip(edge_trace([0.30, 0.302, 0.304, 0.306, 0.308, 0.310, 0.312]), 2.0) is .None
+    assert outer_tip(edge_trace([0.30, 0.302, 0.304, 0.306, 0.321, 0.307, 0.308]), 2.0) is .None
+}
+
+test "posed digit faces may share an edge but may not cross another digit" {
+    let p: [f64] = [0.4, 1.0, 0.0, 0.45, 1.1, 0.0, 0.5, 1.0, 0.0, 0.45, 1.02, -0.05, 0.45, 1.02, 0.05, 0.49, 1.1, 0.05]
+    let body = Body { anchor: p.to_vec(), triangles: [0u64, 1, 2, 1, 2, 3] }
+    assert !crossed_fingers(body, p)
+    body.triangles.push(3)
+    body.triangles.push(4)
+    body.triangles.push(5)
+    assert crossed_fingers(body, p)
+    let shifted: Vec<f64> = p.to_vec()
+    for k in [9u64, 12, 15] { shifted[k] += 0.15 }
+    assert !crossed_fingers(body, shifted)
+}
+
+priv fn frontal_hand_view() -> View {
+    let samples: Vec<CutSample> = []
+    let pixel = 800u64
+    let placement = Placement { x: 0.0, y: -0.17, height: 2.32 }
+    let origin = Origin { x: 0.0, y: 0.01 }
+    let stature = 1.92
+    let step = placement.height / pixel.to_f64()
+    let floor = placement.y - origin.y + step * 0.5
+    let center = floor + js_round((1.0 - floor) / step) * step
+    let i: i64 = -100
+    while i <= 40 {
+        let level = center + i.to_f64() * step
+        let t = level / stature
+        let y = level
+        let runs: Vec<Run> = [Run { a: -0.15, b: 0.15 }]
+        if y >= 0.82 { runs.push(Run { a: 0.3, b: 0.35 }) }
+        if y >= 0.88 && y <= 0.94 { runs.push(Run { a: 0.27, b: 0.29 }) }
+        samples.push(CutSample { t, runs })
+        i += 1
+    }
+    View {
+        angle: "Front"
+        stature
+        pixel
+        origin
+        placement
+        cuts: samples
+    }
+}
+
+test "frontal cuts sample each source scanline once in the registered coordinate system" {
+    let view = frontal_hand_view()
+    let trace = must_trace(hand_trace(view, 1, 2.0, 0.31, 1.0))
+    let expected_step = 2.32 / 800.0
+    assert near(trace.step, expected_step, 1e-12)
+    assert near(trace.tip, 0.82, trace.step)
+    let thumb = match trace.thumb { .Some(v) => v, .None => { assert false; 0.0f64 } }
+    assert near(thumb, 0.88, trace.step)
+    // Every scanline coordinate derived from the pixel registration is a
+    // distinct integer pixel centre (integer + 0.5).
+    let i: i64 = -89
+    while i <= 22 {
+        let level = (placement_center(view) ?? 0.0) + i.to_f64() * expected_step
+        let screen = 800.0 * (1.0 - (0.01 + level - (-0.17)) / 2.32)
+        let frac = screen - screen.floor()
+        assert near(frac, 0.5, 1e-8)
+        i += 1
+    }
+}
+
+priv fn placement_center(view: View) -> Option<f64> {
+    let step = view.placement.height / view.pixel.to_f64()
+    let floor = view.placement.y - view.origin.y + step * 0.5
+    .Some(floor + js_round((1.0 - floor) / step) * step)
+}
+
+@derive(Copy)
+priv struct EmptyHost {}
+
+impl HandHost for EmptyHost {
+    fn fit_identity(p: Self, state: HandState) -> Model {
+        Model { positions: [0.0, 0.0, 0.0, 0.0, 2.0, 0.0], joints: [0.31, 1.0, 0.0, -0.31, 1.0, 0.0] }
+    }
+    fn score(p: Self, view_id: u64, model: Model, shared: bool) -> f64 {
+        assert false
+        0.0
+    }
+    fn progress(p: Self, message: str) {}
+}
+
+test "profile overlap and hidden thumbs cannot drive hand pose" {
+    let state = HandState {
+        angles: [NamedAngles { name: "hand_l", values: [18.0, 1.0, 2.0] }]
+        digits: Digits {
+            global: []
+            left: [NamedF64 { name: "thumbBase", value: 10.0 }]
+            right: []
+        }
+    }
+    let front = synthetic_hand_view(1, 0.0, false)
+    let side = View { angle: "Side", side: true }
+    let fit = refine_hands(EmptyHost {}, Body { joint_names: ["hand_l", "hand_r"] }, state, [front, side])
+    assert fit.angles.len() == 1
+    assert near(angle_component(fit.angles, "hand_l", 0), 18.0, 1e-12)
+    assert near(named_get(fit.digits.left, "thumbBase") ?? 0.0, 10.0, 1e-12)
+    assert named_get(fit.digits.global, "thumbBase") is .None
+}
+
+priv fn finite_body() -> Body {
+    let anchor: Vec<f64> = []
+    for i in 0..12 { anchor.push(0.42); anchor.push(1.0); anchor.push(0.0) }
+    let offsets: Vec<u64> = []
+    for i in 0..=12u64 { offsets.push(i) }
+    let joint_ids: Vec<u64> = [0u64, 0, 0, 0, 0, 0, 0, 0, 2, 2, 2, 2]
+    let weights = Vec.filled<f64>(12, 1.0)
+    Body {
+        joint_names: ["hand_l", "hand_r", "thumb_03_l"]
+        anchor
+        triangles: [0u64, 2, 1, 2, 3, 1, 4, 6, 5, 6, 7, 5, 8, 10, 9, 10, 11, 9]
+        offsets
+        joint_ids
+        weights
+    }
+}
+
+priv fn finite_positions() -> Vec<f64> {
+    [
+        0.3, 0.94, 0.0, 0.35, 0.94, 0.0, 0.3, 1.1, 0.0, 0.35, 1.1, 0.0,
+        0.31, 0.82, 0.0, 0.35, 0.82, 0.0, 0.31, 0.94, 0.0, 0.35, 0.94, 0.0,
+        0.27, 0.88, 0.0, 0.29, 0.88, 0.0, 0.27, 0.94, 0.0, 0.29, 0.94, 0.0,
+        0.0, 2.0, 0.0,
+    ]
+}
+
+@derive(Copy)
+priv struct FiniteHost {
+    mode: u64
+}
+
+impl HandHost for FiniteHost {
+    fn fit_identity(p: Self, state: HandState) -> Model {
+        let positions = finite_positions()
+        let angle = angle_component(state.angles, "hand_l", 0)
+        positions[12] -= angle * 0.001
+        positions[18] -= angle * 0.001
+        Model { positions, joints: [0.31, 1.0, 0.0, -0.31, 1.0, 0.0] }
+    }
+    fn score(p: Self, view_id: u64, model: Model, shared: bool) -> f64 {
+        if p.mode == 2 && view_id == 1 {
+            return model.positions[12]
+        }
+        1.0 - (model.positions[12] - 0.3).abs()
+    }
+    fn progress(p: Self, message: str) {}
+}
+
+priv fn finite_state() -> HandState {
+    HandState {
+        angles: [
+            NamedAngles { name: "hand_l", values: [0.0, 0.0, 0.0] },
+            NamedAngles { name: "hand_r", values: [0.0, 0.0, 0.0] },
+        ]
+        digits: Digits {
+            global: []
+            left: [NamedF64 { name: "thumbBase", value: 10.0 }]
+            right: []
+        }
+    }
+}
+
+priv fn lens_hand_view() -> View {
+    let samples: Vec<CutSample> = []
+    let i: i64 = -140
+    while i <= 40 {
+        let t = (1.0 + i.to_f64() * 0.002) / 2.0
+        let y = 2.0 * (t - 0.015)
+        let runs: Vec<Run> = [Run { a: -0.15 + 0.025, b: 0.15 + 0.025 }]
+        if y >= 0.82 { runs.push(Run { a: 0.3 + 0.025, b: 0.35 + 0.025 }) }
+        if y >= 0.88 && y <= 0.94 { runs.push(Run { a: 0.27 + 0.025, b: 0.29 + 0.025 }) }
+        samples.push(CutSample { t, runs })
+        i += 1
+    }
+    View {
+        angle: "Front"
+        stature: 2.0
+        placement: Placement { x: 0.0, y: 0.0, height: 2.0 }
+        camera: true
+        projection: Projection {
+            elements: [2.0, 0.0, 0.0, 0.0, 0.0, 2.0, 0.0, 0.0, 0.0, 0.0, 2.0, 0.0, 0.05, 0.06, 0.0, 1.0]
+        }
+        cuts: samples
+    }
+}
+
+test "finite differences move the projected digits without overwriting a thumb edit" {
+    let state = finite_state()
+    let original = state.clone()
+    let body = finite_body()
+    let mut_front = synthetic_hand_view(1, 0.01, false)
+    mut_front.view_id = 0
+    let front = mut_front.clone()
+    let front_view = View { view_id: 0, ..front }
+    let fit = refine_hands(FiniteHost { mode: 0 }, body, state.clone(), [front_view.clone()])
+    assert near(angle_component(fit.angles, "hand_l", 0), angle_component(original.angles, "hand_l", 0), 1e-12) == false
+    assert near(named_get(fit.digits.left, "thumbBase") ?? 0.0, 10.0, 1e-12)
+    assert named_get(fit.digits.global, "thumbBase") is .None
+    assert near(angle_component(fit.angles, "hand_l", 0), angle_component(fit.angles, "hand_r", 0), 1e-9)
+    let fit_model = FiniteHost { mode: 0 }.fit_identity(fit.clone())
+    let base_model = FiniteHost { mode: 0 }.fit_identity(state.clone())
+    let score_fit = 1.0 - (fit_model.positions[12] - 0.3).abs()
+    let score_base = 1.0 - (base_model.positions[12] - 0.3).abs()
+    assert score_fit > score_base
+    let lens = lens_hand_view()
+    let projected = refine_hands(FiniteHost { mode: 0 }, body, state.clone(), [lens])
+    let projected_angle = angle_component(projected.angles, "hand_l", 0)
+    let fitted_angle = angle_component(fit.angles, "hand_l", 0)
+    assert (projected_angle - fitted_angle).abs() < 0.75
+    let side = View { side: true, angle: "Side", view_id: 1 }
+    let rejected = refine_hands(FiniteHost { mode: 2 }, body, state.clone(), [front_view, side])
+    assert near(angle_component(rejected.angles, "hand_l", 0), 0.0, 1e-12)
+    assert near(named_get(rejected.digits.left, "thumbBase") ?? 0.0, 10.0, 1e-12)
+}
+
+priv struct GestureParts {
+    body: Body
+    positions: Vec<f64>
+    joints: Vec<f64>
+    rotations: Vec<f64>
+    anchor: Vec<f64>
+}
+
+priv fn gesture_parts() -> GestureParts {
+    let joint_names: Vec<str> = ["root", "upperarm_l", "hand_l"]
+    let parents: Vec<i64> = [-1, 0, 1]
+    let anchor: Vec<f64> = []
+    let positions: Vec<f64> = []
+    let triangles: Vec<u64> = []
+    let offsets: Vec<u64> = [0u64]
+    let joint_ids: Vec<u64> = []
+    let weights: Vec<f64> = []
+    for d in 0..5u64 {
+        let id = DIGIT_IDS[d]
+        for suffix in ["_01_l", "_02_l", "_03_l"] {
+            joint_names.push("${id}${suffix}")
+            parents.push(2)
+        }
+        let i_f = d.to_f64()
+        for py in [150.0f64, 303.0] {
+            for px in [249.0f64, 265.0] {
+                positions.push(0.45 + i_f * 0.001)
+                positions.push((512.0 - py) * 0.004)
+                positions.push((px - 256.0) * 0.004)
+                anchor.push(0.41 + i_f * 0.01)
+                anchor.push(1.0)
+                anchor.push(0.0)
+                joint_ids.push(5 + 3 * d)
+                weights.push(1.0)
+                let n = offsets.len()
+                offsets.push(n)
+            }
+        }
+        for j in [0u64, 2, 1, 2, 3, 1] { triangles.push(4 * d + j) }
+    }
+    let joints: Vec<f64> = []
+    let rotations: Vec<f64> = []
+    for i in 0..joint_names.len() {
+        joints.push(0.4)
+        joints.push(1.026)
+        joints.push(0.004)
+        rotations.push(0.0)
+        rotations.push(0.0)
+        rotations.push(0.0)
+        rotations.push(1.0)
+    }
+    let body = Body {
+        joint_names
+        parents: .Some(parents)
+        anchor: anchor.clone()
+        triangles
+        offsets
+        joint_ids
+        weights
+        vertex_count: .Some(20)
+        topology_offsets: Vec.filled<u64>(21, 0)
+        topology_neighbors: []
+    }
+    GestureParts { body, positions, joints, rotations, anchor }
+}
+
+priv struct GestureHost {
+    mode: u64
+    threshold: f64
+    base_positions: Vec<f64>
+    base_joints: Vec<f64>
+    base_rotations: Vec<f64>
+    base_anchor: Vec<f64>
+}
+
+priv fn gesture_host(parts: GestureParts, mode: u64, threshold: f64) -> GestureHost {
+    GestureHost {
+        mode
+        threshold
+        base_positions: parts.positions.clone()
+        base_joints: parts.joints.clone()
+        base_rotations: parts.rotations.clone()
+        base_anchor: parts.anchor.clone()
+    }
+}
+
+priv fn gesture_recovery_score(angles: [NamedAngles]) -> f64 {
+    let hand = angle_component(angles, "hand_l", 2)
+    if hand == 0.0 { return 1.0 }
+    let shoulder = angle_component(angles, "upperarm_l", 2)
+    let elbow = angle_component(angles, "lowerarm_l", 2)
+    if shoulder > 0.0 && (1.5 * shoulder + elbow).abs() < 1e-6 { 1.0 } else { 0.9996 }
+}
+
+impl HandHost for GestureHost {
+    fn fit_identity(p: Self, state: HandState) -> Model {
+        let positions = p.base_positions.clone()
+        let dx = (1.0 - angle_component(state.angles, "hand_l", 2) / 7.0) * 0.008
+        let mut_i: u64 = 2
+        while mut_i < positions.len() {
+            positions[mut_i] += dx
+            mut_i += 3
+        }
+        let joints = p.base_joints.clone()
+        if p.mode == 3 {
+            let shoulder = angle_component(state.angles, "upperarm_l", 2)
+            let elbow = angle_component(state.angles, "lowerarm_l", 2)
+            if shoulder != 0.0 && elbow != 0.0 && joints.len() > 6 {
+                joints[6] = 0.05
+            }
+        }
+        if p.mode == 4 {
+            let hidden = angle_component(state.angles, "hand_r", 2) == 5.0
+            joints.push(if hidden { -0.1 } else { -0.4 })
+            joints.push(1.026)
+            joints.push(0.004)
+        }
+        Model {
+            positions
+            joints
+            rest_positions: .Some(p.base_anchor.clone())
+            rest_joints: .Some(p.base_joints.clone())
+            rest_rotations: .Some(p.base_rotations.clone())
+            angles: state.angles.clone()
+        }
+    }
+    fn score(p: Self, view_id: u64, model: Model, shared: bool) -> f64 {
+        if p.mode == 1 {
+            if !shared { assert false }
+            if model.positions[2] >= p.threshold { return 1.0 }
+            return 0.98
+        }
+        if p.mode == 2 || p.mode == 3 {
+            return gesture_recovery_score(model.angles)
+        }
+        1.0
+    }
+    fn progress(p: Self, message: str) {}
+}
+
+@derive(Copy)
+priv struct NeverHost {}
+
+impl HandHost for NeverHost {
+    fn fit_identity(p: Self, state: HandState) -> Model {
+        assert false
+        Model {}
+    }
+    fn score(p: Self, view_id: u64, model: Model, shared: bool) -> f64 {
+        assert false
+        0.0
+    }
+    fn progress(p: Self, message: str) {}
+}
+
+priv fn gesture_state() -> HandState {
+    HandState {
+        pose: "relaxed"
+        digits: Digits {
+            global: [NamedF64 { name: "wristWidth", value: 5.0 }]
+            left: [NamedF64 { name: "thumbBase", value: 7.0 }]
+            right: []
+        }
+        angles: [NamedAngles { name: "foot_l", values: [1.0, 2.0, 3.0] }]
+    }
+}
+
+priv fn gesture_view() -> View {
+    let mut_view = profile_sheet()
+    mut_view.view_id = 0
+    let v = mut_view.clone()
+    let ink = match v.ink { .Some(i) => i, .None => Ink { w: 0, h: 0 } }
+    View {
+        ink: .Some(ink)
+        placement: v.placement
+        mask: v.mask
+        side: true
+        angle: "Side"
+        stature: 2.0
+        origin: Origin { x: 0.0, y: 0.0 }
+        projection: v.projection
+        view_id: 0
+    }
+}
+
+priv fn with_saved(state: HandState, angles: Vec<NamedAngles>, digits: Vec<NamedF64>) -> HandState {
+    let out_state = state.clone()
+    out_state.attachments = .Some(Attachments {
+        reference_side: .Some(ReferenceSide {
+            arm_pose: .Some(ArmPose { angles: angles.clone(), digits: digits.clone() })
+        })
+    })
+    out_state
+}
+
+priv fn must_patch(o: Option<StatePatch>) -> StatePatch {
+    match o {
+        .Some(v) => v.clone(),
+        .None => { assert false; StatePatch {} }
+    }
+}
+
+test "the extra gesture needs a relaxed stance and a complete side observation" {
+    let parts = gesture_parts()
+    let state = HandState { pose: "relaxed" }
+    let view = gesture_view()
+    let host = NeverHost {}
+    let no_side = view.clone()
+    no_side.side = false
+    assert fit_side_arms(host, parts.body, state.clone(), no_side) is .None
+    let no_ink = view.clone()
+    no_ink.ink = .None
+    assert fit_side_arms(host, parts.body, state.clone(), no_ink) is .None
+    let open = state.clone()
+    open.pose = "open"
+    assert fit_side_arms(host, parts.body, open, view.clone()) is .None
+    let offsets = state.clone()
+    offsets.pose_offsets = true
+    assert fit_side_arms(host, parts.body, offsets, view) is .None
+}
+
+test "a separate gesture updates only arm angles and leaves the shared shape and other joints intact" {
+    let parts = gesture_parts()
+    let state = gesture_state()
+    let view = gesture_view()
+    let original = state.clone()
+    let host = gesture_host(parts, 0, 0.0)
+    let patch = match fit_side_arms(host, parts.body, state.clone(), view) {
+        .Some(v) => v,
+        .None => { assert false; StatePatch {} }
+    }
+    assert near(angle_component(patch.angles, "hand_l", 2), 7.0, 1e-9)
+    assert near(angle_component(patch.angles, "hand_r", 2), 7.0, 1e-9)
+    assert patch.digits.len() == 0
+    assert near(angle_component(original.angles, "foot_l", 0), 1.0, 1e-12)
+    assert (named_get(original.digits.left, "thumbBase") ?? 0.0) == 7.0
+    let merged = with_saved(state, patch.angles, Vec.new<NamedF64>())
+    let merged_state = merged.clone()
+    merged_state.angles = angles_merge(state.angles, patch.angles)
+    merged_state.attachments = .None
+    let host2 = gesture_host(parts, 0, 0.0)
+    assert fit_side_arms(host2, parts.body, merged_state, view) is .None
+}
+
+test "repeat alignment preserves an equal saved gesture and replaces one that fits less well" {
+    let parts = gesture_parts()
+    let state = gesture_state()
+    let view = gesture_view()
+    let angles: Vec<NamedAngles> = [
+        NamedAngles { name: "hand_l", values: [0.0, 0.0, 7.0] },
+        NamedAngles { name: "hand_r", values: [0.0, 0.0, 7.0] },
+    ]
+    let saved_digits: Vec<NamedF64> = [NamedF64 { name: "thumbIp", value: 3.0 }]
+    let saved_state = with_saved(state, angles, saved_digits)
+    let original = saved_state.clone()
+    let host = gesture_host(parts, 0, 0.0)
+    let got = must_patch(fit_side_arms(host, parts.body, saved_state.clone(), view.clone()))
+    assert near(angle_component(got.angles, "hand_l", 2), 7.0, 1e-9)
+    assert (named_get(got.digits, "thumbIp") ?? -999.0) == 3.0
+    assert near(angle_component(original.angles, "foot_l", 0), 1.0, 1e-12)
+    let replaced = with_saved(state, [NamedAngles { name: "hand_l", values: [0.0, 0.0, 3.5] }], Vec.new<NamedF64>())
+    let host2 = gesture_host(parts, 0, 0.0)
+    let got2 = match fit_side_arms(host2, parts.body, replaced, view.clone()) {
+        .Some(v) => v,
+        .None => { assert false; StatePatch {} }
+    }
+    assert near(angle_component(got2.angles, "hand_l", 2), 7.0, 1e-9)
+    assert near(angle_component(got2.angles, "hand_r", 2), 7.0, 1e-9)
+    let no_saved = state.clone()
+    no_saved.angles = angles.clone()
+    no_saved.attachments = .None
+    let host3 = gesture_host(parts, 0, 0.0)
+    assert fit_side_arms(host3, parts.body, no_saved, view) is .None
+}
+
+test "a missing trace, crop or comparable shared hand is inconclusive on repeat" {
+    let parts = gesture_parts()
+    let state = with_saved(gesture_state(), [NamedAngles { name: "hand_l", values: [0.0, 0.0, 7.0] }], Vec.new<NamedF64>())
+    let view = gesture_view()
+    let blank = view.clone()
+    let ink = match blank.ink { .Some(i) => i, .None => Ink { w: 0, h: 0 } }
+    let blank_ink = Ink { w: ink.w, h: ink.h, g: Vec.filled<u8>(ink.g.len(), 255), origin: ink.origin, stature: ink.stature }
+    blank.ink = .Some(blank_ink)
+    let host = gesture_host(parts, 0, 0.0)
+    assert fit_side_arms(host, parts.body, state.clone(), blank) is .None
+    let no_crop_body = parts.body.clone()
+    no_crop_body.parents = .None
+    let host2 = gesture_host(parts, 0, 0.0)
+    assert fit_side_arms(host2, no_crop_body, state.clone(), view.clone()) is .None
+    let shifted = state.clone()
+    shifted.angles = [NamedAngles { name: "hand_l", values: [0.0, 0.0, 90.0] }]
+    let host3 = gesture_host(parts, 0, 0.0)
+    assert fit_side_arms(host3, parts.body, shifted, view) is .None
+}
+
+test "the saved gesture and new probes must both pass the shared camera outline check" {
+    let parts = gesture_parts()
+    let state = gesture_state()
+    let view = gesture_view()
+    let angles = [NamedAngles { name: "hand_l", values: [0.0, 0.0, 3.5] }]
+    let saved_state = with_saved(state, angles.to_vec(), Vec.new<NamedF64>())
+    let base_model = gesture_host(parts, 0, 0.0).fit_identity(state.clone())
+    let base = base_model.positions[2]
+    let host = gesture_host(parts, 1, base - 0.005)
+    let got = must_patch(fit_side_arms(host, parts.body, saved_state.clone(), view.clone()))
+    assert near(angle_component(got.angles, "hand_l", 2), 3.5, 1e-9)
+    let host2 = gesture_host(parts, 1, base)
+    assert fit_side_arms(host2, parts.body, saved_state, view) is .None
+}
+
+test "a paired elbow adjustment can recover a good hand fit rejected by the full outline" {
+    let parts = gesture_parts()
+    let state = gesture_state()
+    let view = gesture_view()
+    let host = gesture_host(parts, 2, 0.0)
+    let fit = must_patch(fit_side_arms(host, parts.body, state.clone(), view.clone()))
+    assert gesture_recovery_score(fit.angles) == 1.0
+    assert near(angle_component(fit.angles, "hand_l", 2), 7.0, 1e-9)
+    assert near(angle_component(fit.angles, "upperarm_l", 2), angle_component(fit.angles, "upperarm_r", 2), 1e-12)
+    assert near(angle_component(fit.angles, "lowerarm_l", 2), angle_component(fit.angles, "lowerarm_r", 2), 1e-12)
+    let host2 = gesture_host(parts, 3, 0.0)
+    assert fit_side_arms(host2, parts.body, state, view) is .None
+}
+
+test "a saved gesture cannot reintroduce shape changes, per-hand conflicts or a hidden wrist crossing" {
+    let parts = gesture_parts()
+    let state = gesture_state()
+    let view = gesture_view()
+    let angles: Vec<NamedAngles> = [
+        NamedAngles { name: "hand_l", values: [0.0, 0.0, 7.0] },
+        NamedAngles { name: "hand_r", values: [0.0, 0.0, 7.0] },
+    ]
+    let saved_wrist = with_saved(state, angles, [NamedF64 { name: "wristWidth", value: 10.0 }])
+    let host_wrist = gesture_host(parts, 0, 0.0)
+    let got_wrist = must_patch(fit_side_arms(host_wrist, parts.body, saved_wrist, view))
+    assert near(angle_component(got_wrist.angles, "hand_l", 2), 7.0, 1e-9)
+    assert got_wrist.digits.len() == 0
+    let saved_thumb = with_saved(state, angles, [NamedF64 { name: "thumbBase", value: 2.0 }])
+    let host_thumb = gesture_host(parts, 0, 0.0)
+    let got_thumb = must_patch(fit_side_arms(host_thumb, parts.body, saved_thumb, view))
+    assert near(angle_component(got_thumb.angles, "hand_l", 2), 7.0, 1e-9)
+    assert got_thumb.digits.len() == 0
+    let crossing_angles: Vec<NamedAngles> = [
+        NamedAngles { name: "hand_l", values: [0.0, 0.0, 7.0] },
+        NamedAngles { name: "hand_r", values: [0.0, 0.0, 5.0] },
+    ]
+    let crossing_state = with_saved(state, crossing_angles, Vec.new<NamedF64>())
+    let hidden_body = parts.body.clone()
+    let hidden_names = parts.body.joint_names.clone()
+    hidden_names.push("hand_r")
+    hidden_body.joint_names = hidden_names
+    let parents = match parts.body.parents { .Some(v) => v.clone(), .None => Vec.new<i64>() }
+    parents.push(0)
+    hidden_body.parents = .Some(parents)
+    let host = gesture_host(parts, 4, 0.0)
+    let got = must_patch(fit_side_arms(host, hidden_body, crossing_state, view))
+    assert near(angle_component(got.angles, "hand_l", 2), 7.0, 1e-9)
+    assert near(angle_component(got.angles, "hand_r", 2), 7.0, 1e-9)
+    assert got.digits.len() == 0
+}
+
+@derive(Copy)
+priv struct QuadProblem {
+    allow: bool
+    observed: u64
+    progress_count: u64
+}
+
+impl SolveProblem for QuadProblem {
+    fn params(p: Self) -> Vec<FitParam> {
+        [FitParam { name: "x", axis: Axis.Digit, unit: 1.0, lo: -10.0, hi: 10.0, start: 0.0 }]
+    }
+    fn initial(p: Self) -> Option<Vec<f64>> { .Some([3.0f64]) }
+    fn penalty(p: Self) -> f64 { 0.0 }
+    fn probe(p: Self) -> f64 { 2.0 }
+    fn iterations(p: Self) -> u64 { 4 }
+    fn refresh(p: Self) -> Option<u64> { .None }
+    fn quantum(p: Self) -> f64 { 0.01 }
+    fn change(p: Self, x: [f64]) -> HandState {
+        HandState { digits: Digits { global: [NamedF64 { name: "x", value: x[0] }], left: [], right: [] } }
+    }
+    fn evaluate(p: Self, state: HandState) -> (Model, Vec<f64>) {
+        let x = named_get(state.digits.global, "x") ?? 0.0
+        (Model {}, [x - 2.0])
+    }
+    fn valid(p: Self, state: HandState, model: Model) -> bool {
+        p.allow
+    }
+    fn observe(mut p: Self, state: HandState, model: Model, x: [f64], cost: f64) {
+        p.observed += 1
+    }
+    fn progress(mut p: Self, iteration: u64, index: u64, count: u64) {
+        p.progress_count += 1
+    }
+}
+
+test "bounded solver converges, honours valid, and reports progress" {
+    let good = QuadProblem { allow: true, observed: 0, progress_count: 0 }
+    let outcome = match solve_problem(mut good) {
+        .Ok(v) => v,
+        .Err(_) => { assert false; SolveOutcome { state: HandState {}, changed: 0, start: 0.0, end: 0.0, count: 0 } }
+    }
+    assert near(named_get(outcome.state.digits.global, "x") ?? 0.0, 2.0, 1e-6)
+    assert outcome.end < 1e-6
+    assert good.observed > 0 && good.progress_count > 0
+    let blocked = QuadProblem { allow: false, observed: 0, progress_count: 0 }
+    let stopped = match solve_problem(mut blocked) {
+        .Ok(v) => v,
+        .Err(_) => { assert false; SolveOutcome { state: HandState {}, changed: 0, start: 0.0, end: 0.0, count: 0 } }
+    }
+    assert stopped.end >= 1.0
+    assert near(named_get(stopped.state.digits.global, "x") ?? 0.0, 3.0, 1e-12)
+}
+
+test "request dispatch validates bounds and round-trips the pure exports" {
+    let view = synthetic_hand_view(1, 0.01, false)
+    let payload = "{\"view\":${std.json.encode(view)},\"sign\":1,\"height\":2.0,\"x\":0.31,\"y\":1.0}"
+    let reply = request("trace", std.bytes.of_str(payload)) ?? ""
+    let trace = try { std.json.decode<Trace>(reply)? } catch { std.json.Bad { .. } => { assert false; Trace {} } }
+    assert near(trace.tip, 0.82, trace.step)
+    let edge = edge_trace([0.30, 0.302, 0.304, 0.306, 0.321, 0.322, 0.324])
+    let tip_payload = "{\"trace\":${std.json.encode(edge)},\"height\":2.0}"
+    let tip_reply = request("outer_tip", std.bytes.of_str(tip_payload)) ?? ""
+    let tip_values = try { std.json.decode<Vec<f64>>(tip_reply)? } catch { std.json.Bad { .. } => { assert false; Vec.new<f64>() } }
+    assert tip_values.len() == 2
+    assert near(tip_values[0], 0.320, 1e-6) && near(tip_values[1], 0.838, 1e-6)
+    let limit_reply = request("hand_limit", std.bytes.of_str("{\"name\":\"thumbBase\"}")) ?? ""
+    let limit = try { std.json.decode<Limit>(limit_reply)? } catch { std.json.Bad { .. } => { assert false; Limit { min: 0.0, max: 0.0, pose: false } } }
+    assert near(limit.min, -18.0, 1e-12) && near(limit.max, 32.0, 1e-12) && limit.pose
+    let p: [f64] = [0.4, 1.0, 0.0, 0.45, 1.1, 0.0, 0.5, 1.0, 0.0, 0.45, 1.02, -0.05, 0.45, 1.02, 0.05, 0.49, 1.1, 0.05]
+    let body = Body { anchor: p.to_vec(), triangles: [0u64, 1, 2, 1, 2, 3, 3, 4, 5] }
+    let cross_payload = "{\"body\":${std.json.encode(body)},\"positions\":${std.json.encode(p.to_vec())}}"
+    assert (request("crossed_fingers", std.bytes.of_str(cross_payload)) ?? "") == "true"
+    assert request("trace", std.bytes.of_str("{")) is .None
+    assert request("unknown", std.bytes.of_str("{}")) is .None
+    let bad_view = View { ink: .Some(Ink { w: 2, h: 2, g: [1u8, 2, 3] }) }
+    let bad_payload = "{\"view\":${std.json.encode(bad_view)},\"x\":0.0,\"y\":0.0,\"tip\":0.0}"
+    assert request("profile", std.bytes.of_str(bad_payload)) is .None
+    let pview = profile_sheet()
+    let ptrace = must_trace(hand_profile(pview, 0.0, 1.0, 0.83))
+    let mask_payload = "{\"view\":${std.json.encode(pview)},\"trace\":${std.json.encode(ptrace)}}"
+    let mask_reply = request("profile_mask", std.bytes.of_str(mask_payload)) ?? ""
+    let crop = try { std.json.decode<Crop>(mask_reply)? } catch { std.json.Bad { .. } => { assert false; Crop {} } }
+    assert crop.width > 0 && crop.height > 0 && crop.pixels.len() == crop.width * crop.height
+    let targets_payload = "{\"view\":${std.json.encode(pview)},\"trace\":${std.json.encode(ptrace)},\"crop\":${std.json.encode(crop)}}"
+    let targets_reply = request("profile_targets", std.bytes.of_str(targets_payload)) ?? ""
+    assert targets_reply.len() > 2 && targets_reply.starts_with("[")
+}
+
+test "polish and index seed keep the seed when their profile observations are absent" {
+    let parts = gesture_parts()
+    let state = gesture_state()
+    let seed = state.clone()
+    let host = gesture_host(parts, 0, 0.0)
+    let base = host.fit_identity(state.clone())
+    let outcome = index_seed(host, parts.body, state.clone(), seed.clone(), base, [], 0)
+    assert !outcome.evaluated
+    assert near(angle_component(outcome.state.angles, "foot_l", 0), 1.0, 1e-12)
+    let host2 = gesture_host(parts, 0, 0.0)
+    let polished = polish_hands(host2, parts.body, state.clone(), seed.clone(), [])
+    assert near(angle_component(polished.angles, "foot_l", 0), 1.0, 1e-12)
+    assert (named_get(polished.digits.global, "wristWidth") ?? 0.0) == 5.0
+}

@@ -1,0 +1,259 @@
+// Port of src/app/auto-align/drawing-hand-profile.js
+// Profile hand tracing, finger centres and forearm continuation.
+namespace humanoit.handalign
+
+priv fn arm_follow(g: [u8], w: u64, body: f64, x: f64, j: i64) -> Option<f64> {
+    if j < 0 { return .None }
+    let wf = w.to_i64()
+    let start = x.floor().to_i64()
+    if start < 2 || start >= wf - 2 { return .None }
+    let row = j.to_u64() * w
+    let i = start
+    let idx_start = row + start.to_u64()
+    if idx_start >= g.len() { return .None }
+    if g[idx_start] >= 145 {
+        for k in 1..=2 {
+            let left_idx = row + (start - k.to_i64()).to_u64()
+            if left_idx < g.len() && g[left_idx] < 145 { i = start - k.to_i64(); break }
+            let right_idx = row + (start + k.to_i64()).to_u64()
+            if right_idx < g.len() && g[right_idx] < 145 { i = start + k.to_i64(); break }
+        }
+    }
+    let idx = row + i.to_u64()
+    if idx >= g.len() || g[idx] >= 145 { return .None }
+    let a = i
+    let b = i
+    while a > 0 {
+        let prev = row + (a - 1).to_u64()
+        if prev < g.len() && g[prev] < 145 { a -= 1 } else { break }
+    }
+    while b < wf - 1 {
+        let next = row + (b + 1).to_u64()
+        if next < g.len() && g[next] < 145 { b += 1 } else { break }
+    }
+    if (b - a).to_f64() > body * 0.006 { return .None }
+    .Some(0.5 * (a + b + 1).to_f64())
+}
+
+priv fn arm_edges(view: View, top: i64, mut rows: Vec<Row>, offset: f64) -> bool {
+    let ink = match view.ink { .Some(v) => v, .None => return false }
+    let placement = view.placement
+    let step = placement.height / ink.h.to_f64()
+    if step <= 0.0 || rows.len() == 0 { return false }
+    let body = ink.stature / step
+    let previous = rows[rows.len() - 1]
+    let w = ink.w
+    let cx = placement.x - ink.origin.x - w.to_f64() * step * 0.5
+    let left = (previous.lo - cx) / step
+    let right = (previous.hi - cx) / step
+    let arm: Vec<Row> = []
+    let top_f = top.to_f64()
+    let j = top - 1
+    while j >= 0 && j.to_f64() >= top_f - 0.168 * body {
+        let a = arm_follow(ink.g, w, body, left, j)
+        let b = arm_follow(ink.g, w, body, right, j)
+        if a is .None || b is .None { break }
+        let av = a ?? 0.0
+        let bv = b ?? 0.0
+        if bv - av < 0.017 * body || bv - av > 0.065 * body { break }
+        left = av
+        right = bv
+        let k = (top - j).to_f64()
+        let blend = std.num.min(1.0, k / (0.073 * body))
+        arm.push(Row {
+            y: previous.y + k * step + blend * offset,
+            lo: cx + av * step,
+            hi: cx + bv * step,
+            arm: true,
+        })
+        j -= 1
+    }
+    if arm.len().to_f64() < body * 0.065 { return false }
+    for r in arm { rows.push(r.clone()) }
+    true
+}
+
+pub fn hand_profile(view: View, x: f64, y: f64, tip: f64) -> Option<Trace> {
+    let ink = match view.ink { .Some(v) => v, .None => return .None }
+    let w = ink.w
+    let h = ink.h
+    if w == 0 || h == 0 || w > 100_000 || h > 100_000 || w * h != ink.g.len() ||
+        !tip.is_finite() || !x.is_finite() || !y.is_finite() { return .None }
+    let placement = view.placement
+    let unit = placement.height / h.to_f64()
+    if unit <= 0.0 { return .None }
+    let body = ink.stature / unit
+    if !body.is_finite() || body < 400.0 || body > 200_000.0 { return .None }
+    let u = w.to_f64() / 2.0 + (ink.origin.x + x - placement.x) / unit
+    let v = h.to_f64() - (ink.origin.y + y - placement.y) / unit
+    let x0_f = std.num.max(0.0, (u - 0.10 * body).floor())
+    let x1_f = std.num.min(w.to_f64(), (u + 0.10 * body).ceil())
+    let y0_f = std.num.max(0.0, (v - 0.04 * body).floor())
+    let y1_f = std.num.min(h.to_f64(), (v + 0.13 * body).ceil())
+    if !(x1_f > x0_f && y1_f > y0_f) { return .None }
+    let x0 = x0_f.to_u64()
+    let x1 = x1_f.to_u64()
+    let y0 = y0_f.to_u64()
+    let y1 = y1_f.to_u64()
+    let width = x1 - x0
+    let height = y1 - y0
+    if width == 0 || height == 0 || width > 100000 || height > 100000 || width * height > 100_000_000 { return .None }
+    let ink_mask = Vec.filled<u8>(width * height, 0)
+    for j in 0..height {
+        for i in 0..width {
+            let gidx = (j + y0) * w + i + x0
+            if gidx < ink.g.len() {
+                ink_mask[j * width + i] = if ink.g[gidx] < 145 { 1 } else { 0 }
+            }
+        }
+    }
+    let queue = Vec.filled<u64>(ink_mask.len(), 0)
+    let result: Option<Trace> = .None
+    for root in 0..width {
+        if ink_mask[root] == 0 { continue }
+        queue[0] = root
+        ink_mask[root] = 0
+        let n: u64 = 1
+        let lines: Vec<Vec<u64>> = []
+        let k: u64 = 0
+        while k < n {
+            let q = queue[k]
+            let i = q % width
+            let j = q / width
+            if lines.len() <= j {
+                lines.reserve(j + 1 - lines.len())
+                while lines.len() <= j { lines.push([]) }
+            }
+            lines[j].push(i)
+            let b0 = if j > 0 { j - 1 } else { 0 }
+            let b1 = std.num.min(j + 1, height - 1)
+            let a0 = if i > 0 { i - 1 } else { 0 }
+            let a1 = std.num.min(i + 1, width - 1)
+            for b in b0..=b1 {
+                for a in a0..=a1 {
+                    let r = b * width + a
+                    if ink_mask[r] != 0 {
+                        ink_mask[r] = 0
+                        if n < queue.len() { queue[n] = r }
+                        n += 1
+                    }
+                }
+            }
+            k += 1
+        }
+        let end = y0.to_f64() + lines.len().to_f64()
+        if end < v + body * 0.065 || end > v + body * 0.12 || n.to_f64() > body * 2.0 { continue }
+        let divided: u64 = 0
+        let broad: u64 = 0
+        let narrow: u64 = 0
+        let rows: Vec<Row> = []
+        let line_count = lines.len()
+        for i in 0..line_count {
+            let line = lines[line_count - 1 - i]
+            line.sort()
+            let runs: Vec<Run> = []
+            for a in line {
+                if runs.len() > 0 {
+                    let last = runs[runs.len() - 1]
+                    if a == last.b.to_u64() + 1 {
+                        runs[runs.len() - 1] = Run { a: last.a, b: a.to_f64() }
+                        continue
+                    }
+                }
+                runs.push(Run { a: a.to_f64(), b: a.to_f64() })
+            }
+            if runs.len() == 0 { continue }
+            let point0 = runs[0]
+            let point_last = runs[runs.len() - 1]
+            let lo = placement.x - ink.origin.x + (x0.to_f64() + (point0.a + point0.b + 1.0 - w.to_f64()) * 0.5) * unit
+            let hi = placement.x - ink.origin.x + (x0.to_f64() + (point_last.a + point_last.b + 1.0 - w.to_f64()) * 0.5) * unit
+            let i_f = i.to_f64()
+            if i_f < body * 0.05 && runs.len() >= 4 { divided += 1 }
+            if hi - lo > ink.stature * 0.019 && hi - lo < ink.stature * 0.07 { broad += 1 }
+            if i_f > body * 0.025 && hi - lo < ink.stature * 0.012 { narrow += 1 }
+            let row_centers: Vec<f64> = []
+            if i_f < body * 0.041 {
+                let centers: Vec<f64> = []
+                for r in 1..runs.len() {
+                    let ra = runs[r - 1]
+                    let rb = runs[r]
+                    let pa = placement.x - ink.origin.x + (x0.to_f64() + (ra.a + ra.b + 1.0 - w.to_f64()) * 0.5) * unit
+                    let pb = placement.x - ink.origin.x + (x0.to_f64() + (rb.a + rb.b + 1.0 - w.to_f64()) * 0.5) * unit
+                    let gap = pb - pa
+                    if gap >= 0.004 * ink.stature && gap <= 0.013 * ink.stature {
+                        centers.push((pa + pb) / 2.0)
+                    }
+                }
+                if centers.len() >= 2 && centers.len() <= 5 {
+                    let start_c = if centers.len() > 4 { centers.len() - 4 } else { 0 }
+                    for c in start_c..centers.len() { row_centers.push(centers[c]) }
+                }
+            }
+            rows.push(Row { y: tip + i_f * unit, lo, hi, centers: row_centers })
+        }
+        if divided.to_f64() < body * 0.008
+            || broad.to_f64() < rows.len().to_f64() * 0.69
+            || narrow.to_f64() > rows.len().to_f64() * 0.06 {
+            continue
+        }
+        let split_indices: Vec<u64> = []
+        for i in 0..rows.len() {
+            if rows[i].centers.len() == 4 { split_indices.push(i) }
+        }
+        let inconsistent = split_indices.len().to_f64() < body * 0.009
+        if !inconsistent && split_indices.len() > 1 {
+            for k in 1..split_indices.len() {
+                let cur = rows[split_indices[k]]
+                let prev = rows[split_indices[k - 1]]
+                for j in 0..4 {
+                    if (cur.centers[j] - prev.centers[j]).abs() > 0.004 * ink.stature {
+                        inconsistent = true
+                    }
+                }
+            }
+        }
+        if inconsistent {
+            for i in 0..rows.len() { rows[i].centers.clear() }
+        }
+        let ends: Vec<Option<f64>> = [.None, .None, .None, .None]
+        let count: u64 = 0
+        for i in 0..rows.len() {
+            if rows[i].centers.len() == 0 { continue }
+            let n = rows[i].centers.len()
+            let next_len: Option<u64> = if i + 1 < rows.len() && rows[i + 1].centers.len() > 0 {
+                .Some(rows[i + 1].centers.len())
+            } else { .None }
+            if n < 4 && (n < count || next_len != .Some(n)) {
+                rows[i].centers.clear()
+                continue
+            }
+            if n > count && next_len == .Some(n) {
+                if n == count + 1 || n == 2 {
+                    let idx = if n == 2 { 0 } else { n - 1 }
+                    let iu = i.to_f64()
+                    let back = if i >= 2 { iu - 2.0 } else { 0.0 }
+                    ends[idx] = .Some(tip + back * unit)
+                }
+                count = n
+            }
+        }
+        if result is .Some(_) { return .None }
+        let offset = placement.y - ink.origin.y + (h.to_f64() - end + 0.5) * unit - tip
+        let arm = false
+        if offset.abs() < 0.03 * ink.stature {
+            arm = arm_edges(view, y0.to_i64(), mut rows, offset)
+        }
+        let trace = Trace {
+            rows,
+            tip,
+            thumb: .None,
+            step: unit,
+            profile: true,
+            ends,
+            arm,
+            bottom: end,
+        }
+        result = .Some(trace)
+    }
+    result
+}

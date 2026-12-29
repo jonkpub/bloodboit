@@ -1,0 +1,247 @@
+// WebAssembly proposals for humanoit.hands.plate_frame. Each export is a
+// bounds-checked adapter over the typed domain functions in
+// blood/hands/plate_frame.blood. All allocations and arithmetic stay in the
+// domain package; the host only packs and unpacks flat buffers.
+//
+// ABI notes for the JS adapter (src/extremities/finger-nail-fit.js):
+// - slice parameters arrive as (pointer, element_count) pairs, as in the
+//   other humanoit.wasm exports and src/blood.js invoke().
+// - plate_frame_surface returns the required f64 count (positive) and writes
+//   the packed surface when out is large enough; negative values are errors.
+// - plate_frame_sample is a raw f64 read over a prepared sampler block. It
+//   performs no allocation so the JS surface callback can call it directly.
+namespace humanoit.wasm
+
+priv fn plate_frame_names(data: [u8]) -> Option<Vec<str>> {
+    let list = Vec.new<str>()
+    if data.len() == 0 { return .Some(list) }
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < data.len() {
+        if data[i] == 0 {
+            let part = std.text.from_utf8_slice(data[start..i]) catch {
+                std.Malformed { .. } => return .None
+            }
+            list.push(part)
+            start = i + 1
+        }
+        i += 1
+    }
+    let last = std.text.from_utf8_slice(data[start..data.len()]) catch {
+        std.Malformed { .. } => return .None
+    }
+    list.push(last)
+    .Some(list)
+}
+
+priv fn plate_frame_meta_error(mut meta: [u32], code: u32, joint: u64) {
+    if meta.len() >= 3 {
+        meta[0] = 0xffff_ffff
+        meta[1] = code
+        if joint <= 0xffff_ffff { meta[2] = joint.to_u32() }
+    }
+}
+
+@export("humanoit_plate_frame_beds")
+pub fn plate_frame_beds(
+    joint_names: [u8],
+    joint_base: [f64],
+    joint_rotation: [f64],
+    offsets: [u32],
+    joint_ids: [u32],
+    anchor: [f64],
+    nail_mask: [f64],
+    triangles: [u32],
+    mut meta: [u32],
+    mut indices: [u32],
+    mut mask: [u32],
+    mut sample_at: [u32],
+    mut sample_weights: [f64],
+    mut faces: [u32],
+) -> bool {
+    if meta.len() < humanoit.hands.FRAME_META_LEN { return false }
+    meta[0] = 0
+    let .Some(names) = plate_frame_names(joint_names) else {
+        plate_frame_meta_error(mut meta, 1, 0)
+        return true
+    }
+    let maps = humanoit.hands.finger_beds(names, joint_base, joint_rotation,
+        offsets, joint_ids, anchor, nail_mask, triangles) catch {
+        humanoit.hands.FrameError.BadInput => {
+            plate_frame_meta_error(mut meta, 1, 0)
+            return true
+        }
+        humanoit.hands.FrameError.Insufficient { joint } => {
+            plate_frame_meta_error(mut meta, 2, joint)
+            return true
+        }
+        humanoit.hands.FrameError.MissingFaces { joint } => {
+            plate_frame_meta_error(mut meta, 3, joint)
+            return true
+        }
+    }
+    if maps.len() > humanoit.hands.FRAME_MAP_SLOTS { return false }
+    let total_indices: u64 = 0
+    let total_mask: u64 = 0
+    let total_samples: u64 = 0
+    let total_faces: u64 = 0
+    for m in 0..maps.len() {
+        total_indices += maps[m].indices.len()
+        total_mask += maps[m].mask.len()
+        total_samples += maps[m].samples.len()
+        total_faces += maps[m].faces.len()
+    }
+    if indices.len() < total_indices || mask.len() < total_mask ||
+       sample_at.len() < total_samples || sample_weights.len() < total_samples * 3 ||
+       faces.len() < total_faces {
+        plate_frame_meta_error(mut meta, 4, 0)
+        return true
+    }
+    meta[0] = maps.len().to_u32()
+    let at_indices: u64 = 0
+    let at_mask: u64 = 0
+    let at_samples: u64 = 0
+    let at_faces: u64 = 0
+    for m in 0..maps.len() {
+        let base = humanoit.hands.FRAME_META_HEADER + m * humanoit.hands.FRAME_META_STRIDE
+        meta[base] = maps[m].joint
+        meta[base + 1] = maps[m].side
+        meta[base + 2] = maps[m].digit
+        meta[base + 3] = at_indices.to_u32()
+        meta[base + 4] = maps[m].indices.len().to_u32()
+        meta[base + 5] = at_mask.to_u32()
+        meta[base + 6] = maps[m].mask.len().to_u32()
+        meta[base + 7] = at_samples.to_u32()
+        meta[base + 8] = maps[m].samples.len().to_u32()
+        meta[base + 9] = at_faces.to_u32()
+        meta[base + 10] = maps[m].faces.len().to_u32()
+        meta[base + 11] = 0
+        for q in 0..maps[m].indices.len() {
+            indices[at_indices + q] = maps[m].indices[q]
+        }
+        for q in 0..maps[m].mask.len() {
+            mask[at_mask + q] = maps[m].mask[q]
+        }
+        for q in 0..maps[m].samples.len() {
+            let s = maps[m].samples[q]
+            sample_at[at_samples + q] = s.at
+            sample_weights[3 * (at_samples + q)] = s.w0
+            sample_weights[3 * (at_samples + q) + 1] = s.w1
+            sample_weights[3 * (at_samples + q) + 2] = s.w2
+        }
+        for q in 0..maps[m].faces.len() {
+            faces[at_faces + q] = maps[m].faces[q]
+        }
+        at_indices += maps[m].indices.len()
+        at_mask += maps[m].mask.len()
+        at_samples += maps[m].samples.len()
+        at_faces += maps[m].faces.len()
+    }
+    true
+}
+
+@export("humanoit_plate_frame_frame")
+pub fn plate_frame_frame(
+    points: [f64],
+    weights: [f64],
+    has_alignment: bool,
+    alignment: [f64],
+    mut out: [f64],
+) -> bool {
+    if out.len() < 13 || points.len() % 3 != 0 || weights.len() != points.len() {
+        return false
+    }
+    let selected: Option<humanoit.hands.FrameMat3> = if has_alignment {
+        if alignment.len() < 9 { return false }
+        .Some(humanoit.hands.FrameMat3 {
+            e0: alignment[0], e1: alignment[1], e2: alignment[2],
+            e3: alignment[3], e4: alignment[4], e5: alignment[5],
+            e6: alignment[6], e7: alignment[7], e8: alignment[8],
+        })
+    } else {
+        .None
+    }
+    let .Some(frame) = humanoit.hands.finger_frame(points, weights, selected) else {
+        return false
+    }
+    out[0] = frame.origin.x
+    out[1] = frame.origin.y
+    out[2] = frame.origin.z
+    out[3] = frame.x.x
+    out[4] = frame.x.y
+    out[5] = frame.x.z
+    out[6] = frame.y.x
+    out[7] = frame.y.y
+    out[8] = frame.y.z
+    out[9] = frame.z.x
+    out[10] = frame.z.y
+    out[11] = frame.z.z
+    out[12] = frame.radius
+    true
+}
+
+@export("humanoit_plate_frame_surface")
+pub fn plate_frame_surface(
+    joint: u32,
+    sign: f64,
+    sample_at: [u32],
+    sample_weights: [f64],
+    indices_in: [u32],
+    faces_in: [u32],
+    rest: [f64],
+    rotations: [f64],
+    mut out: [f64],
+) -> i32 {
+    if sample_weights.len() % 3 != 0 || sample_at.len() != sample_weights.len() / 3 {
+        return -1
+    }
+    let samples = Vec.with_capacity<humanoit.hands.FrameSample>(sample_at.len())
+    for i in 0..sample_at.len() {
+        samples.push(humanoit.hands.FrameSample {
+            at: sample_at[i],
+            w0: sample_weights[3 * i],
+            w1: sample_weights[3 * i + 1],
+            w2: sample_weights[3 * i + 2],
+        })
+    }
+    let indices = Vec.with_capacity<u32>(indices_in.len())
+    for i in 0..indices_in.len() { indices.push(indices_in[i]) }
+    let faces = Vec.with_capacity<u32>(faces_in.len())
+    for i in 0..faces_in.len() { faces.push(faces_in[i]) }
+    let map = humanoit.hands.FrameMap {
+        side: 0,
+        digit: 0,
+        sign,
+        joint,
+        bed: humanoit.hands.FrameBed { lo: 0.0, hi: 0.0, center: 0.0, radius: 0.0,
+            crest: 0.0, crest_tip: 0.0 },
+        indices,
+        mask: Vec.new<u32>(),
+        samples,
+        faces,
+    }
+    let surface = humanoit.hands.finger_bed_surface(map, rest, rotations) catch {
+        humanoit.hands.FrameError.BadInput => return -1,
+        humanoit.hands.FrameError.MissingFaces { .. } => return -2,
+        humanoit.hands.FrameError.Insufficient { .. } => return -3,
+    }
+    let required = humanoit.hands.pack_frame_surface(surface, mut out)
+    if required > 0x7fff_ffff { return -4 }
+    required.to_i32()
+}
+
+@export("humanoit_plate_frame_sample")
+pub fn plate_frame_sample(
+    tri_points: [f64],
+    cell_keys: [f64],
+    cell_offsets: [u32],
+    cell_triangles: [u32],
+    offset: f64,
+    axis_cos: f64,
+    axis_sin: f64,
+    a: f64,
+    b: f64,
+) -> f64 {
+    humanoit.hands.frame_surface_value(tri_points, cell_keys, cell_offsets,
+        cell_triangles, offset, axis_cos, axis_sin, a, b)
+}

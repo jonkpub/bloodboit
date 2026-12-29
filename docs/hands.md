@@ -56,7 +56,9 @@ and options. For labels, units and grouping use
 and `fingers`. Use `--set ID VALUE` more than once to combine changes.
 `hand edit --preset` keeps existing overrides; remove unwanted ones with
 `--reset ID`. The CLI refuses to overwrite a file, including a companion
-GLB or PNG.
+GLB or PNG. For generated source, choose a lowercase identifier such as
+`hand_study`. Avoid `tests` and names ending in `_tests` or `_spec`:
+Blood reserves these for test modules.
 
 The preset names are `neutral`, `relaxed`, `open`, `fan`, `pinch`, `point`,
 `hold` and `fist`. Make a copy of a recipe before changing it in a text
@@ -83,11 +85,23 @@ JSON or a 32 MiB GLB and rejects duplicate and unknown recipe fields.
 ## In a Blood project
 
 Use Blood 0.0.25. The [hands package](../blood/hands/package.blood) has no
-host capabilities or external dependencies. For the ZIP example, unpack
-`hand_study.zip` in its own directory. Copy this checkout's `blood/hands/`
-directory to `native/blood/hands/` there. Run `blood check` from `native/`.
-The ZIP supplies a workspace and a `studio` package with three functions:
+host capabilities or external dependencies. Unpack `hand_study.zip` in a
+new directory. From its `native/` folder:
 
+```sh
+blood pkg fetch
+blood --frozen test blood/studio --engine native
+blood --frozen run write_hand.main -- rebuilt.glb
+```
+
+The first command downloads the public `humanoit.hands` library from the
+revision in `package.lock`. Once it is cached, both frozen commands work
+offline. Edit the settings in `blood/studio/hand_study.blood`, then rerun
+the writer with a new filename. It never replaces an existing file. Copy
+the result to `bloodshot/src/examples/studies/hand_study.glb` to use that
+pose in the film. A timeline still is a separate export.
+
+The `studio` package exposes three functions:
 - `hand_study_design()` returns the typed settings.
 - `hand_study_model()` returns `Option<humanoit.hands.Hand>` with skin,
   nails, bounds, landmark names and coordinates.
@@ -161,6 +175,27 @@ cd ../bloodshot
 ./scripts/bloodshot project still target/plate.json --at f72 -o target/frame.png
 ```
 
+## Hands in the character editor
+
+When a character package is installed, the editor uses its fitted body mesh.
+Blood builds the palm and finger landmarks, seats the nail plates on the
+posed fingers, deforms the surrounding skin and supplies the vein and skin
+shader code. You can transfer a hand or foot identity to another character
+without copying the body, materials library or global pose.
+
+Drawing alignment can use a visible thumb gap and individual fingertip
+tracks to constrain a pose. It samples each requested image row once,
+compares the projected arm with the marked outline and checks for crossed
+fingers and folded triangles. If a sleeve hides the hand or the scan is
+ambiguous, the fitter can decline the observation. Check the resulting hand
+from another angle before saving it.
+
+The browser supplies the image and camera callbacks, schedules fitting
+passes and applies the results. See the [alignment library](../blood/handalign/),
+[appearance library](../blood/handdetail/) and [editor adapters](../src/extremities/).
+These character tools require local packages. The standalone workflows above
+do not.
+
 ## Verification and limits
 
 [Native tests](../blood/hands/) use synthetic meshes and procedural hands.
@@ -171,7 +206,7 @@ installation. Use a separate `HUMANOIT_HOME` when testing local Companion
 staging.
 
 ```sh
-blood --frozen test blood/hands --all-reaching --engine native
+blood --frozen test blood/hands blood/handalign blood/handdetail --all-reaching --engine native
 npm run build:blood
 npm run test:hands
 npm run build:web

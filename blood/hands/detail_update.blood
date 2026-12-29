@@ -1,0 +1,253 @@
+namespace humanoit.hands
+
+// A binding owns the packed rows. The same code can update borrowed host
+// buffers, retaining only the driver and per-hand state between frames.
+pub fn rebind(mut batch: DetailBatch, positions: [f32]) -> bool {
+    rebind_rows(mut batch.hands, batch.entries, batch.folds, mut batch.drivers, positions)
+}
+
+pub fn update(mut batch: DetailBatch, mut positions: [f32], normal: [f32],
+              mut field: [f32], mut relief: [f32]) -> Option<bool> {
+    update_rows(mut batch.hands, batch.entries, batch.folds, mut batch.drivers,
+        mut positions, normal, mut field, mut relief)
+}
+
+pub fn rebind_rows(mut state: [f64], bound: [f64], creases: [f64], mut rays: [f64],
+                   positions: [f32]) -> bool {
+    if state.len() % HAND_COLUMNS != 0 || bound.len() % ENTRY_COLUMNS != 0 ||
+        creases.len() % FOLD_COLUMNS != 0 || rays.len() % DRIVER_COLUMNS != 0 {
+        return false
+    }
+    let hand_rows = state.len() / HAND_COLUMNS
+    let fold_rows = creases.len() / FOLD_COLUMNS
+    let driver_rows = rays.len() / DRIVER_COLUMNS
+    for h in 0..hand_rows {
+        let side = state[h * HAND_COLUMNS + H_SIDE]
+        let previous = state[h * HAND_COLUMNS + H_PREVIOUS]
+        if (side != 0.0 && side != 1.0) || !previous.is_finite() ||
+            !state[h * HAND_COLUMNS + H_SPAN].is_finite() ||
+            !state[h * HAND_COLUMNS + H_WEB_FLUSH].is_finite() ||
+            !state[h * HAND_COLUMNS + H_TENDON_FLEX].is_finite() ||
+            !state[h * HAND_COLUMNS + H_TENDON_LIGHT].is_finite() { return false }
+    }
+    for r in 0..driver_rows {
+        let at = r * DRIVER_COLUMNS
+        let hand = rays[at + D_HAND]
+        if !whole_index(hand) || hand >= hand_rows.to_f64() ||
+            !valid_offset(rays[at + D_A_K], positions.len()) ||
+            !valid_offset(rays[at + D_B_K], positions.len()) { return false }
+    }
+    for r in 0..fold_rows {
+        let hand = creases[r * FOLD_COLUMNS + F_HAND]
+        if !whole_index(hand) || hand >= hand_rows.to_f64() { return false }
+    }
+    let has_folds = Vec.filled<bool>(hand_rows, false)
+    for r in 0..fold_rows {
+        let hand = creases[r * FOLD_COLUMNS + F_HAND].to_u64()
+        has_folds[hand] = true
+    }
+    for h in 0..hand_rows {
+        if has_folds[h] {
+            if !valid_offset(state[h * HAND_COLUMNS + H_WEB_THUMB_K], positions.len()) ||
+                !valid_offset(state[h * HAND_COLUMNS + H_WEB_INDEX_K], positions.len()) {
+                return false
+            }
+        }
+    }
+    for r in 0..driver_rows {
+        let at = r * DRIVER_COLUMNS
+        let a = rays[at + D_A_K].to_u64()
+        let b = rays[at + D_B_K].to_u64()
+        rays[at + D_REST] = length_at(positions, a, b)
+        rays[at + D_DRIVE] = 0.0
+    }
+    for h in 0..hand_rows {
+        let at = h * HAND_COLUMNS
+        state[at + H_SPAN] = if has_folds[h] {
+            let thumb = state[at + H_WEB_THUMB_K].to_u64()
+            let index = state[at + H_WEB_INDEX_K].to_u64()
+            length_at(positions, thumb, index)
+        } else { 0.0 }
+    }
+    true
+}
+
+priv fn batch_shape(state: [f64], bound: [f64], creases: [f64], rays: [f64]) -> bool {
+    if state.len() % HAND_COLUMNS != 0 || bound.len() % ENTRY_COLUMNS != 0 ||
+        creases.len() % FOLD_COLUMNS != 0 || rays.len() % DRIVER_COLUMNS != 0 {
+        return false
+    }
+    let hands = state.len() / HAND_COLUMNS
+    let drivers = rays.len() / DRIVER_COLUMNS
+    for h in 0..hands {
+        let at = h * HAND_COLUMNS
+        let side = state[at + H_SIDE]
+        if side != 0.0 && side != 1.0 { return false }
+        if !state[at + H_PREVIOUS].is_finite() ||
+            !state[at + H_SPAN].is_finite() ||
+            !state[at + H_WEB_FLUSH].is_finite() ||
+            !state[at + H_TENDON_FLEX].is_finite() ||
+            !state[at + H_TENDON_LIGHT].is_finite() { return false }
+    }
+    for r in 0..drivers {
+        let at = r * DRIVER_COLUMNS
+        let hand = rays[at + D_HAND]
+        if !whole_index(hand) || hand >= hands.to_f64() { return false }
+    }
+    for r in 0..bound.len() / ENTRY_COLUMNS {
+        let at = r * ENTRY_COLUMNS
+        let hand = bound[at + E_HAND]
+        if !whole_index(hand) || hand >= hands.to_f64() { return false }
+        if !bound[at + E_LIGHT].is_finite() || !bound[at + E_WALL].is_finite() ||
+            !bound[at + E_SHIFT].is_finite() ||
+            !bound[at + E_TENDON].is_finite() { return false }
+        let d = bound[at + E_DRIVER]
+        if d != -1.0 {
+            if !whole_index(d) || d >= drivers.to_f64() { return false }
+            if rays[d.to_u64() * DRIVER_COLUMNS + D_HAND] != hand { return false }
+        }
+    }
+    for r in 0..creases.len() / FOLD_COLUMNS {
+        let at = r * FOLD_COLUMNS
+        let hand = creases[at + F_HAND]
+        if !whole_index(hand) || hand >= hands.to_f64() { return false }
+        if !creases[at + F_LIGHT].is_finite() ||
+            !creases[at + F_WARMTH].is_finite() ||
+            !creases[at + F_WALL].is_finite() ||
+            !creases[at + F_RIM].is_finite() { return false }
+    }
+    true
+}
+
+// Recompute the tendon response and pressure at the web of each thumb.
+pub fn update_rows(mut state: [f64], bound: [f64], creases: [f64], mut rays: [f64],
+                   mut positions: [f32], normal: [f32], mut field: [f32],
+                   mut relief: [f32]) -> Option<bool> {
+    if !batch_shape(state, bound, creases, rays) { return .None }
+    let hands = state.len() / HAND_COLUMNS
+    let entries = bound.len() / ENTRY_COLUMNS
+    let folds = creases.len() / FOLD_COLUMNS
+    let drivers = rays.len() / DRIVER_COLUMNS
+    let has_folds = Vec.filled<bool>(hands, false)
+    for r in 0..folds {
+        let at = r * FOLD_COLUMNS
+        let hand = creases[at + F_HAND].to_u64()
+        has_folds[hand] = true
+        let m = creases[at + F_M]
+        if !valid_slot(m, field.len()) || !valid_slot(m, relief.len()) { return .None }
+    }
+    for r in 0..drivers {
+        let at = r * DRIVER_COLUMNS
+        if !valid_offset(rays[at + D_A_K], positions.len()) ||
+            !valid_offset(rays[at + D_B_K], positions.len()) ||
+            !rays[at + D_REST].is_finite() ||
+            !rays[at + D_DRIVE].is_finite() { return .None }
+    }
+    for r in 0..entries {
+        let at = r * ENTRY_COLUMNS
+        let k = bound[at + E_K]
+        let m = bound[at + E_M]
+        if !valid_offset(k, positions.len()) || !valid_offset(k, normal.len()) ||
+            !valid_slot(m, relief.len()) { return .None }
+    }
+    for h in 0..hands {
+        if !has_folds[h] && state[h * HAND_COLUMNS + H_SPAN] != 0.0 { return .None }
+        if has_folds[h] {
+            if !valid_offset(state[h * HAND_COLUMNS + H_WEB_THUMB_K], positions.len()) ||
+                !valid_offset(state[h * HAND_COLUMNS + H_WEB_INDEX_K], positions.len()) {
+                return .None
+            }
+        }
+    }
+    let changed = false
+    for h in 0..hands {
+        let hand_value = h.to_f64()
+        let hat = h * HAND_COLUMNS
+        let span = state[hat + H_SPAN]
+        if span > 0.001 {
+            let thumb = state[hat + H_WEB_THUMB_K].to_u64()
+            let index = state[hat + H_WEB_INDEX_K].to_u64()
+            let width = length_at(positions, thumb, index)
+            let gain = 0.01 * state[hat + H_WEB_FLUSH] *
+                hand_smooth(1.08, 0.75, width / span)
+            let previous = state[hat + H_PREVIOUS]
+            if gain != previous {
+                state[hat + H_PREVIOUS] = gain
+                for r in 0..folds {
+                    let at = r * FOLD_COLUMNS
+                    if creases[at + F_HAND] != hand_value { continue }
+                    let m = creases[at + F_M].to_u64()
+                    let wall = creases[at + F_WALL]
+                    field[m] = (creases[at + F_WARMTH] +
+                        gain * (4.3 * wall + 3.6 * creases[at + F_RIM])).to_f32()
+                    relief[m + 2] = (creases[at + F_LIGHT] - gain * wall).to_f32()
+                }
+                changed = true
+            }
+        }
+        let tendon_flex = state[hat + H_TENDON_FLEX]
+        for r in 0..drivers {
+            let at = r * DRIVER_COLUMNS
+            if rays[at + D_HAND] != hand_value { continue }
+            let rest = rays[at + D_REST]
+            if rest < 0.01 { continue }
+            let a = rays[at + D_A_K].to_u64()
+            let b = rays[at + D_B_K].to_u64()
+            let strain = length_at(positions, a, b) / rest - 1.0
+            rays[at + D_DRIVE] = 0.01 * tendon_flex *
+                (hand_smooth(0.001, 0.06, strain) * 0.48 -
+                 hand_smooth(-0.001, -0.08, strain) * 0.38)
+        }
+        let previous = state[hat + H_PREVIOUS]
+        let tendon_light = state[hat + H_TENDON_LIGHT]
+        for r in 0..entries {
+            let at = r * ENTRY_COLUMNS
+            if bound[at + E_HAND] != hand_value { continue }
+            let k = bound[at + E_K].to_u64()
+            let m = bound[at + E_M].to_u64()
+            let light = bound[at + E_LIGHT]
+            let wall = bound[at + E_WALL]
+            let shift = bound[at + E_SHIFT]
+            let tendon = bound[at + E_TENDON]
+            let driver = bound[at + E_DRIVER]
+            let extra = if driver >= 0.0 {
+                tendon * rays[driver.to_u64() * DRIVER_COLUMNS + D_DRIVE]
+            } else { 0.0 }
+            let lift = hand_clamp(shift + extra, -0.65, 2.75)
+            if tendon != 0.0 {
+                relief[m + 2] = (light + (0.003 * tendon_light) * (tendon + extra) -
+                    wall * previous).to_f32()
+            }
+            let metres = 0.001 * lift
+            positions[k] = (positions[k].to_f64() + metres * normal[k].to_f64()).to_f32()
+            positions[k + 1] = (positions[k + 1].to_f64() + metres * normal[k + 1].to_f64()).to_f32()
+            positions[k + 2] = (positions[k + 2].to_f64() + metres * normal[k + 2].to_f64()).to_f32()
+        }
+    }
+    .Some(changed)
+}
+
+
+// Clear every sample slot owned by the batch. Like JS dispose it keeps the
+// batch alive and spares vertices that were not chart samples.
+pub fn dispose(batch: DetailBatch, mut field: [f32], mut vein: [f32], mut style: [f32],
+               mut relief: [f32]) -> bool {
+    for vertex in batch.vertices {
+        let i = vertex.to_u64()
+        let m = 4 * i
+        if !valid_slot(m.to_f64(), field.len()) || !valid_slot(m.to_f64(), vein.len()) ||
+            !valid_slot(m.to_f64(), style.len()) || !valid_slot(m.to_f64(), relief.len()) {
+            return false
+        }
+    }
+    for vertex in batch.vertices {
+        let m = 4 * vertex.to_u64()
+        for j in 0..4 {
+            field[m + j] = 0.0
+            vein[m + j] = 0.0
+            style[m + j] = 0.0
+            relief[m + j] = 0.0
+        }
+    }
+    true
+}

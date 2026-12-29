@@ -1,0 +1,808 @@
+// Port of src/app/auto-align/drawing-hands.js
+// Hand scanlines, digit sections, bounded refinement controls and side-arm fit.
+namespace humanoit.handalign
+
+pub fn view_cuts(view: View, t: f64) -> Vec<Run> {
+    if view.cuts.len() > 0 {
+        for sample in view.cuts {
+            if (sample.t - t).abs() <= 1e-12 {
+                return sample.runs.clone()
+            }
+        }
+        return Vec.new<Run>()
+    }
+    let mask = match view.mask { .Some(v) => v, .None => return Vec.new<Run>() }
+    if mask.h == 0 || mask.w == 0 || !(view.placement.height > 0.0) { return Vec.new<Run>() }
+    let y_f = mask.h.to_f64() * (1.0 - (view.origin.y + t * view.stature - view.placement.y) / view.placement.height)
+    if !y_f.is_finite() || y_f < 0.0 || y_f >= mask.h.to_f64() { return Vec.new<Run>() }
+    let y = y_f.floor().to_i64()
+    if y < 0 || y.to_u64() >= mask.h || y.to_u64() >= mask.rows.len() { return Vec.new<Run>() }
+    let runs: Vec<Run> = []
+    let scale = view.placement.height / mask.h.to_f64()
+    let center = mask.w.to_f64() / 2.0
+    for run in mask.rows[y.to_u64()] {
+        runs.push(Run {
+            a: view.placement.x - view.origin.x + (run.a - center) * scale,
+            b: view.placement.x - view.origin.x + (run.b - center) * scale,
+        })
+    }
+    runs
+}
+
+// On a turnaround the hand is the detached run outside the hip. A thumb
+// can appear as a shorter, separate run inside the four fingers. The
+// profile can supply depth once a frontal or rear view shows this gap.
+priv fn trace_add(mut runs: Vec<Run>, r: Run, sign: i64, x: f64, height: f64) {
+    let a = if sign > 0 { r.a } else { -r.b }
+    let b = if sign > 0 { r.b } else { -r.a }
+    if a > x - height * 0.057 && b < x + height * 0.093 { runs.push(Run { a, b }) }
+}
+
+// A callback-backed drawing has to be sampled on the host. Compute the
+// pixel centers once here; the original drawing supplies only the runs.
+@derive(Copy)
+pub struct TraceGrid {
+    pub center: f64
+    pub first: i64
+    pub count: u64
+    pub step: f64
+}
+
+pub fn trace_grid(view: View, height: f64, y: f64) -> Option<TraceGrid> {
+    if !height.is_finite() || height <= 0.0 || !y.is_finite() ||
+        !view.stature.is_finite() || view.stature <= 0.0 { return .None }
+    let step = if view.pixel > 0 { view.placement.height / view.pixel.to_f64() } else { height / 1000.0 }
+    if !step.is_finite() || step <= 0.0 || height / step > 200_000.0 { return .None }
+    let floor = if view.pixel > 0 { view.placement.y - view.origin.y + step * 0.5 } else { y }
+    let center = floor + js_round((y - floor) / step) * step
+    if !center.is_finite() { return .None }
+    let first = (-0.13 * height / step).ceil().to_i64()
+    let last = (0.032 * height / step).floor().to_i64()
+    .Some(TraceGrid { center, first, count: (last - first + 1).to_u64(), step })
+}
+
+pub fn hand_trace(view: View, sign: i64, height: f64, x: f64, y: f64) -> Option<Trace> {
+    trace_samples(view, sign, height, x, y, [], [])
+}
+
+// Offsets count pairs, not bytes. Supplying neither buffer selects a native
+// drawing; otherwise even an empty row has an explicit offset.
+pub fn trace_samples(view: View, sign: i64, height: f64, x: f64, y: f64,
+                     offsets: [u32], pairs: [f64]) -> Option<Trace> {
+    if !x.is_finite() || (sign != 1 && sign != -1) { return .None }
+    let .Some(grid) = trace_grid(view, height, y) else { return .None }
+    if offsets.len() > 0 {
+        if offsets.len() != grid.count + 1 || offsets[0] != 0 ||
+            offsets[grid.count].to_u64() * 2 != pairs.len() { return .None }
+        for i in 0..grid.count {
+            if offsets[i] > offsets[i + 1] { return .None }
+        }
+    } else if pairs.len() > 0 { return .None }
+    let rows = Vec.with_capacity<Row>(grid.count)
+    let step = grid.step
+    for i in 0..grid.count {
+        let level = grid.center + (grid.first + i.to_i64()).to_f64() * step
+        let runs: Vec<Run> = []
+        if offsets.len() > 0 {
+            for j in offsets[i].to_u64()..offsets[i + 1].to_u64() {
+                let a = pairs[2 * j]
+                let b = pairs[2 * j + 1]
+                if !a.is_finite() || !b.is_finite() { return .None }
+                trace_add(mut runs, Run { a, b }, sign, x, height)
+            }
+        } else {
+            for r in view_cuts(view, level / view.stature) {
+                trace_add(mut runs, r, sign, x, height)
+            }
+        }
+        if runs.len() > 0 {
+            runs.sort_by { a, b => if a.a < b.a { .Less } else if a.a > b.a { .Greater } else { .Equal } }
+            let lo = runs[0].a
+            let edge = runs[0].b
+            let hi = runs[runs.len() - 1].b
+            let split = runs.len() > 1 && runs[1].a - edge > 0.002
+                && edge - lo < (hi - lo) * 0.47
+                && level < y - 0.02 * height && level > y - 0.078 * height
+            rows.push(Row {
+                y: level,
+                lo,
+                hi,
+                continuous: runs.len() == 1,
+                thumb: if split { .Some(edge) } else { .None },
+                finger: if split { .Some(runs[1].a) } else { .None },
+                centers: Vec.new<f64>(),
+                arm: false,
+            })
+        }
+    }
+    if rows.len() == 0 || rows.len().to_f64() * step < 0.08 * height { return .None }
+    let first_y = rows[0].y
+    if first_y < y - height * 0.12 || first_y > y - height * 0.066 { return .None }
+    for i in 0..rows.len() {
+        if (rows[i].y - first_y - step * i.to_f64()).abs() > step * 0.1 { return .None }
+    }
+    let gap: Vec<f64> = []
+    for r in rows {
+        if r.finger is .Some(_) { gap.push(r.y) }
+    }
+    if gap.len() < 3 || gap.len().to_f64() * step < 0.006 * height { return .None }
+    .Some(Trace {
+        rows,
+        tip: first_y,
+        thumb: .Some(gap[0]),
+        step,
+        profile: false,
+        ends: Vec.new<Option<f64>>(),
+        arm: false,
+        bottom: 0.0,
+    })
+}
+
+pub fn hand_sections_prepare(body: Body, side: str, profile: bool) -> HandSections {
+    let owner = digit_owner(body, side)
+    let sign = if side == "left" { 1.0 } else { -1.0 }
+    let limit = if profile { 0.22 } else { 0.32 }
+    let triangles = body.triangles
+    let anchor = body.anchor
+    let edges: Vec<SectionEdge> = []
+    let vertices: Vec<u64> = []
+    let seen = Vec.filled<bool>(anchor.len(), false)
+    if triangles.len() > 0 {
+        for i in 0..triangles.len() {
+            let a = triangles[i]
+            let b = if i % 3 == 2 {
+                if i < 2 { continue }
+                triangles[i - 2]
+            } else {
+                if i + 1 >= triangles.len() { continue }
+                triangles[i + 1]
+            }
+            if a >= owner.len() || b >= owner.len() { continue }
+            let a3 = 3 * a
+            let b3 = 3 * b
+            if a3 + 1 >= anchor.len() || b3 >= anchor.len() { continue }
+            if sign * anchor[a3] < limit || anchor[a3 + 1] < 0.8 { continue }
+            let da = if a < owner.len() { owner[a] } else { -1 }
+            let db = if b < owner.len() { owner[b] } else { -1 }
+            let digit = if da == db { da } else { -1 }
+            edges.push(SectionEdge { a: a3, b: b3, digit })
+            if a3 < seen.len() && !seen[a3] {
+                seen[a3] = true
+                vertices.push(a3)
+            }
+            if b3 < seen.len() && !seen[b3] {
+                seen[b3] = true
+                vertices.push(b3)
+            }
+        }
+    }
+    HandSections { edges, vertices, anchor_len: anchor.len() }
+}
+
+priv fn section_coord(p: [f64], projected: [f64], use_projected: bool, index: u64) -> f64 {
+    if use_projected {
+        if index < projected.len() { projected[index] } else { std.f64.NAN }
+    } else {
+        if index < p.len() { p[index] } else { std.f64.NAN }
+    }
+}
+
+pub fn hand_sections_eval(
+    sections: HandSections,
+    p: [f64],
+    trace: Trace,
+    view: View,
+    profile: bool,
+    side: str,
+) -> Option<SectionOutput> {
+    let sign = if side == "left" { 1.0 } else { -1.0 }
+    let axis: u64 = if profile && !view.camera { 2 } else { 0 }
+    let facing = if view.angle == "Back" { -sign } else { sign }
+    let direction = if view.camera {
+        if profile { 1.0 } else { facing }
+    } else {
+        if profile { -1.0 } else { sign }
+    }
+    let projected = Vec.filled<f64>(sections.anchor_len, 0.0)
+    if view.camera {
+        for v in sections.vertices {
+            let vertex = v / 3
+            match project_view_point(view, p, vertex) {
+                .Some((qx, qy)) => {
+                    if v + 1 < projected.len() {
+                        projected[v] = qx - view.origin.x
+                        projected[v + 1] = qy - view.origin.y
+                    }
+                }
+                .None => return .None,
+            }
+        }
+    }
+    let use_proj = view.camera
+    let cuts: Vec<SectionCut> = []
+    for r in trace.rows {
+        let has_digits = r.centers.len() > 0 || (r.continuous && r.y <= trace.tip + 0.045)
+        let digits = if has_digits {
+            Vec.filled<Run>(4, Run { a: std.f64.INFINITY, b: std.f64.NEG_INFINITY })
+        } else {
+            Vec.new<Run>()
+        }
+        cuts.push(SectionCut {
+            lo: std.f64.INFINITY,
+            hi: std.f64.NEG_INFINITY,
+            thumb: std.f64.NEG_INFINITY,
+            finger: std.f64.INFINITY,
+            digits,
+        })
+    }
+    let end = std.f64.INFINITY
+    let thumb_end = std.f64.INFINITY
+    let ends = Vec.filled<f64>(4, std.f64.INFINITY)
+    let row_count = trace.rows.len()
+    let last_y = if row_count > 0 { trace.rows[row_count - 1].y } else { std.f64.NEG_INFINITY }
+    for e in sections.edges {
+        let a = e.a
+        let b = e.b
+        let id = e.digit
+        let u = section_coord(p, projected, use_proj, a + 1)
+        let v = section_coord(p, projected, use_proj, b + 1)
+        if v <= u { continue }
+        if u < end { end = u }
+        if id == 0 && u < thumb_end { thumb_end = u }
+        if id > 0 && id <= 4 {
+            let idx = (id - 1).to_u64()
+            if u < ends[idx] { ends[idx] = u }
+        }
+        if row_count == 0 || u > last_y { continue }
+        let raw_start = ((u - trace.tip) / trace.step).floor()
+        let start: i64 = if !raw_start.is_finite() {
+            0
+        } else {
+            let s = raw_start.to_i64()
+            if s < 0 { 0 } else if s >= row_count.to_i64() { row_count.to_i64() - 1 } else { s }
+        }
+        let mut_j = start
+        while mut_j > 0 && trace.rows[(mut_j - 1).to_u64()].y >= u { mut_j -= 1 }
+        while mut_j >= 0 && mut_j.to_u64() < row_count {
+            let row_y = trace.rows[mut_j.to_u64()].y
+            if !(row_y < v) { break }
+            if row_y < u { mut_j += 1; continue }
+            let ca = section_coord(p, projected, use_proj, a + axis)
+            let cb = section_coord(p, projected, use_proj, b + axis)
+            let x = direction * (ca + (cb - ca) * (row_y - u) / (v - u))
+            let j = mut_j.to_u64()
+            if x < cuts[j].lo { cuts[j].lo = x }
+            if x > cuts[j].hi { cuts[j].hi = x }
+            if id == 0 {
+                if x > cuts[j].thumb { cuts[j].thumb = x }
+            } else {
+                if x < cuts[j].finger { cuts[j].finger = x }
+            }
+            if cuts[j].digits.len() > 0 && id > 0 && id <= 4 {
+                let di = (id - 1).to_u64()
+                let d = cuts[j].digits[di]
+                let na = if x < d.a { x } else { d.a }
+                let nb = if x > d.b { x } else { d.b }
+                cuts[j].digits[di] = Run { a: na, b: nb }
+            }
+            mut_j += 1
+        }
+    }
+    .Some(SectionOutput { cuts, end, thumb_end, ends })
+}
+
+pub struct ParamSpec {
+    pub name: str
+    pub axis: Axis
+    pub unit: f64
+    pub lo: f64
+    pub hi: f64
+    pub start: f64
+}
+
+priv fn spec_param(spec: ParamSpec) -> FitParam {
+    FitParam {
+        name: spec.name.clone(),
+        axis: spec.axis,
+        unit: spec.unit,
+        lo: spec.lo / spec.unit,
+        hi: spec.hi / spec.unit,
+        start: spec.start / spec.unit,
+    }
+}
+
+priv fn refine_specs(state: HandState, has_profile: bool, profile_arm: bool) -> Vec<ParamSpec> {
+    let out: Vec<ParamSpec> = []
+    if state.detail is .Some(detail) {
+        let base = named_get(detail.local_contours, "forearmLength") ?? 0.0
+        out.push(ParamSpec { name: "forearmLength", axis: .Contour, unit: 2.0, lo: -20.0 - base, hi: 20.0 - base, start: 0.0 })
+        if profile_arm {
+            out.push(ParamSpec { name: "upperarm", axis: .Angle(2), unit: 0.35, lo: -5.0, hi: 5.0, start: 0.0 })
+            for i in 1..=10 {
+                let id = "Armdepth${i}"
+                let arm_base = named_get(detail.local_contours, id) ?? 0.0
+                out.push(ParamSpec { name: id, axis: .Contour, unit: 1.2, lo: -10.0 - arm_base, hi: 10.0 - arm_base, start: 0.0 })
+            }
+        }
+    }
+    let roll = angle_component(state.angles, "hand_l", 0)
+    out.push(ParamSpec { name: "hand", axis: .Angle(0), unit: 2.0, lo: -8.0 - roll, hi: 40.0 - roll, start: if roll.abs() < 8.0 { 22.0 - roll } else { 0.0 } })
+    out.push(ParamSpec { name: "lowerarm", axis: .Angle(1), unit: 0.25, lo: -1.5, hi: 1.5, start: 0.0 })
+    out.push(ParamSpec { name: "hand", axis: .Angle(1), unit: 1.0, lo: -18.0, hi: 14.0, start: 0.0 })
+    out.push(ParamSpec { name: "hand", axis: .Angle(2), unit: 0.6, lo: -10.0, hi: 10.0, start: 0.0 })
+    let digits: Vec<(str, f64, f64, f64)> = [
+        ("thumbSpread", -14.0, 22.0, 1.5), ("thumbBase", -12.0, 20.0, 1.5),
+        ("indexMcp", -7.0, 10.0, 1.0), ("middleMcp", -8.0, 10.0, 1.0),
+        ("ringMcp", -8.0, 10.0, 1.0), ("pinkyMcp", -12.0, 6.0, 1.0),
+        ("thumbMcp", -8.0, 10.0, 1.0), ("thumbIp", -8.0, 10.0, 1.0),
+        ("pinkyPip", -6.0, 7.0, 0.8), ("indexPip", -6.0, 7.0, 0.8),
+        ("middlePip", -6.0, 7.0, 0.8), ("ringPip", -6.0, 7.0, 0.8),
+        ("wristDepth", -9.0, 10.0, 2.0), ("wristWidth", -15.0, 10.0, 2.0),
+        ("palmDepth", -9.0, 10.0, 2.0), ("palmWidth", -14.0, 10.0, 2.0),
+        ("palmLength", -8.0, 8.0, 1.5), ("thumbPlacement", -5.0, 5.0, 0.6),
+        ("thumbReach", -5.0, 5.0, 0.6), ("thumbLength", -8.0, 8.0, 1.5),
+        ("thumbWidth", -9.0, 9.0, 2.0), ("thumbDepth", -9.0, 9.0, 2.0),
+        ("pinkyLength", -8.0, 8.0, 1.5), ("ringLength", -8.0, 8.0, 1.5),
+        ("indexLength", -8.0, 8.0, 1.5), ("middleLength", -8.0, 8.0, 1.5),
+    ]
+    for (name, lo, hi, unit) in digits {
+        if digit_blocked(state.digits, name) { continue }
+        out.push(ParamSpec { name: name.clone(), axis: .Digit, unit, lo, hi, start: 0.0 })
+    }
+    if has_profile {
+        out.push(ParamSpec { name: "lowerarm", axis: .Angle(2), unit: 0.5, lo: -9.0, hi: 9.0, start: 0.0 })
+        let spread: Vec<(str, f64, f64, f64)> = [
+            ("fingerSpread", -25.0, 12.0, 3.0),
+            ("fingerSpacing", -0.6, 1.0, 0.15),
+        ]
+        for (name, lo, hi, unit) in spread {
+            if digit_blocked(state.digits, name) { continue }
+            out.push(ParamSpec { name: name.clone(), axis: .Digit, unit, lo, hi, start: 0.0 })
+        }
+        for name in ["indexSpread", "middleSpread", "ringSpread", "pinkySpread"] {
+            if digit_blocked(state.digits, name) { continue }
+            out.push(ParamSpec { name: name.clone(), axis: .Digit, unit: 0.7, lo: -4.0, hi: 4.0, start: 0.0 })
+        }
+    }
+    out
+}
+
+pub fn refine_change(state: HandState, specs: [ParamSpec], x: [f64]) -> HandState {
+    let next = state.clone()
+    let angles = state.angles.clone()
+    let digits = state.digits.clone()
+    let detail: Option<Detail> = match state.detail {
+        .Some(d) => .Some(d.clone()),
+        .None => .None,
+    }
+    let contours: Vec<NamedF64> = match detail {
+        .Some(d) => d.local_contours.clone(),
+        .None => Vec.new<NamedF64>(),
+    }
+    let contour_changed = false
+    for i in 0..specs.len() {
+        if i >= x.len() { break }
+        let spec = specs[i]
+        let d = x[i] * spec.unit
+        match spec.axis {
+            .Contour => {
+                if d != 0.0 && detail is .Some(_) {
+                    let base = match detail { .Some(d) => named_get(d.local_contours, spec.name) ?? 0.0, .None => 0.0 }
+                    contours = named_set(contours, spec.name, fixed2(base + d))
+                    contour_changed = true
+                }
+            }
+            .Digit => {
+                if d != 0.0 {
+                    digits = digits_with_global(digits, spec.name, fixed2(d))
+                }
+            }
+            .Angle(ax) => {
+                for tag in ["_l", "_r"] {
+                    let key = "${spec.name}${tag}"
+                    angles = angles_add(angles, key, ax, d)
+                }
+            }
+        }
+    }
+    next.angles = angles
+    next.digits = digits
+    if contour_changed {
+        next.detail = .Some(Detail { local_contours: contours })
+    }
+    next
+}
+
+priv fn scaled_residual(d: f64, profile: bool) -> f64 {
+    if d.is_finite() {
+        let scale = if profile { 1050.0 } else { 1000.0 }
+        d * scale / hypot_f64(1.0, d / 0.007)
+    } else {
+        0.0
+    }
+}
+
+priv struct Candidate {
+    state: HandState
+    cost: f64
+}
+
+priv struct RefineData {
+    body: Body
+    view_ids: Vec<u64>
+    before: Vec<f64>
+    traces: Vec<TraceEntry>
+    sections: Vec<HandSections>
+    has_profile: bool
+    profile_arm: bool
+    state: HandState
+    specs: Vec<ParamSpec>
+    params: Vec<FitParam>
+    initial: Vec<f64>
+    baseline: f64
+    rest: Option<Vec<f64>>
+    candidates: Vec<Candidate>
+}
+
+priv fn refine_evaluate<H: HandHost>(host: H, data: RefineData, state: HandState) -> (Model, Vec<f64>) {
+    let model = host.fit_identity(state)
+    let residual: Vec<f64> = []
+    for ti in 0..data.traces.len() {
+        let entry = data.traces[ti]
+        let trace = entry.trace
+        let out = match hand_sections_eval(data.sections[ti], model.positions, trace, entry.view, trace.profile, entry.side) {
+            .Some(v) => v,
+            .None => return (model, Vec.new<f64>()),
+        }
+        if !trace.profile {
+            let thumb_target = match trace.thumb { .Some(v) => v, .None => 0.0 }
+            residual.push((out.end - trace.tip + trace.step / 2.0) * 3600.0)
+            residual.push((out.thumb_end - thumb_target + trace.step / 2.0) * 3600.0)
+        }
+        for i in 0..trace.ends.len() {
+            if trace.ends[i] is .Some(target) {
+                let value = if i < out.ends.len() { out.ends[i] } else { std.f64.INFINITY }
+                if value.is_finite() {
+                    residual.push((value - target) * 3200.0)
+                } else {
+                    residual.push(0.0)
+                }
+            }
+        }
+        for ri in 0..trace.rows.len() {
+            let r = trace.rows[ri]
+            let section = out.cuts[ri]
+            if !trace.profile && section.digits.len() > 0 {
+                let sorted = section.digits.clone()
+                sorted.sort_by { a, b => if a.a < b.a { .Less } else if a.a > b.a { .Greater } else { .Equal } }
+                let hi = std.f64.NEG_INFINITY
+                let gap = 0.0
+                for run in sorted {
+                    if !run.a.is_finite() { break }
+                    if hi.is_finite() {
+                        let g = run.a - hi
+                        if g > gap { gap = g }
+                    }
+                    if run.b > hi { hi = run.b }
+                }
+                residual.push(gap * 1450.0)
+            }
+            for k in 0..r.centers.len() {
+                let target = r.centers[k]
+                if k < section.digits.len() {
+                    let dg = section.digits[k]
+                    let d = (dg.a + dg.b) * 0.5 - target
+                    if d.is_finite() { residual.push(d * 950.0) } else { residual.push(0.0) }
+                } else {
+                    residual.push(0.0)
+                }
+            }
+            let use_finger = match trace.thumb {
+                .Some(th) => r.y < th && section.finger.is_finite(),
+                .None => false,
+            }
+            let lo_value = if use_finger { section.finger } else { section.lo }
+            residual.push(scaled_residual(lo_value - r.lo, trace.profile))
+            residual.push(scaled_residual(section.hi - r.hi, trace.profile))
+            if r.thumb is .Some(target) {
+                residual.push(scaled_residual(section.thumb - target, trace.profile))
+            }
+            if r.finger is .Some(target) {
+                residual.push(scaled_residual(section.finger - target, trace.profile))
+            }
+        }
+    }
+    if data.has_profile && data.profile_arm {
+        let candidate_contours: Vec<NamedF64> = match state.detail {
+            .Some(detail) => detail.local_contours.clone(),
+            .None => Vec.new<NamedF64>(),
+        }
+        for i in 1..10u64 {
+            let d0 = named_get(candidate_contours, "Armdepth${i - 1}") ?? 0.0
+            let d1 = named_get(candidate_contours, "Armdepth${i}") ?? 0.0
+            let d2 = named_get(candidate_contours, "Armdepth${i + 1}") ?? 0.0
+            residual.push((d0 - 2.0 * d1 + d2) * 1.65)
+        }
+    }
+    (model, residual)
+}
+
+priv fn refine_solve<H: HandHost>(host: H, mut data: RefineData, state: HandState) {
+    let params = data.params.clone()
+    let x = data.initial.clone()
+    let penalty = 0.5
+    let probe = 1.0
+    let iterations: u64 = 9
+    let refresh: Option<u64> = .Some(3)
+    let quantum = 0.1
+    let mut_state = refine_change(data.state, data.specs, x)
+    let evaluated0 = refine_evaluate(host, data, mut_state.clone())
+    let current = evaluated0.1
+    let start = {
+        let total = 0.0
+        for v in current { total += v * v }
+        total
+    }
+    if !start.is_finite() { return }
+    let cost = start + penalty * {
+        let total = 0.0
+        for v in x { total += v * v }
+        total
+    }
+    let cols: Option<Vec<Vec<f64>>> = .None
+    let iteration: u64 = 0
+    while iteration < iterations && params.len() > 0 && cost > 0.0001 {
+        let rebuild = if cols is .None { true } else {
+            match refresh {
+                .Some(r) => iteration % r == 0,
+                .None => false,
+            }
+        }
+        if rebuild {
+            let built: Vec<Vec<f64>> = []
+            for i in 0..params.len() {
+                host.progress("Fitting wrists, thumbs and fingertips")
+                let y = x.clone()
+                let step = if params[i].hi - y[i] >= probe { probe } else { -probe }
+                y[i] = clamp_f64(y[i] + step, params[i].lo, params[i].hi)
+                let d = y[i] - x[i]
+                if d == 0.0 {
+                    built.push(Vec.filled<f64>(current.len(), 0.0))
+                } else {
+                    let candidate = refine_change(data.state, data.specs, y)
+                    let ev = refine_evaluate(host, data, candidate)
+                    let f = ev.1
+                    let col = Vec.filled<f64>(current.len(), 0.0)
+                    for k in 0..std.num.min(current.len(), f.len()) {
+                        col[k] = (f[k] - current[k]) / d
+                    }
+                    built.push(col)
+                }
+            }
+            cols = .Some(built)
+        }
+        let cols_value = match cols { .Some(v) => v, .None => Vec.new<Vec<f64>>() }
+        let rhs = Vec.filled<f64>(current.len(), 0.0)
+        for k in 0..current.len() { rhs[k] = -current[k] }
+        let delta = solve_step(cols_value.view_of(), rhs, x, params, penalty)
+        let accepted = for scale in [1.0f64, 0.5, 0.25, 0.125, 0.0625] {
+            let y = Vec.filled<f64>(params.len(), 0.0)
+            let same = true
+            for i in 0..params.len() {
+                let rounded = js_round((x[i] + scale * delta[i]) / quantum) * quantum
+                y[i] = clamp_f64(rounded, params[i].lo, params[i].hi)
+                if y[i] != x[i] { same = false }
+            }
+            if same { continue }
+            let next = refine_change(data.state, data.specs, y)
+            let ev = refine_evaluate(host, data, next.clone())
+            let model = ev.0
+            let residual = ev.1
+            let loss = {
+                let total = 0.0
+                for v in residual { total += v * v }
+                total
+            } + penalty * {
+                let total = 0.0
+                for v in y { total += v * v }
+                total
+            }
+            if !(loss < cost - 0.00001) { continue }
+            mut_state = next
+            current = residual
+            for i in 0..params.len() { x[i] = y[i] }
+            cost = loss
+            let norm = {
+                let total = 0.0
+                for v in current { total += v * v }
+                total
+            }
+            if norm < data.baseline {
+                let after: Vec<f64> = []
+                for id in data.view_ids {
+                    after.push(host.score(id, model, false))
+                }
+                let worse = false
+                let total_diff = 0.0
+                for i in 0..after.len() {
+                    if after[i] < data.before[i] - 0.00035 { worse = true }
+                    total_diff += after[i] - data.before[i]
+                }
+                if !worse && total_diff > 0.0 {
+                    let folded_ok = true
+                    if data.rest is .Some(rest) {
+                        if model.rest_positions is .Some(candidate_rest) {
+                            let vertex_count = data.body.vertex_count ?? 24049
+                            if folded(data.body.triangles, rest, candidate_rest, vertex_count) { folded_ok = false }
+                        }
+                    }
+                    if folded_ok {
+                        data.candidates.push(Candidate { state: mut_state.clone(), cost: norm })
+                    }
+                }
+            }
+            break true
+        } else { false }
+        if !accepted { break }
+        host.progress("Fitting wrists, thumbs and fingertips")
+        iteration += 1
+    }
+}
+
+pub fn refine_hands<H: HandHost>(host: H, body: Body, state: HandState, views: [View]) -> HandState {
+    let base = host.fit_identity(state.clone())
+    let (_, height) = extent_y(base.positions)
+    let traces: Vec<TraceEntry> = []
+    let rest = base.rest_positions.clone()
+    for sign in [-1i64, 1i64] {
+        let joint_name = if sign > 0 { "hand_l" } else { "hand_r" }
+        let joint_idx = match joint_index(body.joint_names, joint_name) { .Some(v) => v, .None => continue }
+        let joint_off = 3 * joint_idx
+        if joint_off + 1 >= base.joints.len() { continue }
+        let side = if sign > 0 { "left" } else { "right" }
+        let measure: Option<HandSections> = .None
+        for vi in 0..views.len() {
+            let v = views[vi]
+            if v.side { continue }
+            let facing = if v.angle == "Back" { -sign } else { sign }
+            let projected: Option<(f64, f64)> = if v.camera {
+                project_for(v.projection, v.angle, base.joints, joint_idx)
+            } else { .None }
+            let x = match projected {
+                .Some((px, _)) => facing.to_f64() * (px - v.origin.x),
+                .None => sign.to_f64() * base.joints[joint_off],
+            }
+            let y = match projected {
+                .Some((_, py)) => py - v.origin.y,
+                .None => base.joints[joint_off + 1],
+            }
+            if hand_trace(v, facing, height, x, y) is .Some(trace) {
+                if measure is .None {
+                    measure = .Some(hand_sections_prepare(body, side, false))
+                }
+                traces.push(TraceEntry {
+                    view: v.clone(),
+                    trace,
+                    sign,
+                    tip: 0.0,
+                    side: side.clone(),
+                })
+                let last = traces.len() - 1
+                traces[last].tip = traces[last].trace.tip - y + base.joints[joint_off + 1]
+            }
+        }
+    }
+    if traces.len() == 0 { return state.clone() }
+    let tip = {
+        let sum = 0.0
+        for t in traces { sum += t.tip }
+        sum / traces.len().to_f64()
+    }
+    let side_view: Option<View> = .None
+    for vi in 0..views.len() {
+        if views[vi].side {
+            side_view = .Some(views[vi].clone())
+            break
+        }
+    }
+    let wrist_idx = joint_index(body.joint_names, "hand_l")
+    let profile_index: Option<u64> = .None
+    if wrist_idx is .Some(wrist) && side_view is .Some(side) && side.ink is .Some(_) {
+        let wrist_off = 3 * wrist
+        if wrist_off + 2 < base.joints.len() {
+            let projected: Option<(f64, f64)> = if side.camera {
+                project_for(side.projection, side.angle, base.joints, wrist)
+            } else { .None }
+            let x = match projected {
+                .Some((px, _)) => px - side.origin.x,
+                .None => -base.joints[wrist_off + 2],
+            }
+            let y = match projected {
+                .Some((_, py)) => py - side.origin.y,
+                .None => base.joints[wrist_off + 1],
+            }
+            let profile_tip = tip + y - base.joints[wrist_off + 1]
+            if hand_profile(side, x, y, profile_tip) is .Some(profile) {
+                profile_index = .Some(traces.len())
+                traces.push(TraceEntry {
+                    view: side.clone(),
+                    trace: profile,
+                    sign: 1,
+                    tip: profile_tip,
+                    side: "left",
+                })
+            }
+        }
+    }
+    let has_profile = profile_index is .Some(_)
+    let profile_arm = if profile_index is .Some(idx) { traces[idx].trace.arm } else { false }
+    let before: Vec<f64> = []
+    for v in views {
+        before.push(host.score(v.view_id, base, false))
+    }
+    let specs = refine_specs(state, has_profile, profile_arm)
+    let params: Vec<FitParam> = []
+    let initial: Vec<f64> = []
+    for spec in specs {
+        params.push(spec_param(spec))
+        initial.push(spec.start / spec.unit)
+    }
+    let sections: Vec<HandSections> = []
+    for tr in traces {
+        sections.push(hand_sections_prepare(body, tr.side, tr.trace.profile))
+    }
+    let view_ids: Vec<u64> = []
+    for v in views { view_ids.push(v.view_id) }
+    let data = RefineData {
+        body: body.clone(),
+        view_ids,
+        before,
+        traces: traces.clone(),
+        sections,
+        has_profile,
+        profile_arm,
+        state: state.clone(),
+        specs,
+        params,
+        initial,
+        baseline: 0.0,
+        rest,
+        candidates: Vec.new<Candidate>(),
+    }
+    let baseline_pair = refine_evaluate(host, data, state.clone())
+    let baseline = {
+        let total = 0.0
+        for v in baseline_pair.1 { total += v * v }
+        total
+    }
+    data.baseline = baseline
+    refine_solve(host, mut data, state.clone())
+    data.candidates.sort_by { a, b =>
+        if a.cost < b.cost { .Less } else if a.cost > b.cost { .Greater } else { .Equal }
+    }
+    for ci in 0..data.candidates.len() {
+        let candidate = data.candidates[ci].state.clone()
+        let m = host.fit_identity(candidate.clone())
+        if crossed_fingers(body, m.positions) { continue }
+        if m.rest_positions is .Some(rest_m) {
+            if crossed_fingers(body, rest_m) { continue }
+        }
+        return polish_hands(host, body, state, candidate, traces)
+    }
+    state.clone()
+}
+
+// Null means the gesture could not be measured. Only a measured result
+// may replace a saved gesture or select the shared pose (undefined).
+pub fn fit_side_arms<H: HandHost>(host: H, body: Body, state: HandState, view: View) -> Option<StatePatch> {
+    if !view.side || view.ink is .None { return .None }
+    if !(view.projection.elements.len() == 16 || view.projection.ortho) { return .None }
+    if state.pose != "relaxed" || state.pose_offsets { return .None }
+    let wrist = match joint_index(body.joint_names, "hand_l") { .Some(v) => v, .None => return .None }
+    let base = host.fit_identity(state.clone())
+    let p = match project_view_point(view, base.joints, wrist) { .Some(v) => v, .None => return .None }
+    let y = p.1 - view.origin.y
+    let trace = match hand_profile(view, p.0 - view.origin.x, y, y - 0.091 * view.stature) { .Some(t) => t, .None => return .None }
+    if !trace.arm { return .None }
+    profile_arm_pose(host, body, state, view, base, trace)
+}

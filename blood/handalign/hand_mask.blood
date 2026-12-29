@@ -1,0 +1,360 @@
+// Port of src/app/auto-align/drawing-hand-mask.js
+// Hand crops, masks and arm silhouette overlap.
+namespace humanoit.handalign
+
+pub fn project_point(proj: Projection, p: [f64], index: u64) -> Option<(f64, f64)> {
+    if proj.elements.len() != 16 || index >= p.len() / 3 { return .None }
+    let a = proj.elements
+    let x = p[3 * index] + proj.off_x
+    let y = p[3 * index + 1] + proj.off_y
+    let z = p[3 * index + 2] + proj.off_z
+    let denom = a[3] * x + a[7] * y + a[11] * z + a[15]
+    if !denom.is_finite() || denom == 0.0 { return .None }
+    let scale = 0.5 / denom
+    let rx = (a[0] * x + a[4] * y + a[8] * z + a[12]) * scale
+    let ry = (a[1] * x + a[5] * y + a[9] * z + a[13]) * scale
+    if !rx.is_finite() || !ry.is_finite() { return .None }
+    .Some((rx, ry))
+}
+
+priv fn mask_fill(mut mask: Vec<u8>, w: u64, seed: u64, from: u8, to: u8) {
+    if seed >= mask.len() || mask[seed] != from { return }
+    let pending: Vec<u64> = [seed]
+    mask[seed] = to
+    let k: u64 = 0
+    while k < pending.len() {
+        let i = pending[k]
+        let col = i % w
+        if col != 0 {
+            let j = i - 1
+            if mask[j] == from { mask[j] = to; pending.push(j) }
+        }
+        if col != w - 1 {
+            let j = i + 1
+            if j < mask.len() && mask[j] == from { mask[j] = to; pending.push(j) }
+        }
+        if i >= w {
+            let j = i - w
+            if mask[j] == from { mask[j] = to; pending.push(j) }
+        }
+        let down = i + w
+        if down < mask.len() && mask[down] == from { mask[down] = to; pending.push(down) }
+        k += 1
+    }
+}
+
+pub fn profile_mask(view: View, trace: Trace) -> Option<Crop> {
+    if !trace.arm { return .None }
+    let has_centers = false
+    for r in trace.rows {
+        if r.centers.len() > 0 { has_centers = true }
+    }
+    if !has_centers { return .None }
+    let ink = match view.ink { .Some(v) => v, .None => return .None }
+    if !trace.step.is_finite() || trace.step <= 0.0 || !trace.bottom.is_finite() ||
+        trace.bottom.floor() != trace.bottom { return .None }
+    let w = ink.w
+    let h = ink.h
+    let placement = view.placement
+    if w == 0 || h == 0 || w > 100_000 || h > 100_000 || w * h != ink.g.len() { return .None }
+    let size = ink.stature / trace.step
+    if !size.is_finite() || size <= 0.0 || size > 200_000.0 { return .None }
+    let margin = (size * 0.025).ceil()
+    let min_col = std.f64.INFINITY
+    let max_col = -std.f64.INFINITY
+    for r in trace.rows {
+        let lo = w.to_f64() / 2.0 + (r.lo + ink.origin.x - placement.x) / trace.step
+        let hi = w.to_f64() / 2.0 + (r.hi + ink.origin.x - placement.x) / trace.step
+        if lo < min_col { min_col = lo }
+        if hi > max_col { max_col = hi }
+    }
+    let left_f = min_col.floor() - margin
+    let right_f = max_col.ceil() + margin
+    let top_f = trace.bottom - trace.rows.len().to_f64()
+    let width_f = right_f - left_f
+    let height_f = trace.rows.len().to_f64() + margin
+    if !top_f.is_finite() || !left_f.is_finite() || !right_f.is_finite() { return .None }
+    if left_f < 0.0 || right_f > w.to_f64() || top_f < 0.0 || top_f + height_f > h.to_f64() { return .None }
+    if !(width_f > 0.0 && height_f > 0.0) || width_f > 100000.0 || height_f > 100000.0 || width_f * height_f > 100_000_000.0 { return .None }
+    let left = left_f.to_i64()
+    let top = top_f.to_i64()
+    let width = width_f.to_u64()
+    let height = height_f.to_u64()
+    let data = Vec.filled<u8>(width * height, 0)
+    let row_count = trace.rows.len()
+    for j in 0..row_count {
+        let r = trace.rows[j]
+        let col_lo = w.to_f64() / 2.0 + (r.lo + ink.origin.x - placement.x) / trace.step
+        let col_hi = w.to_f64() / 2.0 + (r.hi + ink.origin.x - placement.x) / trace.step
+        let a_f = (row_count - 1 - j).to_f64() * width.to_f64() + (col_lo - left_f).floor()
+        let b_f = (row_count - 1 - j).to_f64() * width.to_f64() + (col_hi - left_f).floor()
+        if !a_f.is_finite() || !b_f.is_finite() { continue }
+        let a = a_f.to_i64()
+        let b = b_f.to_i64()
+        let i = a
+        while i <= b {
+            if i >= 0 && i.to_u64() < data.len() {
+                let col_in_row = i.to_u64() % width
+                let gx = left + col_in_row.to_i64()
+                let gy = trace.bottom.to_i64() - 1 - j.to_i64()
+                if gx >= 0 && gy >= 0 && gx.to_u64() < w && gy.to_u64() < h {
+                    let gidx = gy.to_u64() * w + gx.to_u64()
+                    if gidx < ink.g.len() && ink.g[gidx] > 145 {
+                        data[i.to_u64()] = 1
+                    }
+                }
+            }
+            i += 1
+        }
+    }
+    for level in [0.07f64, 0.14] {
+        let j_f = js_round(level * size)
+        if j_f < 0.0 || j_f >= row_count.to_f64() { return .None }
+        let j = j_f.to_u64()
+        let r = trace.rows[j]
+        let mid = (r.lo + r.hi) / 2.0
+        let col_mid = w.to_f64() / 2.0 + (mid + ink.origin.x - placement.x) / trace.step
+        let idx_f = (row_count - 1 - j).to_f64() * width.to_f64() + (col_mid - left_f).floor()
+        if idx_f < 0.0 || idx_f >= data.len().to_f64() { return .None }
+        mask_fill(mut data, width, idx_f.to_u64(), 1, 2)
+    }
+    let pixels = Vec.filled<u8>(data.len(), 0)
+    for i in 0..data.len() {
+        if data[i] == 2 {
+            pixels[i] = 1
+            if i > 0 { pixels[i - 1] = 1 }
+            if i + 1 < pixels.len() { pixels[i + 1] = 1 }
+            if i >= width { pixels[i - width] = 1 }
+            if i + width < pixels.len() { pixels[i + width] = 1 }
+        }
+    }
+    if pixels.len() > 0 {
+        mask_fill(mut pixels, width, pixels.len() - 1, 0, 2)
+    }
+    for i in 0..pixels.len() {
+        pixels[i] = if pixels[i] != 2 { 1 } else { 0 }
+    }
+    let bands: Vec<i64> = []
+    for d in [0.22f64, 0.107, 0.089, 0.043] {
+        bands.push(row_count.to_f64().to_i64() - js_round(d * size).to_i64())
+    }
+    if bands[0] <= 0 { return .None }
+    .Some(Crop { pixels, left, top, width, height, bands })
+}
+
+pub fn facing_mask(view: View, trace: Trace, sign: i64) -> Option<Crop> {
+    let mask = match view.mask { .Some(v) => v, .None => return .None }
+    let w = mask.w
+    let h = mask.h
+    if h == 0 || w == 0 || h > 100_000 || w > 100_000 || !trace.tip.is_finite() { return .None }
+    let placement = view.placement
+    let origin = view.origin
+    let step = placement.height / h.to_f64()
+    if step <= 0.0 { return .None }
+    let size = view.stature / step
+    if !size.is_finite() || size <= 0.0 || size > 200_000.0 { return .None }
+    let margin = (size * 0.014).ceil()
+    let bottom_f = js_round(h.to_f64() - (trace.tip + origin.y - placement.y) / step + 0.5)
+    let top_f = bottom_f - js_round(size * 0.094)
+    let sign_f = sign.to_f64()
+    let min_b = std.f64.INFINITY
+    let max_b = -std.f64.INFINITY
+    for r in trace.rows {
+        let lo = w.to_f64() / 2.0 + (sign_f * r.lo + origin.x - placement.x) / step
+        let hi = w.to_f64() / 2.0 + (sign_f * r.hi + origin.x - placement.x) / step
+        if lo < min_b { min_b = lo }
+        if hi < min_b { min_b = hi }
+        if lo > max_b { max_b = lo }
+        if hi > max_b { max_b = hi }
+    }
+    if trace.rows.len() == 0 { return .None }
+    let left_f = min_b.floor() - margin
+    let right_f = max_b.ceil() + margin
+    let width_f = right_f - left_f
+    let height_f = bottom_f - top_f + margin
+    if !top_f.is_finite() || !left_f.is_finite() || !right_f.is_finite() { return .None }
+    if left_f < 0.0 || right_f > w.to_f64() || top_f < 0.0 || top_f + height_f > h.to_f64() { return .None }
+    if !(width_f > 0.0 && height_f > 0.0) || width_f > 100000.0 || height_f > 100000.0 || width_f * height_f > 100_000_000.0 { return .None }
+    let left = left_f.to_i64()
+    let top = top_f.to_i64()
+    let width = width_f.to_u64()
+    let height = height_f.to_u64()
+    let pixels = Vec.filled<u8>(width * height, 0)
+    for j in 0..height {
+        let row_idx = top + j.to_i64()
+        if row_idx < 0 || row_idx.to_u64() >= mask.rows.len() { return .None }
+        let row = mask.rows[row_idx.to_u64()]
+        for run in row {
+            let lo = std.num.max(left_f, run.a)
+            let hi = std.num.min(right_f, run.b)
+            if lo < hi {
+                let start = (j * width + (lo - left_f).to_i64().to_u64())
+                let end = (j * width + (hi - left_f).to_i64().to_u64())
+                let k = start
+                while k < end && k < pixels.len() {
+                    pixels[k] = 1
+                    k += 1
+                }
+            }
+        }
+    }
+    .Some(Crop { pixels, left, top, width, height, bands: [] })
+}
+
+@derive(std.Json)
+pub struct ArmOverlap {
+    pub ids: Vec<u64> = []
+    pub projection: Projection = Projection {}
+    pub angle: str = "Front"
+    pub frame: Placement = Placement {}
+    pub silhouette: Option<Silhouette> = .None
+}
+
+// Compact a weighted arm once. Subsequent projections need its positions
+// only; the original skin, joint tree and full face list stay on the host.
+pub struct ArmPatch {
+    pub ids: Vec<u64>
+    pub faces: Vec<u64>
+}
+
+pub fn arm_patch(root: u64, parents: [i64], vertex_count: u64, offsets: [u64],
+                 joint_ids: [u64], weights: [f64], triangles: [u64]) -> Option<ArmPatch> {
+    if root == 0 || root >= parents.len() || parents.len() > 100_000 ||
+        vertex_count > 10_000_000 || offsets.len() != vertex_count + 1 ||
+        offsets[0] != 0 || offsets[vertex_count] != joint_ids.len() ||
+        weights.len() != joint_ids.len() || triangles.len() % 3 != 0 { return .None }
+    // 0 = unresolved, 1 = outside, 2 = arm, 3 = visited on this path.
+    let state = Vec.filled<u8>(parents.len(), 0)
+    state[0] = 1
+    state[root] = 2
+    let path: Vec<u64> = []
+    for i in 1..parents.len() {
+        let k = i
+        path.clear()
+        while state[k] == 0 {
+            path.push(k)
+            state[k] = 3
+            let next = parents[k]
+            if next < 0 { k = 0; break }
+            if next.to_u64() >= parents.len() { return .None }
+            k = next.to_u64()
+        }
+        if state[k] == 3 { return .None }
+        let owner = state[k]
+        for id in path { state[id] = owner }
+    }
+    let owner = Vec.filled<u8>(vertex_count, 0)
+    for i in 0..vertex_count {
+        let start = offsets[i]
+        let end = offsets[i + 1]
+        if start > end || end > joint_ids.len() { return .None }
+        let weight = 0.0
+        for j in start..end {
+            let joint = joint_ids[j]
+            if joint >= state.len() || !weights[j].is_finite() { return .None }
+            if state[joint] == 2 { weight += weights[j] }
+        }
+        owner[i] = if weight >= 0.5 { 1 } else { 0 }
+    }
+    let ids: Vec<u64> = []
+    let faces: Vec<u64> = []
+    let index = Vec.filled<i64>(owner.len(), -1)
+    let tri_count = triangles.len() / 3
+    for t in 0..tri_count {
+        let t0 = triangles[3 * t]
+        let t1 = triangles[3 * t + 1]
+        let t2 = triangles[3 * t + 2]
+        if t0 >= owner.len() || t1 >= owner.len() || t2 >= owner.len() { return .None }
+        if owner[t0].to_u64() + owner[t1].to_u64() + owner[t2].to_u64() < 2 { continue }
+        for k in 0..3 {
+            let j = triangles[3 * t + k]
+            if j >= index.len() { continue }
+            if index[j] < 0 {
+                index[j] = ids.len().to_i64()
+                ids.push(j)
+            }
+            faces.push(index[j].to_u64())
+        }
+    }
+    if ids.len() == 0 { return .None }
+    .Some(ArmPatch { ids, faces })
+}
+
+pub fn arm_placement(w: u64, h: u64, placement: Placement, left: i64, top: i64,
+                     width: u64, height: u64) -> Option<Placement> {
+    if h == 0 || w == 0 || height == 0 || width == 0 ||
+        !placement.height.is_finite() || placement.height <= 0.0 { return .None }
+    let step = placement.height / h.to_f64()
+    .Some(Placement {
+        x: placement.x + (left.to_f64() + (width.to_f64() - w.to_f64()) / 2.0) * step,
+        y: placement.y + (h.to_f64() - top.to_f64() - height.to_f64()) * step,
+        height: height.to_f64() * step,
+    })
+}
+
+pub fn arm_overlap_prepare(body: Body, view: View, crop: Crop, sign: i64) -> Option<ArmOverlap> {
+    if body.parents is .None { return .None }
+    if view.projection.elements.len() != 16 && !view.projection.ortho { return .None }
+    let mask = match view.mask { .Some(v) => v, .None => return .None }
+    let parents = match body.parents { .Some(v) => v, .None => return .None }
+    let root_name = if sign == 1 { "upperarm_l" } else { "upperarm_r" }
+    let root = match joint_index(body.joint_names, root_name) { .Some(v) => v, .None => return .None }
+    if root < 1 { return .None }
+    let .Some(patch) = arm_patch(root, parents, body.vertex_count ?? 0, body.offsets,
+        body.joint_ids, body.weights, body.triangles) else { return .None }
+    let ids = patch.ids
+    let faces = patch.faces
+    let cuts: Vec<f64> = []
+    for band in crop.bands {
+        if crop.height == 0 { return .None }
+        cuts.push(band.to_f64() / crop.height.to_f64())
+    }
+    let sil = match silhouette_prepare(crop.width, crop.height, crop.pixels, faces, crop.height, cuts) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let .Some(frame) = arm_placement(mask.w, mask.h, view.placement, crop.left, crop.top,
+        crop.width, crop.height) else { return .None }
+    .Some(ArmOverlap { ids, projection: view.projection.clone(), angle: view.angle.clone(), frame, silhouette: .Some(sil) })
+}
+
+pub fn arm_overlap_eval_xy(overlap: ArmOverlap, xy: [f64]) -> Option<ArmRegionScore> {
+    if overlap.ids.len() * 2 != xy.len() { return .None }
+    let sil = match overlap.silhouette.clone() { .Some(v) => v, .None => return .None }
+    silhouette_eval(mut sil, xy, overlap.frame)
+}
+
+pub fn arm_overlap_eval(overlap: ArmOverlap, positions: [f64]) -> Option<ArmRegionScore> {
+    let xy = Vec.filled<f64>(overlap.ids.len() * 2, 0.0)
+    let projection = overlap.projection
+    for i in 0..overlap.ids.len() {
+        match project_for(projection, overlap.angle, positions, overlap.ids[i]) {
+            .Some((px, py)) => {
+                xy[2 * i] = px
+                xy[2 * i + 1] = py
+            }
+            .None => return .None,
+        }
+    }
+    let sil = match overlap.silhouette.clone() { .Some(v) => v, .None => return .None }
+    silhouette_eval(mut sil, xy, overlap.frame)
+}
+
+// Apply the same projection contract as drawingProjection. A camera view
+// carries its 4x4 column-major matrix; a straight drawing carries the
+// orthographic axis mapping and its world offset.
+pub fn project_for(proj: Projection, angle: str, p: [f64], index: u64) -> Option<(f64, f64)> {
+    if proj.elements.len() == 16 { return project_point(proj, p, index) }
+    if !proj.ortho || index >= p.len() / 3 { return .None }
+    let x = p[3 * index]
+    let y = p[3 * index + 1]
+    let z = p[3 * index + 2]
+    let side = angle == "Side"
+    let sign = if angle == "Back" { -1.0 } else { 1.0 }
+    let rx = if side { -z - proj.off_z } else { sign * (x + proj.off_x) }
+    .Some((rx, y + proj.off_y))
+}
+
+pub fn project_view_point(view: View, p: [f64], index: u64) -> Option<(f64, f64)> {
+    project_for(view.projection, view.angle, p, index)
+}

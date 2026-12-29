@@ -1,0 +1,677 @@
+// Portable hand and foot digit identities. The host supplies only the
+// relevant controls, detail fields, defaults and current digit/detail slice;
+// Blood owns parsing, clamping, rest gesture maths, application patches and
+// comparisons so the editor, CLI and WASM share one implementation.
+namespace humanoit.hands
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct IdentityControlSpec {
+    id: str
+    area: str
+    kind: str
+    group: str
+    min: f64
+    max: f64
+    default: Option<f64> = .None
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct IdentityFieldSpec {
+    id: str
+    min: f64
+    max: f64
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct IdentityDefaultsSpec {
+    left: Map<str, f64>
+    right: Map<str, f64>
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct IdentityRequest {
+    part: Option<str> = .None
+    side: Option<str> = .None
+    pose: Option<bool> = .None
+    controls: Option<Vec<IdentityControlSpec>> = .None
+    fields: Option<Vec<IdentityFieldSpec>> = .None
+    defaults: Option<IdentityDefaultsSpec> = .None
+    identity: Option<std.json.Value> = .None
+    state: Option<std.json.Value> = .None
+    digits: Option<std.json.Value> = .None
+    shared: Option<Vec<str>> = .None
+}
+
+priv struct IdentityControl {
+    id: str
+    min: f64
+    max: f64
+    initial: f64
+    bend: bool
+    kind: str
+    group: str
+}
+
+priv struct IdentityContext {
+    feet: bool
+    controls: Vec<IdentityControl>
+    fields: Vec<IdentityFieldSpec>
+    defaults: IdentityDefaultsSpec
+}
+
+@derive(Copy)
+priv struct IdentityRelax {
+    enabled: bool
+    curl: [f64; 5]
+    tip: f64
+}
+
+priv struct IdentitySide {
+    digits: Map<str, f64>
+    relax: Option<IdentityRelax>
+    detail: Option<Map<str, f64>>
+}
+
+priv struct IdentityValue {
+    left: IdentitySide
+    right: IdentitySide
+}
+
+priv fn identity_part_area(part: str) -> Option<(bool, str)> {
+    if part == "foot" { return .Some((true, "Feet")) }
+    if part == "hand" { return .Some((false, "Hands")) }
+    .None
+}
+
+priv fn identity_support(part: str, id: str) -> bool {
+    if part == "foot" {
+        return id == "ankleFlex" || id == "ankleRoll" || id == "ankleTurn" ||
+            id == "ballFlex" || id == "ballRoll" || id == "ballTurn" || id == "archFlex"
+    }
+    id == "wristFlex" || id == "wristDeviation" || id == "wristTurn"
+}
+
+priv fn identity_bend(id: str) -> bool {
+    id.ends_with("toeMtp") || id.ends_with("toeIp") || id.ends_with("toeDip")
+}
+
+priv fn identity_use(c: IdentityControl, pose: bool) -> bool {
+    pose || c.kind != "pose" || c.group == "Sole"
+}
+
+priv fn identity_clamp(value: f64, low: f64, high: f64) -> f64 {
+    value.maximum(low).minimum(high)
+}
+
+priv fn identity_number(value: std.json.Value, low: f64, high: f64) -> f64 {
+    if value.as_f64() is .Some(x) && x.is_finite() { identity_clamp(x, low, high) } else { 0.0 }
+}
+
+priv fn identity_number_f64(value: f64, low: f64, high: f64) -> f64 {
+    if value.is_finite() { identity_clamp(value, low, high) } else { 0.0 }
+}
+
+priv fn identity_limit(value: f64, low: f64, high: f64, fallback: f64) -> f64 {
+    if value.is_finite() { identity_clamp(value, low, high) } else { fallback }
+}
+
+priv fn identity_get(value: std.json.Value, key: str) -> Option<std.json.Value> {
+    if value.get_view(key) is .Some(found) { .Some(found.to_owned()) } else { .None }
+}
+
+priv fn identity_entries(value: std.json.Value) -> Option<Vec<(str, std.json.Value)>> {
+    match value {
+        .Object { keys, values } => {
+            let out = Vec.with_capacity<(str, std.json.Value)>(keys.len())
+            for i in 0..keys.len() { out.push((keys[i].clone(), values[i].clone())) }
+            .Some(out)
+        }
+        _ => .None,
+    }
+}
+
+priv fn identity_array_item(value: std.json.Value, index: u64) -> Option<std.json.Value> {
+    if !value.is_array() { return .None }
+    if value.at_view(index) is .Some(item) { .Some(item.to_owned()) } else { .None }
+}
+
+priv fn identity_is_true(value: std.json.Value) -> bool {
+    if value.is_bool() { value.as_bool() ?? false } else { false }
+}
+
+priv fn identity_truthy(value: std.json.Value) -> bool {
+    if value.is_null() { return false }
+    if value.is_bool() { return value.as_bool() ?? false }
+    if value.is_number() {
+        if value.as_f64() is .Some(x) { return x != 0.0 }
+        return true
+    }
+    if value.is_str() { return (value.as_str() ?? "").len() > 0 }
+    true
+}
+
+priv fn identity_context(part: str, controls_input: Option<Vec<IdentityControlSpec>>,
+    fields_input: Option<Vec<IdentityFieldSpec>>, defaults_input: Option<IdentityDefaultsSpec>) -> Option<IdentityContext> {
+    let (feet, area) = identity_part_area(part) ?? return .None
+    let specs = controls_input ?? return .None
+    let field_specs = fields_input ?? return .None
+    let defaults = defaults_input.clone() ?? return .None
+    let controls = Vec.new<IdentityControl>()
+    for spec in specs {
+        if spec.area != area || identity_support(part, spec.id) { continue }
+        if !spec.min.is_finite() || !spec.max.is_finite() || spec.min > spec.max { return .None }
+        let initial = 0.0
+        if spec.default is .Some(raw) {
+            if !raw.is_finite() { return .None }
+            initial = raw
+        }
+        let bend = identity_bend(spec.id)
+        controls.push(IdentityControl { id: spec.id.clone(), min: spec.min, max: spec.max,
+            initial, bend, kind: spec.kind.clone(), group: spec.group.clone() })
+    }
+    let fields = Vec.new<IdentityFieldSpec>()
+    for field in field_specs {
+        if !field.min.is_finite() || !field.max.is_finite() || field.min > field.max { return .None }
+        let left = defaults.left.lookup(field.id) ?? return .None
+        let right = defaults.right.lookup(field.id) ?? return .None
+        if !left.is_finite() || !right.is_finite() { return .None }
+        fields.push(field.clone())
+    }
+    .Some(IdentityContext { feet, controls, fields, defaults })
+}
+
+priv fn identity_default(ctx: IdentityContext, side: str, id: str) -> f64 {
+    if side == "left" { ctx.defaults.left.lookup(id) ?? 0.0 } else { ctx.defaults.right.lookup(id) ?? 0.0 }
+}
+
+priv fn identity_side_field(digits: std.json.Value, side: str, id: str) -> Option<std.json.Value> {
+    if !digits.is_object() { return .None }
+    let local = identity_get(digits, side) ?? return .None
+    if !local.is_object() { return .None }
+    let value = identity_get(local, id) ?? return .None
+    if value.is_null() { return .None }
+    .Some(value)
+}
+
+priv fn identity_shared_field(digits: std.json.Value, id: str) -> Option<std.json.Value> {
+    if !digits.is_object() { return .None }
+    let value = identity_get(digits, id) ?? return .None
+    if value.is_null() { return .None }
+    .Some(value)
+}
+
+priv fn identity_raw_field(digits: std.json.Value, side: str, id: str) -> Option<std.json.Value> {
+    if identity_side_field(digits, side, id) is .Some(value) { return .Some(value) }
+    identity_shared_field(digits, id)
+}
+
+priv fn identity_state_digits(state: std.json.Value) -> std.json.Value {
+    if !state.is_object() { return std.json.Value.Null }
+    if identity_get(state, "digits") is .Some(value) { return value }
+    std.json.Value.Null
+}
+
+priv fn identity_state_detail_side(state: std.json.Value, side: str) -> Option<std.json.Value> {
+    if !state.is_object() { return .None }
+    let detail = identity_get(state, "detail") ?? return .None
+    if !detail.is_object() { return .None }
+    identity_get(detail, side)
+}
+
+priv fn identity_local_relax(digits: std.json.Value, side: str) -> Option<std.json.Value> {
+    if !digits.is_object() { return .None }
+    let local = identity_get(digits, side) ?? return .None
+    if !local.is_object() { return .None }
+    identity_get(local, "relax")
+}
+
+priv fn identity_toe_ratio(digits: std.json.Value, side: str, key: str, high: f64) -> f64 {
+    let raw = identity_raw_field(digits, side, key) ?? return 0.0
+    let x = raw.as_f64() ?? 0.0
+    identity_limit(x, 0.0, high, 0.0) / high
+}
+
+priv fn identity_rest_raw(digits: std.json.Value, side: str) -> IdentityRelax {
+    let closure = identity_toe_ratio(digits, side, "toePacking", 100.0)
+        .maximum(identity_toe_ratio(digits, side, "toeGather", 100.0))
+    let reserve = 1.0 + closure * (1.0 + identity_toe_ratio(digits, side, "toeWebDepth", 7.0))
+    let relax = identity_local_relax(digits, side)
+    let enabled = false
+    if relax is .Some(p) {
+        if p.is_object() {
+            if identity_get(p, "enabled") is .Some(flag) { enabled = identity_is_true(flag) }
+        }
+    }
+    let base: [f64; 5] = [4.0, 16.0, 24.0, 28.0, 14.0]
+    let curl: [f64; 5] = [0.0; 5]
+    for i in 0..5 {
+        let high = if i == 4 { 37.0 } else { 42.0 }
+        let fallback = base[i] / reserve
+        let value = fallback
+        if relax is .Some(p) {
+            if p.is_object() {
+                if identity_get(p, "curl") is .Some(list) {
+                    if identity_array_item(list, i) is .Some(item) {
+                        if item.as_f64() is .Some(x) { value = identity_limit(x, -20.0, high, fallback) }
+                    }
+                }
+            }
+        }
+        curl[i] = value
+    }
+    let tip = 45.0
+    if relax is .Some(p) {
+        if p.is_object() {
+            if identity_get(p, "tip") is .Some(item) {
+                if item.as_f64() is .Some(x) { tip = identity_limit(x, 0.0, 100.0, 45.0) }
+            }
+        }
+    }
+    IdentityRelax { enabled, curl, tip }
+}
+
+priv fn identity_rest_from_digits(digits: Map<str, f64>) -> (f64, f64) {
+    let packing = identity_limit(digits.lookup("toePacking") ?? 0.0, 0.0, 100.0, 0.0) / 100.0
+    let gather = identity_limit(digits.lookup("toeGather") ?? 0.0, 0.0, 100.0, 0.0) / 100.0
+    let web = identity_limit(digits.lookup("toeWebDepth") ?? 0.0, 0.0, 7.0, 0.0) / 7.0
+    let closure = packing.maximum(gather)
+    (closure, 1.0 + closure * (1.0 + web))
+}
+
+priv fn identity_parse_relax_strict(digits: Map<str, f64>, value: std.json.Value) -> Option<IdentityRelax> {
+    let entries = identity_entries(value) ?? return .None
+    let seen = Set.new<str>()
+    let enabled_value: Option<std.json.Value> = .None
+    let curl_value: Option<std.json.Value> = .None
+    let tip_value: Option<std.json.Value> = .None
+    for (key, item) in entries {
+        if !seen.insert(key.clone()) { return .None }
+        match key {
+            "enabled" => enabled_value = .Some(item.clone()),
+            "curl" => curl_value = .Some(item.clone()),
+            "tip" => tip_value = .Some(item.clone()),
+            _ => return .None,
+        }
+    }
+    let ev = enabled_value ?? return .None
+    let cv = curl_value ?? return .None
+    let tv = tip_value ?? return .None
+    if !ev.is_bool() { return .None }
+    let enabled = ev.as_bool() ?? return .None
+    let tip_in = tv.as_f64() ?? return .None
+    if !tip_in.is_finite() || !cv.is_array() || cv.len() != 5 { return .None }
+    let raw_curl: [f64; 5] = [0.0; 5]
+    for i in 0..5 {
+        let item = identity_array_item(cv, i) ?? return .None
+        let x = item.as_f64() ?? return .None
+        if !x.is_finite() { return .None }
+        raw_curl[i] = x
+    }
+    let (_, reserve) = identity_rest_from_digits(digits)
+    let base: [f64; 5] = [4.0, 16.0, 24.0, 28.0, 14.0]
+    let curl: [f64; 5] = [0.0; 5]
+    for i in 0..5 {
+        let high = if i == 4 { 37.0 } else { 42.0 }
+        curl[i] = identity_limit(raw_curl[i], -20.0, high, base[i] / reserve)
+    }
+    let tip = identity_limit(tip_in, 0.0, 100.0, 45.0)
+    .Some(IdentityRelax { enabled, curl, tip })
+}
+
+priv fn identity_parse_digits_strict(ctx: IdentityContext, value: std.json.Value) -> Option<Map<str, f64>> {
+    let entries = identity_entries(value) ?? return .None
+    let seen = Set.new<str>()
+    let raw = Map.new<str, f64>()
+    for (key, item) in entries {
+        if !seen.insert(key.clone()) { return .None }
+        let known = for c in ctx.controls {
+            if c.id == key { break true }
+        } else { false }
+        if !known { return .None }
+        let x = item.as_f64() ?? return .None
+        if !x.is_finite() { return .None }
+        raw.insert(key.clone(), x)
+    }
+    let out = Map.new<str, f64>()
+    for c in ctx.controls {
+        if raw.lookup(c.id) is .Some(x) {
+            out.insert(c.id.clone(), identity_clamp(x, c.min, c.max))
+        }
+    }
+    .Some(out)
+}
+
+priv fn identity_parse_detail_strict(ctx: IdentityContext, side: str, value: std.json.Value) -> Option<Option<Map<str, f64>>> {
+    if value.is_null() { return .Some(.None) }
+    let entries = identity_entries(value) ?? return .None
+    let seen = Set.new<str>()
+    let raw = Map.new<str, f64>()
+    for (key, item) in entries {
+        if !seen.insert(key.clone()) { return .None }
+        let known = for f in ctx.fields {
+            if f.id == key { break true }
+        } else { false }
+        if !known { return .None }
+        let x = item.as_f64() ?? return .None
+        if !x.is_finite() { return .None }
+        raw.insert(key.clone(), x)
+    }
+    let out = Map.new<str, f64>()
+    for f in ctx.fields {
+        if raw.lookup(f.id) is .Some(x) {
+            out.insert(f.id.clone(), identity_clamp(x, f.min, f.max))
+        } else {
+            out.insert(f.id.clone(), identity_default(ctx, side, f.id))
+        }
+    }
+    .Some(.Some(out))
+}
+
+priv fn identity_parse_side(ctx: IdentityContext, side: str, value: std.json.Value) -> Option<IdentitySide> {
+    let entries = identity_entries(value) ?? return .None
+    let seen = Set.new<str>()
+    let digits_value: Option<std.json.Value> = .None
+    let relax_value: Option<std.json.Value> = .None
+    let detail_value: Option<std.json.Value> = .None
+    for (key, item) in entries {
+        if !seen.insert(key.clone()) { return .None }
+        if key == "digits" { digits_value = .Some(item.clone()); continue }
+        if key == "detail" { detail_value = .Some(item.clone()); continue }
+        if key == "relax" {
+            if !ctx.feet { return .None }
+            relax_value = .Some(item.clone())
+            continue
+        }
+        return .None
+    }
+    let dv = digits_value ?? return .None
+    let detail_in = detail_value ?? return .None
+    let digits = identity_parse_digits_strict(ctx, dv) ?? return .None
+    let detail = identity_parse_detail_strict(ctx, side, detail_in) ?? return .None
+    let relax: Option<IdentityRelax> = .None
+    if ctx.feet {
+        let rv = relax_value ?? return .None
+        relax = .Some(identity_parse_relax_strict(digits, rv) ?? return .None)
+    }
+    .Some(IdentitySide { digits, relax, detail })
+}
+
+priv fn identity_parse_identity(ctx: IdentityContext, value: std.json.Value) -> Option<IdentityValue> {
+    let entries = identity_entries(value) ?? return .None
+    let seen = Set.new<str>()
+    let version_value: Option<std.json.Value> = .None
+    let left_value: Option<std.json.Value> = .None
+    let right_value: Option<std.json.Value> = .None
+    for (key, item) in entries {
+        if !seen.insert(key.clone()) { return .None }
+        if key == "version" { version_value = .Some(item.clone()); continue }
+        if key == "left" { left_value = .Some(item.clone()); continue }
+        if key == "right" { right_value = .Some(item.clone()); continue }
+        return .None
+    }
+    let vv = version_value ?? return .None
+    let lv = left_value ?? return .None
+    let rv = right_value ?? return .None
+    let version = vv.as_f64() ?? return .None
+    if version != 1.0 { return .None }
+    let left = identity_parse_side(ctx, "left", lv) ?? return .None
+    let right = identity_parse_side(ctx, "right", rv) ?? return .None
+    .Some(IdentityValue { left, right })
+}
+
+priv fn identity_map_json(map: Map<str, f64>) -> str {
+    let parts: Vec<str> = []
+    for key in map.keys_view() {
+        let value = map.lookup(key) ?? 0.0
+        parts.push("${std.json.encode(key)}:${std.json.encode(value)}")
+    }
+    "{${std.text.join(parts, ",")}}"
+}
+
+priv fn identity_detail_json(detail: Option<Map<str, f64>>) -> str {
+    if detail is .Some(map) { return identity_map_json(map) }
+    "null"
+}
+
+priv fn identity_relax_json(relax: IdentityRelax) -> str {
+    let parts: Vec<str> = []
+    for i in 0..5 { parts.push(std.json.encode(relax.curl[i])) }
+    "{\"enabled\":${std.json.encode(relax.enabled)},\"curl\":[${std.text.join(parts, ",")}],\"tip\":${std.json.encode(relax.tip)}}"
+}
+
+priv fn identity_side_json(ctx: IdentityContext, side: IdentitySide) -> str {
+    let parts: Vec<str> = []
+    parts.push("\"digits\":${identity_map_json(side.digits)}")
+    if ctx.feet {
+        if side.relax is .Some(relax) { parts.push("\"relax\":${identity_relax_json(relax)}") }
+    }
+    parts.push("\"detail\":${identity_detail_json(side.detail)}")
+    "{${std.text.join(parts, ",")}}"
+}
+
+priv fn identity_json(ctx: IdentityContext, identity: IdentityValue) -> str {
+    let left = identity_side_json(ctx, identity.left)
+    let right = identity_side_json(ctx, identity.right)
+    "{\"version\":1,\"left\":$left,\"right\":$right}"
+}
+
+priv fn identity_capture_detail(ctx: IdentityContext, state: std.json.Value, side: str) -> Option<Map<str, f64>> {
+    let raw = identity_state_detail_side(state, side) ?? return .None
+    if !raw.is_object() { return .None }
+    let out = Map.new<str, f64>()
+    for f in ctx.fields {
+        let value = identity_default(ctx, side, f.id)
+        if identity_get(raw, f.id) is .Some(item) {
+            if item.as_f64() is .Some(x) && x.is_finite() {
+                value = identity_clamp(x, f.min, f.max)
+            }
+        }
+        out.insert(f.id.clone(), value)
+    }
+    .Some(out)
+}
+
+priv fn identity_capture_side(ctx: IdentityContext, digits: std.json.Value, state: std.json.Value, side: str) -> IdentitySide {
+    let values = Map.new<str, f64>()
+    for c in ctx.controls {
+        if identity_raw_field(digits, side, c.id) is .Some(raw) {
+            if raw.as_f64() is .Some(x) && x.is_finite() {
+                values.insert(c.id.clone(), identity_clamp(x, c.min, c.max))
+            }
+        }
+    }
+    let detail = identity_capture_detail(ctx, state, side)
+    let relax: Option<IdentityRelax> = if ctx.feet { .Some(identity_rest_raw(digits, side)) } else { .None }
+    IdentitySide { digits: values, relax, detail }
+}
+
+priv fn identity_clone_side(side: IdentitySide) -> IdentitySide {
+    IdentitySide { digits: side.digits.clone(), relax: side.relax, detail: side.detail.clone() }
+}
+
+priv fn identity_targets(side: Option<str>) -> Option<Vec<str>> {
+    let name = if side is .Some(s) { s.clone() } else { "both" }
+    let out = Vec.new<str>()
+    if name == "both" {
+        out.push("left")
+        out.push("right")
+        .Some(out)
+    } else if name == "left" || name == "right" {
+        out.push(name)
+        .Some(out)
+    } else { .None }
+}
+
+priv fn identity_capture_request(req: IdentityRequest) -> Option<str> {
+    let part = req.part.clone() ?? return .None
+    let ctx = identity_context(part, req.controls, req.fields, req.defaults) ?? return .None
+    let state = req.state.clone() ?? return .None
+    if !state.is_object() { return .None }
+    let digits = identity_state_digits(state)
+    let side_name = if req.side is .Some(s) { s.clone() } else { "both" }
+    if side_name == "both" {
+        let left = identity_capture_side(ctx, digits, state, "left")
+        let right = identity_capture_side(ctx, digits, state, "right")
+        return .Some(identity_json(ctx, IdentityValue { left, right }))
+    }
+    if side_name == "left" || side_name == "right" {
+        let captured = identity_capture_side(ctx, digits, state, side_name)
+        let left = identity_clone_side(captured)
+        let right = identity_clone_side(captured)
+        return .Some(identity_json(ctx, IdentityValue { left, right }))
+    }
+    .None
+}
+
+priv fn identity_validate_request(req: IdentityRequest) -> Option<str> {
+    let part = req.part.clone() ?? return .None
+    let ctx = identity_context(part, req.controls, req.fields, req.defaults) ?? return .None
+    let value = req.identity.clone() ?? return .None
+    let identity = identity_parse_identity(ctx, value) ?? return .None
+    .Some(identity_json(ctx, identity))
+}
+
+priv fn identity_apply_side(ctx: IdentityContext, side: IdentitySide, pose: bool, shared: Vec<str>) -> str {
+    let set_parts: Vec<str> = []
+    let clear_parts: Vec<str> = []
+    for c in ctx.controls {
+        if !identity_use(c, pose) { continue }
+        if side.digits.lookup(c.id) is .Some(value) {
+            set_parts.push("${std.json.encode(c.id)}:${std.json.encode(value)}")
+        } else if shared.contains(c.id) {
+            set_parts.push("${std.json.encode(c.id)}:${std.json.encode(c.initial)}")
+        } else {
+            clear_parts.push(std.json.encode(c.id))
+        }
+    }
+    let parts: Vec<str> = []
+    parts.push("\"set\":{${std.text.join(set_parts, ",")}}")
+    parts.push("\"clear\":[${std.text.join(clear_parts, ",")}]")
+    if ctx.feet {
+        if side.relax is .Some(relax) { parts.push("\"relax\":${identity_relax_json(relax)}") }
+    }
+    parts.push("\"detail\":${identity_detail_json(side.detail)}")
+    "{${std.text.join(parts, ",")}}"
+}
+
+priv fn identity_apply_request(req: IdentityRequest) -> Option<str> {
+    let part = req.part.clone() ?? return .None
+    let ctx = identity_context(part, req.controls, req.fields, req.defaults) ?? return .None
+    let value = req.identity.clone() ?? return .None
+    let identity = identity_parse_identity(ctx, value) ?? return .None
+    let targets = identity_targets(req.side) ?? return .None
+    let pose = if req.pose is .Some(v) { v } else { ctx.feet }
+    let shared = req.shared.clone() ?? Vec.new<str>()
+    let parts: Vec<str> = []
+    for target in targets {
+        let body = if target == "left" {
+            identity_apply_side(ctx, identity.left, pose, shared)
+        } else {
+            identity_apply_side(ctx, identity.right, pose, shared)
+        }
+        parts.push("${std.json.encode(target)}:$body")
+    }
+    .Some("{${std.text.join(parts, ",")}}")
+}
+
+priv fn identity_same_side(ctx: IdentityContext, side: IdentitySide, name: str, pose: bool,
+    digits_state: std.json.Value, state: std.json.Value) -> bool {
+    for c in ctx.controls {
+        if !identity_use(c, pose) { continue }
+        let shared_value = identity_shared_field(digits_state, c.id)
+        let shared_present = shared_value is .Some(_)
+        let raw = identity_raw_field(digits_state, name, c.id)
+        let has_ident = side.digits.lookup(c.id) is .Some(_)
+        let expected = side.digits.lookup(c.id) ?? c.initial
+        let left_value = if raw is .Some(v) {
+            identity_number(v, c.min, c.max)
+        } else {
+            identity_number_f64(c.initial, c.min, c.max)
+        }
+        if left_value != expected { return false }
+        if c.bend {
+            let finite_raw = if raw is .Some(v) {
+                if v.as_f64() is .Some(x) { x.is_finite() } else { false }
+            } else { false }
+            if finite_raw != (has_ident || shared_present) { return false }
+        }
+    }
+    if ctx.feet {
+        let profile = identity_rest_raw(digits_state, name)
+        let expected = side.relax ?? return false
+        if profile.enabled != expected.enabled || profile.tip != expected.tip { return false }
+        for i in 0..5 {
+            if profile.curl[i] != expected.curl[i] { return false }
+        }
+    }
+    let current = identity_state_detail_side(state, name)
+    let current_truthy = if current is .Some(v) { identity_truthy(v) } else { false }
+    let expected_detail = side.detail
+    if current_truthy != (expected_detail is .Some(_)) { return false }
+    if expected_detail is .Some(map) {
+        for f in ctx.fields {
+            let expected = map.lookup(f.id) ?? return false
+            let current_field: Option<std.json.Value> = .None
+            if current is .Some(v) {
+                if v.is_object() {
+                    if identity_get(v, f.id) is .Some(item) {
+                        if !item.is_null() { current_field = .Some(item) }
+                    }
+                }
+            }
+            if current_field is .Some(item) {
+                if item.as_f64() is .Some(x) {
+                    if x != expected { return false }
+                } else { return false }
+            } else {
+                if identity_default(ctx, name, f.id) != expected { return false }
+            }
+        }
+    }
+    true
+}
+
+priv fn identity_same_request(req: IdentityRequest) -> Option<str> {
+    let part = req.part.clone() ?? return .None
+    let ctx = identity_context(part, req.controls, req.fields, req.defaults) ?? return .None
+    let value = req.identity.clone() ?? return .None
+    let identity = identity_parse_identity(ctx, value) ?? return .None
+    let targets = identity_targets(req.side) ?? return .None
+    let pose = if req.pose is .Some(v) { v } else { ctx.feet }
+    let state = req.state.clone() ?? return .None
+    if !state.is_object() { return .None }
+    let digits_state = identity_state_digits(state)
+    let same = for target in targets {
+        let result = if target == "left" {
+            identity_same_side(ctx, identity.left, target, pose, digits_state, state)
+        } else {
+            identity_same_side(ctx, identity.right, target, pose, digits_state, state)
+        }
+        if !result { break false }
+    } else { true }
+    if same { .Some("{\"same\":true}") } else { .Some("{\"same\":false}") }
+}
+
+priv fn identity_rest_request(req: IdentityRequest) -> Option<str> {
+    let side = req.side.clone() ?? return .None
+    let digits = if req.digits is .Some(v) { v.clone() } else { std.json.Value.Null }
+    let profile = identity_rest_raw(digits, side)
+    .Some(identity_relax_json(profile))
+}
+
+pub fn identity_request(operation: str, input: [u8]) -> Option<str> {
+    if input.len() > 262144 { return .None }
+    let req = std.json.decode_bytes<IdentityRequest>(input) ?? return .None
+    match operation {
+        "identity_rest" => identity_rest_request(req),
+        "identity_capture" => identity_capture_request(req),
+        "identity_validate" => identity_validate_request(req),
+        "identity_apply" => identity_apply_request(req),
+        "identity_same" => identity_same_request(req),
+        _ => .None,
+    }
+}

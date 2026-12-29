@@ -1,187 +1,239 @@
-import {Matrix3,Matrix4,Quaternion,Vector3} from 'three'
+import {Matrix4,Vector3} from 'three'
+import {engine,input,output,invoke} from '../blood.js'
 import {beds} from './nails.js'
-import {bedTriangles,bedHeight} from './nail-bed.js'
 import {fingers} from './controls.js'
 
 const registrations=new WeakMap()
+const encoder=new TextEncoder()
+
 const newFrame=()=>({origin:new Vector3(),x:new Vector3(),y:new Vector3(),z:new Vector3(),basis:new Matrix4()})
 
-// Fit an affine chart to the canonical bed once. Each fitted or posed finger
-// reuses the same weights, including when the nail's own width or length moves.
-// Exclude the hooked end of the pad from the frame, but keep it for contact.
+function toF64(values){
+  if(values instanceof Float64Array)return values
+  if(values==null)return new Float64Array(0)
+  if(ArrayBuffer.isView(values)||Array.isArray(values))return Float64Array.from(values)
+  throw Error('Invalid finger bed numeric input.')
+}
+
+function toU32(values){
+  if(values instanceof Uint32Array)return values
+  if(values==null)return new Uint32Array(0)
+  if(ArrayBuffer.isView(values)||Array.isArray(values))return Uint32Array.from(values)
+  throw Error('Invalid finger bed index input.')
+}
+
+
 export function fingerBeds(body){
   if(registrations.has(body))return registrations.get(body)
   const {jointNames,jointIds,offsets,jointRotation,jointBase,anchor,nailMask}=body
-  const maps=new Map()
-  for(const side of ['left','right'])for(const id of fingers){
-    const sign=side==='left'?1:-1,name=id+'_03'
-    const jointName=name+(sign===1?'_l':'_r'),joint=jointNames.indexOf(jointName)
-    if(joint<0)continue
-    maps.set(joint,{side,id,sign,joint,jointName,jointRotation,bed:beds[name],indices:[],mask:[],samples:[]})
+  const names=jointNames??[]
+  const base=toF64(jointBase)
+  const rotation=toF64(jointRotation)
+  const offset=toU32(offsets)
+  const ids=toU32(jointIds)
+  const anchorValues=toF64(anchor)
+  const maskValues=toF64(nailMask)
+  const triangleValues=body.triangles?toU32(body.triangles):new Uint32Array(0)
+  const meta=new Uint32Array(1+10*12)
+  const indices=new Uint32Array(maskValues.length)
+  const masks=new Uint32Array(maskValues.length)
+  const sampleAt=new Uint32Array(maskValues.length)
+  const sampleWeights=new Float64Array(3*maskValues.length)
+  const faces=new Uint32Array(triangleValues.length)
+  const nameBytes=encoder.encode(names.join('\0'))
+  invoke(engine.humanoit_plate_frame_beds,
+    input(Uint8Array,nameBytes),
+    input(Float64Array,base),
+    input(Float64Array,rotation),
+    input(Uint32Array,offset),
+    input(Uint32Array,ids),
+    input(Float64Array,anchorValues),
+    input(Float64Array,maskValues),
+    input(Uint32Array,triangleValues),
+    output(Uint32Array,meta),
+    output(Uint32Array,indices),
+    output(Uint32Array,masks),
+    output(Uint32Array,sampleAt),
+    output(Float64Array,sampleWeights),
+    output(Uint32Array,faces))
+  if(meta[0]===0xffffffff){
+    const code=meta[1]
+    if(code===2)throw Error('Insufficient nail bed samples for '+names[meta[2]])
+    throw Error('Invalid finger bed input.')
   }
-  const v=new Vector3()
-  for(let i=0;i<nailMask.length;i++)maps.get(jointIds[offsets[i]])?.indices.push(i)
-  for(const [joint,map] of maps){
-    const center=new Vector3().fromArray(jointBase,3*joint).multiplyScalar(.01)
-    const inv=new Quaternion().fromArray(jointRotation,4*joint).conjugate()
-    const [lo,hi,x,r]=map.bed
-    const gram=new Matrix3().set(0,0,0,0,0,0,0,0,0)
-    for(const i of map.indices){
-      if(!nailMask[i])continue
-      map.mask.push(i)
-      v.fromArray(anchor,i*3).sub(center).applyQuaternion(inv).multiplyScalar(1000*map.sign)
-      // Across × forward must point dorsally on both hands.
-      const u=-map.sign*(v.z-x)/r,t=(v.x-lo)/(hi-lo)
-      if(Math.abs(u)>.91||t<.01||t>.83||nailMask[i]<.24)continue
-      const weights=new Vector3(1,u,t)
-      map.samples.push({k:i*3,weights})
-      for(let a=0;a<3;a++)for(let b=0;b<3;b++)
-        gram.elements[3*a+b]+=weights.getComponent(a)*weights.getComponent(b)
+  const list=[]
+  for(let m=0;m<meta[0];m++){
+    const at=1+m*12
+    const joint=meta[at]
+    const sideIndex=meta[at+1]
+    const digit=meta[at+2]
+    const side=sideIndex===0?'left':'right'
+    const id=fingers[digit]
+    const sign=side==='left'?1:-1
+    const indexAt=meta[at+3],indexCount=meta[at+4]
+    const maskAt=meta[at+5],maskCount=meta[at+6]
+    const sampleIndex=meta[at+7],sampleCount=meta[at+8]
+    const faceAt=meta[at+9],faceCount=meta[at+10]
+    const samples=[]
+    for(let i=0;i<sampleCount;i++){
+      const s=(sampleIndex+i)*3
+      samples.push({k:sampleAt[sampleIndex+i],
+        weights:new Vector3(sampleWeights[s],sampleWeights[s+1],sampleWeights[s+2])})
     }
-    if(gram.determinant()<1e-8)throw Error('Insufficient nail bed samples for '+map.jointName)
-    gram.invert()
-    for(const {weights} of map.samples)weights.applyMatrix3(gram)
+    const map={
+      side,
+      id,
+      sign,
+      joint,
+      jointName:names[joint],
+      jointRotation,
+      bed:beds[id+'_03'],
+      indices:Array.from(indices.subarray(indexAt,indexAt+indexCount)),
+      mask:Array.from(masks.subarray(maskAt,maskAt+maskCount)),
+      samples,
+      faces:body.triangles?Array.from(faces.subarray(faceAt,faceAt+faceCount)):undefined,
+    }
+    list.push(map)
   }
-  const list=[...maps.values()]
-  // Include the skin around the mask. A narrow or oblique bed can put
-  // a side fold a triangle beyond the painted nail.
-  const supports=list.map(map=>({mask:map.indices}))
-  bedTriangles(body,supports)
-  list.forEach((map,i)=>map.faces=supports[i].faces)
   registrations.set(body,list)
   return list
 }
 
-export function fingerFrame(map,p,frame){
-  const {origin,x,y,z}=frame
-  origin.set(0,0,0);x.set(0,0,0);y.set(0,0,0)
-  for(const {k,weights:w} of map.samples){
-    z.fromArray(p,k)
-    origin.addScaledVector(z,w.x)
-    x.addScaledVector(z,w.y)
-    y.addScaledVector(z,w.z)
+const frameBuffers=new WeakMap()
+function frameInput(map){
+  let data=frameBuffers.get(map)
+  if(!data||data.points.length!==3*map.samples.length){
+    const count=3*map.samples.length
+    data={points:new Float64Array(count),weights:new Float64Array(count),
+      align:new Float64Array(9),out:new Float64Array(13)}
+    frameBuffers.set(map,data)
   }
-  frame.radius=x.length()
-  x.normalize()
-  y.addScaledVector(x,-y.dot(x))
-  y.normalize()
-  z.crossVectors(x,y)
-  if(frame.alignment)frame.basis.makeBasis(x,y,z).multiply(frame.alignment).extractBasis(x,y,z)
+  return data
+}
+
+// The pose changes every frame. Transfer only the points used by this nail.
+export function fingerFrame(map,p,frame){
+  const {points,weights,align,out}=frameInput(map)
+  for(const [i,{k,weights:w}] of map.samples.entries()){
+    points[3*i]=p[k]
+    points[3*i+1]=p[k+1]
+    points[3*i+2]=p[k+2]
+    w.toArray(weights,3*i)
+  }
+  const e=frame.alignment?.elements
+  if(e)for(let col=0;col<3;col++)for(let row=0;row<3;row++)
+    align[3*col+row]=e[(e.length===9?3:4)*col+row]
+  invoke(engine.humanoit_plate_frame_frame,
+    input(Float64Array,points),input(Float64Array,weights),e?1:0,
+    input(Float64Array,align),output(Float64Array,out))
+  frame.origin.fromArray(out,0)
+  frame.x.fromArray(out,3)
+  frame.y.fromArray(out,6)
+  frame.z.fromArray(out,9)
+  frame.radius=out[12]
+  if(e&&frame.basis)frame.basis.makeBasis(frame.x,frame.y,frame.z)
   return frame
 }
 
-// The contour needs many more contact samples than there are faces in a
-// fingertip. Bucket the projected triangles, retaining exact barycentric
-// intersection inside each cell (including overlaps with the pad below).
-function bedSampler(faces,rest,{origin,x,y,z}){
-  const cell=v=>Math.floor(v/.003)
-  const cells=new Map(),points=new Map(),v=new Vector3()
-  function point(i){
-    if(!points.has(i)){
-      v.fromArray(rest,3*i).sub(origin)
-      points.set(i,[cell(v.dot(x)),cell(v.dot(y))])
-    }
-    return points.get(i)
+// Remap absolute rig offsets to a dense patch. A full figure can have hundreds
+// of thousands of points; fitting one plate should copy just its fingertip.
+function surfaceFields(map,rest,rotations){
+  if(!map.faces?.length)throw Error('Missing fingertip triangles for '+map.jointName)
+  const vertices=new Map()
+  const index=i=>{
+    if(!Number.isSafeInteger(i)||i<0||3*i+2>=rest.length)
+      throw RangeError('Invalid finger bed vertex.')
+    if(!vertices.has(i))vertices.set(i,vertices.size)
+    return vertices.get(i)
   }
-  for(let k=0;k<faces.length;k+=3){
-    const a=faces[k],b=faces[k+1],c=faces[k+2]
-    const [ax,ay]=point(a),[bx,by]=point(b),[cx,cy]=point(c)
-    for(let i=Math.min(ax,bx,cx);i<=Math.max(ax,bx,cx);i++){
-      for(let j=Math.min(ay,by,cy);j<=Math.max(ay,by,cy);j++){
-        const key=i+','+j
-        if(!cells.has(key))cells.set(key,[])
-        cells.get(key).push(a,b,c)
-      }
-    }
-  }
-  for(const [key,tri] of cells)cells.set(key,bedHeight(tri,rest,origin,x,y,z))
-  return (a,b)=>cells.get(cell(a)+','+cell(b))?.(a,b)??-Infinity
+  const samples=map.samples
+  const sampleAt=Uint32Array.from(samples,s=>3*index(s.k/3))
+  const weights=new Float64Array(3*samples.length)
+  for(const [i,s] of samples.entries())s.weights.toArray(weights,3*i)
+  const indices=Uint32Array.from(map.indices,index),faces=Uint32Array.from(map.faces,index)
+  const positions=new Float64Array(3*vertices.size)
+  for(const [src,dest] of vertices)
+    for(let c=0;c<3;c++)positions[3*dest+c]=rest[3*src+c]
+  const joint=4*map.joint
+  if(!Number.isSafeInteger(joint)||joint<0||joint+4>rotations.length)
+    throw RangeError('Invalid finger bed joint.')
+  return [0,map.sign,input(Uint32Array,sampleAt),input(Float64Array,weights),
+    input(Uint32Array,indices),input(Uint32Array,faces),input(Float64Array,positions),
+    input(Float64Array,rotations.slice(joint,joint+4))]
 }
+function parseSurface(data){
+  if(data.length<35||data[0]!==1)throw Error('Invalid finger bed surface response.')
+  const posLen=data[1],triLen=data[2],pointsLen=data[3],keysLen=data[4]
+  const offsetsLen=data[5],cellTrisLen=data[6]
+  let at=35
+  if(at+posLen+triLen+pointsLen+keysLen+offsetsLen+cellTrisLen!==data.length)
+    throw Error('Invalid finger bed surface response.')
+  const positions=data.slice(at,at+posLen);at+=posLen
+  const triangles=new Uint32Array(triLen)
+  for(let i=0;i<triLen;i++)triangles[i]=data[at+i]
+  at+=triLen
+  const triPoints=data.slice(at,at+pointsLen);at+=pointsLen
+  const cellKeys=data.slice(at,at+keysLen);at+=keysLen
+  const cellOffsets=new Uint32Array(offsetsLen)
+  for(let i=0;i<offsetsLen;i++)cellOffsets[i]=data[at+i]
+  at+=offsetsLen
+  const cellTriangles=new Uint32Array(cellTrisLen)
+  for(let i=0;i<cellTrisLen;i++)cellTriangles[i]=data[at+i]
+  at+=cellTrisLen
 
-// Fit one straight axis through the fitted fingertip, including both side
-// walls. The upper ridge alone can wander laterally as the pad rounds off.
-// Using actual edge intersections keeps mesh sampling density out of the fit.
-function growthAxis(faces,positions,{origin,x,y},height,span,radius){
-  const cuts=[.04,.16,.28,.40,.52,.64,.76].map(t=>({b:span*t,lo:Infinity,hi:-Infinity}))
-  const points=new Map(),v=new Vector3()
-  function point(i){
-    if(!points.has(i)){
-      v.fromArray(positions,3*i).sub(origin).multiplyScalar(1000)
-      points.set(i,{x:v.dot(x),y:v.dot(y)})
-    }
-    return points.get(i)
+  const frame=newFrame()
+  frame.origin.set(data[7],data[8],data[9])
+  frame.x.set(data[10],data[11],data[12])
+  frame.y.set(data[13],data[14],data[15])
+  frame.z.set(data[16],data[17],data[18])
+  frame.radius=data[19]
+  frame.alignment=new Matrix4().set(
+    data[20],data[23],data[26],0,
+    data[21],data[24],data[27],0,
+    data[22],data[25],data[28],0,
+    0,0,0,1)
+  const offset=data[31],axisCos=data[32],axisSin=data[33]
+  // The live plate path passes the mesh to Blood once. A one-off height
+  // query also works without retaining an allocation in the WASM heap.
+  function surface(a,b){
+    let height
+    invoke((...args)=>{
+      height=engine.humanoit_plate_frame_sample(...args)
+      return true
+    },input(Float64Array,triPoints),input(Float64Array,cellKeys),
+      input(Uint32Array,cellOffsets),input(Uint32Array,cellTriangles),
+      offset,axisCos,axisSin,a,b)
+    return height
   }
-  for(let j=0;j<faces.length;j++){
-    const a=point(faces[j]),b=point(faces[j%3===2?j-2:j+1])
-    if(a.y===b.y)continue
-    for(const cut of cuts){
-      const t=(cut.b-a.y)/(b.y-a.y)
-      if(t<0||t>1)continue
-      const u=a.x+t*(b.x-a.x)
-      cut.lo=Math.min(cut.lo,u)
-      cut.hi=Math.max(cut.hi,u)
-    }
+  const local=(a,b)=>[offset+axisCos*a+axisSin*b,axisCos*b-axisSin*a]
+  return {
+    frame,
+    surface,
+    local,
+    radius:data[29],
+    tip:data[30],
+    plateMesh:{
+      positions,
+      triangles,
+      offset,
+      cos:axisCos,
+      sin:axisSin,
+    },
   }
-  let n=0,sx=0,sy=0,sxy=0,syy=0
-  for(const {lo,hi,b} of cuts){
-    if(!(hi-lo>radius))continue
-    const mid=(lo+hi)*.5
-    // Aim between the center of the pad and its dorsal crest. The
-    // latter helps keep the two shallow folds seated at the same height.
-    const samples=[]
-    let high=-Infinity
-    for(let j=-10;j<=10;j++){
-      const u=mid+j*(hi-lo)/22,h=height(u,b)
-      if(!Number.isFinite(h))continue
-      samples.push([u,h])
-      high=Math.max(high,h)
-    }
-    let total=0,sum=0
-    for(const [u,h] of samples){
-      const w=Math.exp((h-high)/.45)
-      sum+=u*w
-      total+=w
-    }
-    const a=total?.55*mid+.45*sum/total:mid
-    n++;sx+=a;sy+=b;sxy+=a*b;syy+=b*b
-  }
-  const det=n*syy-sy*sy
-  const slope=det>1e-8?(n*sxy-sx*sy)/det:0
-  return {offset:n?(sx-slope*sy)/n:0,angle:Math.atan(slope)}
 }
 
 export function fingerBedSurface(map,rest,rotations=map.jointRotation){
-  const frame=newFrame()
-  const {origin,x,y,z,radius}=fingerFrame(map,rest,frame)
-  // The painted mask follows the finger well through articulation but can
-  // roll off its center as proportions change. Register the tracking frame
-  // against the terminal bone on this particular fitted hand. Retain that
-  // correction on the plate, never on the shared rig.
-  const q=new Quaternion().fromArray(rotations,4*map.joint).normalize()
-  const terminal=new Matrix4().makeBasis(
-    new Vector3(0,0,-1).applyQuaternion(q),
-    new Vector3(map.sign,0,0).applyQuaternion(q),
-    new Vector3(0,-map.sign,0).applyQuaternion(q))
-  frame.alignment=new Matrix4().makeBasis(x,y,z).transpose().multiply(terminal)
-  terminal.extractBasis(x,y,z)
-  if(!map.faces?.length)throw Error('Missing fingertip triangles for '+map.jointName)
-  const height=bedSampler(map.faces,rest,frame)
-  // All design dimensions are in millimetres. The added edge starts at
-  // the actual tip of this finger, not at the end of the painted mask.
-  const raw=(a,b)=>1000*height(.001*a,.001*b)
-  const v=new Vector3()
-  let tip=0
-  for(const i of map.indices)
-    tip=Math.max(tip,v.fromArray(rest,3*i).sub(origin).dot(y))
-  const span=tip*1000,w=radius*1000
-  const {angle,offset}=growthAxis(map.faces,rest,frame,raw,span,w)
-  const c=Math.cos(angle),s=Math.sin(angle)
-  const local=(a,b)=>[offset+c*a+s*b,c*b-s*a]
-  const surface=(a,b)=>raw(...local(a,b))
-  tip=0
-  for(const i of map.indices){
-    v.fromArray(rest,3*i).sub(origin)
-    tip=Math.max(tip,1000*(s*v.dot(x)+c*v.dot(y))-offset*s)
+  const fields=surfaceFields(map,rest,rotations)
+  let capacity=Math.max(4096,64+12*map.faces.length+map.indices.length*2)
+  for(let attempt=0;attempt<2;attempt++){
+    const data=new Float64Array(capacity)
+    let count
+    invoke((...args)=>{
+      count=engine.humanoit_plate_frame_surface(...args)
+      return count>0
+    },...fields,output(Float64Array,data))
+    if(count<=capacity)return parseSurface(data.subarray(0,count))
+    capacity=count
   }
-  return {frame,surface,local,radius:w,tip}
+  throw Error('Inconsistent finger bed surface response.')
 }

@@ -1,0 +1,427 @@
+// Stateless JSON entry points for drawing-hand alignment helpers.
+// Adaptive solver exports stay available as native trait/typed APIs because
+// they call the host rig and outline scorer on every probe.
+namespace humanoit.handalign
+
+@derive(std.Json)
+priv struct TraceReq {
+    view: View
+    sign: i64 = 1
+    height: f64 = 1.0
+    x: f64 = 0.0
+    y: f64 = 0.0
+}
+
+@derive(std.Json)
+priv struct ProfileReq {
+    view: View
+    x: f64 = 0.0
+    y: f64 = 0.0
+    tip: f64 = 0.0
+}
+
+@derive(std.Json)
+priv struct MaskReq {
+    view: View
+    trace: Trace
+}
+
+@derive(std.Json)
+priv struct FacingReq {
+    view: View
+    trace: Trace
+    sign: i64 = 1
+}
+
+@derive(std.Json)
+priv struct ArmOverlapReq {
+    body: Body
+    view: View
+    crop: Crop
+    sign: i64 = 1
+    positions: Option<Vec<f64>> = .None
+}
+
+@derive(std.Json)
+priv struct CrossedReq {
+    body: Body
+    positions: Vec<f64> = []
+    min_abs_x: f64 = 0.32
+    min_y: f64 = 0.8
+}
+
+@derive(std.Json)
+priv struct TargetsReq {
+    view: View
+    trace: Trace
+    crop: Crop
+}
+
+@derive(std.Json)
+priv struct OuterTipReq {
+    trace: Trace
+    height: f64 = 1.0
+}
+
+@derive(std.Json)
+priv struct ViewCutsReq {
+    view: View
+    t: f64 = 0.0
+}
+
+@derive(std.Json)
+priv struct SectionsReq {
+    body: Body
+    side: str = "left"
+    profile: bool = false
+    positions: Vec<f64> = []
+    trace: Trace
+    view: View
+}
+
+@derive(std.Json)
+priv struct PoseChangeReq {
+    state: HandState
+    name: str
+    axis: Option<u64> = .None
+    delta: f64 = 0.0
+}
+
+@derive(std.Json)
+priv struct SavedArmReq {
+    state: HandState
+    pose: ArmPose
+}
+
+@derive(std.Json)
+priv struct OverridesReq {
+    state: HandState
+    fit: HandState
+}
+
+@derive(std.Json)
+priv struct MeasureTipsReq {
+    body: Body
+    model: Model
+    side: str = "left"
+}
+
+@derive(std.Json)
+priv struct LimitReq {
+    name: str
+}
+
+@derive(std.Json)
+priv struct SilhouetteReq {
+    crop_width: u64
+    crop_height: u64
+    pixels: Vec<u8> = []
+    triangles: Vec<u64> = []
+    height: u64
+    cuts: Vec<f64> = []
+    xy: Vec<f64> = []
+    placement: Placement
+}
+
+priv fn valid_origin(o: Origin) -> bool {
+    o.x.is_finite() && o.y.is_finite()
+}
+
+priv fn valid_placement(p: Placement) -> bool {
+    p.x.is_finite() && p.y.is_finite() && p.height.is_finite() && p.height > 0.0
+}
+
+priv fn valid_projection(proj: Projection) -> bool {
+    if proj.elements.len() > 0 {
+        if proj.elements.len() != 16 { return false }
+        for e in proj.elements {
+            if !e.is_finite() { return false }
+        }
+    } else if proj.ortho {
+        if !proj.off_x.is_finite() || !proj.off_y.is_finite() || !proj.off_z.is_finite() { return false }
+    }
+    true
+}
+
+priv fn valid_runs(runs: [Run]) -> bool {
+    if runs.len() > 100000 { return false }
+    for r in runs {
+        if !r.a.is_finite() || !r.b.is_finite() || r.a > r.b { return false }
+    }
+    true
+}
+
+priv fn valid_view(v: View) -> bool {
+    if !valid_origin(v.origin) || !valid_placement(v.placement) { return false }
+    if !v.stature.is_finite() || !(v.stature > 0.0) { return false }
+    if v.pixel > 1_000_000 { return false }
+    if !valid_projection(v.projection) { return false }
+    if v.ink is .Some(ink) {
+        if ink.w == 0 || ink.h == 0 || ink.w > 50_000_000 || ink.h > 50_000_000 { return false }
+        if ink.w > 100_000_000 / ink.h { return false }
+        if ink.g.len() != ink.w * ink.h { return false }
+        if !valid_origin(ink.origin) || !ink.stature.is_finite() || !(ink.stature > 0.0) { return false }
+    }
+    if v.mask is .Some(mask) {
+        if mask.w == 0 || mask.h == 0 || mask.w > 50_000_000 || mask.h > 50_000_000 { return false }
+        if mask.rows.len() > 1_000_000 { return false }
+        for row in mask.rows {
+            if !valid_runs(row) { return false }
+        }
+    }
+    if v.cuts.len() > 1_000_000 { return false }
+    for sample in v.cuts {
+        if !sample.t.is_finite() || !valid_runs(sample.runs) { return false }
+    }
+    true
+}
+
+priv fn valid_trace(t: Trace) -> bool {
+    if t.rows.len() > 1_000_000 || t.ends.len() > 64 { return false }
+    if !t.tip.is_finite() || !t.step.is_finite() || t.step < 0.0 || !t.bottom.is_finite() { return false }
+    if t.thumb is .Some(v) && !v.is_finite() { return false }
+    for row in t.rows {
+        if !row.y.is_finite() || !row.lo.is_finite() || !row.hi.is_finite() { return false }
+        if row.thumb is .Some(v) && !v.is_finite() { return false }
+        if row.finger is .Some(v) && !v.is_finite() { return false }
+        if row.centers.len() > 64 { return false }
+        for c in row.centers {
+            if !c.is_finite() { return false }
+        }
+    }
+    for e in t.ends {
+        if e is .Some(v) && !v.is_finite() { return false }
+    }
+    true
+}
+
+priv fn valid_crop(c: Crop) -> bool {
+    if c.pixels.len() > 100_000_000 { return false }
+    if c.width > 100_000 || c.height > 100_000 { return false }
+    if c.width * c.height != c.pixels.len() { return false }
+    if c.bands.len() > 64 { return false }
+    true
+}
+
+priv fn valid_geometry(body: Body) -> bool {
+    if body.anchor.len() % 3 != 0 || body.triangles.len() % 3 != 0 { return false }
+    let vertices = body.anchor.len() / 3
+    if vertices > 5_000_000 || body.triangles.len() > 30_000_000 { return false }
+    for t in body.triangles {
+        if t >= vertices { return false }
+    }
+    for x in body.anchor {
+        if !x.is_finite() { return false }
+    }
+    true
+}
+
+priv fn valid_body(body: Body) -> bool {
+    if !valid_geometry(body) { return false }
+    let vertices = body.anchor.len() / 3
+    if body.offsets.len() != vertices + 1 { return false }
+    if body.joint_ids.len() != body.weights.len() { return false }
+    if body.offsets[0] != 0 || body.offsets[vertices] != body.weights.len() { return false }
+    for i in 0..vertices {
+        if body.offsets[i] > body.offsets[i + 1] { return false }
+    }
+    if body.weights.len() > 30_000_000 { return false }
+    if body.vertex_count is .Some(v) && v > vertices { return false }
+    for id in body.joint_ids {
+        if id >= body.joint_names.len() { return false }
+    }
+    for w in body.weights {
+        if !w.is_finite() { return false }
+    }
+    true
+}
+
+priv fn valid_positions(p: [f64], vertices: u64) -> bool {
+    if p.len() != 3 * vertices { return false }
+    for x in p {
+        if !x.is_finite() { return false }
+    }
+    true
+}
+
+priv fn target_json(t: Target) -> str {
+    "[${std.json.encode(t.x)},${std.json.encode(t.y)}]"
+}
+
+priv fn target_option_json(t: Option<Target>) -> str {
+    match t {
+        .Some(v) => target_json(v),
+        .None => "null",
+    }
+}
+
+priv fn run_json(r: Run) -> str {
+    "[${std.json.encode(r.a)},${std.json.encode(r.b)}]"
+}
+
+priv fn runs_json(runs: [Run]) -> str {
+    let parts: Vec<str> = []
+    for r in runs { parts.push(run_json(r)) }
+    "[${std.text.join(parts, ",")}]"
+}
+
+pub fn request(operation: str, input: [u8]) -> Option<str> {
+    if input.len() > 32_000_000 { return .None }
+    let cursor = std.json.Cursor.new(input)
+    let .Some(_) = cursor.next_doc() ?? .None else { return .None }
+    if !cursor.at_end() { return .None }
+    let text = std.text.from_utf8_slice(input) catch { std.Malformed { .. } => return .None }
+    if operation == "trace" {
+        let a = std.json.decode<TraceReq>(text) ?? return .None
+        if !valid_view(a.view) || !a.height.is_finite() || !(a.height > 0.0) || !a.x.is_finite() || !a.y.is_finite() { return .None }
+        return .Some(match hand_trace(a.view, a.sign, a.height, a.x, a.y) {
+            .Some(v) => std.json.encode(v),
+            .None => "null",
+        })
+    }
+    if operation == "profile" {
+        let a = std.json.decode<ProfileReq>(text) ?? return .None
+        if !valid_view(a.view) || !a.x.is_finite() || !a.y.is_finite() || !a.tip.is_finite() { return .None }
+        return .Some(match hand_profile(a.view, a.x, a.y, a.tip) {
+            .Some(v) => std.json.encode(v),
+            .None => "null",
+        })
+    }
+    if operation == "profile_mask" {
+        let a = std.json.decode<MaskReq>(text) ?? return .None
+        if !valid_view(a.view) || !valid_trace(a.trace) { return .None }
+        return .Some(match profile_mask(a.view, a.trace) {
+            .Some(v) => std.json.encode(v),
+            .None => "null",
+        })
+    }
+    if operation == "facing_mask" {
+        let a = std.json.decode<FacingReq>(text) ?? return .None
+        if !valid_view(a.view) || !valid_trace(a.trace) { return .None }
+        return .Some(match facing_mask(a.view, a.trace, a.sign) {
+            .Some(v) => std.json.encode(v),
+            .None => "null",
+        })
+    }
+    if operation == "arm_overlap" {
+        let a = std.json.decode<ArmOverlapReq>(text) ?? return .None
+        if !valid_body(a.body) || !valid_view(a.view) || !valid_crop(a.crop) { return .None }
+        let prepared = match arm_overlap_prepare(a.body, a.view, a.crop, a.sign) {
+            .Some(v) => v,
+            .None => return .Some("null"),
+        }
+        if a.positions is .None { return .Some("true") }
+        let positions = match a.positions { .Some(v) => v, .None => return .Some("null") }
+        let vertices = a.body.anchor.len() / 3
+        if !valid_positions(positions, vertices) { return .None }
+        return .Some(match arm_overlap_eval(prepared, positions) {
+            .Some(v) => std.json.encode(v),
+            .None => "null",
+        })
+    }
+    if operation == "crossed_fingers" {
+        let a = std.json.decode<CrossedReq>(text) ?? return .None
+        if !valid_geometry(a.body) { return .None }
+        let vertices = a.body.anchor.len() / 3
+        if a.positions.len() < 3 * vertices { return .None }
+        if !valid_positions(a.positions, vertices) { return .None }
+        return .Some(if crossed_fingers(a.body, a.positions) { "true" } else { "false" })
+    }
+    if operation == "crossed_faces" {
+        let a = std.json.decode<CrossedReq>(text) ?? return .None
+        if !valid_geometry(a.body) || !a.min_abs_x.is_finite() || !a.min_y.is_finite() { return .None }
+        let vertices = a.body.anchor.len() / 3
+        if !valid_positions(a.positions, vertices) { return .None }
+        return .Some(if crossed_faces(a.body, a.positions, a.min_abs_x, a.min_y) { "true" } else { "false" })
+    }
+    if operation == "profile_targets" {
+        let a = std.json.decode<TargetsReq>(text) ?? return .None
+        if !valid_view(a.view) || !valid_trace(a.trace) || !valid_crop(a.crop) { return .None }
+        let targets = profile_targets(a.view, a.trace, a.crop)
+        let parts: Vec<str> = []
+        for t in targets { parts.push(target_option_json(t)) }
+        return .Some("[${std.text.join(parts, ",")}]")
+    }
+    if operation == "outer_tip" {
+        let a = std.json.decode<OuterTipReq>(text) ?? return .None
+        if !valid_trace(a.trace) || !a.height.is_finite() || !(a.height > 0.0) { return .None }
+        return .Some(target_option_json(outer_tip(a.trace, a.height)))
+    }
+    if operation == "view_cuts" {
+        let a = std.json.decode<ViewCutsReq>(text) ?? return .None
+        if !valid_view(a.view) || !a.t.is_finite() { return .None }
+        return .Some(runs_json(view_cuts(a.view, a.t)))
+    }
+    if operation == "hand_sections" {
+        let a = std.json.decode<SectionsReq>(text) ?? return .None
+        if !valid_body(a.body) || !valid_view(a.view) || !valid_trace(a.trace) { return .None }
+        if a.side != "left" && a.side != "right" { return .None }
+        let vertices = a.body.anchor.len() / 3
+        if !valid_positions(a.positions, vertices) { return .None }
+        let sections = hand_sections_prepare(a.body, a.side, a.profile)
+        return .Some(match hand_sections_eval(sections, a.positions, a.trace, a.view, a.profile, a.side) {
+            .Some(v) => std.json.encode(v),
+            .None => "null",
+        })
+    }
+    if operation == "pose_change" {
+        let a = std.json.decode<PoseChangeReq>(text) ?? return .None
+        if !a.delta.is_finite() { return .None }
+        return .Some(match pose_change(a.state, a.name, a.axis, a.delta) {
+            .Some(v) => std.json.encode(v),
+            .None => "null",
+        })
+    }
+    if operation == "saved_arm_state" {
+        let a = std.json.decode<SavedArmReq>(text) ?? return .None
+        return .Some(match saved_arm_state(a.state, a.pose) {
+            .Some(v) => std.json.encode(v),
+            .None => "null",
+        })
+    }
+    if operation == "pose_overrides" {
+        let a = std.json.decode<OverridesReq>(text) ?? return .None
+        return .Some(match pose_overrides(a.state, a.fit) {
+            .Some(v) => std.json.encode(v),
+            .None => "null",
+        })
+    }
+    if operation == "measure_tips" {
+        let a = std.json.decode<MeasureTipsReq>(text) ?? return .None
+        if !valid_body(a.body) || (a.side != "left" && a.side != "right") { return .None }
+        let vertices = a.body.anchor.len() / 3
+        if a.model.rest_positions is .Some(p) && p.len() != 3 * vertices { return .None }
+        if a.model.rest_joints is .Some(j) && (j.len() % 3 != 0 || j.len() / 3 > 1_000_000) { return .None }
+        if a.model.rest_rotations is .Some(r) && (r.len() % 4 != 0 || r.len() / 4 > 1_000_000) { return .None }
+        return .Some(match measure_tips(a.body, a.model, a.side) {
+            .Some(v) => std.json.encode(v),
+            .None => "null",
+        })
+    }
+    if operation == "hand_limit" {
+        let a = std.json.decode<LimitReq>(text) ?? return .None
+        if a.name.len() > 128 { return .None }
+        return .Some(match hand_limit(a.name) {
+            .Some(v) => std.json.encode(v),
+            .None => "null",
+        })
+    }
+    if operation == "silhouette" {
+        let a = std.json.decode<SilhouetteReq>(text) ?? return .None
+        if a.crop_width == 0 || a.crop_height == 0 || a.crop_width > 100_000 || a.crop_height > 100_000 { return .None }
+        if a.crop_width * a.crop_height != a.pixels.len() { return .None }
+        if a.height < 1 || a.height > 100_000 || !valid_placement(a.placement) { return .None }
+        if a.xy.len() % 2 != 0 || a.xy.len() > 5_000_000 { return .None }
+        for x in a.xy { if !x.is_finite() { return .None } }
+        for c in a.cuts { if !c.is_finite() { return .None } }
+        let prepared = match silhouette_prepare(a.crop_width, a.crop_height, a.pixels, a.triangles, a.height, a.cuts) {
+            .Some(v) => v,
+            .None => return .Some("null"),
+        }
+        return .Some(match silhouette_eval(mut prepared, a.xy, a.placement) {
+            .Some(v) => std.json.encode(v),
+            .None => "null",
+        })
+    }
+    .None
+}

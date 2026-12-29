@@ -1,0 +1,117 @@
+// The mask source is either an 8-bit scanned drawing or an array of
+// half-open runs by row. The trace is small (at most four finger centers).
+namespace humanoit.wasm
+
+priv fn mask_samples(rows: [f64]) -> Option<Vec<humanoit.handalign.Row>> {
+    if rows.len() % 7 != 0 || rows.len() / 7 > 100_000 { return .None }
+    let result = Vec.with_capacity<humanoit.handalign.Row>(rows.len() / 7)
+    for i in 0..rows.len() / 7 {
+        let start = i * 7
+        let lo = rows[start]
+        let hi = rows[start + 1]
+        if !lo.is_finite() || !hi.is_finite() || lo > hi || lo.abs() > 1e6 || hi.abs() > 1e6 {
+            return .None
+        }
+        let centers: Vec<f64> = []
+        for j in 0..4 {
+            let c = rows[start + 3 + j]
+            if c.is_finite() { centers.push(c) }
+        }
+        result.push(humanoit.handalign.Row { lo, hi, y: rows[start + 2], centers })
+    }
+    .Some(result)
+}
+
+priv fn mask_scanlines(offsets: [u32], pairs: [f64], h: u64) -> Option<Vec<Vec<humanoit.handalign.Run>>> {
+    if offsets.len() != h + 1 || offsets[0] != 0 || offsets[h].to_u64() * 2 != pairs.len() { return .None }
+    let rows = Vec.with_capacity<Vec<humanoit.handalign.Run>>(h)
+    for i in 0..h {
+        let begin = offsets[i].to_u64()
+        let end = offsets[i + 1].to_u64()
+        if begin > end || end > pairs.len() / 2 { return .None }
+        let runs = Vec.with_capacity<humanoit.handalign.Run>(end - begin)
+        for j in begin..end {
+            let a = pairs[2 * j]
+            let b = pairs[2 * j + 1]
+            if !a.is_finite() || !b.is_finite() || a > b { return .None }
+            runs.push(humanoit.handalign.Run { a, b })
+        }
+        rows.push(move runs)
+    }
+    .Some(rows)
+}
+
+@export("humanoit_hand_mask")
+pub fn hand_mask(p: [f64], rows: [f64], ink: [u8], offsets: [u32], pairs: [f64],
+                 mut meta: [i32], mut data: [u8]) -> i32 {
+    if p.len() != 13 || meta.len() != 9 { return 0 }
+    for v in p { if !v.is_finite() { return 0 } }
+    if p[0] <= 0.0 || p[1] <= 0.0 || p[0] > 100_000.0 || p[1] > 100_000.0 ||
+        p[0].floor() != p[0] || p[1].floor() != p[1] || p[4] <= 0.0 || p[7] <= 0.0 { return 0 }
+    let w = p[0].to_u64()
+    let h = p[1].to_u64()
+    let origin = humanoit.handalign.Origin { x: p[2], y: p[3] }
+    let placement = humanoit.handalign.Placement { x: p[5], y: p[6], height: p[7] }
+    let .Some(samples) = mask_samples(rows) else { return 0 }
+    let trace = humanoit.handalign.Trace {
+        rows: move samples, tip: p[9], step: p[10], bottom: p[11], arm: p[12] != 0.0,
+    }
+    let view = humanoit.handalign.View { origin, placement, stature: p[4] }
+    let result = if p[8] == 0.0 {
+        if ink.len() != w * h || ink.len() > 100_000_000 ||
+            p[10] <= 0.0 || p[4] / p[10] > 200_000.0 { return 0 }
+        view.ink = .Some(humanoit.handalign.Ink { w, h, origin, stature: p[4], g: ink.to_vec() })
+        humanoit.handalign.profile_mask(view, trace)
+    } else {
+        if (p[8] != -1.0 && p[8] != 1.0) || p[4] / p[7] * p[1] > 200_000.0 { return 0 }
+        let .Some(scanlines) = mask_scanlines(offsets, pairs, h) else { return 0 }
+        view.mask = .Some(humanoit.handalign.MaskImage { w, h, rows: move scanlines })
+        humanoit.handalign.facing_mask(view, trace, p[8].to_i64())
+    }
+    let .Some(crop) = result else { return 0 }
+    let size = crop.pixels.len()
+    if data.len() >= size {
+        meta[0] = crop.left.to_i32()
+        meta[1] = crop.top.to_i32()
+        meta[2] = crop.width.to_i32()
+        meta[3] = crop.height.to_i32()
+        meta[4] = crop.bands.len().to_i32()
+        for i in 0..crop.bands.len() { meta[5 + i] = crop.bands[i].to_i32() }
+        for i in 0..size { data[i] = crop.pixels[i] }
+    }
+    size.to_i32()
+}
+
+priv fn mask_ids(ids: [u32]) -> Vec<u64> {
+    let result = Vec.with_capacity<u64>(ids.len())
+    for id in ids { result.push(id.to_u64()) }
+    result
+}
+
+@export("humanoit_arm_patch")
+pub fn arm_patch(root: u32, parents: [i32], offsets: [u32], joint_ids: [u32], weights: [f64],
+                 triangles: [u32], geometry: [f64], mut ids: [u32], mut faces: [u32],
+                 mut result: [f64]) -> bool {
+    if geometry.len() != 9 || result.len() != 5 || faces.len() < triangles.len() ||
+        offsets.len() != ids.len() + 1 || root == 0 || root.to_u64() >= parents.len() { return false }
+    for v in geometry { if !v.is_finite() || v.abs() > 1e8 { return false } }
+    if geometry[0] <= 0.0 || geometry[1] <= 0.0 || geometry[7] <= 0.0 || geometry[8] <= 0.0 {
+        return false
+    }
+    let .Some(frame) = humanoit.handalign.arm_placement(geometry[0].to_u64(), geometry[1].to_u64(),
+        humanoit.handalign.Placement { x: geometry[2], y: geometry[3], height: geometry[4] },
+        geometry[5].to_i64(), geometry[6].to_i64(), geometry[7].to_u64(), geometry[8].to_u64())
+        else { return false }
+    let tree = Vec.with_capacity<i64>(parents.len())
+    for p in parents { tree.push(p.to_i64()) }
+    let .Some(patch) = humanoit.handalign.arm_patch(root.to_u64(), tree, ids.len(), mask_ids(offsets),
+        mask_ids(joint_ids), weights, mask_ids(triangles)) else { return false }
+    for i in 0..patch.ids.len() { ids[i] = patch.ids[i].to_u32() }
+    for i in 0..patch.faces.len() { faces[i] = patch.faces[i].to_u32() }
+    result[0] = patch.ids.len().to_f64()
+    result[1] = patch.faces.len().to_f64()
+    result[2] = frame.x
+    result[3] = frame.y
+    result[4] = frame.height
+    true
+}

@@ -183,9 +183,21 @@ test('a ZIP contains editable Blood, a Bloodshot film and a portable image timel
   const project='bloodshot/pinch_a.json'
   const plate='bloodshot/pinch_a.png'
   const members=['README.txt','pinch_a.hand.json','native/workspace.blood','native/blood/studio/package.blood',
-    source,film,study+'.glb',project,plate]
+    'native/package.lock','native/blood/write_hand/package.blood','native/blood/write_hand/main.blood',
+    'native/blood/studio/model_tests.blood',source,film,study+'.glb',project,plate]
   for(const files of [native,web]){
     assert.deepEqual(Object.keys(files).sort(),members.sort())
+    const workspace=text(files['native/workspace.blood'])
+    const studio=text(files['native/blood/studio/package.blood'])
+    const lock=text(files['native/package.lock'])
+    const pin=/rev: "([0-9a-f]{40})"/.exec(studio)?.[1]
+    assert.match(workspace,/members: \["blood\/studio", "blood\/write_hand"\]/)
+    assert.match(studio,/url: "https:\/\/github.com\/jonkpub\/bloodboit\.git"/)
+    assert.ok(pin&&lock.includes(`commit: "${pin}"`))
+    assert.match(lock,/hash: "blake3:[0-9a-f]{64}"/)
+    assert.match(text(files['native/blood/write_hand/main.blood']),/studio\.pinch_a_glb\(\)/)
+    assert.match(text(files['native/blood/studio/model_tests.blood']),/pinch_a_model\(\)/)
+    assert.match(text(files['README.txt']),/blood --frozen run write_hand\.main/)
     assert.deepEqual(readHand(files['pinch_a.hand.json']),design)
     assert.deepEqual(readHand(files[study+'.glb']),design)
     assert.match(text(files[source]),/pub fn pinch_a_model\(\) -> Option<humanoit\.hands\.Hand>/)

@@ -52,10 +52,15 @@ output/humanoit hand new pinch.hand.json --preset pinch --set indexLength 6
 output/humanoit hand bundle pinch.hand.json pinch_study.zip
 ```
 
-The ZIP includes typed Blood constructors, a Bloodshot film with a posed GLB,
-and a Bloodshot timeline with a transparent still. For a visual editor,
-open **Hand Studio** from the project launcher or visit `/hands.html`.
+The ZIP contains a runnable Blood workspace, a Bloodshot film with a posed GLB,
+and a Bloodshot timeline with a transparent still. From the extracted `native/`
+folder, run `blood pkg fetch` once, then `blood --frozen run write_hand.main -- rebuilt.glb`.
+Open **Hand Studio** from the project launcher or visit `/hands.html`.
 See [Hand Studio](docs/hands.md) for file layouts, integration and rendering.
+
+With a character package installed, the [character editor](docs/hands.md#hands-in-the-character-editor)
+also uses Blood for fitted landmarks, raised nails, hand and foot identities,
+and drawing-based alignment.
 
 ## The editor
 

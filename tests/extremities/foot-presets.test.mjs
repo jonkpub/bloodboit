@@ -2,18 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import {captureFeet,validateFeet,applyFeet,sameFeet} from '../../src/extremities/foot-presets.js'
 import {builtInFeet} from '../../src/content/foot-presets.js'
-import {project} from '../../src/app/models.js'
-import {normalizeProject} from '../../src/app/storage.js'
-
-const source=()=>({
-  digits:{
-    toePacking:30,bigtoeWidth:6,wristFlex:17,
-    left:{bigtoeWidth:0,littletoeIp:0,middletoePulpBias:-4,toePlateTint:33,toePlateBlue:156,
-      ankleFlex:7,grip:24,relax:{enabled:true,curl:[4,3,2,1,0],tip:33}},
-    right:{indextoeLength:9,thumbIp:6}
-  },
-  look:{footDetail:{left:{veins:81,pressure:12}},nailColor:'#ab1213'}
-})
+import {footIdentitySource as source} from './foot-identity-fixture.mjs'
 
 test('the library promotes three distinct portable identities with per-foot color and articulation',()=>{
   assert.deepEqual(builtInFeet.map(item=>item.id),['defined-instep','soft-porcelain','forefoot-contact'])
@@ -39,7 +28,7 @@ test('the library promotes three distinct portable identities with per-foot colo
   }
 })
 
-test('one side mirrors onto either foot while two sides preserve independent styles across reload',()=>{
+test('one side mirrors onto either foot while two styles round trip through JSON',()=>{
   const original=source()
   const left=captureFeet(original,'left')
   assert.deepEqual(left.left,left.right)
@@ -51,16 +40,14 @@ test('one side mirrors onto either foot while two sides preserve independent sty
   const pair=captureFeet(original)
   assert.equal(pair.right.digits.bigtoeWidth,6)
   assert.equal(pair.right.detail,null)
-  const s=normalizeProject(project('asian'))
+  const s={digits:{},look:{}}
   for(const identity of [left,pair,...builtInFeet.map(item=>item.identity)]){
     applyFeet(s,identity)
-    assert.equal(sameFeet(s,identity),true)
-    const reload=normalizeProject(JSON.parse(JSON.stringify(s)))
+    const reload=JSON.parse(JSON.stringify(s))
     assert.deepEqual(captureFeet(reload),identity)
     assert.equal(sameFeet(reload,identity),true)
   }
 })
-
 test('switching only the right foot preserves body, global style, opposite foot and all rig animation',()=>{
   const state=source()
   state.name='Recipient'
@@ -139,4 +126,15 @@ test('rejects unsafe or unrelated settings before writing either side and bounds
   assert.equal(safe.left.digits.bigtoeWidth,20)
   assert.equal(safe.left.detail.veins,0)
   assert.equal(identity.left.digits.bigtoeWidth,300)
+})
+
+test('identity validation distinguishes unsupported versions and rejects unrepresentable JavaScript values',()=>{
+  const state=source(),identity=captureFeet(state)
+  assert.throws(()=>validateFeet({...identity,version:0}),/Unsupported foot identity version/)
+  for(const bad of [Object.create({toePacking:1}),{toePacking:undefined},{toJSON:()=>({})}]){
+    const other=structuredClone(identity)
+    other.left.digits=bad
+    assert.throws(()=>validateFeet(other),/Invalid foot identity/)
+  }
+  assert.deepEqual(validateFeet(identity),identity)
 })

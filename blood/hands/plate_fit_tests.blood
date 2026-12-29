@@ -1,0 +1,818 @@
+namespace humanoit.hands
+
+priv struct TestBed {
+    positions: Vec<f64>
+    triangles: Vec<u32>
+}
+
+priv fn tclamp(value: f64, low: f64, high: f64) -> f64 {
+    low.maximum(value.minimum(high))
+}
+
+priv fn tsmooth(a: f64, b: f64, value: f64) -> f64 {
+    let t = tclamp((value - a) / (b - a), 0.0, 1.0)
+    t * t * (3.0 - 2.0 * t)
+}
+
+priv fn bed_value(kind: u64, x: f64, y: f64) -> f64 {
+    if kind == 0 { return -0.052 * x * x }
+    if kind == 6 { return 0.0 }
+    if kind == 4 { return 2.0 + 0.25 * x - 0.1 * y }
+    if kind == 5 { return -0.058 * x * x - 0.003 * (y - 8.7) * (y - 8.7) }
+    if kind == 3 {
+        let u = x / 6.0
+        let ridge = 0.6f64
+        let extra = 4.5 * (u.abs() - ridge).maximum(0.0)
+        let back = 0.12 * (y - 12.0).maximum(0.0) * (y - 12.0).maximum(0.0)
+        return -2.4 * u * u - extra - back
+    }
+    let narrow = if kind == 1 { 0.4 } else if kind == 2 { 0.8 } else { 0.0 }
+    let u = x / 6.0
+    let v = tclamp((y - 8.5) / 2.5, 0.0, 1.0)
+    let cup = 1.8 + narrow * v * v * (3.0 - 2.0 * v)
+    let back = 0.12 * (y - 12.0).maximum(0.0) * (y - 12.0).maximum(0.0)
+    -cup * u * u - back
+}
+
+priv fn test_grid(kind: u64, x0: f64, x1: f64, y0: f64, y1: f64,
+                  cols: u64, rows: u64, release: f64) -> TestBed {
+    let positions = Vec.new<f64>()
+    let triangles = Vec.new<u32>()
+    for iy in 0..=rows {
+        let y = y0 + (y1 - y0) * iy.to_f64() / rows.to_f64()
+        for ix in 0..=cols {
+            let x = x0 + (x1 - x0) * ix.to_f64() / cols.to_f64()
+            positions.push(x)
+            positions.push(y)
+            positions.push(bed_value(kind, x, y))
+        }
+    }
+    for iy in 0..rows {
+        for ix in 0..cols {
+            let a = iy * (cols + 1) + ix
+            let b = a + 1
+            let c = a + cols + 1
+            let d = c + 1
+            let ay = positions[3 * a + 1]
+            let by = positions[3 * b + 1]
+            let cy = positions[3 * c + 1]
+            let dy = positions[3 * d + 1]
+            if (ay + by + cy) / 3.0 <= release {
+                triangles.push(a.to_u32())
+                triangles.push(b.to_u32())
+                triangles.push(c.to_u32())
+            }
+            if (by + cy + dy) / 3.0 <= release {
+                triangles.push(b.to_u32())
+                triangles.push(c.to_u32())
+                triangles.push(d.to_u32())
+            }
+        }
+    }
+    TestBed { positions, triangles }
+}
+
+// A large exact plane at a constant height, represented by two triangles.
+priv fn test_plane(z: f64) -> TestBed {
+    TestBed {
+        positions: [
+            -40.0f64, -40.0, z, 40.0, -40.0, z,
+            40.0, 80.0, z, -40.0, 80.0, z
+        ],
+        triangles: [0u32, 1, 2, 0, 2, 3]
+    }
+}
+
+priv fn base_controls() -> Vec<f64> {
+    let c = Vec.filled<f64>(FINGER_PLATE_CONTROL_COUNT, 0.0)
+    c[FINGER_PLATE_EDGE] = 5.0
+    c[FINGER_PLATE_TAPER] = 40.0
+    c
+}
+
+priv fn empty_shape() -> PlateShape {
+    PlateShape { positions: Vec.new<f32>(), normals: Vec.new<f32>(),
+        uv: Vec.new<f32>(), colors: Vec.new<f32>(), indices: Vec.new<u32>(),
+        groups: Vec.new<PlateGroup>(), nail_gap: Vec.new<f32>(),
+        nail_fold: Vec.new<u8>(), channels: Vec.new<f64>(), thick: 0.0 }
+}
+
+priv fn make_shape(pad: TestBed, controls: [f64], spec: PlateSpec) -> PlateShape {
+    let .Some(shape) = finger_plate(pad.positions, pad.triangles, controls, spec) else {
+        assert false
+        return empty_shape()
+    }
+    shape
+}
+
+priv fn shape_differs(a: PlateShape, b: PlateShape) -> bool {
+    if a.positions.len() != b.positions.len() { return true }
+    for i in 0..a.positions.len() {
+        if a.positions[i] != b.positions[i] { return true }
+    }
+    for i in 0..a.channels.len() {
+        if a.channels[i] != b.channels[i] { return true }
+    }
+    a.thick != b.thick
+}
+
+priv fn reach_mm(s: PlateShape) -> f64 {
+    let reach = -1.0e30f64
+    for i in 0..s.positions.len() / 3 {
+        reach = reach.maximum(s.positions[3 * i + 1].to_f64() * 1000.0)
+    }
+    reach
+}
+
+priv fn lowest_y_index(s: PlateShape) -> u64 {
+    let best: u64 = 0
+    for i in 1..s.positions.len() / 3 {
+        if s.positions[3 * i + 1] < s.positions[3 * best + 1] { best = i }
+    }
+    best
+}
+
+priv fn highest_y_index(s: PlateShape) -> u64 {
+    let best: u64 = 0
+    for i in 1..s.positions.len() / 3 {
+        if s.positions[3 * i + 1] > s.positions[3 * best + 1] { best = i }
+    }
+    best
+}
+
+priv fn check_shell(s: PlateShape) {
+    let v = s.positions.len() / 3
+    assert v == 1538
+    assert s.normals.len() == 3 * v
+    assert s.uv.len() == 2 * v
+    assert s.colors.len() == 3 * v
+    assert s.nail_gap.len() == 4 * v
+    assert s.nail_fold.len() == 2 * v
+    assert s.channels.len() == 4 * v
+    assert s.indices.len() % 3 == 0
+    assert !s.indices.is_empty()
+    assert s.groups.len() == 2
+    assert s.groups[0].start == 0 && s.groups[0].material == 0
+    assert s.groups[1].start == s.groups[0].count && s.groups[1].material == 1
+    assert s.groups[0].count + s.groups[1].count == s.indices.len()
+    assert s.groups[0].count > 0 && s.groups[1].count > 0
+    for x in s.positions { assert x.to_f64().is_finite() }
+    for x in s.normals { assert x.to_f64().is_finite() }
+    for x in s.uv { assert x.to_f64().is_finite() }
+    for x in s.colors { assert x == 0.0 }
+    for x in s.nail_gap { assert x.to_f64().is_finite() }
+    for x in s.channels { assert x.is_finite() }
+    assert s.thick.is_finite()
+    let edges = Map.new<u64,u64>()
+    let keys = Vec.new<u64>()
+    let volume = 0.0f64
+    for triangle in 0..s.indices.len() / 3 {
+        let ia = s.indices[3 * triangle].to_u64()
+        let ib = s.indices[3 * triangle + 1].to_u64()
+        let ic = s.indices[3 * triangle + 2].to_u64()
+        assert ia < v && ib < v && ic < v
+        let a = point(s.positions[3 * ia].to_f64(), s.positions[3 * ia + 1].to_f64(), s.positions[3 * ia + 2].to_f64())
+        let b = point(s.positions[3 * ib].to_f64(), s.positions[3 * ib + 1].to_f64(), s.positions[3 * ib + 2].to_f64())
+        let c = point(s.positions[3 * ic].to_f64(), s.positions[3 * ic + 1].to_f64(), s.positions[3 * ic + 2].to_f64())
+        let area = b.minus(a).cross(c.minus(a)).length() * 0.5
+        assert area > 1e-12
+        volume += a.dot(b.cross(c))
+        for edge in [ia * v + ib, ib * v + ic, ic * v + ia] {
+            assert edges.lookup(edge) is .None
+            edges.insert(edge, 1)
+            keys.push(edge)
+        }
+    }
+    for key in keys {
+        let reverse = (key % v) * v + key / v
+        assert edges.lookup(reverse) is .Some(_)
+    }
+    assert volume > 0.0
+    let euler = v.to_i64() - (edges.len() / 2).to_i64() +
+        (s.indices.len() / 3).to_i64()
+    assert euler == 2
+    for i in 0..v {
+        let nx = s.normals[3 * i].to_f64()
+        let ny = s.normals[3 * i + 1].to_f64()
+        let nz = s.normals[3 * i + 2].to_f64()
+        let length = (nx * nx + ny * ny + nz * nz).sqrt()
+        assert (length - 1.0).abs() < 1e-4
+    }
+    let full_fold = false
+    let partial_fold = false
+    for value in s.nail_fold {
+        if value == 255 { full_fold = true }
+        if value > 0 && value < 255 { partial_fold = true }
+    }
+    assert full_fold && partial_fold
+}
+
+priv fn weighted_f32(values: [f32], period: u64) -> f64 {
+    let sum = 0.0f64
+    for i in 0..values.len() {
+        sum += (i % period + 1).to_f64() * values[i].to_f64()
+    }
+    sum
+}
+
+priv fn weighted_f64(values: [f64], period: u64) -> f64 {
+    let sum = 0.0f64
+    for i in 0..values.len() {
+        sum += (i % period + 1).to_f64() * values[i]
+    }
+    sum
+}
+
+priv fn weighted_u8(values: [u8], period: u64) -> f64 {
+    let sum = 0.0f64
+    for i in 0..values.len() {
+        sum += (i % period + 1).to_f64() * values[i].to_f64()
+    }
+    sum
+}
+
+priv fn weighted_u32(values: [u32], period: u64) -> f64 {
+    let sum = 0.0f64
+    for i in 0..values.len() {
+        sum += (i % period + 1).to_f64() * values[i].to_f64()
+    }
+    sum
+}
+
+priv fn near(got: f64, want: f64) -> bool {
+    (got - want).abs() <= 1e-5 * want.abs().maximum(1.0)
+}
+
+priv fn quarter_pi_cos() -> f64 { 0.8660254037844386 }
+priv fn quarter_pi_sin() -> f64 { 0.5 }
+
+priv fn check_reference(s: PlateShape, vertices: u64, indices_n: u64,
+                        enamel: u64, skin: u64, thick: f64,
+                        sp: f64, sn: f64, su: f64, sg: f64, sc: f64,
+                        sf: f64, sw: f64) {
+    assert s.positions.len() / 3 == vertices
+    assert s.indices.len() == indices_n
+    assert s.groups[0].count == enamel
+    assert s.groups[1].count == skin
+    assert (s.thick - thick).abs() < 1e-12
+    assert near(weighted_f32(s.positions, 7), sp)
+    assert near(weighted_f32(s.normals, 11), sn)
+    assert near(weighted_f32(s.uv, 5), su)
+    assert near(weighted_f32(s.nail_gap, 13), sg)
+    assert near(weighted_f64(s.channels, 17), sc)
+    assert near(weighted_u8(s.nail_fold, 19), sf)
+    assert near(weighted_u32(s.indices, 23), sw)
+}
+
+priv fn plate_slice(s: PlateShape, x_mm: f64, y_mm: f64) -> (f64, f64) {
+    let x = x_mm * 0.001
+    let y = y_mm * 0.001
+    let top = -1.0e30f64
+    let bottom = 1.0e30f64
+    for triangle in 0..s.indices.len() / 3 {
+        let ia = s.indices[3 * triangle].to_u64() * 3
+        let ib = s.indices[3 * triangle + 1].to_u64() * 3
+        let ic = s.indices[3 * triangle + 2].to_u64() * 3
+        let ax = s.positions[ia].to_f64()
+        let ay = s.positions[ia + 1].to_f64()
+        let az = s.positions[ia + 2].to_f64()
+        let bx = s.positions[ib].to_f64()
+        let by = s.positions[ib + 1].to_f64()
+        let bz = s.positions[ib + 2].to_f64()
+        let cx = s.positions[ic].to_f64()
+        let cy = s.positions[ic + 1].to_f64()
+        let cz = s.positions[ic + 2].to_f64()
+        let det = (bx - ax) * (cy - ay) - (cx - ax) * (by - ay)
+        if det.abs() <= 1e-18 { continue }
+        let dx = x - ax
+        let dy = y - ay
+        let l = (dx * (cy - ay) - (cx - ax) * dy) / det
+        let m = ((bx - ax) * dy - dx * (by - ay)) / det
+        if l < -1e-6 || m < -1e-6 || l + m > 1.000001 { continue }
+        let z = az + l * (bz - az) + m * (cz - az)
+        top = top.maximum(z)
+        bottom = bottom.minimum(z)
+    }
+    (top * 1000.0, bottom * 1000.0)
+}
+
+priv fn slice_arch(s: PlateShape, left_x: f64, y: f64, right_x: f64) -> (f64, f64, f64) {
+    let (left, _) = plate_slice(s, left_x, y)
+    let (right, _) = plate_slice(s, right_x, y)
+    let (center, _) = plate_slice(s, 0.0, y)
+    (left, right, center)
+}
+
+priv fn test_local_xy(spec: PlateSpec, a: f64, b: f64) -> (f64, f64) {
+    if spec.affine {
+        (spec.offset + spec.local_00 * a + spec.local_01 * b,
+         spec.offset_y + spec.local_10 * a + spec.local_11 * b)
+    } else {
+        (spec.offset + spec.cos * a + spec.sin * b,
+         spec.cos * b - spec.sin * a)
+    }
+}
+
+priv fn same_shape(a: PlateShape, b: PlateShape) -> bool {
+    if a.positions.len() != b.positions.len() ||
+       a.normals.len() != b.normals.len() || a.uv.len() != b.uv.len() ||
+       a.colors.len() != b.colors.len() || a.indices.len() != b.indices.len() ||
+       a.nail_gap.len() != b.nail_gap.len() || a.nail_fold.len() != b.nail_fold.len() ||
+       a.channels.len() != b.channels.len() || a.groups.len() != b.groups.len() ||
+       a.thick != b.thick { return false }
+    for i in 0..a.positions.len() {
+        if a.positions[i] != b.positions[i] { return false }
+    }
+    for i in 0..a.normals.len() {
+        if a.normals[i] != b.normals[i] { return false }
+    }
+    for i in 0..a.uv.len() {
+        if a.uv[i] != b.uv[i] { return false }
+    }
+    for i in 0..a.colors.len() {
+        if a.colors[i] != b.colors[i] { return false }
+    }
+    for i in 0..a.indices.len() {
+        if a.indices[i] != b.indices[i] { return false }
+    }
+    for i in 0..a.nail_gap.len() {
+        if a.nail_gap[i] != b.nail_gap[i] { return false }
+    }
+    for i in 0..a.nail_fold.len() {
+        if a.nail_fold[i] != b.nail_fold[i] { return false }
+    }
+    for i in 0..a.channels.len() {
+        if a.channels[i] != b.channels[i] { return false }
+    }
+    for i in 0..a.groups.len() {
+        if a.groups[i].start != b.groups[i].start ||
+           a.groups[i].count != b.groups[i].count ||
+           a.groups[i].material != b.groups[i].material { return false }
+    }
+    true
+}
+
+priv fn query_shape_from_bed(pad: TestBed, controls: [f64],
+                             spec: PlateSpec) -> Option<PlateShape> {
+    let .Some(plan) = finger_plate_queries(controls, spec) else { return .None }
+    let .Some(bed) = bed_surface(pad.positions, pad.triangles) else { return .None }
+    let heights = Vec.with_capacity<f64>(plan.len() / 2)
+    for q in 0..plan.len() / 2 {
+        let (x, y) = test_local_xy(spec, plan[2 * q], plan[2 * q + 1])
+        heights.push(bed_local(bed, x, y))
+    }
+    finger_plate_replay(heights, controls, spec)
+}
+
+priv fn curved_procedural(a: f64, b: f64) -> f64 {
+    if b > 17.3 - 0.12 * a * a { return std.f64.NEG_INFINITY }
+    -0.058 * a * a - 0.003 * (b - 8.7) * (b - 8.7)
+}
+
+test "a fitted bed produces one closed oriented shell with all attributes" {
+    let pad = test_grid(0, -10.0, 10.0, 0.0, 34.0, 10, 17, 40.0)
+    let c = base_controls()
+    c[FINGER_PLATE_EDGE] = 15.0
+    c[FINGER_PLATE_TAPER] = 34.0
+    let shape = make_shape(pad, c, PlateSpec { tip: 16.0, radius: 6.0 })
+    check_shell(shape)
+    assert shape.indices.len() == 9216
+    assert shape.groups[0].count + shape.groups[1].count == 9216
+    let negative_gap = false
+    let positive_gap = false
+    for i in 0..shape.nail_gap.len() / 4 {
+        let junction = shape.nail_gap[4 * i].to_f64()
+        if junction < 0.0 { negative_gap = true }
+        if junction > 0.0 { positive_gap = true }
+    }
+    assert negative_gap && positive_gap
+}
+
+test "surface interpolation selects the topmost fitted triangle and rejects bad meshes" {
+    let positions = [
+        0.0f64, 0.0, 1.0, 6.0, 0.0, 1.0, 0.0, 6.0, 1.0,
+        0.0, 0.0, 5.0, 6.0, 0.0, 5.0, 0.0, 6.0, 5.0,
+        -6.0, 0.0, 2.0, -2.0, 0.0, 6.0, -6.0, 4.0, 2.0,
+        30.0, 30.0, 9.0, 34.0, 30.0, 9.0, 30.0, 34.0, 9.0
+    ]
+    let triangles = [0u32, 1, 2, 3, 4, 5, 6, 7, 8, 9, 9, 9]
+    let .Some(bed) = bed_surface(positions, triangles) else { assert false; return }
+    assert bed_local(bed, 1.0, 1.0) == 5.0
+    assert bed_local(bed, 5.5, 0.25) == 5.0
+    assert (bed_local(bed, -5.0, 1.0) - 3.0).abs() < 1e-12
+    assert bed_local(bed, 7.0, 0.0) == std.f64.NEG_INFINITY
+    assert bed_local(bed, std.f64.NAN, 0.0) == std.f64.NEG_INFINITY
+    assert bed_surface(positions, [0u32, 1, 99]) is .None
+    assert bed_surface(positions[0..5], triangles) is .None
+    assert bed_surface(positions, [0u32, 1]) is .None
+    assert bed_surface([], []) is .None
+    let bad = positions.to_vec()
+    bad[2] = std.f64.NAN
+    assert bed_surface(bad, triangles) is .None
+}
+
+test "planar fitted bed matches the three.js finger plate geometry" {
+    let pad = test_plane(0.0)
+    let c = base_controls()
+    c[FINGER_PLATE_EDGE] = 15.0
+    c[FINGER_PLATE_TAPER] = 34.0
+    let spec = PlateSpec { tip: 16.0, radius: 6.0, digit: 1, sign: 1.0 }
+    let shape = make_shape(pad, c, spec)
+    check_reference(shape, 1538, 9216, 7695, 1521, 0.45,
+        70.13234577492767, 3256.8299060381673, 6799.164079606533,
+        -7285.171622807642, 19301.838887737882, 1521309.0, 84950934.0)
+    assert (shape.positions[0].to_f64() - 0.0).abs() < 1e-7
+    assert (shape.positions[1].to_f64() - 0.007199999876320362).abs() < 1e-7
+    assert (shape.positions[2].to_f64() - 0.000446895370259881).abs() < 1e-7
+    assert shape.indices[0] == 0 && shape.indices[1] == 1 && shape.indices[2] == 2
+    assert shape.nail_fold[0] == 0 && shape.nail_fold[1] == 0
+
+    let trim = base_controls()
+    trim[FINGER_PLATE_EDGE] = -3.0
+    trim[FINGER_PLATE_TAPER] = 34.0
+    let trimmed = make_shape(pad, trim, spec)
+    check_reference(trimmed, 1538, 9216, 7707, 1509, 0.45,
+        43.79439680460166, 3501.1736176624227, 5964.3255507051945,
+        -27853.277306781114, 17339.970245393833, 1512630.0, 84986492.0)
+
+    let combo = base_controls()
+    combo[FINGER_PLATE_EDGE] = 15.0
+    combo[FINGER_PLATE_TAPER] = 34.0
+    combo[FINGER_PLATE_NAIL_TILT] = 9.0
+    combo[FINGER_PLATE_NAIL_SHOULDER] = -6.0
+    combo[FINGER_PLATE_NAIL_ROOT] = 1.3
+    combo[FINGER_PLATE_NAIL_EDGE] = 1.0
+    combo[FINGER_PLATE_NAIL_TAPER] = -20.0
+    combo[FINGER_PLATE_ARCH] = 35.0
+    combo[FINGER_PLATE_CURVE] = -25.0
+    combo[FINGER_PLATE_THICKNESS] = 0.23
+    combo[FINGER_PLATE_FOLD] = -40.0
+    let combo_spec = PlateSpec { tip: 16.0, radius: 6.0, digit: 1, sign: -1.0 }
+    let combined = make_shape(pad, combo, combo_spec)
+    check_reference(combined, 1538, 9216, 7695, 1521, 0.68,
+        69.35639880485951, 3223.8575518591006, 6755.526139616966,
+        -10537.34894006263, 18771.299253427624, 1461019.0, 84950934.0)
+
+    let affine = PlateSpec { tip: 16.0, radius: 6.0, digit: 0, sign: 1.0,
+        offset: 0.7, cos: quarter_pi_cos(), sin: quarter_pi_sin() }
+    let thumb = make_shape(pad, c, affine)
+    check_reference(thumb, 1538, 9216, 7695, 1521, 0.54,
+        100.10607194740135, 3160.9287818843395, 6799.164079606533,
+        -7285.171622807642, 19301.838887737882, 1521309.0, 84950934.0)
+    assert (thumb.positions[0].to_f64() - 0.00430000014603138).abs() < 1e-7
+    assert (thumb.positions[1].to_f64() - 0.0062353829853236675).abs() < 1e-7
+    assert (thumb.positions[2].to_f64() - 0.0005368953570723534).abs() < 1e-7
+}
+
+test "negative free edge trims short and eases in below flush" {
+    let pad = test_grid(0, -10.0, 10.0, 0.0, 34.0, 10, 17, 40.0)
+    let c = base_controls()
+    c[FINGER_PLATE_TAPER] = 34.0
+    let spec = PlateSpec { tip: 16.0, radius: 6.0 }
+    c[FINGER_PLATE_EDGE] = 0.0
+    let flush = make_shape(pad, c, spec)
+    assert (reach_mm(flush) - 16.0).abs() < 0.01
+    c[FINGER_PLATE_EDGE] = 15.0
+    let whole = make_shape(pad, c, spec)
+    assert (reach_mm(whole) - 31.0).abs() < 0.01
+    c[FINGER_PLATE_EDGE] = -3.0
+    let trimmed = make_shape(pad, c, spec)
+    check_shell(trimmed)
+    assert (reach_mm(trimmed) - 13.0).abs() < 0.02
+
+    let plain = base_controls()
+    plain[FINGER_PLATE_EDGE] = 0.0
+    plain[FINGER_PLATE_NAIL_EDGE] = 0.0
+    let saved = make_shape(pad, plain, spec)
+    let adjusted = base_controls()
+    adjusted[FINGER_PLATE_EDGE] = 0.0
+    adjusted[FINGER_PLATE_NAIL_EDGE] = -4.0
+    let ignored = make_shape(pad, adjusted, spec)
+    assert !shape_differs(saved, ignored)
+
+    plain[FINGER_PLATE_EDGE] = -0.1
+    plain[FINGER_PLATE_NAIL_EDGE] = -4.0
+    let start = make_shape(pad, plain, spec)
+    let step = reach_mm(flush) - reach_mm(start)
+    assert step > 0.0 && step < 0.31
+    plain[FINGER_PLATE_EDGE] = -2.0
+    let lower = make_shape(pad, plain, spec)
+    assert reach_mm(lower) < reach_mm(start)
+}
+
+test "cuticle reach moves the proximal arc in millimetres without steering the tip" {
+    let pad = test_grid(0, -10.0, 10.0, 0.0, 34.0, 10, 17, 40.0)
+    let c = base_controls()
+    c[FINGER_PLATE_EDGE] = 15.0
+    c[FINGER_PLATE_NAIL_TILT] = 9.0
+    let spec = PlateSpec { tip: 16.0, radius: 6.0, digit: 3 }
+    let initial = make_shape(pad, c, spec)
+    let iroot = lowest_y_index(initial)
+    let itip = highest_y_index(initial)
+    for reach in [-2.0f64, 2.8, 3.2] {
+        c[FINGER_PLATE_NAIL_ROOT] = reach
+        let changed = make_shape(pad, c, spec)
+        check_shell(changed)
+        let root_shift = initial.positions[3 * iroot + 1].to_f64() -
+            changed.positions[3 * iroot + 1].to_f64()
+        assert (root_shift * 1000.0 - reach).abs() < 0.002
+        assert (initial.positions[3 * itip].to_f64() - changed.positions[3 * itip].to_f64()).abs() < 1e-6
+        assert (initial.positions[3 * itip + 1].to_f64() - changed.positions[3 * itip + 1].to_f64()).abs() < 1e-6
+        assert (initial.positions[3 * itip + 2].to_f64() - changed.positions[3 * itip + 2].to_f64()).abs() < 1e-6
+    }
+}
+
+test "tilt and lengthwise curve never steer the tip on a straight finger" {
+    let pad = test_grid(0, -10.0, 10.0, 0.0, 34.0, 10, 17, 40.0)
+    let spec = PlateSpec { tip: 16.0, radius: 6.0 }
+    for amount in [-1.0f64, 1.0] {
+        let c = base_controls()
+        c[FINGER_PLATE_EDGE] = 15.0
+        c[FINGER_PLATE_TAPER] = 90.0
+        c[FINGER_PLATE_NAIL_TILT] = 12.0 * amount
+        c[FINGER_PLATE_CURVE] = 70.0 * amount
+        let shape = make_shape(pad, c, spec)
+        let ibase = lowest_y_index(shape)
+        let itip = highest_y_index(shape)
+        assert (shape.positions[3 * itip].to_f64() - shape.positions[3 * ibase].to_f64()).abs() < 1e-5
+    }
+}
+
+test "digit thickness, sign, control clamps and bad inputs are guarded" {
+    let pad = test_plane(0.0)
+    let c = base_controls()
+    let spec = PlateSpec { tip: 16.0, radius: 6.0, digit: 0, sign: 1.0 }
+    let thumb = make_shape(pad, c, spec)
+    assert (thumb.thick - 0.54).abs() < 1e-12
+    let index = make_shape(pad, c, PlateSpec { tip: 16.0, radius: 6.0, digit: 1, sign: 1.0 })
+    assert (index.thick - 0.45).abs() < 1e-12
+    c[FINGER_PLATE_THICKNESS] = 0.2
+    let thicker = make_shape(pad, c, spec)
+    assert (thicker.thick - 0.74).abs() < 1e-12
+    let bad = base_controls()
+    bad[FINGER_PLATE_EDGE] = 999.0
+    let clamped = base_controls()
+    clamped[FINGER_PLATE_EDGE] = 15.0
+    let full = make_shape(pad, clamped, spec)
+    assert !shape_differs(full, make_shape(pad, bad, spec))
+
+    let controls = base_controls()
+    assert finger_plate(pad.positions, pad.triangles, controls, PlateSpec { tip: 16.0, radius: 6.0, sign: 0.0 }) is .None
+    assert finger_plate(pad.positions, pad.triangles, controls, PlateSpec { tip: 16.0, radius: 6.0, digit: 5 }) is .None
+    assert finger_plate(pad.positions, pad.triangles, controls, PlateSpec { tip: 0.0, radius: 6.0 }) is .None
+    assert finger_plate(pad.positions, pad.triangles, controls, PlateSpec { tip: 16.0, radius: -1.0 }) is .None
+    assert finger_plate(pad.positions, pad.triangles, controls, PlateSpec { tip: 16.0, radius: 6.0, cos: 0.0, sin: 0.0 }) is .None
+    assert finger_plate(pad.positions, pad.triangles, controls, PlateSpec { tip: 16.0, radius: 6.0, offset: std.f64.NAN }) is .None
+    assert finger_plate(pad.positions, pad.triangles, controls[0..10], spec) is .None
+    let nan_controls = base_controls()
+    nan_controls[FINGER_PLATE_FOLD] = std.f64.INFINITY
+    assert finger_plate(pad.positions, pad.triangles, nan_controls, spec) is .None
+    let missing = test_grid(0, 100.0, 120.0, 100.0, 120.0, 2, 2, 200.0)
+    assert finger_plate(missing.positions, missing.triangles, controls, spec) is .None
+}
+
+test "each fitted plate control changes the shell" {
+    let pad = test_plane(0.0)
+    let spec = PlateSpec { tip: 16.0, radius: 6.0, digit: 1, sign: 1.0 }
+    let base = base_controls()
+    let reference = make_shape(pad, base, spec)
+    let maxima = [
+        15.0f64, 100.0, 80.0, 80.0, 0.6, 100.0,
+        3.2, 4.0, 4.0, 50.0, 12.0
+    ]
+    for i in 0..FINGER_PLATE_CONTROL_COUNT {
+        let c = base_controls()
+        c[i] = maxima[i]
+        let changed = make_shape(pad, c, spec)
+        if i == FINGER_PLATE_EDGE {
+            assert shape_differs(reference, changed)
+        } else {
+            assert shape_differs(reference, changed)
+        }
+    }
+}
+
+test "pale margin follows separation from a narrow asymmetrical support" {
+    let spec = PlateSpec { tip: 14.0, radius: 5.0, digit: 1, sign: 1.0 }
+    let c = base_controls()
+    let early_pad = test_grid(0, -7.0, 7.0, 0.0, 14.0, 14, 28, 11.0)
+    let late_pad = test_grid(0, -7.0, 7.0, 0.0, 14.0, 14, 28, 14.0)
+    let early = make_shape(early_pad, c, spec)
+    let late = make_shape(late_pad, c, spec)
+    let checked = 0u64
+    for i in 0..early.channels.len() / 4 {
+        let x = early.positions[3 * i].to_f64()
+        let y = early.positions[3 * i + 1].to_f64()
+        if x.abs() > 0.00015 && y > 0.0115 && y < 0.013 {
+            assert early.channels[4 * i] > late.channels[4 * i] + 0.3
+            checked += 1
+        }
+    }
+    assert checked > 0
+    let narrow_pad = test_grid(0, -2.4, 2.5, 0.0, 14.0, 10, 28, 14.0)
+    let narrow = make_shape(narrow_pad, c, spec)
+    check_shell(narrow)
+}
+
+test "transverse arch clears the pad and the seated underside stays close to the skin" {
+    let pad = test_grid(3, -6.0, 6.0, 0.0, 16.0, 24, 32, 16.0)
+    let .Some(bed) = bed_surface(pad.positions, pad.triangles) else { assert false; return }
+    let c = base_controls()
+    c[FINGER_PLATE_TAPER] = 34.0
+    c[FINGER_PLATE_EDGE] = 15.0
+    c[FINGER_PLATE_ARCH] = 80.0
+    let spec = PlateSpec { tip: 16.0, radius: 6.0, digit: 0, sign: 1.0 }
+    let shape = make_shape(pad, c, spec)
+    check_shell(shape)
+    for x in [-3.6f64, 3.6] {
+        for y in [7.2f64, 8.0, 8.6] {
+            let (top, bottom) = plate_slice(shape, x, y)
+            let skin = bed_local(bed, x, y)
+            assert top - skin > 0.0
+            assert top - bottom > 0.1
+        }
+    }
+    for tilt in [-12.0f64, 12.0] {
+        let c2 = base_controls()
+        c2[FINGER_PLATE_TAPER] = 34.0
+        c2[FINGER_PLATE_EDGE] = 15.0
+        c2[FINGER_PLATE_ARCH] = 80.0
+        c2[FINGER_PLATE_NAIL_SHOULDER] = -6.0
+        c2[FINGER_PLATE_NAIL_TILT] = tilt
+        let tilted = make_shape(pad, c2, spec)
+        let side = if tilt > 0.0 { 1.0 } else { -1.0 }
+        let x = -side * 0.8 * 6.0
+        for y in [12.9f64, 13.0, 13.1] {
+            let (top, bottom) = plate_slice(tilted, x, y)
+            assert top - bottom > 0.1
+        }
+    }
+    for kind in [1u64, 2] {
+        let narrow = test_grid(kind, -6.0, 6.0, 0.0, 16.0, 24, 32, 16.0)
+        let .Some(narrow_bed) = bed_surface(narrow.positions, narrow.triangles) else { assert false; return }
+        for edge in [0.0f64, 15.0] {
+            let narrow_controls = base_controls()
+            narrow_controls[FINGER_PLATE_TAPER] = 34.0
+            narrow_controls[FINGER_PLATE_EDGE] = edge
+            let narrow_shape = make_shape(narrow, narrow_controls, spec)
+            for x in [-4.2f64, 4.2] {
+                for y in [10.0f64, 11.0, 11.5, 12.0] {
+                    let (top, bottom) = plate_slice(narrow_shape, x, y)
+                    let skin = bed_local(narrow_bed, x, y)
+                    let gap = bottom - skin
+                    let thickness = top - bottom
+                    assert gap > -0.15 && gap < 0.03
+                    assert thickness > 0.4 && thickness < 0.9
+                }
+            }
+        }
+    }
+}
+
+test "distal support changes the transverse arch without steering growth or roll" {
+    let spec = PlateSpec { tip: 16.0, radius: 6.0, digit: 0, sign: 1.0 }
+    let flat_pad = test_grid(7, -6.0, 6.0, 0.0, 16.0, 24, 32, 16.0)
+    let mid_pad = test_grid(1, -6.0, 6.0, 0.0, 16.0, 24, 32, 16.0)
+    let narrow_pad = test_grid(2, -6.0, 6.0, 0.0, 16.0, 24, 32, 16.0)
+    let c = base_controls()
+    c[FINGER_PLATE_TAPER] = 34.0
+    c[FINGER_PLATE_EDGE] = 15.0
+    let base_shape = make_shape(flat_pad, c, spec)
+    check_shell(base_shape)
+    let itip = highest_y_index(base_shape)
+    assert base_shape.positions[3 * itip].to_f64().abs() < 2e-6
+    assert (base_shape.positions[3 * itip + 1].to_f64() * 1000.0 - 31.0).abs() < 0.002
+    let (bcl, bcr, bc) = slice_arch(base_shape, -3.0, 21.0, 3.0)
+    let base_rise = bc - 0.5 * (bcl + bcr)
+    let (mcl, mcr, mc) = slice_arch(make_shape(mid_pad, c, spec), -3.0, 21.0, 3.0)
+    let mid_rise = mc - 0.5 * (mcl + mcr)
+    assert (mid_rise - base_rise).abs() < 0.005
+    let narrow_shape = make_shape(narrow_pad, c, spec)
+    let (ncl, ncr, nc) = slice_arch(narrow_shape, -3.0, 21.0, 3.0)
+    let narrow_rise = nc - 0.5 * (ncl + ncr)
+    assert narrow_rise > base_rise + 0.1
+    for sign in [-1.0f64, 1.0] {
+        for tilt in [-12.0f64, 12.0] {
+            let ct = base_controls()
+            ct[FINGER_PLATE_TAPER] = 34.0
+            ct[FINGER_PLATE_EDGE] = 15.0
+            ct[FINGER_PLATE_NAIL_TILT] = tilt
+            let tilted_spec = PlateSpec { tip: 16.0, radius: 6.0, digit: 0, sign }
+            let tilted = make_shape(narrow_pad, ct, tilted_spec)
+            let (tcl, tcr, tc) = slice_arch(tilted, -3.0, 21.0, 3.0)
+            let trise = tc - 0.5 * (tcl + tcr)
+            let roll = std.f64.atan2(tcr - tcl, 6.0) * 180.0 / std.f64.PI
+            assert (tc - bc).abs() < 0.005
+            assert (trise - narrow_rise).abs() < 0.005
+            assert (roll - sign * tilt).abs() < 0.1
+        }
+    }
+}
+test "query replay agrees byte for byte with the triangle path" {
+    let pad = test_grid(0, -10.0, 10.0, 0.0, 34.0, 10, 17, 40.0)
+    let controls = base_controls()
+    controls[FINGER_PLATE_EDGE] = 15.0
+    controls[FINGER_PLATE_TAPER] = 34.0
+    let spec = PlateSpec { tip: 16.0, radius: 6.0, digit: 1, sign: 1.0 }
+    let direct = make_shape(pad, controls, spec)
+    let .Some(plan) = finger_plate_queries(controls, spec) else { assert false; return }
+    assert !plan.is_empty() && plan.len() % 2 == 0
+    assert plan.len() / 2 <= FINGER_PLATE_MAX_QUERIES
+    for coord in plan { assert coord.is_finite() }
+    let .Some(replay) = query_shape_from_bed(pad, controls, spec) else { assert false; return }
+    assert same_shape(direct, replay)
+
+    let curved_pad = test_grid(1, -6.0, 6.0, 0.0, 16.0, 24, 32, 16.0)
+    let combo = base_controls()
+    combo[FINGER_PLATE_EDGE] = -3.0
+    combo[FINGER_PLATE_TAPER] = 34.0
+    combo[FINGER_PLATE_ARCH] = 35.0
+    combo[FINGER_PLATE_CURVE] = -25.0
+    combo[FINGER_PLATE_THICKNESS] = 0.23
+    combo[FINGER_PLATE_FOLD] = -40.0
+    combo[FINGER_PLATE_NAIL_TILT] = 9.0
+    combo[FINGER_PLATE_NAIL_ROOT] = 1.3
+    combo[FINGER_PLATE_NAIL_SHOULDER] = -6.0
+    combo[FINGER_PLATE_NAIL_EDGE] = 1.0
+    let affine = PlateSpec { tip: 16.0, radius: 6.0, digit: 0, sign: -1.0,
+        offset: 0.7, offset_y: -0.4, local_00: quarter_pi_cos(), local_01: 0.5,
+        local_10: -0.35, local_11: 0.9, affine: true }
+    let direct_affine = make_shape(curved_pad, combo, affine)
+    let .Some(replay_affine) = query_shape_from_bed(curved_pad, combo, affine) else {
+        assert false
+        return
+    }
+    assert same_shape(direct_affine, replay_affine)
+    let identity_spec = PlateSpec { tip: 16.0, radius: 6.0, digit: 0, sign: -1.0 }
+    let .Some(identity_plan) = finger_plate_queries(combo, identity_spec) else { assert false; return }
+    let .Some(affine_plan) = finger_plate_queries(combo, affine) else { assert false; return }
+    assert identity_plan.len() == affine_plan.len()
+    for i in 0..identity_plan.len() {
+        assert identity_plan[i] == affine_plan[i]
+    }
+}
+
+test "callback query replay matches the curved procedural surface reference" {
+    let controls = Vec.filled<f64>(FINGER_PLATE_CONTROL_COUNT, 0.0)
+    controls[FINGER_PLATE_EDGE] = 7.0
+    controls[FINGER_PLATE_TAPER] = 28.0
+    controls[FINGER_PLATE_CURVE] = 45.0
+    controls[FINGER_PLATE_ARCH] = 10.0
+    let spec = PlateSpec { tip: 17.3, radius: 5.0, digit: 3, sign: -1.0 }
+    let .Some(plan) = finger_plate_queries(controls, spec) else { assert false; return }
+    assert plan.len() / 2 <= FINGER_PLATE_MAX_QUERIES
+    let heights = Vec.with_capacity<f64>(plan.len() / 2)
+    for q in 0..plan.len() / 2 {
+        heights.push(curved_procedural(plan[2 * q], plan[2 * q + 1]))
+    }
+    let .Some(shape) = finger_plate_replay(heights, controls, spec) else { assert false; return }
+    check_shell(shape)
+    check_reference(shape, 1538, 9216, 7653, 1563, 0.45,
+        59.0871610771419, 3035.555977370829, 6549.222562104464,
+        -35752.97785382819, 20200.32537357497, 1536634.0, 84962462.0)
+    let affine = PlateSpec { tip: 17.3, radius: 5.0, digit: 3, sign: -1.0,
+        offset: 2.0, offset_y: -1.0,
+        local_00: 1.2, local_01: 0.3, local_10: 0.1, local_11: 0.8,
+        affine: true }
+    let .Some(affine_plan) = finger_plate_queries(controls, affine) else { assert false; return }
+    assert affine_plan.len() == plan.len()
+    for i in 0..plan.len() { assert affine_plan[i] == plan[i] }
+    let .Some(affine_shape) = finger_plate_replay(heights, controls, affine) else {
+        assert false
+        return
+    }
+    check_reference(affine_shape, 1538, 9216, 7653, 1563, 0.45,
+        71.44387555378148, 3056.453932642021, 6549.222562104464,
+        -35752.97785382819, 20200.32537357497, 1536634.0, 84962462.0)
+}
+
+test "query and replay reject invalid inputs and mismatched height streams" {
+    let controls = base_controls()
+    let spec = PlateSpec { tip: 16.0, radius: 6.0 }
+    let .Some(plan) = finger_plate_queries(controls, spec) else { assert false; return }
+    assert !plan.is_empty() && plan.len() % 2 == 0
+    let count = plan.len() / 2
+    assert finger_plate_queries(controls[0..10], spec) is .None
+    let bad_controls = base_controls()
+    bad_controls[FINGER_PLATE_FOLD] = std.f64.NAN
+    assert finger_plate_queries(bad_controls, spec) is .None
+    assert finger_plate_queries(controls, PlateSpec { tip: 0.0, radius: 6.0 }) is .None
+    assert finger_plate_queries(controls, PlateSpec { tip: 16.0, radius: 6.0, sign: 0.0 }) is .None
+    let singular = PlateSpec { tip: 16.0, radius: 6.0, affine: true,
+        local_00: 1.0, local_01: 2.0, local_10: 2.0, local_11: 4.0 }
+    assert finger_plate_queries(controls, singular) is .None
+    let short = Vec.filled<f64>(count - 1, 0.0)
+    assert finger_plate_replay(short, controls, spec) is .None
+    let long = Vec.filled<f64>(count + 1, 0.0)
+    assert finger_plate_replay(long, controls, spec) is .None
+    let with_nan = Vec.filled<f64>(count, 0.0)
+    with_nan[0] = std.f64.NAN
+    assert finger_plate_replay(with_nan, controls, spec) is .None
+    let with_inf = Vec.filled<f64>(count, 0.0)
+    with_inf[count - 1] = std.f64.INFINITY
+    assert finger_plate_replay(with_inf, controls, spec) is .None
+    let missing = Vec.filled<f64>(count, std.f64.NEG_INFINITY)
+    assert finger_plate_replay(missing, controls, spec) is .None
+    assert finger_plate_replay([], controls, spec) is .None
+    assert finger_plate_replay(short, bad_controls, spec) is .None
+}

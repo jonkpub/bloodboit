@@ -1,0 +1,668 @@
+// Native synthetic tests for the fitted-character hand detail port.
+namespace humanoit.hands
+
+priv fn detail_near(a: f64, b: f64, tolerance: f64) -> bool {
+    (a - b).abs() <= tolerance
+}
+
+priv fn same_f32(a: [f32], b: [f32]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn copy_f32(values: [f32]) -> Vec<f32> {
+    let out = Vec.with_capacity<f32>(values.len())
+    for value in values { out.push(value) }
+    out
+}
+
+priv fn copy_f64(values: [f64]) -> Vec<f64> {
+    let out = Vec.with_capacity<f64>(values.len())
+    for value in values { out.push(value) }
+    out
+}
+
+priv fn zero_output(vertices: u64) -> Vec<f32> {
+    Vec.filled<f32>(vertices * 4, 0.0)
+}
+
+priv struct Fixture {
+    anchor: Vec<f32>
+    normal: Vec<f32>
+    left: Vec<f64>
+    right: Vec<f64>
+    web_left: Vec<f64>
+    web_right: Vec<f64>
+}
+
+// Build the real landmark chart for the mirrored synthetic rig. This also
+// checks that both stages use the same column order and coordinate units.
+priv fn detail_chart(f: LandmarkFixture, left: bool) -> HandBatch {
+    hand_batch(f.joint_names, f.joint_base, f.joint_rotation, f.anchor,
+        f.offsets, f.joint_ids, f.weights, f.triangles, f.nail_mask, left) ?? {
+        assert false
+        HandBatch { count: 0, fields: [], has_web: false, web: [] }
+    }
+}
+
+priv fn fixture() -> Fixture {
+    let f = lm_test_fixture()
+    let a = detail_chart(f, true)
+    let b = detail_chart(f, false)
+    assert a.has_web && b.has_web && a.count == 21 && b.count == 21
+    let anchor = Vec.with_capacity<f32>(f.anchor.len())
+    let normal = Vec.with_capacity<f32>(f.anchor.len())
+    for i in 0..f.anchor.len() {
+        anchor.push(f.anchor[i].to_f32())
+        normal.push(if i % 3 == 1 { -1.0f32 } else { 0.0f32 })
+    }
+    Fixture {
+        anchor, normal, left: a.fields, right: b.fields, web_left: a.web, web_right: b.web
+    }
+}
+
+priv fn default_params(present: u64) -> DetailParams {
+    let source = source_parameters()
+    let values = Vec.new<f64>()
+    if (present & 1) != 0 {
+        for i in 0..PARAM_COUNT { values.push(source[i]) }
+    }
+    if (present & 2) != 0 {
+        for i in 0..PARAM_COUNT { values.push(source[PARAM_COUNT + i]) }
+    }
+    DetailParams { present: present & 3, values }
+}
+
+priv fn put_param(mut params: DetailParams, row: u64, id: str, value: f64) {
+    let index = field_index(id) ?? 0u64
+    params.values[row * PARAM_COUNT + index] = value
+}
+
+priv fn expect4(values: [f32], vertex: u64, a: f64, b: f64, c: f64, d: f64, tolerance: f64) {
+    let m = 4 * vertex
+    assert detail_near(values[m].to_f64(), a, tolerance)
+    assert detail_near(values[m + 1].to_f64(), b, tolerance)
+    assert detail_near(values[m + 2].to_f64(), c, tolerance)
+    assert detail_near(values[m + 3].to_f64(), d, tolerance)
+}
+
+priv fn try_bind(params: DetailParams, left: [f64], left_web: [f64], right: [f64], right_web: [f64],
+                 rest: [f32], raised: u64, mut field: [f32], mut vein: [f32], mut style: [f32],
+                 mut relief: [f32]) -> bool {
+    bind_hands(params, left, left_web, right, right_web, rest, raised,
+        mut field, mut vein, mut style, mut relief) is .Some(_)
+}
+
+priv fn move_web(mut batch: DetailBatch, anchor: [f32], normal: [f32], mut field: [f32],
+                 mut relief: [f32], scale: f64) -> (f64, f64, f64, bool) {
+    let positions = copy_f32(anchor)
+    let a = 3 * 18
+    let b = 3 * 19
+    for j in 0..3 {
+        positions[a + j] = (positions[b + j].to_f64() +
+            (positions[a + j].to_f64() - positions[b + j].to_f64()) * scale).to_f32()
+    }
+    let before = copy_f32(positions)
+    let changed = update(mut batch, mut positions, normal, mut field, mut relief) ?? false
+    assert same_f32(positions, before)
+    (field[4 * 20].to_f64(), field[4 * 21].to_f64(), relief[4 * 20 + 2].to_f64(), changed)
+}
+
+test "hand detail metadata and source parameter tables match the editor order" {
+    assert PARAM_COUNT == 33 && SAMPLE_COLUMNS == 39 && WEB_COLUMNS == 10
+    let names = sample_columns()
+    assert names.len() == 39 && names[S_I] == "i" && names[S_K] == "k" &&
+        names[S_OWNER] == "owner" && names[S_RIM] == "rim"
+    let web_names = web_columns()
+    assert web_names.len() == 10 && web_names[W_THUMB_K] == "thumb.k" &&
+        web_names[W_INDEX_K] == "index.k"
+    let fields = hand_fields()
+    assert fields.len() == 33
+    assert fields[0].id == "tendon" && fields[0].label == "Extensor tendons" &&
+        fields[0].value == 44.0 && fields[0].min == 0.0 && fields[0].max == 150.0 &&
+        fields[0].unit == "%" && fields[0].step == 1.0
+    assert fields[5].id == "distalRidge" && fields[5].min == -50.0 && fields[5].max == 150.0
+    assert fields[9].id == "knuckleContrast" && fields[9].value == 20.0 &&
+        fields[9].min == 0.0 && fields[9].max == 100.0
+    assert fields[32].id == "roughness" && fields[32].label == "Surface roughness" &&
+        fields[32].value == 0.0 && fields[32].min == -100.0 && fields[32].max == 100.0
+    assert hand_field_meta().len() == 132 && hand_field_ids().len() == 33 && hand_field_labels().len() == 33
+    let ridge = field_index("ridge") ?? 99
+    assert ridge == 4 && field_index("lights") is .None
+    let source = source_parameters()
+    assert source.len() == 66 && source[14] == 50.0 && source[PARAM_COUNT + 14] == 36.0
+    let right = source_hand_detail(SIDE_RIGHT) ?? []
+    assert right.len() == 33 && right[14] == 36.0 && right[0] == 44.0
+    assert source_hand_detail(2) is .None
+}
+
+test "settings normalize bounds, fall back on non-finite values and ignore absent sides" {
+    let no_values: [f64; 0] = []
+    let absent = checked_hand_detail(no_values, no_values, 3)
+    assert absent.present == 0 && absent.values.is_empty()
+    let ridge = field_index("ridge") ?? 0
+    let distal = field_index("distalRidge") ?? 0
+    let cool = field_index("cool") ?? 0
+    let left = Vec.filled<f64>(PARAM_COUNT, std.f64.NAN)
+    left[ridge] = 450.0
+    left[distal] = -90.0
+    let right = Vec.filled<f64>(PARAM_COUNT, std.f64.INFINITY)
+    let out = checked_hand_detail(left, right, 3)
+    assert out.present == 3 && out.values.len() == 66
+    assert left[ridge] == 450.0
+    assert out.values[ridge] == 150.0
+    assert out.values[distal] == -50.0
+    assert out.values[cool] == 0.0
+    assert out.values[PARAM_COUNT + ridge] == 0.0
+    assert out.values[PARAM_COUNT + 14] == 36.0
+    let only_left = checked_hand_detail(left, right, 1)
+    assert only_left.present == 1 && only_left.values.len() == 33 && only_left.values[ridge] == 150.0
+    let short: [f64; 2] = [1.0, 2.0]
+    let skipped = checked_hand_detail(left, short, 3)
+    assert skipped.present == 1 && skipped.values.len() == 33
+    let only_right = checked_hand_detail(short, right, 2)
+    assert only_right.present == 2 && only_right.values.len() == 33 && only_right.values[14] == 36.0
+}
+
+test "raised fingerplates use nullish side override and JavaScript truthiness" {
+    assert raised_fingernails(.Some(100.0), .None)
+    assert raised_fingernails(.None, .Some(100.0))
+    assert raised_fingernails(.Some(std.f64.INFINITY), .None)
+    assert !raised_fingernails(.Some(0.0), .Some(100.0))
+    assert !raised_fingernails(.Some(-0.0), .Some(100.0))
+    assert !raised_fingernails(.None, .None)
+    assert !raised_fingernails(.Some(std.f64.NAN), .Some(100.0))
+}
+
+test "default source detail writes the same field, vein and style samples as JS" {
+    let f = fixture()
+    let field = zero_output(44)
+    let vein = zero_output(44)
+    let style = zero_output(44)
+    let relief = zero_output(44)
+    let anchor_before = copy_f32(f.anchor)
+    let batch = bind_hands(default_params(3), f.left, f.web_left, f.right, f.web_right,
+        f.anchor, 0, mut field, mut vein, mut style, mut relief) ?? { assert false; return }
+    assert batch.present == 3 && batch.active == 3 && batch.displaced
+    assert batch.hands.len() == 2 * HAND_COLUMNS && batch.vertices.len() == 42
+    assert batch.entries.len() > 0 && batch.entries.len() % ENTRY_COLUMNS == 0
+    assert batch.folds.len() > 0 && batch.folds.len() % FOLD_COLUMNS == 0
+    assert batch.drivers.len() > 0 && batch.drivers.len() % DRIVER_COLUMNS == 0
+    assert batch.hands[H_SIDE] == 0.0 && batch.hands[HAND_COLUMNS + H_SIDE] == 1.0
+    assert batch.hands[H_VERTEX_START] == 0.0 && batch.hands[H_VERTEX_END] == 21.0
+    assert batch.hands[HAND_COLUMNS + H_VERTEX_START] == 21.0 &&
+        batch.hands[HAND_COLUMNS + H_VERTEX_END] == 42.0
+    assert batch.hands[H_SPAN] > 0.001 && batch.hands[HAND_COLUMNS + H_SPAN] > 0.001
+    assert same_f32(f.anchor, anchor_before)
+    expect4(field, 1, 0.0009388478356413543, 0.3499999940395355, 0.0, 0.0002188191720051691, 1e-6)
+    expect4(relief, 1, 0.6706986427307129, 0.0, -0.00009941336611518636, 0.0, 1e-6)
+    expect4(vein, 1, -7.0, 46.99999237060547, 0.0, 1.0, 1e-5)
+    expect4(style, 1, 0.35446399450302124, 1.0, 0.09312000125646591, 0.5, 1e-6)
+    expect4(field, 3, 0.08367439359426498, 0.3499999940395355, 0.0, 0.21119454503059387, 1e-6)
+    expect4(relief, 3, 0.6199010014533997, 0.0, 0.006895416881889105, 0.0, 1e-6)
+    expect4(vein, 3, -31.599998474121094, 75.9999771118164, 0.0, 0.19427093863487244, 1e-5)
+    expect4(field, 15, 0.07181837409734726, 0.3499999940395355, 0.02057744190096855,
+        0.022604577243328094, 1e-6)
+    expect4(relief, 15, 0.0, 0.0, 0.011919353157281876, 0.0, 1e-6)
+    expect4(vein, 15, -49.29999923706055, 125.99998474121094, 7.657891750335693,
+        0.0, 1e-5)
+    expect4(style, 15, 0.35446399450302124, 1.0, 0.09312000125646591, 0.5, 1e-6)
+    for channel in 0..4 {
+        assert field[channel] == 0.0 && vein[channel] == 0.0 && style[channel] == 0.0 && relief[channel] == 0.0
+    }
+    assert detail_near(style[4 * 25 + 3].to_f64(), 0.36, 1e-6)
+    assert batch.hands[H_PREVIOUS] == 0.0
+}
+
+test "surface settings stay local to one hand and match JS uptake, warmth and vein values" {
+    let f = fixture()
+    let field = zero_output(44)
+    let vein = zero_output(44)
+    let style = zero_output(44)
+    let relief = zero_output(44)
+    let params = default_params(3)
+    let left = ["tendon", "knuckle", "pipWarmth", "thumbWarmth", "thumbLight", "backWarmth",
+        "veinSweep", "thumbContrast", "veinPattern", "webFlush", "cool", "saturation", "lightness"]
+    for id in left { put_param(mut params, 0, id, 0.0) }
+    put_param(mut params, 0, "pipWarmth", 75.0)
+    put_param(mut params, 0, "thumbWarmth", 84.0)
+    put_param(mut params, 0, "thumbLight", 76.0)
+    put_param(mut params, 0, "backWarmth", 100.0)
+    put_param(mut params, 0, "veinSweep", 75.0)
+    put_param(mut params, 0, "thumbContrast", 100.0)
+    put_param(mut params, 0, "veinPattern", 50.0)
+    put_param(mut params, 0, "webFlush", 100.0)
+    put_param(mut params, 0, "cool", 30.0)
+    put_param(mut params, 0, "saturation", 40.0)
+    put_param(mut params, 0, "lightness", 20.0)
+    put_param(mut params, 1, "tendon", 0.0)
+    put_param(mut params, 1, "knuckle", 0.0)
+    let batch = bind_hands(params, f.left, f.web_left, f.right, f.web_right,
+        f.anchor, 0, mut field, mut vein, mut style, mut relief) ?? { assert false; return }
+    assert !batch.displaced && batch.active == 0 && batch.present == 3
+    expect4(field, 1, 0.2996084690093994, 0.3499999940395355, 0.0, 0.0002188191720051691, 1e-5)
+    expect4(relief, 1, 0.0, 0.30000001192092896, 0.29551100730895996, 0.4000000059604645, 1e-5)
+    expect4(vein, 1, -13.943061828613281, 46.99999237060547, 0.0, 1.0, 1e-5)
+    expect4(field, 14, 1.619707465171814, 0.3499999940395355, 0.0, 0.00030281866202130914, 1e-5)
+    expect4(relief, 14, 0.0, 0.30000001192092896, 0.6059455871582031, 0.4000000059604645, 1e-5)
+    expect4(vein, 14, -50.0, 153.99998474121094, -15.1536283493042, 0.0, 1e-5)
+    expect4(field, 15, 0.17621800303459167, 0.3499999940395355, 0.02057744190096855, 0.022604577243328094, 1e-5)
+    expect4(relief, 15, 0.0, 0.30000001192092896, 0.10205120593309402, 0.4000000059604645, 1e-5)
+    expect4(style, 15, 0.35446399450302124, 1.0, 0.09312000125646591, -1.0, 1e-5)
+    expect4(style, 14, 0.35446399450302124, 1.0, 0.09312000125646591, 0.5, 1e-5)
+    expect4(field, 20, 0.016089418902993202, 0.3499999940395355, 0.0, 0.012258604168891907, 1e-5)
+    expect4(relief, 20, 0.0, 0.30000001192092896, 0.20000000298023224, 0.4000000059604645, 1e-5)
+    expect4(vein, 20, -38.66447448730469, 60.000003814697266, 0.0, 0.0, 1e-5)
+    expect4(style, 20, 0.35446399450302124, 1.0, 0.09312000125646591, 0.5, 1e-5)
+    assert detail_near(style[4 * 25 + 3].to_f64(), 0.36, 1e-5)
+}
+
+test "raised plates reveal skin on the old nail mask without displacing the bed" {
+    let f = fixture()
+    let field = zero_output(44)
+    let vein = zero_output(44)
+    let style = zero_output(44)
+    let relief = zero_output(44)
+    let params = default_params(3)
+    for row in 0..2 {
+        put_param(mut params, row, "tipWarmth", 75.0)
+        put_param(mut params, row, "thumbWarmth", 84.0)
+        put_param(mut params, row, "knuckle", 0.0)
+        put_param(mut params, row, "tendon", 0.0)
+    }
+    let batch = bind_hands(params, f.left, f.web_left, f.right, f.web_right,
+        f.anchor, 1, mut field, mut vein, mut style, mut relief) ?? { assert false; return }
+    let positions = copy_f32(f.anchor)
+    let _ = update(mut batch, mut positions, f.normal, mut field, mut relief) ?? { assert false; return }
+    assert !batch.displaced
+    assert detail_near(field[4 * 13].to_f64(), 0.4045780301094055, 1e-5)
+    assert field[4 * 35] == 0.0
+    assert detail_near(field[4 * 17].to_f64(), 1.5312503576278687, 1e-5)
+    assert field[4 * 39] == 0.0
+    assert detail_near(field[4 * 8].to_f64(), 0.4317607581615448, 1e-5)
+    assert detail_near(field[4 * 30].to_f64(), 0.4317607581615448, 1e-5)
+    assert detail_near(field[4 * 14].to_f64(), 2.041440963745117, 1e-5)
+    assert detail_near(field[4 * 36].to_f64(), 2.041440963745117, 1e-5)
+    for vertex in [13u64, 17] {
+        let m = 3 * vertex
+        assert positions[m] == f.anchor[m] && positions[m + 1] == f.anchor[m + 1] &&
+            positions[m + 2] == f.anchor[m + 2]
+    }
+}
+
+test "update matches JS displacement, crest relief and tendon response" {
+    let f = fixture()
+    let field = zero_output(44)
+    let vein = zero_output(44)
+    let style = zero_output(44)
+    let relief = zero_output(44)
+    let params = default_params(3)
+    for row in 0..2 {
+        put_param(mut params, row, "ridge", 100.0)
+        put_param(mut params, row, "distalRidge", 80.0)
+        put_param(mut params, row, "webFlush", 100.0)
+        put_param(mut params, row, "knuckle", 0.0)
+        put_param(mut params, row, "tendon", 0.0)
+    }
+    put_param(mut params, 0, "backWarmth", 100.0)
+    put_param(mut params, 0, "veinSweep", 75.0)
+    let batch = bind_hands(params, f.left, f.web_left, f.right, f.web_right,
+        f.anchor, 0, mut field, mut vein, mut style, mut relief) ?? { assert false; return }
+    assert batch.displaced && batch.active == 3
+    let positions = copy_f32(f.anchor)
+    let changed = update(mut batch, mut positions, f.normal, mut field, mut relief) ?? { assert false; return }
+    assert changed
+    assert detail_near(positions[3 * 20 + 1].to_f64(), 1.4234999418258667, 1e-5)
+    assert detail_near(field[4 * 20].to_f64(), 0.6222093105316162, 1e-5)
+    assert detail_near(relief[4 * 20 + 2].to_f64(), -0.1407555341720581, 1e-5)
+    assert detail_near(field[4 * 21].to_f64(), 0.5588563680648804, 1e-5)
+    assert detail_near(relief[4 * 21 + 2].to_f64(), -0.00020757931633852422, 1e-5)
+    assert detail_near(positions[3 * 8 + 1].to_f64(), 1.3917076587677002, 1e-5)
+    assert detail_near(relief[4 * 8 + 2].to_f64(), 0.0061034709215164185, 1e-6)
+    assert detail_near(positions[3 * 3 + 1].to_f64(), 1.3869999647140503, 1e-5)
+    assert detail_near(relief[4 * 3 + 2].to_f64(), 0.017460370436310768, 1e-6)
+    assert detail_near(positions[3 * 4 + 1].to_f64(), 1.3860000371932983, 1e-5)
+    assert detail_near(positions[3 * 5 + 1].to_f64(), 1.3954999446868896, 1e-5)
+    assert detail_near(relief[4 * 5 + 2].to_f64(), 0.09846462309360504, 1e-6)
+    assert detail_near(positions[1].to_f64(), f.anchor[1].to_f64(), 1e-6)
+    assert relief[4 * 4] == 0.0
+}
+
+test "a closing thumb deepens the web and reopening removes flush without pigment drift" {
+    let f = fixture()
+    let field = zero_output(44)
+    let vein = zero_output(44)
+    let style = zero_output(44)
+    let relief = zero_output(44)
+    let params = default_params(1)
+    put_param(mut params, 0, "webFlush", 100.0)
+    put_param(mut params, 0, "knuckle", 0.0)
+    put_param(mut params, 0, "tendon", 0.0)
+    let batch = bind_hands(params, f.left, f.web_left, f.right, f.web_right,
+        f.anchor, 0, mut field, mut vein, mut style, mut relief) ?? { assert false; return }
+    assert !batch.displaced && batch.present == 1 && batch.active == 0
+    let baseline = field[4 * 8].to_f64()
+    let (open_web, open_rim, open_relief, open_changed) =
+        move_web(mut batch, f.anchor, f.normal, mut field, mut relief, 1.4)
+    assert !open_changed && field[4 * 8].to_f64() == baseline && field[4 * 30] == 0.0
+    let (shut_web, shut_rim, shut_relief, shut_changed) =
+        move_web(mut batch, f.anchor, f.normal, mut field, mut relief, 0.65)
+    assert shut_changed && shut_web > open_web + 2.0 && shut_rim > open_rim + 1.5
+    assert shut_relief < open_relief - 0.5
+    let (mid_web, _mid_rim, _mid_relief, mid_changed) =
+        move_web(mut batch, f.anchor, f.normal, mut field, mut relief, 0.9)
+    assert mid_changed && mid_web > open_web && mid_web < shut_web
+    let (again_web, again_rim, again_relief, again_changed) =
+        move_web(mut batch, f.anchor, f.normal, mut field, mut relief, 0.65)
+    assert again_changed && again_web == shut_web && again_rim == shut_rim && again_relief == shut_relief
+    let (back_web, back_rim, back_relief, back_changed) =
+        move_web(mut batch, f.anchor, f.normal, mut field, mut relief, 1.4)
+    assert back_changed && back_web == open_web && back_rim == open_rim && back_relief == open_relief
+}
+
+test "tendon response follows the driver span and rebind resets drive but keeps gain" {
+    let f = fixture()
+    let field = zero_output(44)
+    let vein = zero_output(44)
+    let style = zero_output(44)
+    let relief = zero_output(44)
+    let params = default_params(3)
+    for row in 0..2 {
+        put_param(mut params, row, "tendon", 100.0)
+        put_param(mut params, row, "tendonFlex", 100.0)
+        put_param(mut params, row, "knuckle", 0.0)
+        put_param(mut params, row, "cushion", 0.0)
+        put_param(mut params, row, "ridge", 0.0)
+        put_param(mut params, row, "distalRidge", 0.0)
+    }
+    let batch = bind_hands(params, f.left, f.web_left, f.right, f.web_right,
+        f.anchor, 0, mut field, mut vein, mut style, mut relief) ?? { assert false; return }
+    let positions = copy_f32(f.anchor)
+    for i in 0..positions.len() / 3 {
+        let at = 3 * i + 1
+        positions[at] = (1.4 + (positions[at].to_f64() - 1.4) * 0.93).to_f32()
+    }
+    let _ = update(mut batch, mut positions, f.normal, mut field, mut relief) ?? { assert false; return }
+    assert detail_near(positions[3 * 1 + 1].to_f64(), 1.387661337852478, 1e-5)
+    assert detail_near(relief[4 * 1 + 2].to_f64(), 0.07772395014762878, 1e-5)
+    assert detail_near(positions[3 * 2 + 1].to_f64(), 1.3882153034210205, 1e-5)
+    assert detail_near(relief[4 * 2 + 2].to_f64(), 0.05359301343560219, 1e-5)
+    assert detail_near(positions[3 * 3 + 1].to_f64(), 1.3874398469924927, 1e-5)
+    assert detail_near(relief[4 * 3 + 2].to_f64(), 0.048492182046175, 1e-5)
+    assert detail_near(positions[3 * 7 + 1].to_f64(), 1.393479347229004, 1e-5)
+    assert detail_near(relief[4 * 7 + 2].to_f64(), 0.030152514576911926, 1e-5)
+    assert detail_near(positions[3 * 8 + 1].to_f64(), 1.3925600051879883, 1e-5)
+    assert detail_near(relief[4 * 8 + 2].to_f64(), 0.0061034709215164185, 1e-6)
+    assert relief[4 * 8 + 2].to_f64() == relief[4 * 8 + 2].to_f64()
+}
+
+test "tendon drivers follow pose strain and rebind resets drive while keeping gain" {
+    let f = fixture()
+    let flex_field = zero_output(44)
+    let flex_vein = zero_output(44)
+    let flex_style = zero_output(44)
+    let flex_relief = zero_output(44)
+    let flex_params = default_params(3)
+    for row in 0..2 {
+        put_param(mut flex_params, row, "tendon", 100.0)
+        put_param(mut flex_params, row, "tendonFlex", 100.0)
+        put_param(mut flex_params, row, "knuckle", 0.0)
+        put_param(mut flex_params, row, "cushion", 0.0)
+        put_param(mut flex_params, row, "ridge", 0.0)
+        put_param(mut flex_params, row, "distalRidge", 0.0)
+    }
+    let static_params = default_params(3)
+    for row in 0..2 {
+        put_param(mut static_params, row, "tendon", 100.0)
+        put_param(mut static_params, row, "tendonFlex", 0.0)
+        put_param(mut static_params, row, "knuckle", 0.0)
+        put_param(mut static_params, row, "cushion", 0.0)
+        put_param(mut static_params, row, "ridge", 0.0)
+        put_param(mut static_params, row, "distalRidge", 0.0)
+    }
+    let flex = bind_hands(flex_params, f.left, f.web_left, f.right, f.web_right,
+        f.anchor, 0, mut flex_field, mut flex_vein, mut flex_style, mut flex_relief) ?? { assert false; return }
+    let stat_field = zero_output(44)
+    let stat_vein = zero_output(44)
+    let stat_style = zero_output(44)
+    let stat_relief = zero_output(44)
+    let stat = bind_hands(static_params, f.left, f.web_left, f.right, f.web_right,
+        f.anchor, 0, mut stat_field, mut stat_vein, mut stat_style, mut stat_relief) ?? { assert false; return }
+    let flex_positions = copy_f32(f.anchor)
+    for i in 0..flex_positions.len() / 3 {
+        let x = 3 * i
+        let z = 3 * i + 2
+        flex_positions[x] = (flex_positions[x].to_f64() * 0.9).to_f32()
+        flex_positions[z] = (flex_positions[z].to_f64() * 0.9).to_f32()
+    }
+    let stat_positions = copy_f32(flex_positions)
+    let _ = update(mut flex, mut flex_positions, f.normal, mut flex_field, mut flex_relief) ?? { assert false; return }
+    let _ = update(mut stat, mut stat_positions, f.normal, mut stat_field, mut stat_relief) ?? { assert false; return }
+    let driver_rows = flex.drivers.len() / DRIVER_COLUMNS
+    let owner2 = false
+    for r in 0..driver_rows {
+        let at = r * DRIVER_COLUMNS
+        if flex.drivers[at + D_HAND] == 0.0 && flex.drivers[at + D_OWNER] == 2.0 {
+            owner2 = true
+            assert detail_near(flex.drivers[at + D_DRIVE], -0.38, 1e-9)
+        }
+    }
+    assert owner2
+    let entry_rows = flex.entries.len() / ENTRY_COLUMNS
+    let entry_tendon = 0.0
+    let linked = false
+    for r in 0..entry_rows {
+        let at = r * ENTRY_COLUMNS
+        if flex.entries[at + E_HAND] == 0.0 && flex.entries[at + E_K] == 3.0 {
+            entry_tendon = flex.entries[at + E_TENDON]
+            assert flex.entries[at + E_DRIVER] >= 0.0
+            linked = true
+        }
+    }
+    assert linked && entry_tendon > 0.5
+    let extra = entry_tendon * -0.38
+    assert detail_near((flex_positions[4].to_f64() - stat_positions[4].to_f64()), -0.001 * extra, 1e-6)
+    assert detail_near(flex_relief[4 * 1 + 2].to_f64() - stat_relief[4 * 1 + 2].to_f64(),
+        0.003 * 22.0 * extra, 1e-6)
+    let previous_before = flex.hands[H_PREVIOUS]
+    assert rebind(mut flex, f.anchor)
+    assert flex.hands[H_PREVIOUS] == previous_before
+    assert flex.hands[H_SPAN] > 0.001
+    for r in 0..driver_rows {
+        assert flex.drivers[r * DRIVER_COLUMNS + D_DRIVE] == 0.0
+        assert flex.drivers[r * DRIVER_COLUMNS + D_REST].is_finite()
+    }
+}
+
+test "settings apply only to the chosen hand and dispose releases just its sample slots" {
+    let f = fixture()
+    let field = zero_output(44)
+    let vein = zero_output(44)
+    let style = zero_output(44)
+    let relief = zero_output(44)
+    for j in 0..4 {
+        field[j] = (2 + j).to_f32()
+        vein[j] = (2 + j).to_f32()
+        style[j] = (2 + j).to_f32()
+        relief[j] = (2 + j).to_f32()
+    }
+    let no64: [f64; 0] = []
+    let params_left = default_params(1)
+    put_param(mut params_left, 0, "ridge", 100.0)
+    put_param(mut params_left, 0, "distalRidge", 80.0)
+    let left_batch = bind_hands(params_left, f.left, f.web_left, no64, no64,
+        f.anchor, 0, mut field, mut vein, mut style, mut relief) ?? { assert false; return }
+    assert left_batch.displaced && left_batch.present == 1 && left_batch.active == 1
+    assert field[4 * 8] > field[4 * 9]
+    assert vein[4 * 8 + 3] < 0.0 && vein[4 * 1 + 3] > 0.0
+    assert field[4 * 30] == 0.0
+    let positions = copy_f32(f.anchor)
+    let _ = update(mut left_batch, mut positions, f.normal, mut field, mut relief) ?? { assert false; return }
+    for vertex in [8u64, 2, 1, 10] {
+        assert positions[3 * vertex + 1] < f.anchor[3 * vertex + 1]
+    }
+    for vertex in [0u64, 6, 13, 22, 25, 30, 40, 43] {
+        for j in 0..3 {
+            assert positions[3 * vertex + j] == f.anchor[3 * vertex + j]
+        }
+    }
+    let anchor_copy = copy_f32(f.anchor)
+    assert same_f32(f.anchor, anchor_copy)
+    let params_right = default_params(2)
+    put_param(mut params_right, 0, "ridge", 100.0)
+    put_param(mut params_right, 0, "distalRidge", 80.0)
+    let right_batch = bind_hands(params_right, no64, no64, f.right, f.web_right,
+        f.anchor, 0, mut field, mut vein, mut style, mut relief) ?? { assert false; return }
+    assert right_batch.displaced && right_batch.present == 2 && right_batch.active == 2
+    assert field[4 * 30] > 0.0
+    assert dispose(left_batch, mut field, mut vein, mut style, mut relief)
+    assert field[4 * 8] == 0.0 && vein[4 * 8 + 3] == 0.0
+    assert field[4 * 30] > 0.0
+    for j in 0..4 { assert field[j] == (2 + j).to_f32() && vein[j] == (2 + j).to_f32() }
+    assert dispose(right_batch, mut field, mut vein, mut style, mut relief)
+    for j in 0..4 {
+        assert field[j] == (2 + j).to_f32() && vein[j] == (2 + j).to_f32() &&
+            style[j] == (2 + j).to_f32() && relief[j] == (2 + j).to_f32()
+    }
+    for j in 4..field.len() {
+        assert field[j] == 0.0 && vein[j] == 0.0 && style[j] == 0.0 && relief[j] == 0.0
+    }
+}
+
+test "malformed packed data and batches are rejected without traps or partial writes" {
+    let f = fixture()
+    let field = zero_output(44)
+    let vein = zero_output(44)
+    let style = zero_output(44)
+    let relief = zero_output(44)
+    let no64: [f64; 0] = []
+    let params = default_params(3)
+    let good = bind_hands(params, f.left, f.web_left, f.right, f.web_right,
+        f.anchor, 0, mut field, mut vein, mut style, mut relief) ?? { assert false; return }
+    let clean_field = copy_f32(field)
+    let bad_stride = copy_f64(f.left)
+    bad_stride.push(0.0)
+    assert !try_bind(params, bad_stride, f.web_left, f.right, f.web_right, f.anchor, 0,
+        mut field, mut vein, mut style, mut relief)
+    let bad_nan = copy_f64(f.left)
+    bad_nan[0] = std.f64.NAN
+    assert !try_bind(params, bad_nan, f.web_left, f.right, f.web_right, f.anchor, 0,
+        mut field, mut vein, mut style, mut relief)
+    let bad_i = copy_f64(f.left)
+    bad_i[S_I] = 44.0
+    assert !try_bind(params, bad_i, f.web_left, f.right, f.web_right, f.anchor, 0,
+        mut field, mut vein, mut style, mut relief)
+    let bad_k = copy_f64(f.left)
+    bad_k[S_K] = 132.0
+    assert !try_bind(params, bad_k, f.web_left, f.right, f.web_right, f.anchor, 0,
+        mut field, mut vein, mut style, mut relief)
+    assert same_f32(field, clean_field)
+    let short_field = zero_output(43)
+    let f1 = zero_output(44)
+    let f2 = zero_output(44)
+    let f3 = zero_output(44)
+    assert !try_bind(params, f.left, f.web_left, f.right, f.web_right, f.anchor, 0,
+        mut short_field, mut f1, mut f2, mut f3)
+    let odd_field = Vec.filled<f32>(175, 0.0)
+    let f4 = zero_output(44)
+    let f5 = zero_output(44)
+    let f6 = zero_output(44)
+    assert !try_bind(params, f.left, f.web_left, f.right, f.web_right, f.anchor, 0,
+        mut odd_field, mut f4, mut f5, mut f6)
+    let flush_params = default_params(1)
+    put_param(mut flush_params, 0, "webFlush", 100.0)
+    let o1 = zero_output(44)
+    let o2 = zero_output(44)
+    let o3 = zero_output(44)
+    let o4 = zero_output(44)
+    assert !try_bind(flush_params, f.left, no64, no64, no64, f.anchor, 0,
+        mut o1, mut o2, mut o3, mut o4)
+    let nine: [f64; 9] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    let p1 = zero_output(44)
+    let p2 = zero_output(44)
+    let p3 = zero_output(44)
+    let p4 = zero_output(44)
+    assert !try_bind(params, f.left, nine, f.right, f.web_right, f.anchor, 0,
+        mut p1, mut p2, mut p3, mut p4)
+    let bad_present = DetailParams { present: 4, values: [] }
+    let q1 = zero_output(44)
+    let q2 = zero_output(44)
+    let q3 = zero_output(44)
+    let q4 = zero_output(44)
+    assert !try_bind(bad_present, f.left, f.web_left, f.right, f.web_right, f.anchor, 0,
+        mut q1, mut q2, mut q3, mut q4)
+    let short_params = DetailParams { present: 3, values: Vec.filled<f64>(33, 0.0) }
+    let r1 = zero_output(44)
+    let r2 = zero_output(44)
+    let r3 = zero_output(44)
+    let r4 = zero_output(44)
+    assert !try_bind(short_params, f.left, f.web_left, f.right, f.web_right, f.anchor, 0,
+        mut r1, mut r2, mut r3, mut r4)
+    let over = default_params(1)
+    over.values[0] = 151.0
+    let s1 = zero_output(44)
+    let s2 = zero_output(44)
+    let s3 = zero_output(44)
+    let s4 = zero_output(44)
+    assert !try_bind(over, f.left, f.web_left, no64, no64, f.anchor, 0,
+        mut s1, mut s2, mut s3, mut s4)
+    let bad_right: [f64; 1] = [1.0]
+    let t1 = zero_output(44)
+    let t2 = zero_output(44)
+    let t3 = zero_output(44)
+    let t4 = zero_output(44)
+    assert try_bind(default_params(1), f.left, f.web_left, bad_right, bad_right, f.anchor, 0,
+        mut t1, mut t2, mut t3, mut t4)
+    let positions = copy_f32(f.anchor)
+    let saved_driver = good.drivers[D_A_K]
+    good.drivers[D_A_K] = 999.0
+    assert !rebind(mut good, positions)
+    assert update(mut good, mut positions, f.normal, mut field, mut relief) is .None
+    good.drivers[D_A_K] = saved_driver
+    let saved_web = good.hands[H_WEB_THUMB_K]
+    good.hands[H_WEB_THUMB_K] = -1.0
+    assert !rebind(mut good, positions)
+    good.hands[H_WEB_THUMB_K] = saved_web
+    let saved_link = good.entries[E_DRIVER]
+    good.entries[E_DRIVER] = 99.0
+    assert update(mut good, mut positions, f.normal, mut field, mut relief) is .None
+    good.entries[E_DRIVER] = saved_link
+    let short_relief = zero_output(10)
+    assert update(mut good, mut positions, f.normal, mut field, mut short_relief) is .None
+    let short_positions = Vec.filled<f32>(6, 0.0)
+    assert update(mut good, mut short_positions, f.normal, mut field, mut relief) is .None
+    let short_field2 = zero_output(10)
+    let short_vein = zero_output(44)
+    let short_style = zero_output(44)
+    let short_relief2 = zero_output(44)
+    assert !dispose(good, mut short_field2, mut short_vein, mut short_style, mut short_relief2)
+    for j in 0..short_field2.len() { assert short_field2[j] == 0.0 }
+    assert rebind(mut good, positions)
+    assert dispose(good, mut field, mut vein, mut style, mut relief)
+}
+
+test "no stale span can dereference an absent thumb or change the other side" {
+    let params = checked_hand_detail(source_hand_detail(0) ?? [], source_hand_detail(1) ?? [], 3)
+    let sample = Vec.filled<f64>(SAMPLE_COLUMNS, 0.0)
+    let rest = Vec.filled<f32>(3, 0.0)
+    let field = Vec.filled<f32>(4, 1.0)
+    let vein = field.clone()
+    let style = field.clone()
+    let relief = field.clone()
+    let result = bind_hands(params, sample, [], [0.0], [], rest, 0,
+        mut field, mut vein, mut style, mut relief)
+    assert result.is_none()
+    for i in 0..4 {
+        assert field[i] == 1.0 && vein[i] == 1.0 && style[i] == 1.0 && relief[i] == 1.0
+    }
+    let state = Vec.filled<f64>(HAND_COLUMNS, 0.0)
+    state[H_SPAN] = 0.4
+    state[H_WEB_THUMB_K] = -1.0
+    state[H_WEB_INDEX_K] = -1.0
+    let drivers = Vec.new<f64>()
+    let normal = rest.clone()
+    assert update_rows(mut state, [], [], mut drivers, mut rest, normal, mut field, mut relief).is_none()
+}

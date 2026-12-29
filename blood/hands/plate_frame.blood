@@ -1,0 +1,889 @@
+// Fitted finger-nail bed registration. Mirrors src/extremities/finger-nail-fit.js
+// (fingerBeds, fingerFrame, fingerBedSurface and its growth-axis fit) and mirrors
+// the supporting triangle projection from src/extremities/nail-bed.js.
+//
+// Units: anchor/jointBase/jointRotation/rest are metres as in the JavaScript
+// body arrays; bed tables, surface callbacks, tip, radius, offsets and
+// plate_mesh.positions are millimetres; plateMesh triangles are vertex
+// indices into plateMesh.positions. All internal arithmetic is f64.
+namespace humanoit.hands
+
+pub const FRAME_SIDE_COUNT: u64 = 2
+pub const FRAME_FINGER_COUNT: u64 = 5
+pub const FRAME_MAP_SLOTS: u64 = 10
+pub const FRAME_META_STRIDE: u64 = 12
+pub const FRAME_META_HEADER: u64 = 1
+pub const FRAME_META_LEN: u64 = 1 + 10 * 12
+
+@derive(Copy)
+pub struct FrameBed {
+    pub lo: f64
+    pub hi: f64
+    pub center: f64
+    pub radius: f64
+    pub crest: f64
+    pub crest_tip: f64
+}
+
+@derive(Copy)
+pub struct FrameSample {
+    pub at: u32
+    pub w0: f64
+    pub w1: f64
+    pub w2: f64
+}
+
+pub struct FrameMat3 {
+    pub e0: f64
+    pub e1: f64
+    pub e2: f64
+    pub e3: f64
+    pub e4: f64
+    pub e5: f64
+    pub e6: f64
+    pub e7: f64
+    pub e8: f64
+}
+
+pub struct FrameRigid {
+    pub origin: Point
+    pub x: Point
+    pub y: Point
+    pub z: Point
+    pub radius: f64
+}
+
+@derive(Copy)
+pub struct FrameGrowth {
+    pub offset: f64
+    pub angle: f64
+}
+
+pub struct FrameMap {
+    pub side: u32
+    pub digit: u32
+    pub sign: f64
+    pub joint: u32
+    pub bed: FrameBed
+    pub indices: Vec<u32>
+    pub mask: Vec<u32>
+    pub samples: Vec<FrameSample>
+    pub faces: Vec<u32>
+}
+
+@derive(Copy)
+pub enum FrameError {
+    BadInput
+    Insufficient { joint: u64 }
+    MissingFaces { joint: u64 }
+}
+
+// Compact sampled bed surface used by fingerBedSurface. tri_points stores one
+// triangle per face as ax,ay,az,bx,by,bz,cx,cy,cz in frame-local metres.
+// cell_keys stores two f64 cell coordinates (floor(metres / 0.003)) per cell;
+// cell_offsets indexes cell_triangles, which indexes triangles.
+pub struct FrameSampler {
+    pub tri_points: Vec<f64>
+    pub cell_keys: Vec<f64>
+    pub cell_offsets: Vec<u32>
+    pub cell_triangles: Vec<u32>
+}
+
+pub struct FrameSurface {
+    pub frame: FrameRigid
+    pub alignment: FrameMat3
+    pub radius: f64
+    pub tip: f64
+    pub offset: f64
+    pub cos: f64
+    pub sin: f64
+    pub plate_positions: Vec<f64>
+    pub plate_triangles: Vec<u32>
+    pub sampler: FrameSampler
+}
+
+pub fn finger_bed(digit: u64) -> Option<FrameBed> {
+    match digit {
+        0 => .Some(FrameBed { lo: 13.7, hi: 29.2, center: 0.95, radius: 6.6, crest: 4.4, crest_tip: 3.4 }),
+        1 => .Some(FrameBed { lo: 10.2, hi: 23.8, center: -0.32, radius: 5.4, crest: 4.9, crest_tip: 3.2 }),
+        2 => .Some(FrameBed { lo: 9.8, hi: 23.3, center: -0.34, radius: 5.5, crest: 6.3, crest_tip: 5.1 }),
+        3 => .Some(FrameBed { lo: 9.2, hi: 21.5, center: 0.32, radius: 5.1, crest: 6.3, crest_tip: 5.9 }),
+        4 => .Some(FrameBed { lo: 11.4, hi: 22.6, center: -0.94, radius: 4.5, crest: 5.7, crest_tip: 4.0 }),
+        _ => .None,
+    }
+}
+
+priv fn frame_digit_id(digit: u64) -> str {
+    match digit {
+        0 => "thumb",
+        1 => "index",
+        2 => "middle",
+        3 => "ring",
+        _ => "pinky",
+    }
+}
+
+priv fn frame_quaternion(q: [f64]) -> (f64, f64, f64, f64) {
+    (q[0], q[1], q[2], q[3])
+}
+
+// Three.Vector3.applyQuaternion, including its exact operation order.
+priv fn frame_rotate_quat(x: f64, y: f64, z: f64, qx: f64, qy: f64, qz: f64, qw: f64) -> Point {
+    let tx = 2.0 * (qy * z - qz * y)
+    let ty = 2.0 * (qz * x - qx * z)
+    let tz = 2.0 * (qx * y - qy * x)
+    Point {
+        x: x + qw * tx + qy * tz - qz * ty
+        y: y + qw * ty + qz * tx - qx * tz
+        z: z + qw * tz + qx * ty - qy * tx
+    }
+}
+
+// Three.Quaternion.normalize.
+priv fn frame_normalize_quat(x: f64, y: f64, z: f64, w: f64) -> (f64, f64, f64, f64) {
+    let length = (x * x + y * y + z * z + w * w).sqrt()
+    if length == 0.0 {
+        (0.0, 0.0, 0.0, 1.0)
+    } else {
+        let inv = 1.0 / length
+        (x * inv, y * inv, z * inv, w * inv)
+    }
+}
+
+// Three.Vector3.normalize (length || 1).
+priv fn frame_normalize(v: Point) -> Point {
+    let length = (v.x * v.x + v.y * v.y + v.z * v.z).sqrt()
+    let divisor = if length == 0.0 || length.is_nan() { 1.0 } else { length }
+    let inv = 1.0 / divisor
+    point(v.x * inv, v.y * inv, v.z * inv)
+}
+
+// Three.Matrix3.determinant operation order.
+priv fn frame_det(m: [f64]) -> f64 {
+    let a = m[0]
+    let b = m[1]
+    let c = m[2]
+    let d = m[3]
+    let e = m[4]
+    let f = m[5]
+    let g = m[6]
+    let h = m[7]
+    let i = m[8]
+    a * e * i - a * f * h - b * d * i + b * f * g + c * d * h - c * e * g
+}
+
+// Three.Matrix3.invert for a 3x3 column-major matrix.
+priv fn frame_invert3(m: [f64]) -> [f64; 9] {
+    let n11 = m[0]
+    let n21 = m[1]
+    let n31 = m[2]
+    let n12 = m[3]
+    let n22 = m[4]
+    let n32 = m[5]
+    let n13 = m[6]
+    let n23 = m[7]
+    let n33 = m[8]
+    let t11 = n33 * n22 - n32 * n23
+    let t12 = n32 * n13 - n33 * n12
+    let t13 = n23 * n12 - n22 * n13
+    let det = n11 * t11 + n21 * t12 + n31 * t13
+    if det == 0.0 { return [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0] }
+    let inv = 1.0 / det
+    [
+        t11 * inv,
+        (n31 * n23 - n33 * n21) * inv,
+        (n32 * n21 - n31 * n22) * inv,
+        t12 * inv,
+        (n33 * n11 - n31 * n13) * inv,
+        (n31 * n12 - n32 * n11) * inv,
+        t13 * inv,
+        (n21 * n13 - n23 * n11) * inv,
+        (n22 * n11 - n21 * n12) * inv,
+    ]
+}
+
+priv fn frame_truthy(v: f64) -> bool {
+    v != 0.0 && !v.is_nan()
+}
+
+priv fn frame_make_sampler(faces: [u32], rest: [f64], origin: Point,
+                           x: Point, y: Point, z: Point) -> FrameSampler fails { FrameError } {
+    if faces.len() % 3 != 0 || rest.len() % 3 != 0 { fail .BadInput }
+    let count = rest.len() / 3
+    let tri_points = Vec.with_capacity<f64>(3 * faces.len())
+    let cell_i = Vec.new<f64>()
+    let cell_j = Vec.new<f64>()
+    let cell_tris = Vec.new<Vec<u32>>()
+    let triangles = faces.len() / 3
+    for t in 0..triangles {
+        let ia = faces[3 * t].to_u64()
+        let ib = faces[3 * t + 1].to_u64()
+        let ic = faces[3 * t + 2].to_u64()
+        if ia >= count || ib >= count || ic >= count { fail .BadInput }
+        let pa = frame_project(rest, ia, origin, x, y, z)?
+        let pb = frame_project(rest, ib, origin, x, y, z)?
+        let pc = frame_project(rest, ic, origin, x, y, z)?
+        tri_points.push(pa.x)
+        tri_points.push(pa.y)
+        tri_points.push(pa.z)
+        tri_points.push(pb.x)
+        tri_points.push(pb.y)
+        tri_points.push(pb.z)
+        tri_points.push(pc.x)
+        tri_points.push(pc.y)
+        tri_points.push(pc.z)
+        let cax = (pa.x / 0.003).floor()
+        let cay = (pa.y / 0.003).floor()
+        let cbx = (pb.x / 0.003).floor()
+        let cby = (pb.y / 0.003).floor()
+        let ccx = (pc.x / 0.003).floor()
+        let ccy = (pc.y / 0.003).floor()
+        if !cax.is_finite() || !cay.is_finite() || !cbx.is_finite() || !cby.is_finite() ||
+           !ccx.is_finite() || !ccy.is_finite() { fail .BadInput }
+        let min_i = cax.minimum(cbx).minimum(ccx)
+        let max_i = cax.maximum(cbx).maximum(ccx)
+        let min_j = cay.minimum(cby).minimum(ccy)
+        let max_j = cay.maximum(cby).maximum(ccy)
+        if max_i - min_i > 100000.0 || max_j - min_j > 100000.0 { fail .BadInput }
+        let i = min_i
+        while i <= max_i {
+            let j = min_j
+            while j <= max_j {
+                let found: Option<u64> = .None
+                for c in 0..cell_i.len() {
+                    if cell_i[c] == i && cell_j[c] == j {
+                        found = .Some(c)
+                        break
+                    }
+                }
+                let ci = if found is .Some(c) {
+                    c
+                } else {
+                    let n = cell_i.len()
+                    cell_i.push(i)
+                    cell_j.push(j)
+                    cell_tris.push(Vec.new<u32>())
+                    n
+                }
+                cell_tris[ci].push(t.to_u32())
+                j += 1.0
+            }
+            i += 1.0
+        }
+    }
+    let cell_keys = Vec.with_capacity<f64>(2 * cell_i.len())
+    for c in 0..cell_i.len() {
+        cell_keys.push(cell_i[c])
+        cell_keys.push(cell_j[c])
+    }
+    let cell_offsets = Vec.with_capacity<u32>(cell_i.len() + 1)
+    let cell_triangles = Vec.new<u32>()
+    cell_offsets.push(0)
+    for c in 0..cell_tris.len() {
+        for q in 0..cell_tris[c].len() {
+            cell_triangles.push(cell_tris[c][q])
+        }
+        cell_offsets.push(cell_triangles.len().to_u32())
+    }
+    FrameSampler { tri_points, cell_keys, cell_offsets, cell_triangles }
+}
+
+priv fn frame_project(rest: [f64], vertex: u64, origin: Point,
+                      x: Point, y: Point, z: Point) -> Point fails { FrameError } {
+    let k = 3 * vertex
+    if k + 3 > rest.len() { fail .BadInput }
+    let vx = rest[k]
+    let vy = rest[k + 1]
+    let vz = rest[k + 2]
+    if !vx.is_finite() || !vy.is_finite() || !vz.is_finite() { fail .BadInput }
+    let dx = vx - origin.x
+    let dy = vy - origin.y
+    let dz = vz - origin.z
+    Point {
+        x: dx * x.x + dy * x.y + dz * x.z
+        y: dx * y.x + dy * y.y + dz * y.z
+        z: dx * z.x + dy * z.y + dz * z.z
+    }
+}
+
+// JS cell(x) = min(stride-1, max(0, floor(x/.0015)+stride/2)) with stride 16.
+priv fn frame_inner_cell(v: f64) -> f64 {
+    let q = (v / 0.0015).floor() + 8.0
+    let lo = if q < 0.0 { 0.0 } else { q }
+    if lo > 15.0 { 15.0 } else { lo }
+}
+
+// Intersect the sampled triangles at frame-local metres (s,t). This mirrors
+// bedSampler/bedHeight in finger-nail-fit.js and nail-bed.js, including cell
+// size, barycentric tolerances and the topmost triangle selection.
+pub fn frame_sampler_height(sampler: FrameSampler, s: f64, t: f64) -> f64 {
+    frame_slice_height(sampler.tri_points, sampler.cell_keys, sampler.cell_offsets,
+        sampler.cell_triangles, s, t)
+}
+
+pub fn frame_slice_height(tri_points: [f64], cell_keys: [f64], cell_offsets: [u32],
+                          cell_triangles: [u32], s: f64, t: f64) -> f64 {
+    if !s.is_finite() || !t.is_finite() { return std.f64.NEG_INFINITY }
+    if tri_points.len() % 9 != 0 || cell_keys.len() % 2 != 0 || cell_offsets.len() < 2 {
+        return std.f64.NEG_INFINITY
+    }
+    let ci = (s / 0.003).floor()
+    let cj = (t / 0.003).floor()
+    let cells = cell_keys.len() / 2
+    let found: Option<u64> = .None
+    for c in 0..cells {
+        if cell_keys[2 * c] == ci && cell_keys[2 * c + 1] == cj {
+            found = .Some(c)
+            break
+        }
+    }
+    let c = if found is .Some(c) { c } else { return std.f64.NEG_INFINITY }
+    let start = cell_offsets[c].to_u64()
+    let end = cell_offsets[c + 1].to_u64()
+    if end > cell_triangles.len() || start > end { return std.f64.NEG_INFINITY }
+    let qx = frame_inner_cell(s)
+    let qy = frame_inner_cell(t)
+    let h = std.f64.NEG_INFINITY
+    for slot in start..end {
+        let tri = cell_triangles[slot].to_u64()
+        let base = tri * 9
+        if base + 9 > tri_points.len() { continue }
+        let ax = tri_points[base]
+        let ay = tri_points[base + 1]
+        let az = tri_points[base + 2]
+        let bx = tri_points[base + 3]
+        let by = tri_points[base + 4]
+        let bz = tri_points[base + 5]
+        let cx = tri_points[base + 6]
+        let cy = tri_points[base + 7]
+        let cz = tri_points[base + 8]
+        let x0 = frame_inner_cell(ax.minimum(bx).minimum(cx))
+        let x1 = frame_inner_cell(ax.maximum(bx).maximum(cx))
+        let y0 = frame_inner_cell(ay.minimum(by).minimum(cy))
+        let y1 = frame_inner_cell(ay.maximum(by).maximum(cy))
+        if qx < x0 || qx > x1 || qy < y0 || qy > y1 { continue }
+        let ux = bx - ax
+        let uy = by - ay
+        let vx = cx - ax
+        let vy = cy - ay
+        let det = ux * vy - vx * uy
+        if det.abs() <= 1e-12 { continue }
+        let dx = s - ax
+        let dy = t - ay
+        let l = (dx * vy - dy * vx) / det
+        let m = (dy * ux - dx * uy) / det
+        if l < -1e-7 || m < -1e-7 || l + m > 1.0000001 { continue }
+        let z = az + l * (bz - az) + m * (cz - az)
+        if !(z <= h) { h = z }
+    }
+    h
+}
+
+priv fn frame_raw_value(sampler: FrameSampler, x: f64, y: f64) -> f64 {
+    1000.0 * frame_sampler_height(sampler, 0.001 * x, 0.001 * y)
+}
+
+pub fn frame_surface_value(tri_points: [f64], cell_keys: [f64], cell_offsets: [u32],
+                           cell_triangles: [u32], offset: f64, axis_cos: f64, axis_sin: f64,
+                           a: f64, b: f64) -> f64 {
+    let x = offset + axis_cos * a + axis_sin * b
+    let y = axis_cos * b - axis_sin * a
+    1000.0 * frame_slice_height(tri_points, cell_keys, cell_offsets, cell_triangles,
+        0.001 * x, 0.001 * y)
+}
+
+// Find the terminal joint name index for one digit/side slot.
+priv fn frame_find_joint(names: [str], name: str) -> Option<u64> {
+    for i in 0..names.len() {
+        if names[i] == name { return .Some(i) }
+    }
+    .None
+}
+
+// Fit an affine chart to the canonical bed once. Inputs mirror the body
+// arrays in finger-nail-fit.js. All slices are borrowed from the host; the
+// result carries the same map order (left hand digits, then right hand).
+pub fn finger_beds(joint_names: [str], joint_base: [f64], joint_rotation: [f64],
+                   offsets: [u32], joint_ids: [u32], anchor: [f64],
+                   nail_mask: [f64], triangles: [u32]) -> Vec<FrameMap> fails { FrameError } {
+    if triangles.len() % 3 != 0 { fail .BadInput }
+    if anchor.len() % 3 != 0 { fail .BadInput }
+    let vertex_count = anchor.len() / 3
+    if nail_mask.len() > vertex_count || offsets.len() < nail_mask.len() { fail .BadInput }
+    let maps = Vec.new<FrameMap>()
+    for side_idx in 0..FRAME_SIDE_COUNT {
+        let sign = if side_idx == 0 { 1.0 } else { -1.0 }
+        let suffix = if side_idx == 0 { "_l" } else { "_r" }
+        for digit in 0..FRAME_FINGER_COUNT {
+            let base_name = "${frame_digit_id(digit)}_03"
+            let joint_name = "${base_name}${suffix}"
+            let found = frame_find_joint(joint_names, joint_name)
+            let joint = if found is .Some(j) { j } else { continue }
+            let joint_u32 = joint.to_u32()
+            if 3 * joint + 3 > joint_base.len() || 4 * joint + 4 > joint_rotation.len() {
+                fail .BadInput
+            }
+            let .Some(bed) = finger_bed(digit) else { fail .BadInput }
+            maps.push(FrameMap {
+                side: side_idx.to_u32(),
+                digit: digit.to_u32(),
+                sign,
+                joint: joint_u32,
+                bed,
+                indices: Vec.new<u32>(),
+                mask: Vec.new<u32>(),
+                samples: Vec.new<FrameSample>(),
+                faces: Vec.new<u32>(),
+            })
+        }
+    }
+    // Attach vertices by their decoded joint id.
+    for i in 0..nail_mask.len() {
+        let oi = offsets[i].to_u64()
+        if oi >= joint_ids.len() { continue }
+        let jid = joint_ids[oi].to_u64()
+        for m in 0..maps.len() {
+            if maps[m].joint.to_u64() == jid {
+                maps[m].indices.push(i.to_u32())
+                break
+            }
+        }
+    }
+    for m in 0..maps.len() {
+        let joint = maps[m].joint.to_u64()
+        let joint_base_offset = 3 * joint
+        let center = point(joint_base[joint_base_offset] * 0.01,
+            joint_base[joint_base_offset + 1] * 0.01,
+            joint_base[joint_base_offset + 2] * 0.01)
+        let rbase = 4 * joint
+        let qx = -joint_rotation[rbase]
+        let qy = -joint_rotation[rbase + 1]
+        let qz = -joint_rotation[rbase + 2]
+        let qw = joint_rotation[rbase + 3]
+        let sign = maps[m].sign
+        let lo = maps[m].bed.lo
+        let hi = maps[m].bed.hi
+        let bx = maps[m].bed.center
+        let br = maps[m].bed.radius
+        let gram: [f64; 9] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        // Snapshot indices because pushes below borrow maps[m] mutably.
+        let indices = maps[m].indices.clone()
+        for i in indices {
+            let idx = i.to_u64()
+            let mask_value = nail_mask[idx]
+            if mask_value == 0.0 || mask_value.is_nan() { continue }
+            maps[m].mask.push(i)
+            let k = 3 * idx
+            if k + 3 > anchor.len() { fail .BadInput }
+            let vx = anchor[k] - center.x
+            let vy = anchor[k + 1] - center.y
+            let vz = anchor[k + 2] - center.z
+            let rot = frame_rotate_quat(vx, vy, vz, qx, qy, qz, qw)
+            let scale = 1000.0 * sign
+            let mx = rot.x * scale
+            let mz = rot.z * scale
+            let u = -sign * (mz - bx) / br
+            let t = (mx - lo) / (hi - lo)
+            if u.abs() > 0.91 || t < 0.01 || t > 0.83 || mask_value < 0.24 { continue }
+            let w: [f64; 3] = [1.0, u, t]
+            let at = (3 * idx).to_u32()
+            maps[m].samples.push(FrameSample { at, w0: w[0], w1: w[1], w2: w[2] })
+            for a in 0..3 {
+                for b in 0..3 {
+                    gram[3 * a + b] += w[a] * w[b]
+                }
+            }
+        }
+        if frame_det(gram) < 1e-8 { fail .Insufficient { joint } }
+        let inv = frame_invert3(gram)
+        for s in 0..maps[m].samples.len() {
+            let w0 = maps[m].samples[s].w0
+            let w1 = maps[m].samples[s].w1
+            let w2 = maps[m].samples[s].w2
+            let n0 = inv[0] * w0 + inv[3] * w1 + inv[6] * w2
+            let n1 = inv[1] * w0 + inv[4] * w1 + inv[7] * w2
+            let n2 = inv[2] * w0 + inv[5] * w1 + inv[8] * w2
+            maps[m].samples[s].w0 = n0
+            maps[m].samples[s].w1 = n1
+            maps[m].samples[s].w2 = n2
+        }
+    }
+    // Triangle support uses the full vertex set of the distal joint (map.indices),
+    // not only the painted mask. A triangle goes to the first matching vertex.
+    let owner = Vec.filled<i64>(vertex_count, -1)
+    for m in 0..maps.len() {
+        for q in 0..maps[m].indices.len() {
+            let idx = maps[m].indices[q].to_u64()
+            if idx < vertex_count { owner[idx] = m.to_i64() }
+        }
+    }
+    let tri_count = triangles.len() / 3
+    for t in 0..tri_count {
+        let a = triangles[3 * t].to_u64()
+        let b = triangles[3 * t + 1].to_u64()
+        let c = triangles[3 * t + 2].to_u64()
+        let found: i64 = -1
+        if a < vertex_count && owner[a] >= 0 { found = owner[a] } else if b < vertex_count && owner[b] >= 0 {
+            found = owner[b]
+        } else if c < vertex_count && owner[c] >= 0 { found = owner[c] }
+        if found >= 0 {
+            let m = found.to_u64()
+            maps[m].faces.push(triangles[3 * t])
+            maps[m].faces.push(triangles[3 * t + 1])
+            maps[m].faces.push(triangles[3 * t + 2])
+        }
+    }
+    maps
+}
+
+priv fn frame_finish(mut origin: Point, mut x: Point, mut y: Point,
+                     alignment: Option<FrameMat3>) -> FrameRigid {
+    let radius = (x.x * x.x + x.y * x.y + x.z * x.z).sqrt()
+    x = frame_normalize(x)
+    let d = y.x * x.x + y.y * x.y + y.z * x.z
+    y = Point { x: y.x + x.x * (-d), y: y.y + x.y * (-d), z: y.z + x.z * (-d) }
+    y = frame_normalize(y)
+    let z = Point {
+        x: x.y * y.z - x.z * y.y
+        y: x.z * y.x - x.x * y.z
+        z: x.x * y.y - x.y * y.x
+    }
+    let out_x = x
+    let out_y = y
+    let out_z = z
+    if alignment is .Some(a) {
+        let c0 = Point { x: a.e0, y: a.e1, z: a.e2 }
+        let c1 = Point { x: a.e3, y: a.e4, z: a.e5 }
+        let c2 = Point { x: a.e6, y: a.e7, z: a.e8 }
+        out_x = point(x.x * c0.x + y.x * c0.y + z.x * c0.z,
+            x.y * c0.x + y.y * c0.y + z.y * c0.z,
+            x.z * c0.x + y.z * c0.y + z.z * c0.z)
+        out_y = point(x.x * c1.x + y.x * c1.y + z.x * c1.z,
+            x.y * c1.x + y.y * c1.y + z.y * c1.z,
+            x.z * c1.x + y.z * c1.y + z.z * c1.z)
+        out_z = point(x.x * c2.x + y.x * c2.y + z.x * c2.z,
+            x.y * c2.x + y.y * c2.y + z.y * c2.z,
+            x.z * c2.x + y.z * c2.y + z.z * c2.z)
+    }
+    FrameRigid { origin, x: out_x, y: out_y, z: out_z, radius }
+}
+
+// Packed sample inputs: points and weights have three f64 per sample, in the
+// same order as map.samples. Optional alignment uses Matrix3 column-major e0..e8.
+pub fn finger_frame(points: [f64], weights: [f64], alignment: Option<FrameMat3>) -> Option<FrameRigid> {
+    if points.len() % 3 != 0 || weights.len() != points.len() { return .None }
+    let n = points.len() / 3
+    let origin = point(0.0, 0.0, 0.0)
+    let x = point(0.0, 0.0, 0.0)
+    let y = point(0.0, 0.0, 0.0)
+    for s in 0..n {
+        let k = 3 * s
+        let px = points[k]
+        let py = points[k + 1]
+        let pz = points[k + 2]
+        let w0 = weights[k]
+        let w1 = weights[k + 1]
+        let w2 = weights[k + 2]
+        origin.x += px * w0
+        origin.y += py * w0
+        origin.z += pz * w0
+        x.x += px * w1
+        x.y += py * w1
+        x.z += pz * w1
+        y.x += px * w2
+        y.y += py * w2
+        y.z += pz * w2
+    }
+    .Some(frame_finish(mut origin, mut x, mut y, alignment))
+}
+
+priv fn frame_from_map(map: FrameMap, rest: [f64]) -> FrameRigid fails { FrameError } {
+    let origin: Point = point(0.0, 0.0, 0.0)
+    let x: Point = point(0.0, 0.0, 0.0)
+    let y: Point = point(0.0, 0.0, 0.0)
+    for s in 0..map.samples.len() {
+        let sample = map.samples[s]
+        let k = sample.at.to_u64()
+        if k + 3 > rest.len() { fail .BadInput }
+        let px = rest[k]
+        let py = rest[k + 1]
+        let pz = rest[k + 2]
+        origin.x += px * sample.w0
+        origin.y += py * sample.w0
+        origin.z += pz * sample.w0
+        x.x += px * sample.w1
+        x.y += py * sample.w1
+        x.z += pz * sample.w1
+        y.x += px * sample.w2
+        y.y += py * sample.w2
+        y.z += pz * sample.w2
+    }
+    frame_finish(mut origin, mut x, mut y, .None)
+}
+
+priv fn frame_alignment(raw: FrameRigid, tx: Point, ty: Point, tz: Point) -> FrameMat3 {
+    // R0^T * T in Three.Matrix3 column-major layout.
+    FrameMat3 {
+        e0: raw.x.x * tx.x + raw.x.y * tx.y + raw.x.z * tx.z
+        e1: raw.y.x * tx.x + raw.y.y * tx.y + raw.y.z * tx.z
+        e2: raw.z.x * tx.x + raw.z.y * tx.y + raw.z.z * tx.z
+        e3: raw.x.x * ty.x + raw.x.y * ty.y + raw.x.z * ty.z
+        e4: raw.y.x * ty.x + raw.y.y * ty.y + raw.y.z * ty.z
+        e5: raw.z.x * ty.x + raw.z.y * ty.y + raw.z.z * ty.z
+        e6: raw.x.x * tz.x + raw.x.y * tz.y + raw.x.z * tz.z
+        e7: raw.y.x * tz.x + raw.y.y * tz.y + raw.y.z * tz.z
+        e8: raw.z.x * tz.x + raw.z.y * tz.y + raw.z.z * tz.z
+    }
+}
+
+priv fn frame_growth_point(positions: [f64], vertex: u64, origin: Point,
+                           x: Point, y: Point) -> Point fails { FrameError } {
+    let k = 3 * vertex
+    if k + 3 > positions.len() { fail .BadInput }
+    let vx = (positions[k] - origin.x) * 1000.0
+    let vy = (positions[k + 1] - origin.y) * 1000.0
+    let vz = (positions[k + 2] - origin.z) * 1000.0
+    Point {
+        x: vx * x.x + vy * x.y + vz * x.z
+        y: vx * y.x + vy * y.y + vz * y.z
+        z: 0.0
+    }
+}
+
+// Straight growth axis through seven fingertip sections. Mirrors growthAxis
+// in finger-nail-fit.js, including cut positions, sidewall span filter and
+// the dorsal-crest weighted regression.
+pub fn growth_axis(faces: [u32], positions: [f64], origin: Point, x: Point, y: Point,
+                   sampler: FrameSampler, span: f64, radius: f64) -> FrameGrowth fails { FrameError } {
+    if faces.len() % 3 != 0 || positions.len() % 3 != 0 { fail .BadInput }
+    let ts: [f64; 7] = [0.04, 0.16, 0.28, 0.40, 0.52, 0.64, 0.76]
+    let cuts_b: [f64; 7] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    let lo: [f64; 7] = [std.f64.INFINITY, std.f64.INFINITY, std.f64.INFINITY,
+        std.f64.INFINITY, std.f64.INFINITY, std.f64.INFINITY, std.f64.INFINITY]
+    let hi: [f64; 7] = [std.f64.NEG_INFINITY, std.f64.NEG_INFINITY, std.f64.NEG_INFINITY,
+        std.f64.NEG_INFINITY, std.f64.NEG_INFINITY, std.f64.NEG_INFINITY, std.f64.NEG_INFINITY]
+    for k in 0..7 { cuts_b[k] = span * ts[k] }
+    let j = 0u64
+    while j < faces.len() {
+        let next = if j % 3 == 2 { j - 2 } else { j + 1 }
+        let a = frame_growth_point(positions, faces[j].to_u64(), origin, x, y)?
+        let b = frame_growth_point(positions, faces[next].to_u64(), origin, x, y)?
+        if a.y != b.y {
+            for k in 0..7 {
+                let t = (cuts_b[k] - a.y) / (b.y - a.y)
+                if t < 0.0 || t > 1.0 { continue }
+                let u = a.x + t * (b.x - a.x)
+                lo[k] = lo[k].minimum(u)
+                hi[k] = hi[k].maximum(u)
+            }
+        }
+        j += 1
+    }
+    let n: f64 = 0.0
+    let sx: f64 = 0.0
+    let sy: f64 = 0.0
+    let sxy: f64 = 0.0
+    let syy: f64 = 0.0
+    for k in 0..7 {
+        if !(hi[k] - lo[k] > radius) { continue }
+        let mid = (lo[k] + hi[k]) * 0.5
+        let us: [f64; 21] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+            0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        let hs: [f64; 21] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+            0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        let count = 0u64
+        let high = std.f64.NEG_INFINITY
+        let step = 0u64
+        while step <= 20 {
+            let jj = step.to_f64() - 10.0
+            let u = mid + jj * (hi[k] - lo[k]) / 22.0
+            let h = frame_raw_value(sampler, u, cuts_b[k])
+            if h.is_finite() {
+                us[count] = u
+                hs[count] = h
+                count += 1
+                high = high.maximum(h)
+            }
+            step += 1
+        }
+        let total: f64 = 0.0
+        let sum: f64 = 0.0
+        for q in 0..count {
+            let w = ((hs[q] - high) / 0.45).exp()
+            sum += us[q] * w
+            total += w
+        }
+        let a = if frame_truthy(total) { 0.55 * mid + 0.45 * sum / total } else { mid }
+        n += 1.0
+        sx += a
+        sy += cuts_b[k]
+        sxy += a * cuts_b[k]
+        syy += cuts_b[k] * cuts_b[k]
+    }
+    let det = n * syy - sy * sy
+    let slope = if det > 1e-8 { (n * sxy - sx * sy) / det } else { 0.0 }
+    let offset = if n != 0.0 { (sx - slope * sy) / n } else { 0.0 }
+    FrameGrowth { offset, angle: slope.atan() }
+}
+
+priv fn frame_plate_mesh(faces: [u32], rest: [f64], origin: Point,
+                         x: Point, y: Point, z: Point) -> (Vec<f64>, Vec<u32>) fails { FrameError } {
+    if faces.len() % 3 != 0 { fail .BadInput }
+    let lookup = Map.new<u32, u32>()
+    let positions = Vec.new<f64>()
+    let triangles = Vec.new<u32>()
+    for f in 0..faces.len() {
+        let id = faces[f]
+        let index = if lookup.lookup(id) is .Some(v) {
+            v
+        } else {
+            let ci = (positions.len() / 3).to_u32()
+            let k = 3 * id.to_u64()
+            if k + 3 > rest.len() { fail .BadInput }
+            let rx = rest[k]
+            let ry = rest[k + 1]
+            let rz = rest[k + 2]
+            if !rx.is_finite() || !ry.is_finite() || !rz.is_finite() { fail .BadInput }
+            // Frame-local mm projection: (rest-origin)*1000 dotted into the
+            // final terminal frame, matching growth_axis points.
+            let vx = (rx - origin.x) * 1000.0
+            let vy = (ry - origin.y) * 1000.0
+            let vz = (rz - origin.z) * 1000.0
+            positions.push(vx * x.x + vy * x.y + vz * x.z)
+            positions.push(vx * y.x + vy * y.y + vz * y.z)
+            positions.push(vx * z.x + vy * z.y + vz * z.z)
+            lookup.insert(id, ci)
+            ci
+        }
+        triangles.push(index)
+    }
+    (positions, triangles)
+}
+
+pub fn finger_bed_surface(map: FrameMap, rest: [f64], rotations: [f64]) -> FrameSurface fails { FrameError } {
+    if rest.len() % 3 != 0 { fail .BadInput }
+    let joint = map.joint.to_u64()
+    let rbase = 4 * joint
+    if rbase + 4 > rotations.len() { fail .BadInput }
+    for i in 0..4 {
+        if !rotations[rbase + i].is_finite() { fail .BadInput }
+    }
+    let raw = frame_from_map(map, rest)?
+    let q = frame_normalize_quat(rotations[rbase], rotations[rbase + 1],
+        rotations[rbase + 2], rotations[rbase + 3])
+    let sign = map.sign
+    let tx = frame_rotate_quat(0.0, 0.0, -1.0, q.0, q.1, q.2, q.3)
+    let ty = frame_rotate_quat(sign, 0.0, 0.0, q.0, q.1, q.2, q.3)
+    let tz = frame_rotate_quat(0.0, -sign, 0.0, q.0, q.1, q.2, q.3)
+    let alignment = frame_alignment(raw, tx, ty, tz)
+    if map.faces.is_empty() { fail .MissingFaces { joint } }
+    let frame = FrameRigid { origin: raw.origin, x: tx, y: ty, z: tz, radius: raw.radius }
+    let sampler = frame_make_sampler(map.faces, rest, raw.origin, tx, ty, tz)?
+    let tip_m: f64 = 0.0
+    for q in 0..map.indices.len() {
+        let k = 3 * map.indices[q].to_u64()
+        if k + 3 > rest.len() { fail .BadInput }
+        let vx = rest[k] - raw.origin.x
+        let vy = rest[k + 1] - raw.origin.y
+        let vz = rest[k + 2] - raw.origin.z
+        let d = vx * ty.x + vy * ty.y + vz * ty.z
+        if d > tip_m { tip_m = d }
+    }
+    let span = tip_m * 1000.0
+    let w = raw.radius * 1000.0
+    let growth = growth_axis(map.faces, rest, raw.origin, tx, ty, sampler, span, w)?
+    let c = growth.angle.cos()
+    let s = growth.angle.sin()
+    let offset = growth.offset
+    let tip: f64 = 0.0
+    for q in 0..map.indices.len() {
+        let k = 3 * map.indices[q].to_u64()
+        if k + 3 > rest.len() { fail .BadInput }
+        let vx = rest[k] - raw.origin.x
+        let vy = rest[k + 1] - raw.origin.y
+        let vz = rest[k + 2] - raw.origin.z
+        let dx = vx * tx.x + vy * tx.y + vz * tx.z
+        let dy = vx * ty.x + vy * ty.y + vz * ty.z
+        let value = 1000.0 * (s * dx + c * dy) - offset * s
+        if value > tip { tip = value }
+    }
+    let (plate_positions, plate_triangles) = frame_plate_mesh(map.faces, rest, raw.origin, tx, ty, tz)?
+    FrameSurface { frame, alignment, radius: w, tip, offset, cos: c, sin: s,
+        plate_positions, plate_triangles, sampler }
+}
+
+pub fn FrameSurface.local(surface: FrameSurface, a: f64, b: f64) -> (f64, f64) {
+    (surface.offset + surface.cos * a + surface.sin * b,
+     surface.cos * b - surface.sin * a)
+}
+
+pub fn FrameSurface.raw(surface: FrameSurface, x: f64, y: f64) -> f64 {
+    frame_raw_value(surface.sampler, x, y)
+}
+
+pub fn FrameSurface.value(surface: FrameSurface, a: f64, b: f64) -> f64 {
+    let (x, y) = surface.local(a, b)
+    surface.raw(x, y)
+}
+
+// Packed f64 wire format shared with the WASM boundary and JS adapter.
+// Layout: 0 version, 1 positions_len, 2 triangles_len, 3 tri_points_len,
+// 4 cell_keys_len, 5 cell_offsets_len, 6 cell_triangles_len,
+// 7..19 frame, 20..28 alignment (column-major), 29 radius(mm), 30 tip(mm),
+// 31 offset, 32 cos, 33 sin, 34 reserved, 35... payloads in header order.
+pub const FRAME_PACK_HEADER: u64 = 35
+
+pub fn pack_frame_surface(surface: FrameSurface, mut out: [f64]) -> u64 {
+    let positions_len = surface.plate_positions.len()
+    let triangles_len = surface.plate_triangles.len()
+    let points_len = surface.sampler.tri_points.len()
+    let keys_len = surface.sampler.cell_keys.len()
+    let offsets_len = surface.sampler.cell_offsets.len()
+    let cell_tris_len = surface.sampler.cell_triangles.len()
+    let required = FRAME_PACK_HEADER + positions_len + triangles_len + points_len +
+        keys_len + offsets_len + cell_tris_len
+    if out.len() < required { return required }
+    out[0] = 1.0
+    out[1] = positions_len.to_f64()
+    out[2] = triangles_len.to_f64()
+    out[3] = points_len.to_f64()
+    out[4] = keys_len.to_f64()
+    out[5] = offsets_len.to_f64()
+    out[6] = cell_tris_len.to_f64()
+    out[7] = surface.frame.origin.x
+    out[8] = surface.frame.origin.y
+    out[9] = surface.frame.origin.z
+    out[10] = surface.frame.x.x
+    out[11] = surface.frame.x.y
+    out[12] = surface.frame.x.z
+    out[13] = surface.frame.y.x
+    out[14] = surface.frame.y.y
+    out[15] = surface.frame.y.z
+    out[16] = surface.frame.z.x
+    out[17] = surface.frame.z.y
+    out[18] = surface.frame.z.z
+    out[19] = surface.frame.radius
+    out[20] = surface.alignment.e0
+    out[21] = surface.alignment.e1
+    out[22] = surface.alignment.e2
+    out[23] = surface.alignment.e3
+    out[24] = surface.alignment.e4
+    out[25] = surface.alignment.e5
+    out[26] = surface.alignment.e6
+    out[27] = surface.alignment.e7
+    out[28] = surface.alignment.e8
+    out[29] = surface.radius
+    out[30] = surface.tip
+    out[31] = surface.offset
+    out[32] = surface.cos
+    out[33] = surface.sin
+    out[34] = 0.0
+    let at = FRAME_PACK_HEADER
+    for i in 0..positions_len { out[at] = surface.plate_positions[i]; at += 1 }
+    for i in 0..triangles_len { out[at] = surface.plate_triangles[i].to_f64(); at += 1 }
+    for i in 0..points_len { out[at] = surface.sampler.tri_points[i]; at += 1 }
+    for i in 0..keys_len { out[at] = surface.sampler.cell_keys[i]; at += 1 }
+    for i in 0..offsets_len { out[at] = surface.sampler.cell_offsets[i].to_f64(); at += 1 }
+    for i in 0..cell_tris_len { out[at] = surface.sampler.cell_triangles[i].to_f64(); at += 1 }
+    required
+}

@@ -53,8 +53,17 @@ independently of character packages. The CLI accepts a `.hand.json` recipe
 or a generated GLB with embedded controls. Use `hand bundle` for Blood
 source, a Bloodshot 3D film, a posed GLB, a timeline and a PNG in one ZIP.
 The native and browser paths call the same [library](../blood/hands/).
-The [character editor](../src/extremities/) also uses Blood for mirrored
-digit rotations, finger sections, hand sculpting and wrist support.
+The [character editor](../src/extremities/) uses Blood for mirrored digit
+rotations, wrist support, fitted landmarks, detail deformation, nail seating,
+skin and vein shader generation, and portable hand and foot identities.
+
+For [drawing alignment](../blood/handalign/), the browser samples the
+registered view at the levels requested by Blood. Scanline runs, grayscale
+ink, mesh coordinates and solver columns cross the WebAssembly boundary in
+typed arrays. Blood extracts hand profiles and crops, selects the arm
+triangles, scores projected silhouettes, solves bounded fitting steps and
+tests for crossings or folds. The host still drives the camera, pose callbacks,
+progress, cancellation and adaptive searches.
 
 ## Work with local files
 
@@ -103,7 +112,9 @@ changing a shared library.
 | Path under `blood/` | Responsibility |
 | --- | --- |
 | `cli/`, `project/` | Native file operations, project and ZIP codecs, attachment checks, project edits and bounded history. |
-| `hands/` | [Procedural hands and fitted sculpting](hands.md), control limits, gesture and wrist math, file codecs and Bloodshot exports. |
+| `hands/` | [Procedural and fitted hands](hands.md), gesture and wrist math, landmarks, nail plates, portable identities, file codecs and Bloodshot exports. |
+| `handalign/` | Reference-image traces, masks, projections, arm and body silhouette scores, fitting steps and posed mesh checks. |
+| `handdetail/` | Skin, vein and cuticle color response, shader source and captured toe motion. |
 | `editor/`, `workspace/` | Presets, saved controls, gestures, navigation, undo and redo decisions, autosave, recovery, catalogs and development settings. |
 | `commands/`, `wasm/` | JSON dispatch and typed-array exports. The [host loader](../src/blood.js) allocates temporary buffers per call. |
 | `math/`, `body/`, `character/` | Mesh operations, body controls, fitted origins, morphs, age, expression calibration, skin weights and subdivision. |

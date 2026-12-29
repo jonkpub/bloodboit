@@ -1,114 +1,81 @@
 import {silhouette} from './silhouette.js'
+import {engine,input,output,invoke} from '../../blood.js'
 
-// Flood the non-ink pixels with four-way connectivity. Diagonal strokes
-// are continuous barriers, including where two fingertips almost touch.
-function fill(mask,w,seed,from,to){
-  if(mask[seed]!==from)return
-  const pending=[seed]
-  mask[seed]=to
-  const add=i=>{if(mask[i]===from){mask[i]=to;pending.push(i)}}
-  for(let k=0;k<pending.length;k++){
-    const i=pending[k]
-    if(i%w)add(i-1)
-    if(i%w!==w-1)add(i+1)
-    add(i-w);add(i+w)
+function crop(view,trace,sign){
+  const profile=sign===0
+  const image=profile?view?.ink:view?.mask
+  if(!image||!trace)return
+  const {w,h}=image,{placement}=view
+  if(!Number.isInteger(w)||!Number.isInteger(h)||w<1||h<1||w>100000||h>100000||
+    !trace.rows?.length||trace.rows.length>100000)return
+  if(profile&&(!trace.arm||!image.g||image.g.length!==w*h||w*h>100_000_000))return
+  const {origin,stature}=profile?image:view
+  const params=[w,h,origin.x,origin.y,stature,placement.x,placement.y,placement.height,sign,
+    trace.tip??0,trace.step??0,trace.bottom??0,+!!trace.arm]
+  const rows=new Float64Array(7*trace.rows.length).fill(NaN)
+  for(const [i,{lo,hi,y,centers}] of trace.rows.entries()){
+    rows[7*i]=lo;rows[7*i+1]=hi;rows[7*i+2]=y??0
+    if(centers)rows.set(centers.slice(0,4),7*i+3)
   }
+  const offsets=new Uint32Array(profile?0:h+1),runs=[]
+  if(!profile){
+    if(!image.rows||image.rows.length!==h)return
+    for(const [i,row] of image.rows.entries()){
+      if(runs.length+row.length*2>16_000_000)return
+      for(const [a,b] of row)runs.push(a,b)
+      offsets[i+1]=runs.length/2
+    }
+  }
+  const meta=new Int32Array(9)
+  let capacity=Math.min(w*h,65536)
+  for(let attempt=0;attempt<2;attempt++){
+    const data=new Uint8Array(capacity)
+    let size
+    invoke((...args)=>{
+      size=engine.humanoit_hand_mask(...args)
+      return size>=0
+    },input(Float64Array,params),input(Float64Array,rows),input(Uint8Array,profile?image.g:[]),
+      input(Uint32Array,offsets),input(Float64Array,runs),output(Int32Array,meta),output(Uint8Array,data))
+    if(!size)return
+    if(size<=capacity){
+      const [left,top,width,height,n]=meta
+      return {pixels:data.slice(0,size),left,top,width,height,bands:Array.from(meta.subarray(5,5+n))}
+    }
+    capacity=size
+  }
+  throw Error('Inconsistent hand mask size.')
 }
 
-// An internal hand outline on the thigh needs its own mask. Use the
-// observed forearm and palm centres as separate seeds since a wrist
-// crease may divide them. Keep open gaps between the fingers.
-export function profileMask(view,trace){
-  if(!trace?.arm||!trace.rows.some(r=>r.centers))return
-  const {w,h,g,origin,stature}=view.ink,{placement}=view
-  const {rows,bottom,step}=trace,size=stature/step
-  const column=x=>w/2+(x+origin.x-placement.x)/step
-  const margin=Math.ceil(size*.025)
-  const left=Math.floor(Math.min(...rows.map(r=>column(r.lo))))-margin
-  const right=Math.ceil(Math.max(...rows.map(r=>column(r.hi))))+margin
-  const top=bottom-rows.length,width=right-left,height=rows.length+margin
-  if(left<0||right>w||top<0||top+height>h)return
-  const data=new Uint8Array(width*height)
-  const at=(x,j)=>(rows.length-1-j)*width+Math.floor(column(x)-left)
-  for(const [j,r] of rows.entries()){
-    const a=at(r.lo,j),b=at(r.hi,j)
-    for(let i=a;i<=b;i++)if(g[(bottom-1-j)*w+left+i%width]>145)data[i]=1
-  }
-  for(const level of [.07,.14]){
-    const j=Math.round(level*size),r=rows[j]
-    if(!r)return
-    fill(data,width,at((r.lo+r.hi)/2,j),1,2)
-  }
-  // Include one pixel of outline, closing the interior stroke where
-  // adjoining fingers share a line.
-  const pixels=new Uint8Array(data.length)
-  for(let i=0;i<data.length;i++)if(data[i]===2)
-    pixels[i]=pixels[i-1]=pixels[i+1]=pixels[i-width]=pixels[i+width]=1
-  fill(pixels,width,pixels.length-1,0,2)
-  for(let i=0;i<pixels.length;i++)pixels[i]=+(pixels[i]!==2)
-  const bands=[.22,.107,.089,.043].map(d=>rows.length-Math.round(d*size))
-  if(bands[0]<=0)return
-  return {pixels,left,top,width,height,bands}
-}
+export const profileMask=(view,trace)=>crop(view,trace,0)
+export const facingMask=(view,trace,sign)=>crop(view,trace,sign)
 
-export function facingMask(view,trace,sign){
-  if(!view?.mask||!trace)return
-  const {w,h,rows}=view.mask,{origin,placement,stature}=view
-  const step=placement.height/h,size=stature/step,margin=Math.ceil(size*.014)
-  const bottom=Math.round(h-(trace.tip+origin.y-placement.y)/step+.5)
-  const top=bottom-Math.round(size*.094)
-  const column=x=>w/2+(sign*x+origin.x-placement.x)/step
-  const bounds=trace.rows.flatMap(r=>[column(r.lo),column(r.hi)])
-  const left=Math.floor(Math.min(...bounds))-margin
-  const right=Math.ceil(Math.max(...bounds))+margin
-  const width=right-left,height=bottom-top+margin
-  if(left<0||right>w||top<0||top+height>h)return
-  const pixels=new Uint8Array(width*height)
-  for(let j=0;j<height;j++)for(const [a,b] of rows[top+j]){
-    const lo=Math.max(left,a),hi=Math.min(right,b)
-    if(lo<hi)pixels.fill(1,j*width+lo-left,j*width+hi-left)
-  }
-  return {pixels,left,top,width,height,bands:[]}
-}
-
-// Project only triangles of the indicated arm into the source crop.
-// The same body, camera, registration and pixel centres as the full
-// outline score are used, including perspective and mirrored views.
+// The host provides the drawing camera, including custom point projections.
+// Blood chooses the participating triangles and places the comparison frame.
 export function armOverlap(body,view,crop,sign=1){
-  if(!crop||!body.parents||!view.pointFor)return
+  if(!crop||!body.parents||!view.pointFor||!view.mask)return
   const root=body.jointNames.indexOf(sign===1?'upperarm_l':'upperarm_r')
   if(root<1)return
-  const belongs=body.jointNames.map((_,i)=>{
-    while(i>0){
-      if(i===root)return true
-      i=body.parents[i]
-    }
-    return false
-  })
-  const owner=new Uint8Array(body.vertexCount)
-  for(let i=0;i<owner.length;i++){
-    let weight=0
-    for(let k=body.offsets[i];k<body.offsets[i+1];k++)
-      if(belongs[body.jointIds[k]])weight+=body.weights[k]
-    owner[i]=+(weight>=.5)
-  }
-  const ids=[],faces=[],index=new Int32Array(owner.length).fill(-1),t=body.triangles
-  for(let i=0;i<t.length;i+=3){
-    if(owner[t[i]]+owner[t[i+1]]+owner[t[i+2]]<2)continue
-    for(let k=i;k<i+3;k++){
-      const j=t[k]
-      if(index[j]<0){index[j]=ids.length;ids.push(j)}
-      faces.push(index[j])
-    }
-  }
-  if(!ids.length)return
   const {width,height,top,left,pixels,bands}=crop
+  const {placement,mask:{w,h}}=view
+  const geometry=[w,h,placement.x,placement.y,placement.height,left,top,width,height]
+  const indices=new Uint32Array(body.vertexCount),triangles=new Uint32Array(body.triangles.length)
+  const result=new Float64Array(5)
+  let ok
+  invoke((...args)=>{
+    ok=engine.humanoit_arm_patch(...args)
+    return true
+  },root,input(Int32Array,body.parents),input(Uint32Array,body.offsets),
+    input(Uint32Array,body.jointIds),input(Float64Array,body.weights),input(Uint32Array,body.triangles),
+    input(Float64Array,geometry),output(Uint32Array,indices),output(Uint32Array,triangles),
+    output(Float64Array,result))
+  if(!ok)return
+  const ids=indices.slice(0,result[0]),faces=triangles.slice(0,result[1])
+  const frame={x:result[2],y:result[3],height:result[4]}
   const mask={ratio:width/height,inside:(x,y)=>
     pixels[Math.floor((.5-y)*height)*width+Math.floor(width/2+x*height)]===1}
   const compare=silhouette(mask,faces,{height,cuts:bands.map(y=>y/height)})
   if(!compare)return
-  const {placement,mask:{w,h}}=view,step=placement.height/h
-  const frame={x:placement.x+(left+(width-w)/2)*step,y:placement.y+(h-top-height)*step,height:height*step}
+
   const project=view.pointFor(),xy=new Float32Array(ids.length*2),point={}
   return model=>{
     for(let i=0;i<ids.length;i++){

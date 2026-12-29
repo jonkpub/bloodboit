@@ -1,0 +1,221 @@
+// Port of src/app/auto-align/drawing-hand-mask.js
+// Pure raster silhouette scoring (silhouette.js dependency used by armOverlap).
+namespace humanoit.handalign
+
+@derive(std.Json)
+pub struct Silhouette {
+    pub h: u64
+    pub w: u64
+    pub ends: Vec<u64> = []
+    pub areas: Vec<u64> = []
+    pub mask: Vec<u8> = []
+    pub mesh: Vec<u8> = []
+    pub pixels: Vec<f64> = []
+    pub triangles: Vec<u64> = []
+}
+
+priv fn inside_crop(pixels: [u8], width: u64, height: u64, x: f64, y: f64) -> bool {
+    let fy = (0.5 - y) * height.to_f64()
+    let fx = width.to_f64() / 2.0 + x * height.to_f64()
+    if !fy.is_finite() || !fx.is_finite() { return false }
+    let j = fy.floor()
+    let i = fx.floor()
+    if j < 0.0 || i < 0.0 || j >= height.to_f64() || i >= width.to_f64() { return false }
+    let ju = j.to_u64()
+    let iu = i.to_u64()
+    if ju >= height || iu >= width { return false }
+    let idx = ju * width + iu
+    if idx >= pixels.len() { return false }
+    pixels[idx] == 1
+}
+
+priv fn silhouette_fill(mut sil: Silhouette, a_in: u64, b_in: u64, c_in: u64) {
+    let a = a_in
+    let b = b_in
+    let c = c_in
+    if sil.pixels[a + 1] > sil.pixels[b + 1] {
+        let t = a
+        a = b
+        b = t
+    }
+    if sil.pixels[b + 1] > sil.pixels[c + 1] {
+        let t = b
+        b = c
+        c = t
+    }
+    if sil.pixels[a + 1] > sil.pixels[b + 1] {
+        let t = a
+        a = b
+        b = t
+    }
+    let ax = sil.pixels[a]
+    let ay = sil.pixels[a + 1]
+    let bx = sil.pixels[b]
+    let by = sil.pixels[b + 1]
+    let cx = sil.pixels[c]
+    let cy = sil.pixels[c + 1]
+    if !ax.is_finite() || !ay.is_finite() || !bx.is_finite() || !by.is_finite() ||
+        !cx.is_finite() || !cy.is_finite() { return }
+    let hf = sil.h.to_f64()
+    let wf = sil.w.to_f64()
+    let end_f = std.num.min(hf, cy.ceil())
+    let start_f = std.num.max(0.0, ay.ceil())
+    if !(start_f < end_f) { return }
+    let y = start_f.to_u64()
+    let y_end = end_f.to_u64()
+    while y < y_end {
+        let yf = y.to_f64()
+        let u = ax + (cx - ax) * (yf - ay) / (cy - ay)
+        let v = if yf < by {
+            ax + (bx - ax) * (yf - ay) / (by - ay)
+        } else {
+            bx + (cx - bx) * (yf - by) / (cy - by)
+        }
+        let lf = std.num.max(0.0, std.num.min(u, v).ceil())
+        let rf = std.num.min(wf, std.num.max(u, v).ceil())
+        if lf < rf {
+            let left = lf.to_u64()
+            let right = rf.to_u64()
+            let base_idx = y * sil.w
+            for x in left..right {
+                let idx = base_idx + x
+                if idx < sil.mesh.len() { sil.mesh[idx] = 1 }
+            }
+        }
+        y += 1
+    }
+}
+
+// Cuts share a single pixel grid across all bands; exact integer aspect
+// ratios must not acquire a column through floating-point roundoff.
+pub fn outline_width(ratio: f64, height: u64, cuts: [f64]) -> Option<u64> {
+    if !(ratio > 0.0 && ratio <= 5.0) || height < 1 || height > 100_000 { return .None }
+    let width = std.num.max(1.0, (height.to_f64() * ratio - 1e-8).ceil()).to_u64()
+    if width * height > 100_000_000 || cuts.len() > 100_000 { return .None }
+    let prev = 0.0
+    for c in cuts {
+        if !(c > prev && c < 1.0) { return .None }
+        prev = c
+    }
+    .Some(width)
+}
+
+pub fn improves_outline(before: [f64], after: [f64], baseline: [f64]) -> bool {
+    let gain = 0.0
+    let count = 0u64
+    for i in 0..before.len() {
+        if !before[i].is_finite() { continue }
+        if i >= after.len() || !after[i].is_finite() { return false }
+        gain += after[i] - before[i]
+        count += 1
+    }
+    if count == 0 { return true }
+    for i in 0..baseline.len() {
+        if !baseline[i].is_finite() { continue }
+        if i >= after.len() || !after[i].is_finite() || after[i] < baseline[i] - 0.002 { return false }
+    }
+    gain > 0.0005 * count.to_f64()
+}
+
+pub fn silhouette_prepare(crop_width: u64, crop_height: u64, crop_pixels: [u8], triangles: [u64], height: u64, cuts: [f64]) -> Option<Silhouette> {
+    if crop_width == 0 || crop_height == 0 || crop_width > 500_000 || crop_height > 100_000 ||
+        crop_width * crop_height != crop_pixels.len() || triangles.len() % 3 != 0 { return .None }
+    let ratio = crop_width.to_f64() / crop_height.to_f64()
+    let h = height
+    let .Some(w) = outline_width(ratio, h, cuts) else { return .None }
+    let ends: Vec<u64> = []
+    for c in cuts {
+        let band_row = js_round(c * h.to_f64()).to_u64()
+        ends.push(band_row * w)
+    }
+    ends.push(w * h)
+    let band_count = ends.len()
+    let areas = Vec.filled<u64>(band_count, 0)
+    let mask = Vec.filled<u8>(w * h, 0)
+    let mesh = Vec.filled<u8>(w * h, 0)
+    let area: u64 = 0
+    let band: u64 = 0
+    for y in 0..h {
+        let yf = y.to_f64()
+        for x in 0..w {
+            let xf = x.to_f64()
+            let nx = (xf + 0.5 - w.to_f64() / 2.0) / h.to_f64()
+            let ny = 0.5 - (yf + 0.5) / h.to_f64()
+            if !inside_crop(crop_pixels, crop_width, crop_height, nx, ny) { continue }
+            let idx = y * w + x
+            while band + 1 < band_count && idx >= ends[band] { band += 1 }
+            mask[idx] = 1
+            area += 1
+            areas[band] += 1
+        }
+    }
+    let area_threshold = 500.0 * (h.to_f64() / 512.0) * (h.to_f64() / 512.0)
+    if area.to_f64() < area_threshold { return .None }
+    let max_index: u64 = 0
+    for t in triangles {
+        if t > max_index { max_index = t }
+    }
+    if max_index >= 5_000_000 { return .None }
+    let pixels = Vec.filled<f64>(2 * (1 + max_index), 0.0)
+    .Some(Silhouette { h, w, ends, areas, mask, mesh, pixels, triangles: triangles.to_vec() })
+}
+
+pub fn silhouette_eval(mut sil: Silhouette, xy: [f64], placement: Placement) -> Option<ArmRegionScore> {
+    if sil.h < 1 || sil.h > 100_000 || sil.w < 1 || sil.w > 500_000 ||
+        sil.w * sil.h != sil.mesh.len() || sil.mask.len() != sil.mesh.len() ||
+        sil.ends.is_empty() || sil.ends.len() != sil.areas.len() ||
+        sil.triangles.len() % 3 != 0 || sil.pixels.len() % 2 != 0 ||
+        xy.len() < sil.pixels.len() || !placement.x.is_finite() ||
+        !placement.y.is_finite() || !(placement.height > 0.0) || !placement.height.is_finite() {
+        return .None
+    }
+    let limit = sil.mesh.len()
+    let prev = 0u64
+    for j in 0..sil.ends.len() {
+        let end = sil.ends[j]
+        if end > limit || end < prev || sil.areas[j] > end - prev { return .None }
+        prev = end
+    }
+    if prev != limit { return .None }
+    for i in 0..limit { sil.mesh[i] = 0 }
+    let scale = sil.h.to_f64() / placement.height
+    for i in 0..sil.pixels.len() / 2 {
+        let u = (xy[2 * i] - placement.x) * scale + sil.w.to_f64() / 2.0 - 0.5
+        let v = sil.h.to_f64() - 0.5 - (xy[2 * i + 1] - placement.y) * scale
+        // The original rasterizer stores projected pixel centers in Float32Array.
+        sil.pixels[2 * i] = u.to_f32().to_f64()
+        sil.pixels[2 * i + 1] = v.to_f32().to_f64()
+    }
+    for index in sil.triangles {
+        if index >= sil.pixels.len() / 2 { return .None }
+    }
+    let triangle_count = sil.triangles.len() / 3
+    for i in 0..triangle_count {
+        let a = 2 * sil.triangles[3 * i]
+        let b = 2 * sil.triangles[3 * i + 1]
+        let c = 2 * sil.triangles[3 * i + 2]
+        silhouette_fill(mut sil, a, b, c)
+    }
+    let regions: Vec<Option<f64>> = []
+    let overlap: u64 = 0
+    let union: u64 = 0
+    let start: u64 = 0
+    for j in 0..sil.ends.len() {
+        let shared: u64 = 0
+        let total = sil.areas[j]
+        let end = sil.ends[j]
+        let i = start
+        while i < end {
+            if sil.mesh[i] != 0 {
+                if sil.mask[i] != 0 { shared += 1 } else { total += 1 }
+            }
+            i += 1
+        }
+        regions.push(if total != 0 { .Some(shared.to_f64() / total.to_f64()) } else { .None })
+        overlap += shared
+        union += total
+        start = end
+    }
+    let score = if union != 0 { overlap.to_f64() / union.to_f64() } else { std.f64.NAN }
+    .Some(ArmRegionScore { score, regions })
+}
