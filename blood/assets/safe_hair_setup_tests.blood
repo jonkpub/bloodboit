@@ -1,0 +1,331 @@
+// Port of services/safe-hair-setup.mjs
+namespace humanoit.assets
+
+test "safe hair setup resolves managed and external homes from the environment" {
+    let env = HairHomeEnv { home: "/fixtures/profile", platform: "darwin", arch: "arm64" }
+    assert hair_setup_managed_home(env, false, false)? == "/fixtures/profile/Humanoit/Runtimes/safe-hair/v1-arm64"
+    assert hair_setup_managed_home(env, false, true)? == "/fixtures/profile/Library/Application Support/Humanoit/safe-hair/v1-arm64"
+    assert hair_setup_managed_home(env, true, true)? == "/fixtures/profile/Humanoit/Runtimes/safe-hair/v1-arm64"
+    let explicit = HairHomeEnv {
+        humanoit_home: .Some("/Private"),
+        home: "/fixtures/profile",
+        platform: "darwin",
+        arch: "arm64",
+    }
+    assert hair_setup_managed_home(explicit, false, true)? == "/Private/Runtimes/safe-hair/v1-arm64"
+    let bad_relative = HairHomeEnv {
+        humanoit_home: .Some("relative"),
+        home: "/fixtures/profile",
+        platform: "darwin",
+        arch: "arm64",
+    }
+    let failed = try hair_setup_managed_home(bad_relative, false, false)
+    assert failed.is_err()
+    let ext = HairHomeEnv {
+        home: "/fixtures/profile",
+        platform: "darwin",
+        arch: "arm64",
+        cwd: "/work",
+        safe_hair_override: .Some("relative/runtime"),
+    }
+    assert hair_setup_external_home(ext) == .Some("/work/relative/runtime")
+    let empty_ext = HairHomeEnv {
+        home: "/fixtures/profile",
+        platform: "darwin",
+        arch: "arm64",
+        safe_hair_override: .Some(""),
+    }
+    assert hair_setup_external_home(empty_ext) is .None
+}
+
+test "safe hair setup completion and worker options isolate processes" {
+    assert !hair_setup_complete(.None)
+    assert !hair_setup_complete(.Some(HairSetupFileInfo { is_file: true, size: 0 }))
+    assert hair_setup_complete(.Some(HairSetupFileInfo { is_file: true, size: 1 }))
+    let probe = HairInstalledProbe {
+        python_executable: true,
+        worker_complete: true,
+        templates_complete: [true, true],
+        assets_complete: true,
+        external_complete: [],
+    }
+    assert hair_setup_installed(true, probe)
+    assert !hair_setup_installed(false, probe)
+    let ext_probe = HairInstalledProbe {
+        python_executable: true,
+        worker_complete: true,
+        templates_complete: [true, true],
+        assets_complete: false,
+        external_complete: [true, true, true, true, true, true, true, true],
+    }
+    assert hair_setup_installed(false, ext_probe)
+    let opts = hair_setup_worker_options(
+        "/scratch",
+        "/h/env/.venv/bin/python",
+        "darwin",
+        .Some("/usr/bin"),
+        .Some("C:\\Windows"),
+        .Some("C:\\Windows"),
+        .Some("C:"),
+        .Some("cmd.exe"),
+    )
+    assert opts.cwd == "/scratch" && opts.windows_hide
+    assert opts.kill_signal == "SIGKILL" && opts.max_buffer == 524288
+    assert opts.env[0] == ("PATH", "/h/env/.venv/bin")
+    assert opts.env[1] == ("MPL_IGNORE_SYSTEM_FONTS", "1")
+    assert opts.env[2] == ("MPLBACKEND", "Agg")
+    assert opts.env[3] == ("LANG", "en_US.UTF-8")
+    assert opts.env[4] == ("TMPDIR", "/scratch")
+    assert opts.env.len() == 11
+    assert opts.env[9] == ("SystemDrive", "C:")
+    let plains = hair_setup_worker_options(
+        "/s", "/py", "linux", .Some("/bin"),
+        .None, .None, .None, .None,
+    )
+    assert plains.env[0] == ("PATH", "/bin")
+    assert plains.env.len() == 7
+    let request = hair_setup_check_request(
+        "/py", "scripts/hair-studio/safe-hair.py",
+        ["--probe"], "/home", "/scratch", opts,
+    )
+    assert request.args == ["-IBu", "scripts/hair-studio/safe-hair.py", "--probe", "/home"]
+    assert request.timeout_ms == 2100000 && request.max_buffer == 524288
+    assert hair_setup_check_root("/fixtures/profile", true, "/tmp") == "/fixtures/profile/assets"
+    assert hair_setup_check_root("/fixtures/profile", false, "/tmp") == "/tmp"
+    assert hair_setup_worker_path("/repo") == "/repo/scripts/hair-studio/safe-hair.py"
+    assert hair_setup_builder_path("/repo") == "/repo/scripts/hair-studio/build-safe-template.py"
+    assert hair_setup_external_files().len() == 8
+}
+
+test "safe hair setup line parsing reports progress, readiness and errors" {
+    let state = HairCheckState { ready: .None, problem: .None, progress: Vec.new<str>() }
+    let p = hair_setup_check_line(mut state, "{\"message\":\"Downloading models\"}")
+    assert p is .Progress { .. }
+    assert state.progress.len() == 1
+    let ignored = hair_setup_check_line(mut state, "not json")
+    assert ignored is .Ignored
+    let e = hair_setup_check_line(mut state, "{\"stage\":\"error\",\"message\":\"No face detected.\"}")
+    assert e is .Problem
+    assert state.problem == .Some("No face detected.")
+    let failed = hair_setup_check_outcome(state, true, HairCheckFailure { killed: false, signal_aborted: false }, "Testing SAFE-Hair")
+    match failed {
+        .Failed { message } => assert message == "No face detected.",
+        _ => assert false,
+    }
+    let killed = hair_setup_check_outcome(state, true, HairCheckFailure { killed: true, signal_aborted: false }, "Building the head template")
+    match killed {
+        .Timeout { message } => assert message == "Building the head template timed out. Try setup again.",
+        _ => assert false,
+    }
+    let aborted = hair_setup_check_outcome(state, true, HairCheckFailure { killed: false, signal_aborted: true }, "Testing SAFE-Hair")
+    assert aborted is .Aborted
+    let ready_state = HairCheckState { ready: .None, problem: .None, progress: Vec.new<str>() }
+    let r = hair_setup_check_line(mut ready_state, "{\"stage\":\"ready\",\"backend\":\"metal\"}")
+    assert r is .Ready
+    let ready = hair_setup_check_outcome(ready_state, false, HairCheckFailure {}, "Testing SAFE-Hair")
+    match ready {
+        .Ready { backend } => assert backend == .Some("metal"),
+        _ => assert false,
+    }
+    let incomplete = hair_setup_check_outcome(HairCheckState { ready: .None, problem: .None, progress: Vec.new<str>() }, false, HairCheckFailure {}, "Testing SAFE-Hair")
+    match incomplete {
+        .Incomplete { message } => assert message == "Testing SAFE-Hair did not complete.",
+        _ => assert false,
+    }
+    let progress = hair_setup_provision_messages()
+    assert progress.len() == 4
+    assert progress[0] == "Setting up Python and local dependencies…"
+    assert progress[3] == "Testing the models and compute device…"
+    let checks = hair_setup_provision_checks()
+    assert checks[0].len() == 0 && checks[1].len() == 1 && checks[1][0] == "--probe"
+}
+
+test "safe hair setup owner and lock claim recover stale locks and keep live ones" {
+    assert hair_setup_read_owner(.Some("123"), .Alive)
+    assert hair_setup_read_owner(.Some("123"), .Permission)
+    assert !hair_setup_read_owner(.Some("123"), .Dead)
+    assert !hair_setup_read_owner(.Some("123"), .Unknown)
+    assert !hair_setup_read_owner(.Some("0"), .Alive)
+    assert !hair_setup_read_owner(.Some("-1"), .Alive)
+    assert !hair_setup_read_owner(.Some("1.5"), .Alive)
+    assert !hair_setup_read_owner(.Some("nope"), .Alive)
+    assert !hair_setup_read_owner(.None, .Alive)
+    assert !hair_setup_read_owner(.Some("9007199254740992"), .Alive)
+    assert hair_setup_claim_plan(false, false, 0, .None) is .Write
+    assert hair_setup_claim_plan(false, true, 5001, .None) is .RemoveStaleThenWrite
+    assert hair_setup_claim_plan(false, true, 5000, .None) is .Write
+    assert hair_setup_claim_plan(true, true, 9000, .None) is .Write
+    let eexist = hair_setup_claim_plan(false, true, 1, .Some("EEXIST"))
+    let .Rejected { message } = eexist else { assert false; return }
+    assert message == "Another Companion is setting up hair. Check again when it finishes."
+    let space = hair_setup_claim_plan(false, false, 0, .Some("ENOSPC"))
+    let .WriteError { code } = space else { assert false; return }
+    assert code == "ENOSPC"
+}
+
+test "safe hair setup status, prepare and consent state transitions preserve errors" {
+    let idle = hair_setup_state("/h", true, "")
+    let idle_status = hair_setup_status(idle, "darwin", "arm64")
+    assert idle_status.state == "idle" && idle_status.include_package && idle_status.message is .None
+    let running = hair_setup_state("/h", true, "")
+    running.running = .Some(HairSetupRunning {
+        cancel_id: .Some("c1"), message: "Downloading",
+        bytes: .Some(5), total_bytes: .Some(10),
+    })
+    let running_status = hair_setup_status(running, "darwin", "arm64")
+    assert running_status.state == "installing" && running_status.message == .Some("Downloading")
+    assert running_status.bytes == .Some(5) && running_status.cancel_id == .Some("c1")
+    let external = hair_setup_state("/h", false, "")
+    external.installed_external = true
+    let ext_status = hair_setup_status(external, "darwin", "arm64")
+    assert ext_status.state == "ready" && ext_status.source == .Some("external")
+    assert ext_status.message == .Some("Using the configured SAFE-Hair runtime.")
+    let missing_ext = hair_setup_state("/h", false, "")
+    let missing_status = hair_setup_status(missing_ext, "darwin", "arm64")
+    assert missing_status.state == "unsupported"
+    assert missing_status.message == .Some("Check HUMANOIT_SAFE_HAIR_HOME or remove the override and restart to run setup.")
+    let unsupported = hair_setup_state("/h", true, "Unsupported platform")
+    let ustatus = hair_setup_status(unsupported, "darwin", "arm64")
+    assert ustatus.state == "unsupported" && ustatus.message == .Some("Unsupported platform")
+    let locked = hair_setup_state("/h", true, "")
+    locked.lock_owner_alive = true
+    let lstatus = hair_setup_status(locked, "darwin", "arm64")
+    assert lstatus.state == "installing" && lstatus.message == .Some("Another Companion is setting up hair on this computer…")
+    let receipt = hair_setup_state("/h", true, "")
+    receipt.receipt_exists = true
+    receipt.receipt_ok = true
+    receipt.receipt_backend = .Some("cpu")
+    receipt.receipt_mtime_ms = .Some(100)
+    receipt.installed_managed = true
+    let ready_status = hair_setup_status(receipt, "darwin", "arm64")
+    assert ready_status.state == "ready" && ready_status.backend == .Some("cpu")
+    receipt.damaged = .Some(100)
+    let damaged_status = hair_setup_status(receipt, "darwin", "arm64")
+    assert damaged_status.state == "error"
+    assert damaged_status.message == .Some("The local hair package is incomplete or outdated. Review setup to repair it.")
+    let prepared = hair_setup_prepare(idle, true, .Some(100), false)
+    assert prepared is .Ready
+    let abort = hair_setup_prepare(idle, false, .Some(100), true)
+    assert abort is .Aborted
+    let failed = hair_setup_prepare(idle, false, .Some(100), false)
+    match failed {
+        .Failed { state, message } => {
+            assert message == "SAFE-Hair failed its integrity check. Review setup to repair the installation."
+            assert state.problem == .Some(message) && state.damaged == .Some(100)
+        }
+        _ => assert false,
+    }
+    assert hair_setup_prepare(hair_setup_state("/h", false, ""), false, .None, false) is .Unchanged
+}
+
+test "safe hair setup start validates terms, cancellation and lifecycle transitions" {
+    let state = hair_setup_state("/h", true, "")
+    let revision = "rev"
+    let bad_inputs: Vec<HairSetupStartInput> = [
+        .Invalid,
+        .Setup { accepted: false, revision: "rev", key_count: 2 },
+        .Setup { accepted: true, revision: "old", key_count: 2 },
+        .Setup { accepted: true, revision: "rev", key_count: 3 },
+        .Cancel { id: "c1", key_count: 2 },
+    ]
+    for input in bad_inputs {
+        let decision = hair_setup_start(state, input, revision, "new",
+            "darwin", "arm64")
+        match decision {
+            .Error { message } => assert message == "Review and accept the current SAFE-Hair terms to start setup.",
+            _ => assert false,
+        }
+    }
+    let go = hair_setup_start(state,
+        .Setup { accepted: true, revision: "rev", key_count: 2 },
+        revision, "new-id", "darwin", "arm64")
+    let .Begin { state: begun, cancel_id } = go else { assert false; return }
+    assert cancel_id == "new-id" && begun.running is .Some(_)
+    let status = hair_setup_status(begun, "darwin", "arm64")
+    assert status.state == "installing" && status.message == .Some("Starting setup…")
+    assert status.cancel_id == .Some("new-id")
+    let again = hair_setup_start(begun,
+        .Setup { accepted: true, revision: "rev", key_count: 2 },
+        revision, "other", "darwin", "arm64")
+    match again {
+        .Status { status: s } => assert s.state == "installing" && s.cancel_id == .Some("new-id"),
+        _ => assert false,
+    }
+    let stopping = hair_setup_start(begun,
+        .Cancel { id: "wrong", key_count: 1 },
+        revision, "x", "darwin", "arm64")
+    match stopping {
+        .Error { message } => assert message == "That installation has already finished. Check setup again.",
+        _ => assert false,
+    }
+    let cancel = hair_setup_start(begun,
+        .Cancel { id: "new-id", key_count: 1 },
+        revision, "x", "darwin", "arm64")
+    match cancel {
+        .Status { status: s } => assert s.state == "installing" && s.message == .Some("Stopping setup…") && s.cancel_id is .None,
+        _ => assert false,
+    }
+    let unsupported = hair_setup_state("/h", true, "Unsupported platform")
+    let blocked = hair_setup_start(unsupported,
+        .Setup { accepted: true, revision: "rev", key_count: 2 },
+        revision, "x", "darwin", "arm64")
+    match blocked {
+        .Error { message } => assert message == "Unsupported platform",
+        _ => assert false,
+    }
+}
+
+test "safe hair setup progress, install outcome and failure messages map errors" {
+    let base = hair_setup_state("/h", true, "")
+    base.running = .Some(HairSetupRunning { cancel_id: .Some("c"), message: "Starting", bytes: .None, total_bytes: .None })
+    let progressed = hair_setup_apply_progress(base, "Downloading", .Some(5), .Some(10), false)
+    assert progressed.running is .Some(_)
+    assert hair_setup_status(progressed, "darwin", "arm64").bytes == .Some(5)
+    let ignored = hair_setup_apply_progress(base, "ignored", .Some(0), .Some(0), true)
+    assert hair_setup_status(ignored, "darwin", "arm64").message == .Some("Starting")
+    let invalid = hair_setup_after_install(base, "directml", true)
+    match invalid {
+        .Failed { state, failure } => {
+            assert failure.message == "The local SAFE-Hair verification failed."
+            assert state.problem == .Some("The local SAFE-Hair verification failed.") && state.running is .None
+        }
+        _ => assert false,
+    }
+    let checked = hair_setup_after_install(base, "metal", true)
+    let .RecordReceipt { state: recording, backend } = checked else { assert false; return }
+    assert backend == "metal"
+    assert hair_setup_status(recording, "darwin", "arm64").message == .Some("Recording verified local files…")
+    let completed = hair_setup_complete_receipt(recording, "metal", .Some(200))
+    assert completed.running is .None && completed.damaged is .None && completed.receipt_ok
+    assert completed.receipt_backend == .Some("metal") && completed.receipt_mtime_ms == .Some(200)
+    let cleared = hair_setup_begin_job(completed)
+    assert !cleared.receipt_exists && !cleared.receipt_ok && cleared.receipt_backend is .None
+    let failure = HairSetupFailure { code: .None, message: "Failed SHA-256 verification" }
+    assert hair_setup_failure_message(failure, true, false) == "Setup cancelled. Verified files will be reused when you resume."
+    assert hair_setup_failure_message(failure, false, true) == "Setup was interrupted. Start it again to continue."
+    assert hair_setup_failure_message(HairSetupFailure { code: .Some("ENOSPC"), message: "" }, false, false) == "Not enough free space. Free up disk space and retry."
+    assert hair_setup_failure_message(HairSetupFailure { code: .Some("EACCES"), message: "" }, false, false) == "Could not write the local SAFE-Hair installation. Check disk space and permissions."
+    assert hair_setup_failure_message(failure, false, false) == "Failed SHA-256 verification"
+    let failed_state = hair_setup_finish_failure(base, HairSetupFailure { code: .None, message: "boom" }, false, false)
+    assert failed_state.problem == .Some("boom") && failed_state.running is .None
+}
+
+test "safe hair setup request JSON exposes home, claim, worker options and status" {
+    let home = request("safe_hair_setup.managed_home", "{\"home\":\"/fixtures/profile\",\"platform\":\"darwin\",\"arch\":\"arm64\",\"safeHairHome\":\"/ext\"}") ?? ""
+    let cursor = std.json.Cursor.new(home)
+    assert cursor.field("managedHome")?.as_str()? == "/fixtures/profile/Humanoit/Runtimes/safe-hair/v1-arm64"
+    assert cursor.field("externalHome")?.as_str()? == "/ext"
+    assert cursor.field("hasExternal")?.as_bool()?
+    let claim = request("safe_hair_setup.claim", "{\"ownerAlive\":false,\"lockExists\":true,\"ageMs\":6000}") ?? ""
+    assert std.json.Cursor.new(claim).field("decision")?.as_str()? == "remove_stale_then_write"
+    let line = request("safe_hair_setup.line", "{\"line\":\"{\\\"stage\\\":\\\"ready\\\",\\\"backend\\\":\\\"cpu\\\"}\"}") ?? ""
+    assert std.json.Cursor.new(line).field("outcome")?.as_str()? == "ready"
+    assert std.json.Cursor.new(line).field("backend")?.as_str()? == "cpu"
+    let status = request("safe_hair_setup.status", "{\"home\":\"/h\",\"receiptExists\":true,\"receiptOk\":true,\"receiptBackend\":\"metal\",\"receiptMtimeMs\":100,\"installedManaged\":true}") ?? ""
+    assert std.json.Cursor.new(status).field("state")?.as_str()? == "ready"
+    assert std.json.Cursor.new(status).field("backend")?.as_str()? == "metal"
+    let options = request("safe_hair_setup.worker_options", "{\"cwd\":\"/w\",\"python\":\"/p/bin/python\",\"platform\":\"darwin\"}") ?? ""
+    assert std.json.Cursor.new(options).field("windowsHide")?.as_bool()?
+    assert request("safe_hair_setup.claim", "{} {}").is_none()
+    assert request("safe_hair_setup.worker_options", "{\"cwd\":\"\",\"python\":\"\"}").is_none()
+}

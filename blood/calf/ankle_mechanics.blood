@@ -1,0 +1,717 @@
+// Port of src/dynamics/series-fibre.js and src/dynamics/ankle-mechanics.js
+namespace humanoit.calf
+
+const SF_PACKING: f64 = 0.004
+const SF_CORE: f64 = 0.15
+const SF_PASSIVE_SCALE: f64 = 1.0 / (4.0f64.exp() - 1.0)
+
+@derive(Copy, Eq)
+pub enum AnkleError {
+    InvalidInput
+    InvalidPedalStep
+}
+
+@derive(std.Json)
+pub struct FibreUnit {
+    pub name: str
+    pub l0: f64
+    pub width: f64
+    pub tendon: f64
+    pub max: f64
+    pub posterior: bool
+    pub biarticular: bool
+    pub scale: f64
+}
+
+@derive(Copy)
+pub struct FibrePath {
+    pub arm: f64
+    pub knee_arm: f64
+    pub projection: f64
+    pub engaged: f64 = 0.0
+    pub reserve: f64 = 0.0
+}
+
+@derive(Copy)
+pub struct FibreBelly {
+    pub confidence: f64
+    pub activation: f64
+    pub ratio: f64
+    pub fibre: f64
+    pub slack: f64
+}
+
+pub struct FibreResult {
+    pub name: str
+    pub activation: f64
+    pub force: f64
+    pub active: f64
+    pub passive: f64
+    pub fibre: f64
+    pub ratio: f64
+    pub velocity: f64
+    pub slack: f64
+    pub strain: f64
+    pub extension: f64
+    pub energy: f64
+    pub moment: f64
+    pub knee_moment: f64
+    pub arm: f64
+    pub error: f64
+    pub belly: Option<FibreBelly> = .None
+}
+
+pub struct AnkleState {
+    pub time: f64
+    pub angle: f64
+    pub knee: f64
+    pub input: f64
+    pub torque: f64
+    pub moment: f64
+    pub residual: f64
+    pub achilles: f64
+    pub knee_moment: f64
+    pub energy: f64
+    pub fibres: Vec<FibreResult>
+    pub omega: f64 = 0.0
+    pub stop: f64 = 0.0
+    pub net: f64 = 0.0
+}
+
+pub struct AnkleLast {
+    pub has: bool
+    pub time: f64
+    pub fibres: Vec<FibreResult>
+}
+
+pub fn no_ankle_last() -> AnkleLast {
+    AnkleLast { has: false, time: 0.0, fibres: [] }
+}
+
+pub fn ankle_last_from(state: AnkleState) -> AnkleLast {
+    AnkleLast { has: true, time: state.time, fibres: state.fibres.clone() }
+}
+
+/// Unilateral Hill equilibrium along a projected path.
+pub fn fibre_equilibrium(
+    u: FibreUnit,
+    path: FibrePath,
+    activation: f64,
+    previous_fibre: f64,
+    has_previous: bool,
+    dt: f64
+) -> FibreResult {
+    let w = u.width / u.l0
+    let p = path.projection / u.l0
+    let s = 0.049 * u.tendon / u.l0
+    let span = (0.36 - w * w).sqrt()
+    let gap0 = span - p
+    let gap = if gap0 > 0.0 { gap0 } else { 0.0 }
+    let free = span - 0.28 * span * gap / (gap + 0.28 * span)
+    let before = if dt != 0.0 && has_previous { previous_fibre / u.l0 } else { 0.0 }
+    let rate = if dt != 0.0 { 1.0 / (10.0 * dt) } else { 0.0 }
+    let lag0 = before - 10.0 * dt
+    let lag = if lag0 < 0.0 { 0.0 } else if lag0 > 1.0 { 1.0 } else { lag0 }
+    let core2 = SF_CORE * SF_CORE
+    let lag2w = lag * lag - w * w
+    let lower = (if core2 > lag2w { core2 } else { lag2w }).sqrt()
+    let lo = lower
+    let hi0 = if free > p { free } else { p }
+    let hi = if lo > hi0 { lo } else { hi0 }
+    let y = hi
+    let r = 0.0
+    let cos = 0.0
+    let passive = 0.0
+    let active = 0.0
+    let tension = 0.0
+    let error = 0.0
+    let j: u64 = 0
+    while j < 48 {
+        r = (w * w + y * y).sqrt()
+        cos = y / r
+        let speed = (r - before) * rate
+        let deficit = (r - 1.0) / 0.47
+        let fv0 = if speed < 0.0 {
+            let num0 = 1.0 + speed
+            let num = if num0 > 0.0 { num0 } else { 0.0 }
+            num / (1.0 - 3.0 * speed)
+        } else {
+            1.0 + 0.5 * speed / (0.1 + speed)
+        }
+        let fl = (-deficit * deficit).exp()
+        active = activation * fl * fv0
+        passive = if r <= 1.0 {
+            0.0
+        } else {
+            let rf0 = (r - 1.0) / 0.6
+            let rf = if rf0 < 1.0 { rf0 } else { 1.0 }
+            ((4.0 * rf).exp() - 1.0) * SF_PASSIVE_SCALE
+        }
+        let t0 = p - y
+        let t = if t0 > 0.0 { t0 / s } else { 0.0 }
+        let k = 2.0 * t / s
+        let c = if y < free { (free - y) / (y - SF_CORE) } else { 0.0 }
+        tension = t * t
+        let pull = (active + passive) * cos
+        let resistance = tension + SF_PACKING * c * c
+        error = pull - resistance
+        if error.abs() < 1e-10 || j == 47 || hi - lo < 1e-13 { break }
+        let dv = if speed < 0.0 {
+            if speed <= -1.0 { 0.0 } else {
+                let d = 1.0 - 3.0 * speed
+                4.0 / (d * d)
+            }
+        } else {
+            let d = 0.1 + speed
+        0.05 / (d * d)
+        }
+        let dp = if r <= 1.0 || r >= 1.6 {
+            0.0
+        } else {
+            (passive + SF_PASSIVE_SCALE) * 4.0 / 0.6
+        }
+        let da = activation * fl * dv * rate - 2.0 * active * deficit / 0.47
+        let slope = (da + dp) * cos * cos + (active + passive) * w * w / (r * r * r)
+        let brace = if c != 0.0 { 2.0 * SF_PACKING * c * (1.0 + c) / (y - SF_CORE) } else { 0.0 }
+        if error > 0.0 { hi = y } else { lo = y }
+        let a = pull.sqrt()
+        let b = resistance.sqrt()
+        let term_a = if a != 0.0 { slope / (2.0 * a) } else { 0.0 }
+        let term_b = if b != 0.0 {
+            (k + brace) / (2.0 * b)
+        } else if y >= p {
+            1.0 / s
+        } else {
+            0.0
+        }
+        let derivative = term_a + term_b
+        let next = y - (a - b) / derivative
+        y = if j < 11 && next > lo && next < hi { next } else { (lo + hi) * 0.5 }
+        j += 1
+    }
+    let force = u.max * tension
+    let extension = s * u.l0 * tension.sqrt()
+    let fibre = r * u.l0
+    let c_out = if y < free { (free - y) / (y - SF_CORE) } else { 0.0 }
+    let active_out0 = active * cos - SF_PACKING * c_out * c_out
+    let active_out = u.max * (if active_out0 > 0.0 { active_out0 } else { 0.0 })
+    let elastic = passive * u.max * cos
+    let velocity = if dt != 0.0 && has_previous { (fibre - previous_fibre) / dt } else { 0.0 }
+    let slack0 = y - p
+    let slack = (if slack0 > 0.0 { slack0 } else { 0.0 }) * u.l0
+    FibreResult {
+        name: u.name.clone(),
+        activation, force, active: active_out, passive: elastic,
+        fibre, ratio: r, velocity, slack,
+        strain: extension / u.tendon,
+        extension,
+        energy: force * extension / 3.0,
+        moment: path.arm * force,
+        knee_moment: path.knee_arm * force,
+        arm: path.arm,
+        error: u.max * error.abs(),
+    }
+}
+
+pub fn fibre_availability(
+    u: FibreUnit,
+    path: FibrePath,
+    activation: f64,
+    previous_fibre: f64,
+    has_previous: bool,
+    dt: f64
+) -> f64 {
+    if u.max <= 0.0 || path.projection <= SF_CORE * u.l0 { return 0.0 }
+    if path.projection >= 0.65 * u.l0 { return 1.0 }
+    fibre_equilibrium(u, path, activation, previous_fibre, has_previous, dt).force / u.max
+}
+
+@derive(Copy)
+pub struct Link {
+    pub mass: f64
+    pub center: f64
+    pub length: f64
+    pub inertia: f64
+}
+
+@derive(Copy)
+pub struct Segments {
+    pub foot: Link
+    pub shank: Link
+}
+
+pub fn ankle_segments(mass: f64, foot: f64, shin: f64) -> Segments {
+    Segments {
+        foot: Link {
+            mass: mass * 0.0145, center: 0.5, length: foot,
+            inertia: mass * 0.0145 * (foot * 0.475) * (foot * 0.475),
+        },
+        shank: Link {
+            mass: mass * 0.0465, center: 0.433, length: shin,
+            inertia: mass * 0.0465 * (shin * 0.302) * (shin * 0.302),
+        },
+    }
+}
+
+@derive(Copy)
+pub struct PlanarLoad {
+    pub x: f64
+    pub y: f64
+    pub moment: f64
+}
+
+@derive(Copy)
+pub struct PlanarContact {
+    pub p: (f64, f64)
+    pub x: f64
+    pub y: f64
+    pub shank: bool = false
+}
+
+@derive(Copy)
+pub struct LinkState2 {
+    pub p: (f64, f64)
+    pub world: (f64, f64)
+    pub v: (f64, f64)
+    pub accel: (f64, f64)
+    pub angle: f64
+    pub omega: f64
+    pub dt: f64
+    pub x: f64
+    pub y: f64
+    pub spin: f64
+}
+
+@derive(Copy)
+pub struct LegBalanceState {
+    pub time: f64
+    pub distal: LinkState2
+    pub proximal: LinkState2
+    pub ankle_load: PlanarLoad
+    pub knee_load: PlanarLoad
+}
+
+pub fn empty_link_state2() -> LinkState2 {
+    LinkState2 {
+        p: (0.0, 0.0), world: (0.0, 0.0), v: (0.0, 0.0), accel: (0.0, 0.0),
+        angle: 0.0, omega: 0.0, dt: 0.0, x: 0.0, y: 0.0, spin: 0.0,
+    }
+}
+
+pub fn empty_balance_state() -> LegBalanceState {
+    LegBalanceState {
+        time: 0.0,
+        distal: empty_link_state2(),
+        proximal: empty_link_state2(),
+        ankle_load: PlanarLoad { x: 0.0, y: 0.0, moment: 0.0 },
+        knee_load: PlanarLoad { x: 0.0, y: 0.0, moment: 0.0 },
+    }
+}
+
+pub struct LegBalanceInput {
+    pub ankle: (f64, f64)
+    pub knee: (f64, f64)
+    pub ball: (f64, f64)
+    pub contacts: Vec<PlanarContact>
+    pub gravity: f64
+    pub time: f64
+}
+
+pub fn empty_leg_balance_input() -> LegBalanceInput {
+    LegBalanceInput {
+        ankle: (0.0, 0.0), knee: (0.0, 0.0), ball: (0.0, 0.0),
+        contacts: [], gravity: 9.81, time: 0.0,
+    }
+}
+
+priv fn torque2(pivot: (f64, f64), p: (f64, f64), x: f64, y: f64) -> f64 {
+    (p.0 - pivot.0) * y - (p.1 - pivot.1) * x
+}
+
+priv fn project_balance_link(
+    link: Link,
+    a: (f64, f64),
+    b: (f64, f64),
+    previous: LinkState2,
+    continuous: bool,
+    dt: f64,
+    gravity: f64
+) -> LinkState2 {
+    let world = (a.0 + (b.0 - a.0) * link.center, a.1 + (b.1 - a.1) * link.center)
+    let angle = (b.1 - a.1).atan2(b.0 - a.0)
+    let da = if continuous { angle - previous.angle } else { 0.0 }
+    let omega = if continuous { (da.sin()).atan2(da.cos()) / dt } else { 0.0 }
+    let v: (f64, f64) = if continuous {
+        ((world.0 - previous.world.0) / dt, (world.1 - previous.world.1) / dt)
+    } else { (0.0, 0.0) }
+    let span = if continuous && previous.dt != 0.0 { (dt + previous.dt) * 0.5 } else { 0.0 }
+    let accel: (f64, f64) = if span != 0.0 {
+        ((v.0 - previous.v.0) / span, (v.1 - previous.v.1) / span)
+    } else { (0.0, 0.0) }
+    let angular = if span != 0.0 { (omega - previous.omega) / span } else { 0.0 }
+    LinkState2 {
+        p: world, world, v, accel, angle, omega, dt: if continuous { dt } else { 0.0 },
+        x: -link.mass * accel.0,
+        y: -link.mass * (accel.1 + gravity),
+        spin: -link.inertia * angular,
+    }
+}
+
+/// Planar inverse dynamics for the foot and shank links.
+pub fn leg_balance(
+    links: Segments,
+    input: LegBalanceInput,
+    has_last: bool,
+    last: LegBalanceState
+) -> LegBalanceState {
+    let elapsed = input.time - last.time
+    let dt = if has_last && elapsed > 0.0 && elapsed <= 0.12 { elapsed } else { 0.0 }
+    let continuous = dt > 0.0
+    let distal = project_balance_link(
+        links.foot, input.ankle, input.ball,
+        if has_last { last.distal } else { empty_link_state2() },
+        continuous, dt, input.gravity,
+    )
+    let proximal = project_balance_link(
+        links.shank, input.knee, input.ankle,
+        if has_last { last.proximal } else { empty_link_state2() },
+        continuous, dt, input.gravity,
+    )
+    let ankle_load = balance_links(input.ankle, input.contacts, distal, empty_link_state2(), true)
+    let knee_load = balance_links(input.knee, input.contacts, distal, proximal, false)
+    LegBalanceState { time: input.time, distal, proximal, ankle_load, knee_load }
+}
+
+priv fn balance_links(
+    pivot: (f64, f64),
+    contacts: [PlanarContact],
+    distal: LinkState2,
+    proximal: LinkState2,
+    ankle_only: bool
+) -> PlanarLoad {
+    let sx = 0.0
+    let sy = 0.0
+    let moment = 0.0
+    for f in contacts {
+        if ankle_only && f.shank { continue }
+        sx += f.x
+        sy += f.y
+        moment += torque2(pivot, f.p, f.x, f.y)
+    }
+    sx += distal.x
+    sy += distal.y
+    moment += torque2(pivot, distal.p, distal.x, distal.y) + distal.spin
+    if !ankle_only {
+        sx += proximal.x
+        sy += proximal.y
+        moment += torque2(pivot, proximal.p, proximal.x, proximal.y) + proximal.spin
+    }
+    PlanarLoad { x: -sx, y: -sy, moment }
+}
+
+pub fn ankle_units(length: f64, area_scale: f64, offsets: AnkleOffsets) -> Vec<FibreUnit> {
+    let scale = length / 0.40
+    let muscle_names = ["medial", "lateral", "soleus", "anterior"]
+    let forces = [3116.0f64, 1575.0, 6195.0, 1227.0]
+    let optimal = [0.051f64, 0.059, 0.044, 0.068]
+    let slack = [0.399f64, 0.376, 0.277, 0.241]
+    let angles = [9.5f64, 12.0, 21.9, 11.2]
+    let out: Vec<FibreUnit> = []
+    let i: u64 = 0
+    while i < 4 {
+        let offset = offsets.get(i)
+        let divisor = if i == 2 { 0.72 } else { 0.54 }
+        let span = 1.0 - offset / divisor
+        let l0 = optimal[i] * scale * span
+        let width = l0 * (angles[i] * std.f64.PI / 180.0).sin()
+        let tendon = slack[i] * scale + (optimal[i] * scale - l0) * (angles[i] * std.f64.PI / 180.0).cos()
+        out.push(FibreUnit {
+            name: muscle_names[i].clone(), l0, width, tendon, scale,
+            max: forces[i] * area_scale,
+            posterior: i < 3, biarticular: i < 2,
+        })
+        i += 1
+    }
+    out
+}
+
+@derive(Copy, std.Json)
+pub struct AnkleOffsets {
+    pub medial: Option<f64> = .None
+    pub lateral: Option<f64> = .None
+    pub soleus: Option<f64> = .None
+    pub anterior: Option<f64> = .None
+}
+
+pub fn AnkleOffsets.get(o: AnkleOffsets, i: u64) -> f64 {
+    let value = if i == 0 { o.medial } else if i == 1 { o.lateral } else if i == 2 { o.soleus } else { o.anterior }
+    value ?? 0.0
+}
+
+pub fn ankle_path(unit: FibreUnit, q: f64, knee: f64) -> FibrePath {
+    let arm = unit.scale * (if unit.posterior { 0.048 + 0.013 * q } else { -0.033 + 0.003 * q })
+    let ankle = unit.scale * q * (if unit.posterior { 0.048 + 0.0065 * q } else { -0.033 + 0.0015 * q })
+    let u = 0.6 * knee
+    let edge = std.f64.PI / 3.0
+    let tail = if u > edge { (-(3.0f64.sqrt()) * (u - edge)).exp() } else { 1.0 }
+    let knee_arm = if unit.biarticular {
+        0.019 * unit.scale * (if u > edge { 0.5 * tail } else { u.cos() })
+    } else { 0.0 }
+    let arc = if u > edge {
+        3.0f64.sqrt() / 2.0 + (1.0 - tail) / (2.0 * 3.0f64.sqrt())
+    } else { u.sin() }
+    let over_knee = if unit.biarticular { 0.019 * unit.scale * arc / 0.6 } else { 0.0 }
+    let projection = ((1.075 * unit.l0) * (1.075 * unit.l0) - unit.width * unit.width).sqrt() - ankle - over_knee
+    FibrePath { arm, knee_arm, projection }
+}
+
+priv fn solve_attempt(
+    units: [FibreUnit],
+    paths: [FibrePath],
+    angle: f64,
+    knee: f64,
+    moment: f64,
+    time: f64,
+    brace: f64,
+    input: f64,
+    has_last: bool,
+    last: AnkleLast,
+    dt: f64,
+    on: f64,
+    off: f64
+) -> AnkleState {
+    let extra = smooth(0.58, 1.0, input)
+    let base = clamp(brace, 0.0, 1.0)
+    let torque = 0.0
+    let achilles = 0.0
+    let energy = 0.0
+    let knee_moment = 0.0
+    let fibres: Vec<FibreResult> = []
+    let i: u64 = 0
+    while i < units.len() {
+        let u = units[i]
+        let path = paths[i]
+        let strength = path.engaged
+        let cap = strength + (path.reserve - strength) * extra
+        let target = if u.posterior {
+            cap * (if input > 0.0 { input } else { 0.0 })
+        } else {
+            base + (1.0 - base) * (if -input > 0.0 { -input } else { 0.0 })
+        }
+        let prev_activation = if has_last && i < last.fibres.len() { last.fibres[i].activation } else { 0.0 }
+        let prev_fibre = if has_last && i < last.fibres.len() { last.fibres[i].fibre } else { 0.0 }
+        let a = if dt != 0.0 && has_last {
+            prev_activation + (target - prev_activation) * (if target > prev_activation { on } else { off })
+        } else {
+            target
+        }
+        let fibre = fibre_equilibrium(u, path, a, prev_fibre, has_last, dt)
+        torque += fibre.moment
+        knee_moment += fibre.knee_moment
+        if u.posterior {
+            achilles += fibre.force
+            energy += fibre.energy
+        }
+        fibres.push(fibre)
+        i += 1
+    }
+    AnkleState {
+        time, angle, knee, input, torque, moment, residual: moment - torque,
+        achilles, knee_moment, energy, fibres, omega: 0.0, stop: 0.0, net: 0.0,
+    }
+}
+
+priv fn finish_ankle(
+    mut state: AnkleState,
+    units: [FibreUnit],
+    paths: [FibrePath],
+    has_last: bool,
+    last: AnkleLast,
+    dt: f64,
+    off: f64
+) {
+    let i: u64 = 0
+    while i < state.fibres.len() {
+        let f = state.fibres[i]
+        if units[i].posterior && f.activation != 0.0 {
+            let cue = smooth(0.0, 0.049 * 0.05, f.strain)
+            let has_prev = has_last && i < last.fibres.len()
+            let prev = if has_prev { last.fibres[i].clone() } else { f.clone() }
+            let old = if has_prev {
+                match prev.belly {
+                    .Some(b) => b.confidence,
+                    .None => if prev.activation != 0.0 { 1.0 } else { cue },
+                }
+            } else { cue }
+            let confidence = if dt != 0.0 { old + (cue - old) * off } else { cue }
+            if confidence <= 0.9999 {
+                let rest = fibre_equilibrium(units[i], paths[i], 0.0, if has_prev { prev.fibre } else { 0.0 }, has_prev, dt)
+                state.fibres[i].belly = .Some(FibreBelly {
+                    confidence,
+                    activation: f.activation * confidence,
+                    ratio: rest.ratio + confidence * (f.ratio - rest.ratio),
+                    fibre: rest.fibre + confidence * (f.fibre - rest.fibre),
+                    slack: rest.slack + confidence * (f.slack - rest.slack),
+                })
+            }
+        }
+        i += 1
+    }
+}
+
+/// Solve the ankle moment either from a neural command or by inverse
+/// moment matching with bilateral recruitment bracketing.
+pub fn solve_ankle(
+    units: [FibreUnit],
+    angle: f64,
+    knee: f64,
+    moment: f64,
+    time: f64,
+    brace: f64,
+    has_command: bool,
+    command: f64,
+    has_last: bool,
+    last: AnkleLast
+) -> AnkleState fails { AnkleError } {
+    if !(angle + knee + moment + brace + (if has_command { command } else { 0.0 })).is_finite() {
+        fail AnkleError.InvalidInput
+    }
+    let elapsed = time - last.time
+    let dt = if has_last && elapsed > 0.0 && elapsed <= 0.12 { elapsed } else { 0.0 }
+    let on = if dt != 0.0 { 1.0 - (-dt / 0.02).exp() } else { 1.0 }
+    let off = if dt != 0.0 { 1.0 - (-dt / 0.06).exp() } else { 1.0 }
+    let paths: Vec<FibrePath> = []
+    let i: u64 = 0
+    while i < units.len() {
+        let u = units[i]
+        let p = ankle_path(u, angle, knee)
+        let available = 1.0
+        if !has_command && u.posterior && p.projection < 0.65 * u.l0 {
+            available = fibre_availability(u, p, 1.0, 0.0, false, 0.0)
+            if dt != 0.0 && available < 0.006 && has_last && i < last.fibres.len() {
+                let f = last.fibres[i].clone()
+                let max_a = f.activation + (1.0 - f.activation) * on
+                let second = fibre_availability(u, p, max_a, f.fibre, true, dt)
+                if second > available { available = second }
+            }
+        }
+        p.engaged = smooth(0.0, 0.006, available)
+        p.reserve = smooth(0.0, 1e-7, available)
+        paths.push(p)
+        i += 1
+    }
+    if has_command {
+        let clamped = clamp(command, -1.0, 1.0)
+        return solve_attempt(units, paths, angle, knee, moment, time, brace, clamped, has_last, last, dt, on, off)
+    }
+    let zero = solve_attempt(units, paths, angle, knee, moment, time, brace, 0.0, has_last, last, dt, on, off)
+    if zero.residual.abs() < 0.0001 {
+        finish_ankle(mut zero, units, paths, has_last, last, dt, off)
+        return zero
+    }
+    let sign = sign_of(zero.residual)
+    let b = solve_attempt(units, paths, angle, knee, moment, time, brace, sign, has_last, last, dt, on, off)
+    let same_torque = (b.torque - zero.torque).abs() < 1e-8
+    let activated = false
+    if dt != 0.0 {
+        let k: u64 = 0
+        while k < b.fibres.len() && k < zero.fibres.len() {
+            if b.fibres[k].activation > zero.fibres[k].activation { activated = true }
+            k += 1
+        }
+    }
+    if same_torque && (dt == 0.0 || !activated) {
+        finish_ankle(mut zero, units, paths, has_last, last, dt, off)
+        return zero
+    }
+    if sign * b.residual >= 0.0 {
+        finish_ankle(mut b, units, paths, has_last, last, dt, off)
+        return b
+    }
+    let a = zero
+    let b_state = b
+    let lo = 0.0
+    let hi = 1.0
+    let j: u64 = 0
+    while j < 28 {
+        let t = clamp(a.residual / (a.residual - b_state.residual), 0.16, 0.84)
+        let x = lo + t * (hi - lo)
+        let r = solve_attempt(units, paths, angle, knee, moment, time, brace, sign * x, has_last, last, dt, on, off)
+        if r.residual.abs() < 0.0001 {
+            finish_ankle(mut r, units, paths, has_last, last, dt, off)
+            return r
+        }
+        if sign * r.residual > 0.0 {
+            a = r
+            lo = x
+        } else {
+            b_state = r
+            hi = x
+        }
+        j += 1
+    }
+    if a.residual.abs() < b_state.residual.abs() {
+        finish_ankle(mut a, units, paths, has_last, last, dt, off)
+        return a
+    }
+    finish_ankle(mut b_state, units, paths, has_last, last, dt, off)
+    b_state
+}
+
+/// Isolated plantar-flexion against a rotary load.
+pub fn pedal_step(
+    units: [FibreUnit],
+    last: AnkleState,
+    dt: f64,
+    command: f64,
+    load: f64,
+    inertia: f64,
+    damping: f64,
+    limit: f64,
+    minimum: f64,
+    knee: f64
+) -> AnkleState fails { AnkleError } {
+    if !(dt > 0.0 && dt <= 0.04 && inertia > 0.0 && limit > minimum) {
+        fail AnkleError.InvalidPedalStep
+    }
+    let time = last.time + dt
+    let lo = minimum
+    let hi = limit
+    let last_snapshot = AnkleLast { has: true, time: last.time, fibres: last.fibres.clone() }
+    let iterations: u64 = 0
+    while iterations < 25 {
+        let q = (lo + hi) * 0.5
+        let omega = (q - last.angle) / dt
+        let m = solve_ankle(units, q, knee, load, time, 0.0, true, command, true, AnkleLast {
+            has: true, time: last.time, fibres: last.fibres.clone(),
+        })?
+        let net = m.torque - load - damping * omega - inertia * (omega - last.omega) / dt
+        if net > 0.0 { lo = q } else { hi = q }
+        iterations += 1
+    }
+    let angle = if lo == minimum { minimum } else if hi == limit { limit } else { (lo + hi) * 0.5 }
+    let omega = (angle - last.angle) / dt
+    let m = solve_ankle(units, angle, knee, load, time, 0.0, true, command, true, AnkleLast {
+        has: true, time: last.time, fibres: last.fibres.clone(),
+    })?
+    let net = m.torque - load - damping * omega - inertia * (omega - last.omega) / dt
+    let state = m
+    state.omega = omega
+    state.net = net
+    state.stop = if angle == minimum || angle == limit { -net } else { 0.0 }
+    let _ = last_snapshot
+    state
+}
+
+
+pub fn muscle_activities(muscle: AnkleState) -> Vec<FibreActivity> {
+    let out: Vec<FibreActivity> = []
+    for f in muscle.fibres {
+        if f.belly is .Some(b) {
+            out.push(FibreActivity { ratio: b.ratio, activation: b.activation, slack: b.slack, fibre: b.fibre })
+        } else {
+            out.push(FibreActivity { ratio: f.ratio, activation: f.activation, slack: f.slack, fibre: f.fibre })
+        }
+    }
+    out
+}

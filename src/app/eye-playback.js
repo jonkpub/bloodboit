@@ -1,62 +1,66 @@
+import {request} from '../blood.js'
 import {eyeMotion} from '../portrait/eye-motion.js'
-import {div,span,choose,tool,pressed,clamp} from './ui.js'
+import {div,span,choose,tool,pressed} from './ui.js'
 import './gaze.css'
 
-// One playback clock per editor. Mode belongs to the viewport, never to
-// the editable face. A new project or an export can suspend the preview.
+// The viewport owns the clock and pointer listeners. The transition result
+// also determines when to restore the authored pose during a still export.
 export function eyePlayback(canvas,draw){
-  let mode='off',lastMode='idle',step,raf=0,last=0,paused=0,point=null,host
-  const quick=tool('Eye','Animate eyes',()=>set(mode==='off'?lastMode:'off'),'puck eye-toggle')
-  const modes=choose('Eye motion',[['off','Off'],['idle','Idle'],['follow','Follow cursor']],mode,set,'eye-modes')
+  let step,raf=0,host
+  let state=request('digitpanel.eye.init',{hidden:document.hidden})
+  const next=(op,args)=>request('digitpanel.eye.'+op,{state,...args})
+  const quick=tool('Eye','Animate eyes',()=>set(state.mode==='off'?state.last_mode:'off'),'puck eye-toggle')
+  const choices=request('digitpanel.eye.modes').map(({id,label})=>[id,label])
+  const modes=choose('Eye motion',choices,state.mode,set,'eye-modes')
   const control=div('eye-playback',span('','Eye motion'),modes)
   control.title='Preview glances and blinks around your gaze. Saved poses stay unchanged.'
-  const sync=()=>{
-    pressed(quick,mode!=='off')
-    for(const b of modes.children)pressed(b,b.dataset.id===mode)
+  function sync(){
+    pressed(quick,state.mode!=='off')
+    for(const b of modes.children)pressed(b,b.dataset.id===state.mode)
   }
   function move(e){
-    if(e.buttons||!e.isPrimary)return
-    const r=host.getBoundingClientRect()
-    point={x:clamp((.5-(e.clientX-r.left)/r.width)*1.32,-.66,.66),
-           y:clamp((.5-(e.clientY-r.top)/r.height)*.94,-.47,.47)}
+    const {left,top,width,height}=host.getBoundingClientRect()
+    state=next('move',{pointer:{x:e.clientX,y:e.clientY,left,top,width,height,buttons:!!e.buttons,primary:!!e.isPrimary}})
   }
-  function leave(){point=null}
+  function leave(){state=next('leave')}
   function tick(now){
     raf=0
-    if(paused||mode==='off'||document.hidden)return
-    const dt=last?Math.min(.066,(now-last)/1000):0
-    last=now
-    draw(step(dt,point))
-    raf=requestAnimationFrame(tick)
+    const plan=next('tick',{now,state:{...state,hidden:document.hidden}})
+    state=plan.state
+    if(plan.run_step)draw(step(plan.dt,plan.point))
+    if(plan.schedule_next)raf=requestAnimationFrame(tick)
   }
-  function reset(){
-    cancelAnimationFrame(raf)
-    raf=0;last=0;point=null
-    host?.removeEventListener('pointermove',move)
-    host?.removeEventListener('pointerleave',leave)
-    host=null
-    if(mode!=='off'&&!paused&&!document.hidden){
-      if(mode==='follow'){
-        host=canvas()
-        host.addEventListener('pointermove',move)
-        host.addEventListener('pointerleave',leave)
-      }
-      raf=requestAnimationFrame(tick)
-    }else draw(null)
+  function apply(plan){
+    state=plan.state
+    if(plan.create_step)step=eyeMotion(plan.seed)
+    if(plan.sync_controls)sync()
+    const reset=plan.reset
+    if(!reset)return
+    if(reset.cancel_frame){cancelAnimationFrame(raf);raf=0}
+    if(reset.detach_pointer){
+      host?.removeEventListener('pointermove',move)
+      host?.removeEventListener('pointerleave',leave)
+      host=null
+    }
+    if(reset.attach_pointer){
+      host=canvas()
+      host.addEventListener('pointermove',move)
+      host.addEventListener('pointerleave',leave)
+    }
+    if(reset.schedule_frame)raf=requestAnimationFrame(tick)
+    if(reset.draw_null)draw(null)
   }
   function set(value){
-    if(value===mode||!['idle','follow','off'].includes(value))return
-    if(mode==='off')step=eyeMotion(Math.floor(Math.random()*0xffffffff))
-    mode=value
-    if(mode!=='off')lastMode=mode
-    sync();reset()
+    const start=state.mode==='off'&&value!==state.mode&&choices.some(([id])=>id===value)
+    apply(next('set',{value:typeof value==='string'?value:'',random:start?Math.random():0}))
   }
   async function still(fn){
-    if(mode==='off')return fn()
-    paused++;reset()
-    try{return await fn()}finally{paused--;reset()}
+    const plan=next('still_begin')
+    if(plan.run_direct)return fn()
+    apply(plan)
+    try{return await fn()}finally{apply(next('still_end'))}
   }
-  document.addEventListener('visibilitychange',()=>{if(mode!=='off')reset()})
+  document.addEventListener('visibilitychange',()=>apply(next('visibility',{hidden:document.hidden})))
   sync()
-  return {control,quick,set,still,get mode(){return mode}}
+  return {control,quick,set,still,get mode(){return state.mode}}
 }

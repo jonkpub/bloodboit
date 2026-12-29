@@ -1,3 +1,4 @@
+import {engine,input,output,invoke} from '../blood.js'
 // Long takes have a separate bounded cache so they cannot evict the
 // artist's short dynamic loops. Each section commits atomically.
 import {lockMotionLength,packLockMotion,unpackLockMotion} from '../hair-studio/locks/codec.js'
@@ -24,18 +25,14 @@ function open(){
 // Quantize each position stream to 0.05 mm, falling back to the source
 // representation for data outside a normal seated model's bounds.
 function pack(p){
-  const values=new Int16Array(p.length)
-  for(let i=0;i<p.length;i++){
-    const value=Math.round((p[i]-(i%3===1?.8:0))*20000)
-    if(!Number.isFinite(value)||Math.abs(value)>32767)return p
-    values[i]=value
-  }
-  return values
+  const values=new Int16Array(p.length),packed=new Uint8Array(1)
+  invoke(engine.humanoit_seated_pack,input(Float32Array,p),output(Int16Array,values),output(Uint8Array,packed))
+  return packed[0]?values:p
 }
 function unpack(p,target){
   if(!(p instanceof Int16Array))return p
   const values=target??new Float32Array(p.length)
-  for(let i=0;i<p.length;i++)values[i]=p[i]/20000+(i%3===1?.8:0)
+  invoke(engine.humanoit_seated_unpack,input(Int16Array,p),output(Float32Array,values))
   return values
 }
 function bodyRecord({samples,layouts},canonical){

@@ -1,0 +1,387 @@
+// Port of src/character/scan-geometry.js
+namespace humanoit.scan
+
+@derive(std.Json)
+pub struct ScanMesh {
+    pub triangles: Vec<f64> = []
+    pub origin_mesh: Vec<f64> = []
+    pub vertex_count: f64 = 0.0
+}
+
+@derive(std.Json)
+pub struct ScanMetric {
+    pub origin_mesh: Vec<f64> = []
+}
+
+@derive(std.Json)
+pub struct AnchorInput {
+    pub index: f64
+    pub anchor: Option<Vec<f64>> = .None
+    pub name: str = ""
+    pub label: str = ""
+    pub region_name: str = ""
+}
+
+@derive(std.Json)
+pub struct FittedPoint {
+    pub index: f64
+    pub anchor: Vec<f64>
+    pub name: str = ""
+    pub label: str = ""
+    pub region_name: str = ""
+}
+
+@derive(Copy, std.Json)
+pub struct AnchorSummary {
+    pub count: f64
+    pub max_mm: f64
+    pub rms_mm: f64
+}
+
+@derive(std.Json)
+pub struct AnchorFit {
+    pub marks: Vec<FittedPoint>
+    pub summary: AnchorSummary
+}
+
+@derive(std.Json)
+pub struct ScanCurve {
+    pub name: str = ""
+    pub indices: Vec<f64> = []
+    pub arc: Vec<f64> = []
+}
+
+@derive(Copy, std.Json)
+pub struct FitCurveSummary {
+    pub paths: f64
+    pub knots: f64
+    pub moved: f64
+    pub max_mm: f64
+}
+
+@derive(Copy, std.Json)
+pub struct FittedStation {
+    pub edge: u64
+    pub u: f64
+    pub v: f64
+}
+
+priv fn geom_integer(x: f64) -> bool {
+    x.is_finite() && x == x.trunc() && x >= 0.0 && x <= 9007199254740991.0
+}
+
+pub fn geom_hypot3(x: f64, y: f64, z: f64) -> f64 {
+    let ax = x.abs()
+    let ay = y.abs()
+    let az = z.abs()
+    let m = if ax > ay { ax } else { ay }
+    let max = if az > m { az } else { m }
+    if max == 0.0 || !max.is_finite() { return 0.0 }
+    let sx = x / max
+    let sy = y / max
+    let sz = z / max
+    max * (sx * sx + sy * sy + sz * sz).sqrt()
+}
+
+priv fn geom_length(p: [f64], i: u64, j: u64) -> f64 {
+    let a = 3 * i
+    let b = 3 * j
+    geom_hypot3(p[a] - p[b], p[a + 1] - p[b + 1], p[a + 2] - p[b + 2])
+}
+
+/// Validate the calibration mesh and return its metric.
+pub fn scan_distance(body: ScanMesh) -> ScanMetric fails { Error } {
+    let n = body.vertex_count
+    let p = body.origin_mesh
+    let t = body.triangles
+    let n_ok = geom_integer(n) && n >= 3.0
+    let p_ok = p.len().to_f64() == 3.0 * n
+    let t_ok = t.len() > 0 && t.len() % 3 == 0
+    if !n_ok || !p_ok || !t_ok {
+        fail Error { message: "Invalid scan calibration mesh" }
+    }
+    for v in p.view_of() {
+        if !v.is_finite() {
+            fail Error { message: "Invalid scan calibration mesh" }
+        }
+    }
+    for tv in t.view_of() {
+        if !geom_integer(tv) || tv >= n {
+            fail Error { message: "Invalid scan calibration mesh" }
+        }
+    }
+    ScanMetric { origin_mesh: p.clone() }
+}
+
+pub fn scan_distance_at(metric: ScanMetric, i: u64, j: u64) -> f64 {
+    geom_length(metric.origin_mesh.view_of(), i, j)
+}
+
+priv fn geom_selected(n: u64, ids: [f64]) -> Vec<u8> {
+    let keep = Vec.filled<u8>(n, 0)
+    for id in ids {
+        if geom_integer(id) && id < n.to_f64() {
+            keep[id.to_u64()] = 1
+        }
+    }
+    keep
+}
+
+priv fn geom_same(a: f64, b: f64) -> bool {
+    a == b || (a.is_nan() && b.is_nan())
+}
+
+priv fn geom_contains(values: [f64], x: f64) -> bool {
+    for v in values {
+        if geom_same(v, x) { return true }
+    }
+    false
+}
+
+pub fn fit_anchors(body: ScanMesh, head_count: f64, points: [AnchorInput]) -> AnchorFit fails { Error } {
+    let metric = scan_distance(body)?
+    let p = metric.origin_mesh
+    let t = body.triangles
+    let n = body.vertex_count
+    let head_ok = geom_integer(head_count) && head_count >= 1.0 && head_count <= n
+    let ids = Vec.new<f64>()
+    for point in points {
+        if !geom_contains(ids.view_of(), point.index) {
+            ids.push(point.index)
+        }
+    }
+    if !head_ok || ids.len() != points.len() {
+        fail Error { message: "Invalid scan point inventory" }
+    }
+    let keep = geom_selected(n.to_u64(), ids.view_of())
+    let best_quality = Map.new<u64, f64>()
+    let best_anchor = Map.new<u64, Vec<f64>>()
+    let e: u64 = 0
+    let len = t.len()
+    while e < len {
+        let iv = t[e]
+        let i = iv.to_u64()
+        if keep[i] != 0 {
+            let jv = if e % 3 == 2 { t[e - 2] } else { t[e + 1] }
+            let kv = if e % 3 == 0 { t[e + 2] } else { t[e - 1] }
+            let j = jv.to_u64()
+            let k = kv.to_u64()
+            let head = iv < head_count
+            if (jv < head_count) == head && (kv < head_count) == head {
+                let a = geom_length(p.view_of(), j, k)
+                let b = geom_length(p.view_of(), i, k)
+                let c = geom_length(p.view_of(), i, j)
+                let s = (a + b + c) / 2.0
+                let area2 = s * (s - a) * (s - b) * (s - c)
+                if area2 > 0.0 {
+                    let bc = b + c
+                    let span = (b * c * (bc * bc - a * a)).sqrt() / bc
+                    let qraw = (area2.sqrt() / (a * a + b * b + c * c))
+                    let capped = if qraw < 0.1 { qraw } else { 0.1 }
+                    let quality = capped / span
+                    let prior = best_quality.lookup(i) ?? 0.0
+                    if quality > prior {
+                        let travel = if head {
+                            geom_min3(0.00002, 0.03 * (if b < c { b } else { c }), 0.1 * span)
+                        } else {
+                            geom_min3(0.00009, 0.03 * (if b < c { b } else { c }), 0.1 * span)
+                        }
+                        let f = travel / (span * bc)
+                        let anchor = Vec.with_capacity<f64>(4)
+                        anchor.push(j.to_f64())
+                        anchor.push(k.to_f64())
+                        anchor.push(b * f)
+                        anchor.push(c * f)
+                        best_quality.insert(i, quality)
+                        best_anchor.insert(i, anchor)
+                    }
+                }
+            }
+        }
+        e += 1
+    }
+    let max_mm: f64 = 0.0
+    let sum: f64 = 0.0
+    let marks = Vec.with_capacity<FittedPoint>(points.len())
+    let rows = Vec.with_capacity<AnchorRow>(points.len())
+    for mark in points {
+        let index = mark.index
+        let found: Option<Vec<f64>> = if geom_integer(index) && index < n {
+            best_anchor.lookup(index.to_u64())
+        } else { .None }
+        if mark.anchor.is_some() || found.is_none() {
+            fail Error { message: "Missing or duplicate scan anchor" }
+        }
+        let anchor = found ?? Vec.new<f64>()
+        let anchor_id = index.to_u64()
+        let j = anchor[0].to_u64()
+        let k = anchor[1].to_u64()
+        let scan_anchor = ScanAnchor {
+            index: anchor_id, j: j, k: k, u: anchor[2], v: anchor[3],
+        }
+        let (qx, qy, qz) = scan_point(p.view_of(), anchor_id, .Some(scan_anchor))?
+        let a = 3 * anchor_id
+        let mm = 1000.0 * geom_hypot3(qx - p[a], qy - p[a + 1], qz - p[a + 2])
+        if !(mm > 0.0 && mm <= 0.090001) {
+            fail Error { message: "Invalid scan anchor displacement" }
+        }
+        sum += mm * mm
+        if mm > max_mm { max_mm = mm }
+        marks.push(FittedPoint {
+            index: index,
+            anchor: anchor.clone(),
+            name: mark.name.clone(),
+            label: mark.label.clone(),
+            region_name: mark.region_name.clone(),
+        })
+        rows.push(AnchorRow { index: index, anchor: .Some(anchor.clone()) })
+    }
+    anchor_table(rows.view_of(), n, head_count)?
+    AnchorFit {
+        marks: marks,
+        summary: AnchorSummary {
+            count: points.len().to_f64(),
+            max_mm: max_mm,
+            rms_mm: (sum / points.len().to_f64()).sqrt(),
+        },
+    }
+}
+
+priv fn geom_min3(a: f64, b: f64, c: f64) -> f64 {
+    let m = if a < b { a } else { b }
+    if c < m { c } else { m }
+}
+
+pub fn fit_scan_curves(body: ScanMesh, mut curves: Vec<ScanCurve>, head_count: f64) -> FitCurveSummary fails { Error } {
+    let metric = scan_distance(body)?
+    let p = metric.origin_mesh
+    let head_ok = geom_integer(head_count) && head_count >= 1.0 &&
+        head_count <= body.vertex_count
+    if !head_ok {
+        fail Error { message: "Invalid scan curve" }
+    }
+    let moved: f64 = 0.0
+    let knots: f64 = 0.0
+    let max_mm: f64 = 0.0
+    let ci: u64 = 0
+    while ci < curves.len() {
+        let indices = curves[ci].indices
+        let n = indices.len()
+        let bad = n < 3
+        if !bad {
+            for i in indices.view_of() {
+                if !geom_integer(i) || i >= head_count {
+                    bad = true
+                    break
+                }
+            }
+        }
+        if bad {
+            fail Error { message: "Invalid scan curve" }
+        }
+        let lengths = Vec.filled<f64>(n, 0.0)
+        let j: u64 = 1
+        while j < n {
+            let segment = geom_length(p.view_of(), indices[j].to_u64(), indices[j - 1].to_u64())
+            if !(segment > 0.0) {
+                fail Error { message: "Empty scan curve segment" }
+            }
+            lengths[j] = lengths[j - 1] + segment
+            j += 1
+        }
+        knots += n.to_f64()
+        let arc = Vec.filled<f64>(n, 0.0)
+        let k: u64 = 0
+        while k < n {
+            if k == 0 || k == n - 1 {
+                arc[k] = 0.0
+            } else {
+                let correction = k.to_f64() * lengths[n - 1] / (n - 1).to_f64() - lengths[k]
+                if correction == 0.0 || correction.is_nan() {
+                    arc[k] = 0.0
+                } else {
+                    let sign = if correction < 0.0 { -1.0 } else { 1.0 }
+                    let step = (lengths[(k.to_i64() + sign.to_i64()).to_u64()] - lengths[k]).abs()
+                    let travel = geom_min3(0.08 * step, 0.00004, 0.5 * correction.abs())
+                    moved += 1.0
+                    let mm = 1000.0 * travel
+                    if mm > max_mm { max_mm = mm }
+                    arc[k] = sign * travel / step
+                }
+            }
+            k += 1
+        }
+        curves[ci].arc = arc
+        ci += 1
+    }
+    FitCurveSummary {
+        paths: curves.len().to_f64(),
+        knots: knots,
+        moved: moved,
+        max_mm: max_mm,
+    }
+}
+
+pub fn fitted_stations(body: ScanMesh, ids: [f64]) -> Map<u64, FittedStation> fails { Error } {
+    let p = body.origin_mesh
+    let t = body.triangles
+    if t.len() == 0 || t.len() % 3 != 0 || p.len() == 0 || p.len() % 3 != 0 {
+        fail Error { message: "Invalid tape mesh" }
+    }
+    let n_verts = (p.len() / 3).to_f64()
+    for tv in t.view_of() {
+        if !geom_integer(tv) || tv >= n_verts {
+            fail Error { message: "Invalid tape mesh" }
+        }
+    }
+    let best = Map.new<u64, FittedStation>()
+    let best_score = Map.new<u64, f64>()
+    let keep = geom_selected(p.len() / 3, ids)
+    let e: u64 = 0
+    while e < t.len() {
+        let id = t[e].to_u64()
+        if keep[id] != 0 {
+            let jv = if e % 3 == 2 { t[e - 2] } else { t[e + 1] }
+            let kv = if e % 3 == 0 { t[e + 2] } else { t[e - 1] }
+            let ii = 3 * id
+            let jj = 3 * jv.to_u64()
+            let kk = 3 * kv.to_u64()
+            let a = geom_hypot3(p[jj] - p[kk], p[jj + 1] - p[kk + 1], p[jj + 2] - p[kk + 2])
+            let b = geom_hypot3(p[ii] - p[kk], p[ii + 1] - p[kk + 1], p[ii + 2] - p[kk + 2])
+            let c = geom_hypot3(p[ii] - p[jj], p[ii + 1] - p[jj + 1], p[ii + 2] - p[jj + 2])
+            let s = (a + b + c) * 0.5
+            let span = a
+            if b > span { span = b }
+            if c > span { span = c }
+            let score = (s - a) * (s - b) * (s - c) / (s * span * span)
+            let prior = best_score.lookup(id) ?? 0.0
+            if score > prior {
+                let inset = if 1e-9 / span < 0.000000014901161193847656 { 1e-9 / span } else { 0.000000014901161193847656 }
+                let u = inset * b / (2.0 * s)
+                let v = inset * c / (2.0 * s)
+                best.insert(id, FittedStation { edge: e, u: u, v: v })
+                best_score.insert(id, score)
+            }
+        }
+        e += 1
+    }
+    best
+}
+
+pub fn station_row(table: Map<u64, FittedStation>, id: u64, fixed: bool) -> Vec<f64> fails { Error } {
+    match table.lookup(id) {
+        .None => fail Error { message: "No supporting triangle for tape station" },
+        .Some(st) => {
+            let row = Vec.with_capacity<f64>(3)
+            row.push(st.edge.to_f64())
+            if fixed {
+                row.push(0.0)
+                row.push(0.0)
+            } else {
+                row.push(st.u)
+                row.push(st.v)
+            }
+            row
+        }
+    }
+}

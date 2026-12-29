@@ -1,0 +1,112 @@
+// Port of src/automation/controls-protocol.js
+namespace humanoit.autofiles
+
+priv fn cp_val(text: str) -> std.json.Value {
+    af_json_parse(text) ?? std.json.Value.Null
+}
+
+test "preview field metadata matches preview defaults" {
+    let realistic = realistic_fields()
+    let anime = anime_fields()
+    assert realistic.len() == 13
+    assert anime.len() == 12
+    assert realistic[0].id == "portrait" && realistic[0].kind == .Bool && !realistic[0].default_bool
+    assert realistic[1].id == "exposure" && realistic[1].min == -2.0 && realistic[1].max == 2.0 && realistic[1].step == 0.05
+    let deep = preview_field_by_id(realistic, "deepDiffusion") ?? realistic[0].clone()
+    assert deep.requires_id == "diffusion"
+    let face = preview_field_by_id(anime, "faceLight") ?? anime[0].clone()
+    assert face.requires_anime_face && face.default_number == 50.0
+    assert (preview_field_by_id(anime, "azimuth") ?? anime[0].clone()).default_number == -14.0
+    assert (preview_field_by_id(anime, "surfaceDetail") ?? anime[0].clone()).default_number == 0.0
+    let defaults = preview_defaults()
+    assert defaults.is_object()
+    assert af_json_field(defaults, "realistic") is .Some(rv) && rv.is_object()
+    assert af_json_field(defaults, "anime") is .Some(av) && av.is_object()
+}
+
+test "capture, measurement and list input defaults normalize" {
+    let capture = validate_capture_input(cp_val("{}")) ?? std.json.Value.Null
+    let cc = std.json.Cursor.new(std.json.encode(capture))
+    assert cc.field("angle")?.as_str()? == "front"
+    assert cc.field("focus")?.as_str()? == "full"
+    assert cc.field("side")?.as_str()? == "both"
+    assert cc.field("width")?.as_u64()? == 1024
+    assert cc.field("height")?.as_u64()? == 1024
+    assert validate_capture_input(cp_val("{\"width\":63}")).is_none()
+    assert validate_capture_input(cp_val("{\"width\":2048,\"height\":64}")).is_some()
+    assert validate_capture_input(cp_val(r#"{"focus":"unknown"}"#)).is_none()
+    assert validate_capture_input(cp_val(r#"{"extra":1}"#)).is_none()
+    let list = validate_list_controls_input(cp_val("{}")) ?? std.json.Value.Null
+    let lc = std.json.Cursor.new(std.json.encode(list))
+    assert lc.field("offset")?.as_u64()? == 0
+    assert lc.field("limit")?.as_u64()? == 50
+    assert validate_list_controls_input(cp_val(r#"{"limit":0}"#)).is_none()
+    assert validate_list_controls_input(cp_val(r#"{"ids":[]}"#)).is_none()
+    assert validate_list_controls_input(cp_val(r#"{"query":"iris"}"#)).is_some()
+    assert validate_measurements_input(cp_val("{}")).is_some()
+    assert validate_measure_extremity_input(cp_val("{\"area\":\"hands\",\"side\":\"left\"}")).is_some()
+    assert validate_measure_extremity_input(cp_val("{\"area\":\"hands\",\"side\":\"both\"}")).is_none()
+    assert validate_measure_extremity_input(cp_val("{\"area\":\"hands\",\"side\":\"left\",\"extra\":1}")).is_none()
+}
+
+test "pose and smooth face refinements enforce exclusive modes" {
+    assert validate_set_pose_input(cp_val(r#"{"rotations":{"spine_03":[0,0,-10]}}"#)).is_some()
+    assert validate_set_pose_input(cp_val(r#"{"source":"walk.glb","frame":12}"#)).is_some()
+    assert validate_set_pose_input(cp_val(r#"{"source":"walk.glb","rotations":{"spine_03":[0,0,-10]}}"#)).is_none()
+    assert validate_set_pose_input(cp_val(r#"{"rotations":{}}"#)).is_none()
+    assert validate_set_pose_input(cp_val(r#"{"frame":1}"#)).is_none()
+    assert validate_set_pose_input(cp_val(r#"{"rootOffsetMm":[0,0,0]}"#)).is_some()
+    assert validate_set_pose_input(cp_val(r#"{"source":"../bad.glb"}"#)).is_none()
+    assert validate_set_pose_input(cp_val(r#"{"rotations":{"Spine":[0,0,0]}}"#)).is_none()
+    assert validate_set_pose_input(cp_val(r#"{"rotations":{"spine":[181,0,0]}}"#)).is_none()
+    assert validate_smooth_face_input(cp_val(r#"{"vertex":10}"#)).is_some()
+    assert validate_smooth_face_input(cp_val(r#"{"point":{"x":0.5,"y":0.25}}"#)).is_some()
+    assert validate_smooth_face_input(cp_val(r#"{"vertex":10,"point":{"x":0.5,"y":0.25}}"#)).is_none()
+    assert validate_smooth_face_input(cp_val(r#"{"vertex":10,"expectedVertex":10}"#)).is_none()
+    assert validate_smooth_face_input(cp_val(r#"{"point":{"x":0.5,"y":0.25},"expectedVertex":10}"#)).is_some()
+    assert validate_smooth_face_input(cp_val(r#"{"vertex":24049}"#)).is_none()
+    assert validate_smooth_face_input(cp_val(r#"{"vertex":1,"radiusMm":1.9}"#)).is_none()
+    let point = validate_smooth_face_input(cp_val(r#"{"point":{"x":0.5,"y":0.25},"passes":4}"#)) ?? std.json.Value.Null
+    let pc = std.json.Cursor.new(std.json.encode(point))
+    assert pc.field("radiusMm")?.as_f64()? == 12.0
+    assert pc.field("passes")?.as_u64()? == 4
+    assert pc.field("mode")?.as_str()? == "smooth"
+    assert pc.field("preview")?.as_bool()? == false
+}
+
+test "variation and garment motion inputs validate bounds" {
+    let vary = validate_vary_input(cp_val("{\"seed\":17}")) ?? std.json.Value.Null
+    let vc = std.json.Cursor.new(std.json.encode(vary))
+    assert vc.field("strength")?.as_f64()? == 0.65
+    assert vc.field("scope")?.as_str()? == "both"
+    assert af_json_field(vary, "keep") is .Some(k) && k.is_array()
+    for bad in [r#"{"seed":-1}"#, r#"{"seed":4294967296}"#, r#"{"seed":1,"strength":0}"#,
+        r#"{"seed":1,"keep":["expression.smile"]}"#, r#"{"seed":1,"ranges":{"body.0":[10]}}"#,
+        r#"{"seed":1,"ranges":{"pose.t":[0,1]}}"#, r#"{"seed":1,"extra":1}"#] {
+        assert validate_vary_input(cp_val(bad)).is_none()
+    }
+    assert validate_vary_input(cp_val(r#"{"seed":1,"ranges":{"body.0":[2,1]}}"#)).is_some()
+    assert validate_apply_variation_input(cp_val("{\"proposal\":\"6f1c5a8e-2d6f-4a0c-9e4b-0d0f3a2e1b7c\"}")).is_some()
+    assert validate_apply_variation_input(cp_val("{\"proposal\":\"bad\"}")).is_none()
+    let motion = validate_check_garment_motion_input(cp_val("{\"version\":\"6f1c5a8e-2d6f-4a0c-9e4b-0d0f3a2e1b7c\"}")) ?? std.json.Value.Null
+    let mc = std.json.Cursor.new(std.json.encode(motion))
+    assert mc.field("angle")?.as_str()? == "front"
+    assert validate_check_garment_motion_input(cp_val(r#"{"version":"6f1c5a8e-2d6f-4a0c-9e4b-0d0f3a2e1b7c","angle":"front","wizard":{"wizardId":"6f1c5a8e-2d6f-4a0c-9e4b-0d0f3a2e1b7c","revision":3,"nodeId":"apparel-12"}}"#)).is_some()
+    assert validate_check_garment_motion_input(cp_val(r#"{"version":"6f1c5a8e-2d6f-4a0c-9e4b-0d0f3a2e1b7c","angle":"right","wizard":{"wizardId":"6f1c5a8e-2d6f-4a0c-9e4b-0d0f3a2e1b7c","revision":3,"nodeId":"clothing"}}"#)).is_none()
+}
+
+test "preview schema validates complete settings and expected state" {
+    let realistic = "{\"portrait\":false,\"exposure\":0,\"key\":100,\"fill\":100,\"ambient\":100,\"edge\":100,\"microrelief\":100,\"reflections\":100,\"nailWindow\":0,\"contactDetail\":0,\"matteFloor\":false,\"diffusion\":0,\"deepDiffusion\":false}"
+    let anime = "{\"azimuth\":-14,\"elevation\":45,\"shadow\":50,\"bands\":50,\"softness\":50,\"warmth\":50,\"faceLight\":50,\"relief\":50,\"highlight\":50,\"ink\":50,\"detailInk\":50,\"surfaceDetail\":0}"
+    let preview = af_json_parse("{\"mode\":\"studio\",\"renderStyle\":\"anime\",\"animeFace\":true,\"animeFaceAvailable\":true,\"animeFaceActive\":true,\"settings\":{\"realistic\":${realistic},\"anime\":${anime}}}") ?? std.json.Value.Null
+    assert validate_preview(preview).is_some()
+    let set = af_json_parse("{\"renderStyle\":\"anime\",\"settings\":{\"ink\":42},\"expected\":${std.json.encode(preview)}}") ?? std.json.Value.Null
+    let parsed = validate_set_preview_input(set)
+    assert parsed.is_some()
+    let cursor = std.json.Cursor.new(std.json.encode(parsed ?? std.json.Value.Null))
+    assert cursor.field("mode")?.as_str()? == "studio"
+    assert validate_set_preview_input(cp_val(r#"{"renderStyle":"clay"}"#)).is_none()
+    assert validate_set_preview_input(cp_val(r#"{"renderStyle":"anime","settings":{"unknown":1}}"#)).is_none()
+    assert validate_set_preview_input(cp_val(r#"{"renderStyle":"anime","settings":{"ink":101}}"#)).is_none()
+    assert validate_set_preview_input(cp_val(r#"{"renderStyle":"realistic","settings":{"portrait":1}}"#)).is_none()
+}

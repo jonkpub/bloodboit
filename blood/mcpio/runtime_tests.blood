@@ -1,0 +1,474 @@
+// Functional tests for native MCP wiring, fallback descriptors, synthetic
+// pairing/authentication, validated calls, cancellation and clean closing.
+namespace humanoit.mcpio
+
+// The integration suite checks all real schemas against the editor. This
+// fixture needs only the native handlers plus one opaque editor operation.
+priv const HAIR_HINT: str = "Read humanoit://hair for the current editor."
+
+priv fn sample_tools() -> std.json.Value {
+    let entries = std.buf.new<std.json.Value>()
+    let names = ["inspect", "capture", "open_panel", "wizard_poll", "list_controls"]
+    for i in 0..59 {
+        let suffix = if i < names.len() { names[i].clone() } else { "sample_$i" }
+        let descriptor = parse("""
+        {"name":"humanoit_$suffix","description":"Synthetic tool",
+         "inputSchema":{"type":"object"},"outputSchema":{"type":"object"},
+         "annotations":{"readOnlyHint":true,"destructiveHint":false,"openWorldHint":false}}
+        """)
+        entries.push(descriptor)
+    }
+    std.json.Value.List(entries)
+}
+
+priv fn test_catalog() -> Option<humanoit.mcp.CatalogData> {
+    let row = Vec.new<(str, std.json.Value)>()
+    row.push(("version", std.json.Value.from_u64(1)))
+    row.push(("tools", sample_tools()))
+    row.push(("guides", humanoit.mcp.json_object_from([])))
+    row.push(("hairBrief", std.json.Value.Str(HAIR_HINT)))
+    humanoit.mcp.catalog_parse(humanoit.mcp.json_object_from(row))
+}
+
+priv fn parse(text: str) -> std.json.Value {
+    humanoit.mcp.json_value_parse(text) ?? std.json.Value.Null
+}
+
+priv fn request_text(id: str, method: str, params_json: str) -> str {
+    let params = humanoit.mcp.json_value_parse(params_json) ?? std.json.Value.Null
+    let out = Vec.new<(str, std.json.Value)>()
+    out.push(("jsonrpc", std.json.Value.Str("2.0")))
+    out.push(("id", std.json.Value.Str(id.clone())))
+    out.push(("method", std.json.Value.Str(method.clone())))
+    out.push(("params", params))
+    std.json.Value.encode(humanoit.mcp.json_object_from(out))
+}
+
+priv fn result_reply(id: str, value: std.json.Value) -> str {
+    let out = Vec.new<(str, std.json.Value)>()
+    out.push(("id", std.json.Value.Str(id.clone())))
+    out.push(("result", value.clone()))
+    std.json.Value.encode(humanoit.mcp.json_object_from(out))
+}
+
+priv fn rpc_event(text: str, now: u64) -> std.json.Value {
+    let out = Vec.new<(str, std.json.Value)>()
+    out.push(("event", std.json.Value.Str("rpc")))
+    out.push(("text", std.json.Value.Str(text.clone())))
+    out.push(("now", std.json.Value.from_u64(now)))
+    humanoit.mcp.json_object_from(out)
+}
+
+priv fn string_event(name: str, fields: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let out = Vec.new<(str, std.json.Value)>()
+    out.push(("event", std.json.Value.Str(name.clone())))
+    for i in 0..fields.len() {
+        out.push((fields[i].0.clone(), fields[i].1.clone()))
+    }
+    humanoit.mcp.json_object_from(out)
+}
+
+priv fn test_runtime() -> Runtime fails { humanoit.mcp.McpError } {
+    let catalog = test_catalog() ?? fail humanoit.mcp.McpError { message: "fallback catalog missing" }
+    let guides: Vec<(str, str)> = [
+        ("guide", "Synthetic assistant guide"),
+        ("beard", "Synthetic beard guide"),
+        ("hair", "Synthetic hair guide"),
+    ]
+    let table = humanoit.mcp.full_fallback_tool_table(catalog.tools)
+    let server = humanoit.mcp.server_new(
+        "http://127.0.0.1:5850",
+        5867,
+        table,
+        catalog.tools,
+        guides,
+        HAIR_HINT,
+        "Synthetic assistant guide",
+        "1.4.0",
+        false,
+    )?
+    Runtime {
+        server,
+        store: .None,
+        profile: .None,
+        server_path: "/srv/mcp/native.mjs",
+        platform: humanoit.mcp.Platform.Other,
+        home: "/fixture/home",
+        local_app_data: .None,
+        xdg_config_home: .None,
+        restored_checked: true,
+        last_now: 1000,
+        running: true,
+        exit_code: 0,
+    }
+}
+
+priv fn fire(mut rt: Runtime, event: std.json.Value) -> Vec<str> needs { std.sys.Fs, std.sys.Random } {
+    let lines = Vec.new<str>()
+    runtime_handle_event(mut rt, event, mut lines)
+    lines
+}
+
+priv fn envelope_values(lines: Vec<str>) -> Vec<std.json.Value> {
+    let out = Vec.new<std.json.Value>()
+    for i in 0..lines.len() {
+        out.push(parse(lines[i].clone()))
+    }
+    out
+}
+
+priv fn rpc_messages(lines: Vec<str>) -> Vec<std.json.Value> {
+    let out = Vec.new<std.json.Value>()
+    for value in envelope_values(lines) {
+        if (humanoit.mcp.json_field(value, "kind") ?? std.json.Value.Null).as_str() == .Some("rpc") {
+            let text = (humanoit.mcp.json_field(value, "text") ?? std.json.Value.Null).as_str() ?? ""
+            out.push(parse(text))
+        }
+    }
+    out
+}
+
+priv fn effects_named(lines: Vec<str>, name: str) -> Vec<std.json.Value> {
+    let out = Vec.new<std.json.Value>()
+    for value in envelope_values(lines) {
+        if (humanoit.mcp.json_field(value, "kind") ?? std.json.Value.Null).as_str() == .Some("effect") {
+            if (humanoit.mcp.json_field(value, "effect") ?? std.json.Value.Null).as_str() == .Some(name.clone()) {
+                out.push(value.clone())
+            }
+        }
+    }
+    out
+}
+
+priv fn result_for(messages: Vec<std.json.Value>, id: str) -> std.json.Value {
+    for i in 0..messages.len() {
+        let id_value = humanoit.mcp.json_field(messages[i], "id") ?? std.json.Value.Null
+        if id_value.as_str() == .Some(id.clone()) {
+            return humanoit.mcp.json_field(messages[i], "result") ?? std.json.Value.Null
+        }
+    }
+    std.json.Value.Null
+}
+
+priv fn tool_text(result: std.json.Value) -> str {
+    let content = humanoit.mcp.json_field(result, "content") ?? std.json.Value.Null
+    if content.at_view(0) is .Some(item) {
+        if (humanoit.mcp.json_field(item.clone(), "text") ?? std.json.Value.Null).as_str() is .Some(text) {
+            return text.clone()
+        }
+    }
+    ""
+}
+
+priv fn has_tool_error(lines: Vec<str>, id: str, message: str) -> bool {
+    for response in rpc_messages(lines) {
+        let response_id = humanoit.mcp.json_field(response, "id") ?? std.json.Value.Null
+        if response_id.as_str() == .Some(id.clone()) {
+            let result = humanoit.mcp.json_field(response, "result") ?? std.json.Value.Null
+            if (humanoit.mcp.json_field(result, "isError") ?? std.json.Value.Null).as_bool() == .Some(true) {
+                if tool_text(result) == message { return true }
+            }
+        }
+    }
+    false
+}
+
+priv fn send_pair(mut rt: Runtime, code: str, port: u64, now: u64) -> Vec<str> needs { std.sys.Fs, std.sys.Random } {
+    let args = Vec.new<(str, std.json.Value)>()
+    args.push(("code", std.json.Value.Str(code.clone())))
+    args.push(("port", std.json.Value.from_u64(port)))
+    let params_obj = Vec.new<(str, std.json.Value)>()
+    params_obj.push(("name", std.json.Value.Str("humanoit_pair")))
+    params_obj.push(("arguments", humanoit.mcp.json_object_from(args)))
+    let text = request_text("pair-1", "tools/call", std.json.Value.encode(humanoit.mcp.json_object_from(params_obj)))
+    fire(mut rt, rpc_event(text, now))
+}
+
+test "bootstrap catalog, guide paths and transport envelopes stay bounded" {
+    let catalog = test_catalog() ?? fail NotFound {}
+    assert catalog.tools.len() == 59
+    let table = humanoit.mcp.full_fallback_tool_table(catalog.tools)
+    assert table.entries.len() == 59
+    let inspect = humanoit.mcp.tool_table_find(table, "humanoit_inspect") ?? fail NotFound {}
+    assert inspect.input_rule == .Inspect && !inspect.handler
+    let capture = humanoit.mcp.tool_table_find(table, "humanoit_capture") ?? fail NotFound {}
+    assert capture.input_rule == .Capture && capture.output_rule == .CaptureOutput && capture.handler
+    let controls = humanoit.mcp.tool_table_find(table, "humanoit_wizard_poll") ?? fail NotFound {}
+    assert controls.output_rule == .HostValidated && controls.handler
+    let list_controls = humanoit.mcp.tool_table_find(table, "humanoit_list_controls") ?? fail NotFound {}
+    assert list_controls.input_rule == .HostValidated && list_controls.output_rule == .HostValidated
+    assert humanoit.mcp.tool_table_find(table, "humanoit_pair") is .None
+    assert humanoit.mcp.tool_table_find(table, "humanoit_editor_catalog") is .None
+    assert GUIDE_PATHS.len() == 17
+    assert guide_path("guide") == .Some("mcp/SKILL.md")
+    assert guide_path("clothing-materials") == .Some("skills/humanoit-clothing/references/materials.md")
+    assert guide_path("missing") is .None
+    for i in 0..GUIDE_PATHS.len() {
+        assert !GUIDE_PATHS[i].1.contains("..")
+        assert !GUIDE_PATHS[i].1.starts_with("/")
+    }
+    let rpc = parse(rpc_envelope("{\"ok\":true}"))
+    assert (humanoit.mcp.json_field(rpc, "kind") ?? std.json.Value.Null).as_str() == .Some("rpc")
+    assert (humanoit.mcp.json_field(rpc, "text") ?? std.json.Value.Null).as_str() == .Some("{\"ok\":true}")
+    let open = parse(open_listener_envelope(5867))
+    assert (humanoit.mcp.json_field(open, "effect") ?? std.json.Value.Null).as_str() == .Some("open_listener")
+    assert (humanoit.mcp.json_field(open, "port") ?? std.json.Value.Null).as_u64() == .Some(5867)
+    let validate = parse(validate_envelope("v1", "input", "humanoit_list_controls", "{}"))
+    assert (humanoit.mcp.json_field(validate, "effect") ?? std.json.Value.Null).as_str() == .Some("validate")
+    assert (humanoit.mcp.json_field(validate, "id") ?? std.json.Value.Null).as_str() == .Some("v1")
+    assert (humanoit.mcp.json_field(parse(fatal_envelope("stop")), "kind") ?? std.json.Value.Null).as_str() == .Some("fatal")
+}
+
+test "runtime initializes, lists tools and guides, and rejects invalid requests" {
+    provide { std.sys.Host } {
+        let rt = test_runtime()?
+        let init_text = request_text("init-1", "initialize", r#"{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"synthetic","version":"1"}}"#)
+        let init_out = fire(mut rt, rpc_event(init_text, 1000))
+        let init_result = result_for(rpc_messages(init_out), "init-1")
+        assert (humanoit.mcp.json_field(init_result, "protocolVersion") ?? std.json.Value.Null).as_str() == .Some("2025-06-18")
+        let info = humanoit.mcp.json_field(init_result, "serverInfo") ?? std.json.Value.Null
+        assert (humanoit.mcp.json_field(info, "name") ?? std.json.Value.Null).as_str() == .Some("humanoit")
+        let unsupported = request_text("init-2", "initialize", r#"{"protocolVersion":"1999-01-01"}"#)
+        let unsupported_out = fire(mut rt, rpc_event(unsupported, 1001))
+        let unsupported_result = result_for(rpc_messages(unsupported_out), "init-2")
+        assert (humanoit.mcp.json_field(unsupported_result, "protocolVersion") ?? std.json.Value.Null).as_str() == .Some("2025-11-25")
+
+        let tools_out = fire(mut rt, rpc_event(request_text("tools-1", "tools/list", "{}"), 1002))
+        let tools_result = result_for(rpc_messages(tools_out), "tools-1")
+        let tools = humanoit.mcp.json_field(tools_result, "tools") ?? std.json.Value.Null
+        assert tools.len() == 60
+        if tools.at_view(0) is .Some(first) {
+            assert (humanoit.mcp.json_field(first, "name") ?? std.json.Value.Null).as_str() == .Some("humanoit_pair")
+        } else { assert false }
+
+        let resources_out = fire(mut rt, rpc_event(request_text("r-1", "resources/list", "{}"), 1003))
+        let resources = humanoit.mcp.json_field(result_for(rpc_messages(resources_out), "r-1"), "resources") ?? std.json.Value.Null
+        assert resources.len() == 3
+        let read_out = fire(mut rt, rpc_event(request_text("r-2", "resources/read", r#"{"uri":"humanoit://guide"}"#), 1004))
+        let contents = humanoit.mcp.json_field(result_for(rpc_messages(read_out), "r-2"), "contents") ?? std.json.Value.Null
+        if contents.at_view(0) is .Some(item) {
+            assert (humanoit.mcp.json_field(item, "text") ?? std.json.Value.Null).as_str() == .Some("Synthetic assistant guide")
+        } else { assert false }
+        let missing_out = fire(mut rt, rpc_event(request_text("r-3", "resources/read", r#"{"uri":"humanoit://missing"}"#), 1005))
+        let missing = rpc_messages(missing_out).get_cloned(0) ?? std.json.Value.Null
+        let missing_error = humanoit.mcp.json_field(missing, "error") ?? std.json.Value.Null
+        assert (humanoit.mcp.json_field(missing_error, "code") ?? std.json.Value.Null).as_i64() == .Some(-32603)
+
+        let prompts_out = fire(mut rt, rpc_event(request_text("p-1", "prompts/list", "{}"), 1006))
+        let prompts = humanoit.mcp.json_field(result_for(rpc_messages(prompts_out), "p-1"), "prompts") ?? std.json.Value.Null
+        assert prompts.len() == 3
+        let hair_out = fire(mut rt, rpc_event(request_text("p-2", "prompts/get", r#"{"name":"hair"}"#), 1007))
+        let hair_messages = humanoit.mcp.json_field(result_for(rpc_messages(hair_out), "p-2"), "messages") ?? std.json.Value.Null
+        if hair_messages.at_view(0) is .Some(message) {
+            let content = humanoit.mcp.json_field(message, "content") ?? std.json.Value.Null
+            assert (humanoit.mcp.json_field(content, "text") ?? std.json.Value.Null).as_str() == .Some(HAIR_HINT)
+        } else { assert false }
+
+        let before_pair = fire(mut rt, rpc_event(request_text("call-1", "tools/call", r#"{"name":"humanoit_inspect","arguments":{}}"#), 1008))
+        assert has_tool_error(before_pair, "call-1", "Enable MCP in Humanoit and call humanoit_pair first.")
+        let bad_pair = fire(mut rt, rpc_event(request_text("pair-bad", "tools/call", r#"{"name":"humanoit_pair","arguments":{"code":"not-a-uuid"}}"#), 1009))
+        assert has_tool_error(bad_pair, "pair-bad", "Invalid pair request.")
+        let malformed = fire(mut rt, rpc_event("{bad", 1010))
+        let malformed_value = rpc_messages(malformed).get_cloned(0) ?? std.json.Value.Null
+        assert (humanoit.mcp.json_field(humanoit.mcp.json_field(malformed_value, "error") ?? std.json.Value.Null, "code") ?? std.json.Value.Null).as_i64() == .Some(-32700)
+        let unknown_method = fire(mut rt, rpc_event(request_text("u-1", "unknown/method", "{}"), 1011))
+        let unknown_error = humanoit.mcp.json_field(rpc_messages(unknown_method).get_cloned(0) ?? std.json.Value.Null, "error") ?? std.json.Value.Null
+        assert (humanoit.mcp.json_field(unknown_error, "message") ?? std.json.Value.Null).as_str() == .Some("Method not found")
+    }
+}
+
+test "runtime pairs with exact origin and proof, routes validated calls, cancels and closes" {
+    provide { std.sys.Host } {
+        let rt = test_runtime()?
+        let code = "6f1c5a8e-2d6f-4a0c-9e4b-0d0f3a2e1b7c"
+        let nonce = "11111111-2222-4333-8444-555555555555"
+        let port: u64 = 15867
+        let pair_out = send_pair(mut rt, code, port, 1100)
+        assert !effects_named(pair_out, "open_listener").is_empty()
+        assert rt.server.bridge.listening
+
+        let bad_origin = Vec.new<(str, std.json.Value)>()
+        bad_origin.push(("id", std.json.Value.from_u64(1)))
+        bad_origin.push(("origin", std.json.Value.Str("https://evil.example")))
+        bad_origin.push(("host", std.json.Value.Str("127.0.0.1:15867")))
+        bad_origin.push(("url", std.json.Value.Str(humanoit.mcp.ENDPOINT.clone())))
+        bad_origin.push(("clients", std.json.Value.from_u64(0)))
+        let rejected = fire(mut rt, string_event("socket_check", bad_origin))
+        let reject_result = effects_named(rejected, "verify_result").get_cloned(0) ?? std.json.Value.Null
+        assert (humanoit.mcp.json_field(reject_result, "accept") ?? std.json.Value.Null).as_bool() == .Some(false)
+
+        let good_check = Vec.new<(str, std.json.Value)>()
+        good_check.push(("id", std.json.Value.from_u64(2)))
+        good_check.push(("origin", std.json.Value.Str("http://127.0.0.1:5850")))
+        good_check.push(("host", std.json.Value.Str("127.0.0.1:15867")))
+        good_check.push(("url", std.json.Value.Str(humanoit.mcp.ENDPOINT.clone())))
+        good_check.push(("clients", std.json.Value.from_u64(0)))
+        let accepted = fire(mut rt, string_event("socket_check", good_check))
+        let accept_result = effects_named(accepted, "verify_result").get_cloned(0) ?? std.json.Value.Null
+        assert (humanoit.mcp.json_field(accept_result, "accept") ?? std.json.Value.Null).as_bool() == .Some(true)
+
+        let open_fields = Vec.new<(str, std.json.Value)>()
+        open_fields.push(("ws", std.json.Value.from_u64(9)))
+        let opened = fire(mut rt, string_event("socket_open", open_fields))
+        let mapped = effects_named(opened, "map_ws").get_cloned(0) ?? std.json.Value.Null
+        let conn = (humanoit.mcp.json_field(mapped, "conn") ?? std.json.Value.Null).as_u64() ?? 0
+        assert conn == 1
+
+        let hello_fields = Vec.new<(str, std.json.Value)>()
+        hello_fields.push(("nonce", std.json.Value.Str(nonce.clone())))
+        let hello_text = std.json.Value.encode(humanoit.mcp.json_object_from(hello_fields))
+        let hello_fields2 = Vec.new<(str, std.json.Value)>()
+        hello_fields2.push(("conn", std.json.Value.from_u64(conn)))
+        hello_fields2.push(("binary", std.json.Value.Bool(false)))
+        hello_fields2.push(("len", std.json.Value.from_u64(hello_text.len())))
+        hello_fields2.push(("text", std.json.Value.Str(hello_text.clone())))
+        let hello_out = fire(mut rt, string_event("socket_message", hello_fields2))
+        let challenge_text = (humanoit.mcp.json_field(effects_named(hello_out, "send_text").get_cloned(0) ?? std.json.Value.Null, "text") ?? std.json.Value.Null).as_str() ?? ""
+        let challenge = parse(challenge_text)
+        assert (humanoit.mcp.json_field(challenge, "signature") ?? std.json.Value.Null).as_str() == .Some(humanoit.mcp.sign(code, nonce, "bridge"))
+
+        let proof_fields = Vec.new<(str, std.json.Value)>()
+        proof_fields.push(("signature", std.json.Value.Str(humanoit.mcp.sign(code, nonce, "editor"))))
+        let proof_text = std.json.Value.encode(humanoit.mcp.json_object_from(proof_fields))
+        let proof_fields2 = Vec.new<(str, std.json.Value)>()
+        proof_fields2.push(("conn", std.json.Value.from_u64(conn)))
+        proof_fields2.push(("binary", std.json.Value.Bool(false)))
+        proof_fields2.push(("len", std.json.Value.from_u64(proof_text.len())))
+        proof_fields2.push(("text", std.json.Value.Str(proof_text.clone())))
+        let proof_out = fire(mut rt, string_event("socket_message", proof_fields2))
+        let catalog_request_text = (humanoit.mcp.json_field(effects_named(proof_out, "send_text").get_cloned(0) ?? std.json.Value.Null, "text") ?? std.json.Value.Null).as_str() ?? ""
+        let catalog_request = parse(catalog_request_text)
+        assert (humanoit.mcp.json_field(catalog_request, "name") ?? std.json.Value.Null).as_str() == .Some("humanoit_editor_catalog")
+        let catalog_id = (humanoit.mcp.json_field(catalog_request, "id") ?? std.json.Value.Null).as_str() ?? ""
+
+        let tools_value = sample_tools()
+        let catalog_entries = Vec.new<(str, std.json.Value)>()
+        catalog_entries.push(("version", std.json.Value.from_u64(1)))
+        catalog_entries.push(("tools", tools_value))
+        catalog_entries.push(("guides", humanoit.mcp.json_object_from(Vec.new<(str, std.json.Value)>())))
+        catalog_entries.push(("hairBrief", std.json.Value.Str("Synthetic live hair brief")))
+        let catalog_reply = result_reply(catalog_id, humanoit.mcp.json_object_from(catalog_entries))
+        let catalog_fields = Vec.new<(str, std.json.Value)>()
+        catalog_fields.push(("conn", std.json.Value.from_u64(conn)))
+        catalog_fields.push(("binary", std.json.Value.Bool(false)))
+        catalog_fields.push(("len", std.json.Value.from_u64(catalog_reply.len())))
+        catalog_fields.push(("text", std.json.Value.Str(catalog_reply.clone())))
+        let catalog_out = fire(mut rt, string_event("socket_message", catalog_fields))
+        let catalog_rpcs = rpc_messages(catalog_out)
+        let pair_result = result_for(catalog_rpcs, "pair-1")
+        let pair_structured = humanoit.mcp.json_field(pair_result, "structuredContent") ?? std.json.Value.Null
+        assert (humanoit.mcp.json_field(pair_structured, "connected") ?? std.json.Value.Null).as_bool() == .Some(true)
+
+        // Valid modeled call.
+        let inspect_request = request_text("i-1", "tools/call", r#"{"name":"humanoit_inspect","arguments":{}}"#)
+        let inspect_out = fire(mut rt, rpc_event(inspect_request, 1300))
+        let packet_text = (humanoit.mcp.json_field(effects_named(inspect_out, "send_text").get_cloned(0) ?? std.json.Value.Null, "text") ?? std.json.Value.Null).as_str() ?? ""
+        let packet = parse(packet_text)
+        let call_id = (humanoit.mcp.json_field(packet, "id") ?? std.json.Value.Null).as_str() ?? ""
+        assert (humanoit.mcp.json_field(packet, "name") ?? std.json.Value.Null).as_str() == .Some("humanoit_inspect")
+        let state_entries = Vec.new<(str, std.json.Value)>()
+        state_entries.push(("access", std.json.Value.Str("inspect")))
+        state_entries.push(("panel", std.json.Value.Str("Body")))
+        state_entries.push(("engine", std.json.Value.Str("epic")))
+        state_entries.push(("busy", std.json.Value.Bool(false)))
+        state_entries.push(("hairColor", std.json.Value.Null))
+        state_entries.push(("garments", std.json.Value.List(std.buf.new<std.json.Value>())))
+        let state_value = humanoit.mcp.json_object_from(state_entries)
+        let inspect_reply = result_reply(call_id, state_value)
+        let inspect_fields = Vec.new<(str, std.json.Value)>()
+        inspect_fields.push(("conn", std.json.Value.from_u64(conn)))
+        inspect_fields.push(("binary", std.json.Value.Bool(false)))
+        inspect_fields.push(("len", std.json.Value.from_u64(inspect_reply.len())))
+        inspect_fields.push(("text", std.json.Value.Str(inspect_reply.clone())))
+        let inspect_done = fire(mut rt, string_event("socket_message", inspect_fields))
+        let inspect_result = result_for(rpc_messages(inspect_done), "i-1")
+        assert humanoit.mcp.json_deep_equal(humanoit.mcp.json_field(inspect_result, "structuredContent") ?? std.json.Value.Null, state_value)
+
+        // Invalid modeled call and unknown tool produce no editor traffic.
+        let bad_panel = fire(mut rt, rpc_event(request_text("bad-1", "tools/call", r#"{"name":"humanoit_open_panel","arguments":{"panel":"Settings"}}"#), 1400))
+        assert has_tool_error(bad_panel, "bad-1", "Invalid editor arguments.")
+        let unknown = fire(mut rt, rpc_event(request_text("bad-2", "tools/call", r#"{"name":"constructor","arguments":{}}"#), 1401))
+        assert has_tool_error(unknown, "bad-2", "Unknown editor command.")
+
+        // Host-Zod-validated input and output for an unmodeled bundled tool.
+        let controls_request = request_text("v-1", "tools/call", r#"{"name":"humanoit_list_controls","arguments":{}}"#)
+        let controls_pending = fire(mut rt, rpc_event(controls_request, 1500))
+        let validate_input = effects_named(controls_pending, "validate").get_cloned(0) ?? std.json.Value.Null
+        assert (humanoit.mcp.json_field(validate_input, "direction") ?? std.json.Value.Null).as_str() == .Some("input")
+        assert (humanoit.mcp.json_field(validate_input, "name") ?? std.json.Value.Null).as_str() == .Some("humanoit_list_controls")
+        let input_validation_id = (humanoit.mcp.json_field(validate_input, "id") ?? std.json.Value.Null).as_str() ?? ""
+        let input_reply_fields = Vec.new<(str, std.json.Value)>()
+        input_reply_fields.push(("id", std.json.Value.Str(input_validation_id.clone())))
+        input_reply_fields.push(("ok", std.json.Value.Bool(true)))
+        input_reply_fields.push(("json", std.json.Value.Str("{\"offset\":0,\"limit\":50}")))
+        let input_validated = fire(mut rt, string_event("validation_result", input_reply_fields))
+        let controls_packet_text = (humanoit.mcp.json_field(effects_named(input_validated, "send_text").get_cloned(0) ?? std.json.Value.Null, "text") ?? std.json.Value.Null).as_str() ?? ""
+        let controls_packet = parse(controls_packet_text)
+        let controls_call_id = (humanoit.mcp.json_field(controls_packet, "id") ?? std.json.Value.Null).as_str() ?? ""
+        let controls_args = humanoit.mcp.json_field(controls_packet, "args") ?? std.json.Value.Null
+        assert (humanoit.mcp.json_field(controls_args, "limit") ?? std.json.Value.Null).as_u64() == .Some(50)
+        let controls_result = parse(r#"{"total":0,"offset":0,"controls":[]}"#)
+        let controls_reply = result_reply(controls_call_id, controls_result)
+        let controls_fields = Vec.new<(str, std.json.Value)>()
+        controls_fields.push(("conn", std.json.Value.from_u64(conn)))
+        controls_fields.push(("binary", std.json.Value.Bool(false)))
+        controls_fields.push(("len", std.json.Value.from_u64(controls_reply.len())))
+        controls_fields.push(("text", std.json.Value.Str(controls_reply.clone())))
+        let controls_output = fire(mut rt, string_event("socket_message", controls_fields))
+        let validate_output = effects_named(controls_output, "validate").get_cloned(0) ?? std.json.Value.Null
+        assert (humanoit.mcp.json_field(validate_output, "direction") ?? std.json.Value.Null).as_str() == .Some("output")
+        assert (humanoit.mcp.json_field(validate_output, "id") ?? std.json.Value.Null).as_str() == .Some(controls_call_id.clone())
+        let output_reply_fields = Vec.new<(str, std.json.Value)>()
+        output_reply_fields.push(("id", std.json.Value.Str(controls_call_id.clone())))
+        output_reply_fields.push(("ok", std.json.Value.Bool(true)))
+        output_reply_fields.push(("json", std.json.Value.Str(std.json.Value.encode(controls_result))))
+        let output_validated = fire(mut rt, string_event("validation_result", output_reply_fields))
+        let controls_done = result_for(rpc_messages(output_validated), "v-1")
+        assert humanoit.mcp.json_deep_equal(humanoit.mcp.json_field(controls_done, "structuredContent") ?? std.json.Value.Null, controls_result)
+
+        let invalid_controls_request = request_text("v-2", "tools/call", r#"{"name":"humanoit_list_controls","arguments":{"limit":0}}"#)
+        let invalid_pending = fire(mut rt, rpc_event(invalid_controls_request, 1600))
+        let validate_invalid = effects_named(invalid_pending, "validate").get_cloned(0) ?? std.json.Value.Null
+        let invalid_id = (humanoit.mcp.json_field(validate_invalid, "id") ?? std.json.Value.Null).as_str() ?? ""
+        let invalid_reply_fields = Vec.new<(str, std.json.Value)>()
+        invalid_reply_fields.push(("id", std.json.Value.Str(invalid_id.clone())))
+        invalid_reply_fields.push(("ok", std.json.Value.Bool(false)))
+        invalid_reply_fields.push(("error", std.json.Value.Str("Invalid editor arguments.")))
+        let invalid_done = fire(mut rt, string_event("validation_result", invalid_reply_fields))
+        assert has_tool_error(invalid_done, "v-2", "Invalid editor arguments.")
+
+        // Cancellation replies with the standard error and drains a sent read.
+        let cancel_request = request_text("c-1", "tools/call", r#"{"name":"humanoit_inspect","arguments":{}}"#)
+        let cancel_out = fire(mut rt, rpc_event(cancel_request, 1700))
+        let cancel_packet_text = (humanoit.mcp.json_field(effects_named(cancel_out, "send_text").get_cloned(0) ?? std.json.Value.Null, "text") ?? std.json.Value.Null).as_str() ?? ""
+        let cancel_packet = parse(cancel_packet_text)
+        let cancel_call_id = (humanoit.mcp.json_field(cancel_packet, "id") ?? std.json.Value.Null).as_str() ?? ""
+        let cancel_notice = Vec.new<(str, std.json.Value)>()
+        cancel_notice.push(("jsonrpc", std.json.Value.Str("2.0")))
+        cancel_notice.push(("method", std.json.Value.Str("notifications/cancelled")))
+        let cancel_params = Vec.new<(str, std.json.Value)>()
+        cancel_params.push(("requestId", std.json.Value.Str("c-1")))
+        cancel_notice.push(("params", humanoit.mcp.json_object_from(cancel_params)))
+        let cancel_notice_text = std.json.Value.encode(humanoit.mcp.json_object_from(cancel_notice))
+        let cancelled_out = fire(mut rt, rpc_event(cancel_notice_text, 1701))
+        assert has_tool_error(cancelled_out, "c-1", humanoit.mcp.COMMAND_CANCELLED.clone())
+        let drain_reply = result_reply(cancel_call_id, state_value)
+        let drain_fields = Vec.new<(str, std.json.Value)>()
+        drain_fields.push(("conn", std.json.Value.from_u64(conn)))
+        drain_fields.push(("binary", std.json.Value.Bool(false)))
+        drain_fields.push(("len", std.json.Value.from_u64(drain_reply.len())))
+        drain_fields.push(("text", std.json.Value.Str(drain_reply.clone())))
+        let drained = fire(mut rt, string_event("socket_message", drain_fields))
+        assert rpc_messages(drained).is_empty()
+        assert rt.server.bridge.pending is .None
+
+        // Unauthenticated origin checks fail closed; closing releases the listener.
+        let close_fields = Vec.new<(str, std.json.Value)>()
+        let eof_lines = fire(mut rt, string_event("eof", close_fields))
+        assert !effects_named(eof_lines, "close_listener").is_empty()
+        let envelopes = envelope_values(eof_lines)
+        let last = envelopes.get_cloned(envelopes.len() - 1) ?? std.json.Value.Null
+        assert (humanoit.mcp.json_field(last, "effect") ?? std.json.Value.Null).as_str() == .Some("exit")
+        assert !rt.running && rt.exit_code == 0 && !rt.server.bridge.listening
+    }
+}

@@ -1,0 +1,193 @@
+// Port of src/character/surface.js
+namespace humanoit.facemesh
+
+pub struct OriginalLayout {
+    pub indices: Vec<u32>
+    pub base_index: Vec<u32>
+    pub uv: Vec<f32>
+    pub source: Vec<u32>
+}
+
+pub struct LayoutData {
+    pub indices: Vec<u32>
+    pub base_index: Vec<u32>
+    pub uv: Vec<f32>
+    pub native_only: bool = false
+    pub lining_faces: Option<Vec<u32>> = .None
+    pub original_layout: Option<OriginalLayout> = .None
+    pub tile_uv: Vec<f32> = []
+    pub lining: Option<Vec<u8>> = .None
+}
+
+pub fn triangulate(quads: [u32], diagonal: [u8]) -> Vec<u32> fails { Error } {
+    if quads.len() % 4 != 0 { fail Error { message: "Invalid quad count" } }
+    let indices = Vec.filled<u32>(6 * quads.len() / 4, 0)
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < quads.len() {
+        let flip: u8 = if i / 4 < diagonal.len() { diagonal[i / 4] } else { 0 }
+        if flip > 1 { fail Error { message: "Invalid quad diagonal" } }
+        let f = flip.to_u64()
+        indices[j] = quads[i]
+        indices[j + 1] = quads[i + 1]
+        indices[j + 2] = quads[i + 2 + f]
+        indices[j + 3] = quads[i + f]
+        indices[j + 4] = quads[i + 2]
+        indices[j + 5] = quads[i + 3]
+        i += 4
+        j += 6
+    }
+    indices
+}
+
+pub fn apply_layout(mut data: LayoutData, bytes: [u8]) -> () fails { Error } {
+    let offset = data.indices.len() * 4
+    if bytes.len() < offset { fail Error { message: "Invalid layout size" } }
+    let remain = bytes.len() - offset
+    if remain % 12 != 0 { fail Error { message: "Invalid layout size" } }
+    let rows = remain / 12
+    if rows < data.base_index.len() || rows > data.indices.len() {
+        fail Error { message: "Invalid layout size" }
+    }
+    let mapped = Vec.filled<u32>(data.indices.len(), 0)
+    let k: u64 = 0
+    while k < data.indices.len() {
+        mapped[k] = std.bytes.load_u32_le(bytes, 4 * k)
+        k += 1
+    }
+    let source = Vec.filled<u32>(rows, 0)
+    let i: u64 = 0
+    while i < rows {
+        source[i] = std.bytes.load_u32_le(bytes, offset + 4 * i)
+        i += 1
+    }
+    let native = Vec.filled<f32>(2 * rows, 0.0)
+    let n: u64 = 0
+    while n < 2 * rows {
+        let bits = std.bytes.load_u32_le(bytes, offset + 4 * rows + 4 * n)
+        native[n] = std.f32.from_bits(bits)
+        n += 1
+    }
+    let weld = Vec.filled<u32>(rows, 0)
+    let tile_uv = Vec.filled<f32>(2 * rows, 0.0)
+    let r: u64 = 0
+    while r < rows {
+        let id = source[r].to_u64()
+        if id >= data.base_index.len() || (r < data.base_index.len() && id != r) {
+            fail Error { message: "Invalid layout source" }
+        }
+        weld[r] = data.base_index[id]
+        if !data.native_only {
+            if 2 * id + 1 >= data.uv.len() { fail Error { message: "Invalid layout source" } }
+            tile_uv[2 * r] = (data.uv[2 * id].to_f64() * 0.5).to_f32()
+            tile_uv[2 * r + 1] = data.uv[2 * id + 1]
+        }
+        r += 1
+    }
+    let m: u64 = 0
+    while m < data.indices.len() {
+        let source_row = mapped[m].to_u64()
+        if source_row >= rows || source[source_row] != data.indices[m] {
+            fail Error { message: "Layout changed triangle correspondence" }
+        }
+        m += 1
+    }
+    if data.native_only {
+        let c: u64 = 0
+        while c < 2 * rows {
+            tile_uv[c] = native[c]
+            c += 1
+        }
+    } else {
+        data.original_layout = .Some(OriginalLayout {
+            indices: data.indices.clone(),
+            base_index: data.base_index.clone(),
+            uv: data.uv.clone(),
+            source: source.clone(),
+        })
+    }
+    data.indices = mapped
+    data.base_index = weld
+    data.uv = native
+    data.tile_uv = tile_uv
+    if data.native_only {
+        match data.lining_faces {
+            .Some(faces) => split_lining(mut data, faces.view_of())?,
+            .None => {}
+        }
+    }
+}
+
+pub fn split_lining(mut data: LayoutData, faces: [u32]) -> () fails { Error } {
+    let inner = Vec.filled<u8>(data.indices.len() / 3, 0)
+    for face in faces {
+        if face.to_u64() >= inner.len() { fail Error { message: "Invalid oral material face" } }
+        inner[face.to_u64()] = 1
+    }
+    let outside = Vec.filled<u8>(data.base_index.len(), 0)
+    let duplicates = Map.new<u32, u64>()
+    let i: u64 = 0
+    while i < data.indices.len() {
+        let id = data.indices[i].to_u64()
+        if i / 3 >= inner.len() || id >= outside.len() {
+            fail Error { message: "Invalid oral material face" }
+        }
+        if inner[i / 3] == 0 { outside[id] = 1 }
+        i += 1
+    }
+    for face in faces {
+        let start = face.to_u64() * 3
+        let j: u64 = 0
+        while j < 3 {
+            if start + j >= data.indices.len() { fail Error { message: "Invalid oral material face" } }
+            let id = data.indices[start + j]
+            let idu = id.to_u64()
+            if outside[idu] != 0 && !duplicates.contains(id) {
+                duplicates.insert(id, data.base_index.len() + duplicates.len())
+            }
+            j += 1
+        }
+    }
+    let n = data.base_index.len() + duplicates.len()
+    let rows = Vec.filled<u32>(n, 0)
+    let coords = Vec.filled<f32>(2 * n, 0.0)
+    let lining = Vec.filled<u8>(n, 0)
+    let a: u64 = 0
+    while a < data.base_index.len() {
+        rows[a] = data.base_index[a]
+        a += 1
+    }
+    let b: u64 = 0
+    while b < data.uv.len() && b < coords.len() {
+        coords[b] = data.uv[b]
+        b += 1
+    }
+    for key in duplicates.keys_view() {
+        let j = duplicates.lookup(key) ?? 0
+        let id = key.to_u64()
+        if id >= data.base_index.len() || 2 * id + 1 >= data.uv.len() || 2 * j + 1 >= coords.len() {
+            fail Error { message: "Invalid oral material face" }
+        }
+        rows[j] = data.base_index[id]
+        coords[2 * j] = data.uv[2 * id]
+        coords[2 * j + 1] = data.uv[2 * id + 1]
+    }
+    for face in faces {
+        let start = face.to_u64() * 3
+        let j: u64 = 0
+        while j < 3 {
+            let id = data.indices[start + j]
+            let next = match duplicates.lookup(id) {
+                .Some(v) => v.to_u32(),
+                .None => id,
+            }
+            data.indices[start + j] = next
+            lining[next.to_u64()] = 1
+            j += 1
+        }
+    }
+    data.base_index = rows
+    data.tile_uv = coords.clone()
+    data.uv = coords
+    data.lining = .Some(lining)
+}

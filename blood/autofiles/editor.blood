@@ -1,0 +1,428 @@
+// Port of src/automation/editor.js
+// Command authorization, modal busy checks, direct editor transitions and
+// state serialization. Module loading and live editor mutations are host IO.
+namespace humanoit.autofiles
+
+@derive(Eq, Show)
+pub struct EditorError {
+    pub message: str
+}
+
+pub fn editor_fail(message: str) fails { EditorError } {
+    fail EditorError { message: message.clone() }
+}
+
+@derive(Eq, Copy, Show)
+pub enum EditorAccess {
+    Inspect
+    Control
+}
+
+pub fn editor_access_name(access: EditorAccess) -> str {
+    match access {
+        .Inspect => "inspect",
+        .Control => "control",
+    }
+}
+
+pub fn parse_editor_access(value: str) -> Option<EditorAccess> {
+    match value {
+        "inspect" => .Some(.Inspect),
+        "control" => .Some(.Control),
+        _ => .None,
+    }
+}
+
+@derive(Eq, Copy, Show)
+pub enum OpenDialog {
+    None
+    Generic
+    Settings
+}
+
+@derive(Eq, Copy, Show)
+pub struct EditorFlags {
+    pub dialog: OpenDialog
+    pub loading: bool
+    pub active_project_name: bool
+    pub clothing_baking: bool
+    pub clothing_draft: bool
+    pub hair_preview: bool
+    pub comparing: bool
+    pub pending: bool
+}
+
+pub fn no_editor_flags() -> EditorFlags {
+    EditorFlags {
+        dialog: .None, loading: false, active_project_name: false,
+        clothing_baking: false, clothing_draft: false, hair_preview: false,
+        comparing: false, pending: false,
+    }
+}
+
+pub fn editor_busy_reason(flags: EditorFlags, name: str) -> Option<str> {
+    match flags.dialog {
+        .Settings => return .Some("Close Settings before requesting edits."),
+        .Generic => return .Some("Finish the open dialog first."),
+        .None => {}
+    }
+    if name == "humanoit_wizard_poll" { return .None }
+    if flags.loading { return .Some("Wait for the editor to finish loading.") }
+    if name == "humanoit_save_project" && flags.active_project_name {
+        return .Some("Finish renaming the project before saving.")
+    }
+    if flags.clothing_baking && name != "humanoit_garment_bake_status" && name != "humanoit_cancel_garment_bake" {
+        return .Some("Wait for the clothing bake to finish.")
+    }
+    if flags.clothing_draft { return .Some("Finish the clothing edit first.") }
+    if flags.hair_preview { return .Some("Finish the hair preview first.") }
+    if flags.comparing { return .Some("Exit comparison mode first.") }
+    if flags.pending { return .Some("Finish the active edit first.") }
+    .None
+}
+
+@derive(Eq, Copy, Show)
+pub struct EditorOptions {
+    pub capture: bool
+    pub files: bool
+}
+
+pub fn no_editor_options() -> EditorOptions { EditorOptions { capture: false, files: false } }
+
+pub fn editor_handler_group(name: str) -> Option<str> {
+    if af_in_editor(["humanoit_vary", "humanoit_apply_variation"], name) {
+        return .Some("variation")
+    }
+    if af_in_editor(["humanoit_get_preview", "humanoit_set_preview", "humanoit_list_controls",
+        "humanoit_set_controls", "humanoit_set_pose", "humanoit_smooth_face",
+        "humanoit_measurements", "humanoit_measure_extremity",
+        "humanoit_check_garment_motion", "humanoit_capture"], name) {
+        return .Some("controls")
+    }
+    if af_in_editor(["humanoit_import_beard_fit", "humanoit_list_projects",
+        "humanoit_open_project", "humanoit_save_project", "humanoit_export"], name) {
+        return .Some("files")
+    }
+    if af_in_editor(["humanoit_fit_mesh", "humanoit_apply_fit"], name) { return .Some("fit") }
+    if af_in_editor(["humanoit_head_overview", "humanoit_fit_head", "humanoit_verify_head",
+        "humanoit_apply_head_fit"], name) { return .Some("headfit") }
+    if af_in_editor(["humanoit_inspect_garment_material", "humanoit_set_garment_map",
+        "humanoit_create_garment_maps"], name) { return .Some("garmentMaps") }
+    if name == "humanoit_garment_fit_map" { return .Some("garmentFit") }
+    if name == "humanoit_capture_garment_detail" { return .Some("garmentCapture") }
+    if name == "humanoit_import_garment" { return .Some("garmentImport") }
+    if af_in_editor(["humanoit_bake_garment", "humanoit_garment_bake_status",
+        "humanoit_cancel_garment_bake"], name) { return .Some("garmentBake") }
+    if af_in_editor(["humanoit_wizard_poll", "humanoit_wizard_image",
+        "humanoit_wizard_update", "humanoit_wizard_publish"], name) { return .Some("wizard") }
+    if af_in_editor(["humanoit_read_pattern", "humanoit_set_pattern", "humanoit_list_outfit",
+        "humanoit_wear_garment", "humanoit_set_outfit_visibility", "humanoit_adjust_garment",
+        "humanoit_remove_garment", "humanoit_inspect_sewing"], name) { return .Some("outfit") }
+    if af_in_editor(["humanoit_list_hairstyles", "humanoit_apply_hairstyle",
+        "humanoit_curl_hair", "humanoit_groom_hair"], name) { return .Some("groom") }
+    if af_in_editor(["humanoit_measure_hair_guides", "humanoit_design_hair",
+        "humanoit_apply_hair_design", "humanoit_fit_hair_groups"], name) { return .Some("design") }
+    if af_in_editor(["humanoit_list_face_groom", "humanoit_clear_face_groom",
+        "humanoit_paint_face_hair"], name) { return .Some("faceGroom") }
+    .None
+}
+
+priv fn af_in_editor(items: [str], name: str) -> bool {
+    for i in 0..items.len() { if items[i] == name { return true } }
+    false
+}
+
+pub fn editor_handler_module(group: str) -> Option<str> {
+    match group {
+        "variation" => .Some("./variation.js"),
+        "design" => .Some("./design.js"),
+        "controls" => .Some("./controls.js"),
+        "files" => .Some("./files.js"),
+        "wizard" => .Some("./wizard.js"),
+        "faceGroom" => .Some("./face-groom.js"),
+        "groom" => .Some("./groom.js"),
+        "outfit" => .Some("./outfit.js"),
+        "garmentMaps" => .Some("./garment-maps.js"),
+        "garmentFit" => .Some("./garment-fit.js"),
+        "garmentCapture" => .Some("./garment-capture.js"),
+        "garmentImport" => .Some("./garment-import.js"),
+        "garmentBake" => .Some("./garment-bake.js"),
+        "headfit" => .Some("./headfit.js"),
+        "fit" => .Some("./fit.js"),
+        _ => .None,
+    }
+}
+
+pub fn register_fit_cleanup(registry: Vec<str>, id: str) -> Vec<str> {
+    for i in 0..registry.len() {
+        if registry[i] == id { return registry.clone() }
+    }
+    let next = Vec.new<str>()
+    for i in 0..registry.len() { next.push(registry[i].clone()) }
+    next.push(id.clone())
+    next
+}
+
+pub fn clear_pending_fit(registry: Vec<str>) -> Vec<str> {
+    let invoked = Vec.new<str>()
+    for i in 0..registry.len() { invoked.push(registry[i].clone()) }
+    invoked
+}
+
+priv fn editor_open_panel_input(value: std.json.Value) -> Option<std.json.Value> {
+    if !value.is_object() || !af_json_object_exact_keys(value, ["panel"]) { return .None }
+    let panel = (af_json_field(value, "panel") ?? return .None).as_str() ?? return .None
+    if panel != "Body" && panel != "Hair" && panel != "Clothing" { return .None }
+    let out = Vec.new<(str, std.json.Value)>()
+    out.push(("panel", std.json.Value.Str(panel)))
+    .Some(af_json_object_from(out))
+}
+
+priv fn editor_color_field(value: std.json.Value, key: str) -> Option<str> {
+    let s = (af_json_field(value, key) ?? return .None).as_str() ?? return .None
+    if !is_hex_color(s) { return .None }
+    .Some(s)
+}
+
+priv fn editor_direct_input(name: str, value: std.json.Value) -> Option<std.json.Value> {
+    if name == "humanoit_inspect" {
+        if !value.is_object() || !af_json_object_exact_keys(value, []) { return .None }
+        return .Some(af_json_object_from(Vec.new<(str, std.json.Value)>()))
+    }
+    if name == "humanoit_open_panel" { return editor_open_panel_input(value) }
+    if name == "humanoit_set_hair_color" {
+        if !value.is_object() || !af_json_object_exact_keys(value, ["color"]) { return .None }
+        let color = editor_color_field(value, "color") ?? return .None
+        let out = Vec.new<(str, std.json.Value)>()
+        out.push(("color", std.json.Value.Str(color)))
+        return .Some(af_json_object_from(out))
+    }
+    if name == "humanoit_set_garment_color" {
+        if !value.is_object() || !af_json_object_exact_keys(value, ["garment", "color"]) { return .None }
+        let garment = (af_json_field(value, "garment") ?? return .None).as_str() ?? return .None
+        if !is_garment_id(garment) { return .None }
+        let color = editor_color_field(value, "color") ?? return .None
+        let out = Vec.new<(str, std.json.Value)>()
+        out.push(("garment", std.json.Value.Str(garment)))
+        out.push(("color", std.json.Value.Str(color)))
+        return .Some(af_json_object_from(out))
+    }
+    .None
+}
+
+// Only authorize commands with a complete native schema. The live editor
+// continues to validate other command groups in their host modules.
+pub fn editor_parse_command(name: str, input: std.json.Value) -> Option<std.json.Value> {
+    if !proto_command_exists(name) { return .None }
+    if controls_operation(name) is .Some(_) || name == "humanoit_vary" ||
+        name == "humanoit_apply_variation" { return validate_control_input(name, input) }
+    if name == "humanoit_fit_mesh" || name == "humanoit_apply_fit" {
+        return validate_fit_input(name, input)
+    }
+    if name == "humanoit_import_beard_fit" || name == "humanoit_list_projects" ||
+        name == "humanoit_open_project" || name == "humanoit_save_project" ||
+        name == "humanoit_export" { return validate_file_input(name, input) }
+    if name == "humanoit_wizard_poll" || name == "humanoit_wizard_image" ||
+        name == "humanoit_wizard_update" || name == "humanoit_wizard_publish" {
+        return wizard_validate_input(name, input)
+    }
+    if name == "humanoit_inspect" || name == "humanoit_open_panel" ||
+        name == "humanoit_set_hair_color" || name == "humanoit_set_garment_color" {
+        return editor_direct_input(name, input)
+    }
+    .None
+}
+
+pub struct EditorAuthorization {
+    pub grant: Grant
+    pub handler_group: Option<str>
+    pub input: std.json.Value
+}
+
+pub fn authorize_editor_command(flags: EditorFlags, access: EditorAccess, name: str,
+    input: std.json.Value, options: EditorOptions) -> EditorAuthorization fails { EditorError } {
+    if !proto_command_exists(name) { fail EditorError { message: "Unknown editor tool." } }
+    let parsed = editor_parse_command(name, input) ?? fail EditorError { message: "Invalid editor arguments." }
+    let reason = editor_busy_reason(flags, name)
+    let grant = permission_of_json(name, .Some(parsed.clone()))
+    if grant != .Inspect {
+        if access != .Control {
+            fail EditorError { message: "Inspect only. Ask the user to check Allow editor control in Settings → Integrations → AI assistant (MCP), then close Settings." }
+        }
+        let intensive = af_json_truthy_field(parsed, "intensive")
+        let capture_required = grant == .Capture || name == "humanoit_head_overview" ||
+            name == "humanoit_verify_head" || (name == "humanoit_fit_head" && intensive)
+        if capture_required && !options.capture {
+            fail EditorError { message: "Ask the user to allow viewport captures in MCP settings." }
+        }
+        let files_required = grant == .Files || wizard_needs_files(name, parsed)
+        if files_required && !options.files {
+            fail EditorError { message: "Ask the user to allow project files in MCP settings." }
+        }
+        if reason is .Some(message) { fail EditorError { message: message.clone() } }
+    }
+    let handler = editor_handler_group(name)
+    EditorAuthorization { grant, handler_group: handler, input: parsed }
+}
+
+@derive(Eq, Show)
+pub struct ProjectTarget {
+    pub origin_file: Option<str>
+    pub origin_folder: Option<str>
+    pub origin_version: Option<str>
+    pub files_folder: Option<str>
+}
+
+pub fn same_project_target(a: ProjectTarget, b: ProjectTarget) -> bool {
+    a.origin_file == b.origin_file && a.origin_folder == b.origin_folder &&
+        a.origin_version == b.origin_version && a.files_folder == b.files_folder
+}
+
+@derive(Eq, Show)
+pub struct BrushSnapshot {
+    pub origin_id: u64
+    pub state_id: u64
+    pub body_id: u64
+    pub model_id: u64
+    pub face_state: str
+}
+
+pub fn same_brush_snapshot(a: BrushSnapshot, b: BrushSnapshot) -> bool {
+    a.origin_id == b.origin_id && a.state_id == b.state_id &&
+        a.body_id == b.body_id && a.model_id == b.model_id && a.face_state == b.face_state
+}
+
+pub fn editor_guard_message(flags: EditorFlags, name: str, target_changed: bool,
+    brush_changed: bool) -> Option<str> {
+    if editor_busy_reason(flags, name) is .Some(reason) { return .Some(reason) }
+    if target_changed {
+        return .Some("The active project changed. Verify the working file before saving.")
+    }
+    if brush_changed {
+        return .Some("The character changed. Inspect the face and preview the brush again.")
+    }
+    .None
+}
+
+@derive(Eq, Show)
+pub struct GarmentColor {
+    pub id: str
+    pub color: str
+}
+
+@derive(Eq, Show)
+pub struct ProjectsState {
+    pub source: Option<str>
+    pub writable: bool
+}
+
+@derive(Eq, Show)
+pub struct EditorState {
+    pub access: EditorAccess
+    pub tab: str
+    pub engine: str
+    pub busy_reason: Option<str>
+    pub options: EditorOptions
+    pub projects: Option<ProjectsState>
+    pub hair: str
+    pub hair_color: Option<str>
+    pub garments: Vec<GarmentColor>
+}
+
+pub fn editor_hair_color(engine: str, hair: str, color: Option<str>) -> Option<str> {
+    if engine != "epic" { return .None }
+    if hair != "crop" && hair != "bun" && hair != "studio" { return .None }
+    match color {
+        .Some(c) => if c.is_empty() { .None } else { .Some(c.clone()) },
+        .None => .None,
+    }
+}
+
+pub fn editor_state_json(state: EditorState) -> std.json.Value {
+    let out = Vec.new<(str, std.json.Value)>()
+    out.push(("access", std.json.Value.Str(editor_access_name(state.access).clone())))
+    out.push(("panel", std.json.Value.Str(state.tab.clone())))
+    out.push(("engine", std.json.Value.Str(state.engine.clone())))
+    out.push(("busy", std.json.Value.Bool(state.busy_reason is .Some(_))))
+    if state.busy_reason is .Some(reason) {
+        out.push(("busyReason", std.json.Value.Str(reason.clone())))
+    }
+    if state.access == .Control {
+        out.push(("files", std.json.Value.Bool(state.options.files)))
+        out.push(("capture", std.json.Value.Bool(state.options.capture)))
+    }
+    if state.projects is .Some(projects) {
+        let pe = Vec.new<(str, std.json.Value)>()
+        if projects.source is .Some(source) {
+            pe.push(("source", std.json.Value.Str(source.clone())))
+        } else {
+            pe.push(("source", std.json.Value.Null))
+        }
+        pe.push(("writable", std.json.Value.Bool(projects.writable)))
+        out.push(("projects", af_json_object_from(pe)))
+    }
+    let hair = editor_hair_color(state.engine, state.hair, state.hair_color)
+    if hair is .Some(color) {
+        out.push(("hairColor", std.json.Value.Str(color.clone())))
+    } else {
+        out.push(("hairColor", std.json.Value.Null))
+    }
+    let garments = std.buf.new<std.json.Value>()
+    for i in 0..state.garments.len() {
+        let g = state.garments[i].clone()
+        let ge = Vec.new<(str, std.json.Value)>()
+        ge.push(("id", std.json.Value.Str(g.id.clone())))
+        ge.push(("color", std.json.Value.Str(g.color.clone())))
+        garments.push(af_json_object_from(ge))
+    }
+    out.push(("garments", std.json.Value.List(garments)))
+    af_json_object_from(out)
+}
+
+pub fn direct_open_panel(engine: str, panel: str, tab_after: Option<str>) -> str fails { EditorError } {
+    if panel == "Hair" && engine != "epic" {
+        fail EditorError { message: "Hair is unavailable for this character." }
+    }
+    if tab_after is .None || (tab_after ?? "") != panel {
+        fail EditorError { message: "Could not open this panel." }
+    }
+    panel.clone()
+}
+
+pub fn direct_set_hair_color(engine: str, hair: str, current_color: Option<str>,
+    color: str, editor_accepted: bool) -> Option<str> fails { EditorError } {
+    if editor_hair_color(engine, hair, current_color) is .None {
+        fail EditorError { message: "Apply a hairstyle before changing its color." }
+    }
+    if !editor_accepted { fail EditorError { message: "The editor rejected this hair color." } }
+    .Some(color.clone())
+}
+
+pub fn direct_set_garment_color(garments: Vec<GarmentColor>, garment: str,
+    color: str, editor_accepted: bool) -> Vec<GarmentColor> fails { EditorError } {
+    let target_index = index_of_garment(garments, garment)
+    if target_index is .None {
+        fail EditorError { message: "Unknown garment. Inspect the current outfit again." }
+    }
+    let index = target_index ?? 0
+    let current = garments[index].clone()
+    if !editor_accepted || current.color.ascii_lower_str() != color.ascii_lower_str() {
+        fail EditorError { message: "The editor rejected this dye." }
+    }
+    let updated = Vec.new<GarmentColor>()
+    for i in 0..garments.len() {
+        if i == index {
+            updated.push(GarmentColor { id: garment.clone(), color: color.clone() })
+        } else {
+            updated.push(garments[i].clone())
+        }
+    }
+    updated
+}
+
+priv fn index_of_garment(garments: Vec<GarmentColor>, garment: str) -> Option<u64> {
+    for i in 0..garments.len() {
+        if garments[i].id == garment { return .Some(i) }
+    }
+    .None
+}

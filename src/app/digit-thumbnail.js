@@ -1,32 +1,58 @@
+import {engine,input,invoke,output,request} from '../blood.js'
 import * as T from 'three'
-import {createPoser} from '../posing/index.js'
-import {createExtremities} from '../extremities/index.js'
-import {createSurface,studioLook} from '../studio/fabric.js'
-import {makeLight} from '../studio/rig-light.js'
-import {createToeRefinement} from '../extremities/toe-refinement.js'
-import {contactSurface} from '../studio/contact-surface.js'
 
-const width=224,height=168
+const {width,height,cache_limit,idle_ms,release_ms,unavailable,character_error}=request('digitpanel.settings')
 const cache=new Map()
-const idle=fn=>window.requestIdleCallback?window.requestIdleCallback(fn,{timeout:750}):requestAnimationFrame(fn)
+const idle=fn=>window.requestIdleCallback?window.requestIdleCallback(fn,{timeout:idle_ms}):requestAnimationFrame(fn)
+const floats=data=>input(Float64Array,data)
 
-export function fitThumbnail(camera,box){
-  const v=new T.Vector3()
-  const size=box.getSize(v)
-  const half=Math.max(size.y,size.x*height/width)*.55
-  const center=box.getCenter(v)
-  center.z=0
-  camera.position.add(center.applyQuaternion(camera.quaternion))
-  camera.right=half*width/height;camera.left=-camera.right
-  camera.top=half;camera.bottom=-half
+function updateCamera(camera,frame){
+  const {left,right,top,bottom,near,far}=frame
+  Object.assign(camera,{left,right,top,bottom,near,far})
+  camera.position.copy(frame.position)
+  camera.quaternion.copy(frame.quaternion)
   camera.updateProjectionMatrix()
   camera.updateMatrixWorld()
   return camera
 }
 
+export function fitThumbnail(camera,box){
+  const {x,y,z,w}=camera.quaternion
+  const frame=request('digitpanel.thumbnail.fit',{
+    position:camera.position,rotation:{x,y,z,w},low:box.min,high:box.max,near:camera.near,far:camera.far,
+  })
+  return updateCamera(camera,frame)
+}
+
+// Only the small camera and lighting description is JSON. Geometry stays
+// in typed buffers, including any raised nail meshes in world coordinates.
+export function thumbnailFrame(part,body,positions,side,plates=[]){
+  const hand=part==='hand'
+  const names=new TextEncoder().encode(JSON.stringify(hand?body.jointNames:[]))
+  const buffer=new Uint8Array(4096)
+  let size
+  invoke((...args)=>{
+    size=engine.humanoit_digit_preview(...args)
+    return size>0
+  },+hand,+(side==='left'),input(Uint8Array,names),floats(hand?body.jointBase:[]),
+    floats(body.anchor),floats(positions),floats(plates),output(Uint8Array,buffer))
+  const frame=JSON.parse(new TextDecoder().decode(buffer.subarray(0,size)))
+  const camera=updateCamera(new T.OrthographicCamera(),frame.camera)
+  camera.up.copy(frame.camera.up)
+  const mood=Object.fromEntries(Object.entries(frame.mood).map(([k,v])=>[k.replace(/_([a-z])/g,(_,c)=>c.toUpperCase()),v]))
+  return {...frame,camera,mood}
+}
+
 // A private solver instance uses the installed rig's neutral bind. The main
 // editor reuses its pose, skinning and measurement arrays while dragging.
 async function makeStudio(body){
+  // Framing a stored pose only needs its coordinates. Load the posing
+  // tables and renderer when a visible card actually needs rendering.
+  const [{createPoser},{createExtremities},{createSurface,studioLook},{makeLight},
+    {createToeRefinement},{contactSurface}]=await Promise.all([
+    import('../posing/index.js'),import('../extremities/index.js'),import('../studio/fabric.js'),
+    import('../studio/rig-light.js'),import('../extremities/toe-refinement.js'),import('../studio/contact-surface.js'),
+  ])
   const neutral={positions:body.anchor,joints:Float32Array.from(body.jointBase,v=>v*.01),rotations:body.jointRotation}
   const pose=createPoser(body),limbs=createExtremities(body)
   const surface=await createSurface(body)
@@ -59,8 +85,8 @@ async function makeStudio(body){
       Object.assign(renderer.shadowMap,{enabled,needsUpdate})
       renderer.setRenderTarget(prev,face,level)
     }
-    const image=new ImageData(width,height),row=4*width
-    for(let j=0;j<height;j++)image.data.set(pixels.subarray(j*row,(j+1)*row),(height-1-j)*row)
+    const image=new ImageData(width,height)
+    invoke(engine.humanoit_digit_pixels,input(Uint8Array,pixels),output(Uint8Array,image.data))
     return image
   }
   function draw(renderer,identity,side,recipe){
@@ -129,8 +155,9 @@ function schedule(){
     clearTimeout(release)
     try{
       const {body,stage}=ctx
-      if(!canvas.isConnected)return
-      if(!body?.anchor||!stage?.renderer)throw Error('Preset preview requires an active character.')
+      const mode=request('digitpanel.thumbnail.draw',{connected:canvas.isConnected,body:!!body?.anchor,renderer:!!stage?.renderer})
+      if(mode==='skip')return
+      if(mode==='error')throw Error(character_error)
       if(!cache.has(key)){
         if(studio?.body!==body){
           studio?.dispose()
@@ -139,15 +166,15 @@ function schedule(){
         }
         if(!canvas.isConnected||stage!==ctx.stage||body!==ctx.body)return
         cache.set(key,studio.draw(stage.renderer,identity,side,recipe))
-        if(cache.size>32)cache.delete(cache.keys().next().value)
+        if(cache.size>cache_limit)cache.delete(cache.keys().next().value)
       }
       canvas.getContext('2d').putImageData(cache.get(key),0,0)
     }catch(error){
-      canvas.replaceWith(Object.assign(document.createElement('span'),{textContent:'Preview unavailable',title:error.message}))
+      canvas.replaceWith(Object.assign(document.createElement('span'),{textContent:unavailable,title:error.message}))
     }finally{
       running=false
       if(visible.size)schedule()
-      release=setTimeout(()=>{studio?.dispose();studio=null},3000)
+      release=setTimeout(()=>{studio?.dispose();studio=null},release_ms)
     }
   })
 }
@@ -156,7 +183,7 @@ export function digitThumbnail(ctx,item,recipe){
   const canvas=Object.assign(document.createElement('canvas'),{width,height})
   canvas.setAttribute('aria-hidden','true')
   const side=ctx.side==='left'?'left':'right',identity=item.identity
-  const key=JSON.stringify([recipe.part,side,identity[side]])
+  const key=request('digitpanel.thumbnail.key',{part:recipe.part,side,identity:JSON.stringify(identity[side]??null)})
   if(cache.has(key))canvas.getContext('2d').putImageData(cache.get(key),0,0)
   else{
     const observer=new IntersectionObserver(([entry])=>{

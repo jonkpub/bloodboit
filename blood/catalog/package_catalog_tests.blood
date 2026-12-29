@@ -1,0 +1,95 @@
+// Port of services/package-catalog.mjs
+namespace humanoit.catalog
+
+priv fn pct_pin(bytes: u64, sha: str) -> PinRecord {
+    PinRecord { bytes, sha256: sha.clone() }
+}
+
+test "pack entries and version pins verify legacy records" {
+    let entries = pack_entries()
+    assert entries.len() == 78
+    let record = pack_record("Runtime/head/model-v1.bin") ?? PackRecord {
+        key: "", group: "", bytes: 0, sha256: "", legacy: .None, original: .None, previous: [],
+    }
+    assert record.bytes == 29349117
+    let versions = file_versions(record)
+    assert versions.len() == 3
+    let legacy_hash = expected_hash(record, 30087637) ?? ""
+    assert legacy_hash == "975409a5ec3a1b1141c5e28068075214c0685fcdf21117ea126484210ad559a9"
+    assert expected_hash(record, 123).is_none()
+    assert matches_hash(record, 29897790, "bc7c5395d4b7e60bb9966a7a9681585e85ae93e8b319b47f9dba938f9344f0e3")
+    assert !matches_hash(record, 29349117, "bc7c5395d4b7e60bb9966a7a9681585e85ae93e8b319b47f9dba938f9344f0e3")
+    assert !matches_hash(record, SAFE_INTEGER_MAX + 1, record.sha256)
+    let previous = pack_record("Addons/footsie2/take01-loop.json") ?? PackRecord {
+        key: "", group: "", bytes: 0, sha256: "", legacy: .None, original: .None, previous: [],
+    }
+    assert file_versions(previous).len() == 3
+}
+
+test "validate copies pinned bytes and rejects checksum drift" {
+    let buffers = ["now", "old", "older", "prev", "also"]
+    let shas: Vec<str> = []
+    for text in buffers { shas.push(sha256_hex(std.bytes.of_str(text))) }
+    let record = PackRecord {
+        key: "fixture", group: "fixture", bytes: 3, sha256: shas[0].clone(),
+        legacy: .Some(pct_pin(3, shas[1].clone())),
+        original: .Some(pct_pin(5, shas[2].clone())),
+        previous: [pct_pin(4, shas[3].clone()), pct_pin(4, shas[4].clone())],
+    }
+    for text in buffers {
+        let data = validate_bytes(std.bytes.of_str(text), record)?
+        assert data.len() == text.len()
+    }
+    assert (try validate_bytes(std.bytes.of_str("fake"), record)).is_err()
+    let bad = record.clone()
+    bad.previous[0].bytes = 99
+    assert (try validate_bytes(std.bytes.of_str("prev"), bad)).is_err()
+    assert sha256_hex(std.bytes.of_str("abc")) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    assert sha1_hex(std.bytes.of_str("abc")) == "a9993e364706816aba3e25717850c26c9cd0d89d"
+}
+
+test "groups, inventory, routes and add-on paths match the catalog" {
+    let groups = package_groups()
+    assert groups.len() == 15
+    assert groups[0].id == "character" && groups[1].id == "skin" && groups[14].id == "stockings"
+    let inv = inventory([])
+    assert inv.len() == 15
+    assert inv[0].id == "character" && inv[0].count == 15 && inv[0].bytes == 104871011
+    assert inv[2].id == "porcelain" && inv[2].count == 3 && inv[2].bytes == 16927423
+    assert inv[8].id == "silver-jewelry" && inv[8].count == 1 && inv[8].bytes == 3358
+    let required = required_keys()
+    let full = inventory(required)
+    assert full[0].missing.is_empty()
+    assert package_routes().len() == 91
+    let routes = package_routes()
+    assert routes[0].path == PACKAGE_BASE && routes[1].path == LIBRARY_ROUTE
+    assert routes[4].path == "/api/humanoit/packages/character/body"
+    let managed = managed_items()?
+    assert managed.len() == 4
+    assert managed[0].id == "face" && managed[1].id == "pose" && managed[2].id == "lowerLeg" && managed[3].id == "anatomy"
+    assert managed[0].revision == "mediapipe-v1-64184e229b263107bc2b804c6625db1341ff2bb731874b0bcc2fe6544e0bc9ff"
+    let .Some(lower_key) = managed[2].key else { fail NotFound {} }
+    assert lower_key == "Addons/anatomy/lower-leg.bin"
+    assert managed[3].revision.starts_with("anatomy-v1-")
+    assert footsie_keys().len() == 18 && textile_keys().len() == 9
+    let addons = addon_paths()
+    assert addons.len() == 42
+    let momentum = addon_path_key("body/momentum.fmr") ?? ""
+    assert momentum == "Addons/body/momentum.fmr"
+    let binding = addon_path_key("footsie2/binding.json") ?? ""
+    assert binding == "Addons/footsie2/binding.json"
+    assert addon_path_key("anatomy/atlas.json").is_none()
+    assert addon_path_key("stockings/contact.txt") is .None
+}
+
+test "package route support gates newer packages by service version" {
+    let lower_file = file_route("Addons/anatomy/lower-leg.bin")
+    assert supports_package_route(model_route("lowerLeg"), ServiceSupport {}) == false
+    assert supports_package_route(lower_file, ServiceSupport { lower_leg: true, library: .None })
+    assert supports_package_route(model_route("anatomy"), ServiceSupport {})
+    assert supports_package_route(LIBRARY_ROUTE, ServiceSupport { library: .Some(1) })
+    assert !supports_package_route(LIBRARY_STATUS_ROUTE, ServiceSupport { library: .Some(2) })
+    assert !supports_package_route("${LIBRARY_ROUTE}/unknown", ServiceSupport { lower_leg: true, library: .Some(1) })
+    let .Some(m) = route_methods(file_route("Addons/anatomy/atlas.json")) else { fail NotFound {} }
+    assert m[0] == "GET"
+}

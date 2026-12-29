@@ -1,0 +1,356 @@
+// Port of src/motion/sequences.js
+namespace humanoit.motioncapture
+
+pub const PLAY_RATE_MIN: f64 = 0.05
+pub const PLAY_RATE_MAX: f64 = 10.0
+pub const PLAY_RATE_DEFAULT: f64 = 1.0
+pub const SEQUENCE_FACE_CONTROLS: u64 = 263
+
+@derive(Eq, Show)
+pub enum SequenceError {
+    TooLarge
+    RowCount
+    BadHeader
+    UnknownChannel { name: str }
+    DuplicateChannel
+    BadRow { row: u64 }
+    BadTime
+    BadRange
+    TooFast
+    MissingSequence
+    InvalidTime
+}
+
+pub fn sequence_message(error: SequenceError) -> str {
+    match error {
+        .TooLarge => "Choose a CSV under 40 MB.",
+        .RowCount => "Use 2 to 100,000 samples.",
+        .BadHeader => "First column must be time in seconds, followed by named facial channels.",
+        .UnknownChannel { name } => "Unknown face channel $name",
+        .DuplicateChannel => "Each face channel can occur once.",
+        .BadRow { row } => "Missing or invalid sample on row $row",
+        .BadTime => "Time must start at zero and increase with each sample.",
+        .BadRange => "Use raw facial values between 0 and 1.",
+        .TooFast => "The average sample rate exceeds 1,000 fps.",
+        .MissingSequence => "Select a body or face sequence.",
+        .InvalidTime => "Invalid sequence time.",
+    }
+}
+pub struct SequenceAsset {
+    pub asset: str
+    pub fps: f64
+    pub frames: u64
+    pub length: Option<f64>
+}
+
+pub struct SequenceCustom {
+    pub body: Option<SequenceAsset>
+    pub face: Option<SequenceAsset>
+}
+
+pub struct SequenceInfo {
+    pub body: Option<SequenceAsset>
+    pub face: Option<SequenceAsset>
+    pub frames: u64
+    pub fps: f64
+    pub length: f64
+}
+
+pub struct SequencePoseSample {
+    pub raw: Vec<f32>
+    pub rotations: Option<Vec<f32>>
+    pub translations: Option<Vec<f32>>
+    pub scales: Option<Vec<f32>>
+}
+
+pub struct SampledSequence {
+    pub raw: Vec<f32>
+    pub rotations: Option<Vec<f32>>
+    pub translations: Option<Vec<f32>>
+    pub scales: Option<Vec<f32>>
+}
+
+pub struct FaceCsv {
+    pub face: SequenceAsset
+    pub times: Vec<f64>
+    pub data: Vec<f32>
+    pub ids: Vec<u32>
+    pub width: u64
+}
+
+pub fn template_ids() -> Vec<str> {
+    ["Idle"]
+}
+
+pub fn idle_asset(body: bool) -> SequenceAsset {
+    if body {
+        SequenceAsset { asset: "Idle · Body", fps: 30.0, frames: 1360, length: .None }
+    } else {
+        SequenceAsset { asset: "Idle · Face", fps: 60.0, frames: 2720, length: .None }
+    }
+}
+
+pub fn asset_length(asset: SequenceAsset) -> f64 {
+    match asset.length {
+        .Some(value) => value
+        .None => (asset.frames.to_f64() - 1.0) / asset.fps,
+    }
+}
+
+priv fn seq_catalog_asset(id: str, body: bool) -> Option<SequenceAsset> {
+    if id == "Idle" { .Some(idle_asset(body)) } else { .None }
+}
+
+priv fn seq_custom_asset(id: str, body: bool, custom: Map<str, SequenceCustom>) -> Option<SequenceAsset> {
+    match custom.lookup(id) {
+        .Some(entry) => if body {
+            match entry.body { .Some(v) => .Some(v.clone()), .None => .None }
+        } else {
+            match entry.face { .Some(v) => .Some(v.clone()), .None => .None }
+        },
+        .None => .None,
+    }
+}
+
+priv fn seq_asset(id: str, body: bool, custom: Map<str, SequenceCustom>) -> Option<SequenceAsset> {
+    match seq_custom_asset(id, body, custom) {
+        .Some(v) => .Some(v),
+        .None => seq_catalog_asset(id, body),
+    }
+}
+
+pub fn sequence_info(body_id: str, face_id: str, custom: Map<str, SequenceCustom>) -> Option<SequenceInfo> {
+    let body = seq_asset(body_id, true, custom)
+    let face = seq_asset(face_id, false, custom)
+    let main: SequenceAsset = match body {
+        .Some(v) => v.clone(),
+        .None => match face { .Some(v) => v.clone(), .None => return .None },
+    }
+    let length = match main.length {
+        .Some(v) => v,
+        .None => (main.frames.to_f64() - 1.0) / main.fps,
+    }
+    .Some(SequenceInfo { body, face, frames: main.frames, fps: main.fps, length })
+}
+
+pub fn sequence_pair_sample(
+    info: SequenceInfo,
+    seconds: f64,
+    body: Option<SequencePoseSample>,
+    face: Option<SequencePoseSample>,
+    same_clip: bool
+) -> SampledSequence fails { SequenceError } {
+    if !seconds.is_finite() { fail .InvalidTime }
+    if !(info.length.is_finite()) { fail .MissingSequence }
+    let t = std.num.clamp(seconds, 0.0, info.length)
+    let face_frame = if same_clip { body.clone() } else { face }
+    let raw = match face_frame {
+        .Some(sample) => sample.raw
+        .None => Vec.filled<f32>(SEQUENCE_FACE_CONTROLS, 0.0),
+    }
+    let rotations: Option<Vec<f32>> = match body {
+        .Some(sample) => sample.rotations
+        .None => .None,
+    }
+    let translations: Option<Vec<f32>> = match body { .Some(sample) => sample.translations, .None => .None }
+    let scales: Option<Vec<f32>> = match body { .Some(sample) => sample.scales, .None => .None }
+    let _ = t
+    SampledSequence { raw, rotations, translations, scales }
+}
+
+priv fn seq_bytes_equal_ci(s: str, at: u64, want: str) -> bool {
+    if at + want.len() > s.len() { return false }
+    for i in 0..want.len() {
+        let a = s.byte(at + i)
+        let b = want.byte(i)
+        let la = if a >= 'A' && a <= 'Z' { a + 32 } else { a }
+        let lb = if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+        if la != lb { return false }
+    }
+    true
+}
+
+priv fn seq_trim_bom(s: str) -> str {
+    let start: u64 = 0
+    let end = s.len()
+    while start < end {
+        let b = s.byte(start)
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 11 || b == 12 {
+            start += 1
+        } else if b == 0xef && start + 2 < end && s.byte(start + 1) == 0xbb && s.byte(start + 2) == 0xbf {
+            start += 3
+        } else { break }
+    }
+    while end > start {
+        let b = s.byte(end - 1)
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 11 || b == 12 {
+            end -= 1
+        } else if end >= start + 3 && s.byte(end - 3) == 0xef &&
+            s.byte(end - 2) == 0xbb && s.byte(end - 1) == 0xbf {
+            end -= 3
+        } else { break }
+    }
+    s[start..end].clone()
+}
+
+priv fn seq_split_lines(text: str) -> Vec<str> fails { SequenceError } {
+    let out: Vec<str> = []
+    let start: u64 = 0
+    while start < text.len() {
+        if out.len() >= 100001 { fail .RowCount }
+        let next = text.find_from("\n", start) ?? text.len()
+        let end = if next > start && text.byte(next - 1) == '\r' { next - 1 } else { next }
+        out.push(text[start..end].clone())
+        start = next + 1
+    }
+    out
+}
+
+priv fn seq_field(raw: str) -> str {
+    let trimmed = raw.trim()
+    if trimmed.len() >= 2 && trimmed.byte(0) == '"' &&
+        trimmed.byte(trimmed.len() - 1) == '"' {
+        let inner = trimmed[1..trimmed.len() - 1]
+        if !inner.contains("\"") { return inner.clone() }
+    }
+    trimmed.clone()
+}
+
+// Abort a row as soon as it cannot match the destination. In particular,
+// millions of delimiters must not allocate millions of empty strings.
+priv fn seq_fields(line: str, limit: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let start: u64 = 0
+    while start <= line.len() && out.len() <= limit {
+        let next = line.find_from(",", start) ?? line.len()
+        out.push(seq_field(line[start..next]))
+        start = next + 1
+    }
+    out
+}
+
+priv fn seq_parse_number(text: str) -> Option<f64> {
+    if text.is_empty() { return .None }
+    let value = try { std.num.parse_f64(text)? } catch { err => { let _ = err; return .None } }
+    if !value.is_finite() { return .None }
+    .Some(value)
+}
+
+priv fn seq_find_name(names: [str], channel: str) -> i64 {
+    for i in 0..names.len() {
+        if names[i] == channel { return i.to_i64() }
+    }
+    -1
+}
+
+pub fn face_csv(text: str, names: [str], file: str) -> FaceCsv fails { SequenceError } {
+    if text.len() > 40_000_000 { fail .TooLarge }
+    let trimmed = seq_trim_bom(text)
+    let rows = seq_split_lines(trimmed)?
+    if rows.len() < 3 || rows.len() > 100001 { fail .RowCount }
+    let header = seq_fields(rows[0], 1 + SEQUENCE_FACE_CONTROLS)
+    if header.len() > 1 + SEQUENCE_FACE_CONTROLS { fail .BadHeader }
+    if header.len() < 2 { fail .BadHeader }
+    if header[0].len() != 4 || !seq_bytes_equal_ci(header[0], 0, "time") { fail .BadHeader }
+    let columns: Vec<str> = []
+    for i in 1..header.len() { columns.push(header[i].clone()) }
+    let ids: Vec<u32> = []
+    let prefix = "CTRL_expressions_"
+    for column in columns {
+        let name = if column.len() >= prefix.len() && seq_bytes_equal_ci(column, 0, prefix) {
+            column[prefix.len()..column.len()].clone()
+        } else { column.clone() }
+        let index = seq_find_name(names, name)
+        if index < 0 || index >= SEQUENCE_FACE_CONTROLS.to_i64() { fail .UnknownChannel { name: column[0..column.floor_char_boundary(std.num.min(column.len(), 60))].clone() } }
+        let id = index.to_u32()
+        for prior in ids { if prior == id { fail .DuplicateChannel } }
+        ids.push(id)
+    }
+    let n = rows.len() - 1
+    let w = ids.len()
+    if w * n > text.len() { fail .BadRow { row: 2 } }
+    let data = Vec.filled<f32>(w * n, 0.0)
+    let times = Vec.filled<f64>(n, 0.0)
+    for i in 0..n {
+        let row = seq_fields(rows[i + 1], w + 1)
+        if row.len() != w + 1 { fail .BadRow { row: i + 2 } }
+        for field in row {
+            if field.is_empty() { fail .BadRow { row: i + 2 } }
+            if seq_parse_number(field) is .None { fail .BadRow { row: i + 2 } }
+        }
+        let t = seq_parse_number(row[0]) ?? 0.0
+        if i == 0 {
+            if t != 0.0 { fail .BadTime }
+        } else {
+            if t <= times[i - 1] || t > 86400.0 { fail .BadTime }
+        }
+        times[i] = t
+        for j in 0..w {
+            let value = seq_parse_number(row[j + 1]) ?? 0.0
+            if value < 0.0 || value > 1.0 { fail .BadRange }
+            data[w * i + j] = value.to_f32()
+        }
+    }
+    let length = times[n - 1]
+    let fps = (n - 1).to_f64() / length
+    if !fps.is_finite() || fps > 1000.0 { fail .TooFast }
+    let face = SequenceAsset { asset: file.clone(), fps, frames: n, length: .Some(length) }
+    FaceCsv { face, times, data, ids, width: w }
+}
+
+pub fn face_csv_interpolate(rows: [f32], ids: [u32], t: f64, mut raw: [f32]) -> bool {
+    if raw.len() != SEQUENCE_FACE_CONTROLS || ids.len() > SEQUENCE_FACE_CONTROLS ||
+       rows.len() != ids.len() * 2 || t.is_nan() { return false }
+    for id in ids { if id.to_u64() >= raw.len() { return false } }
+    for value in mut raw { value = 0.0 }
+    let a = std.num.clamp(t, 0.0, 1.0)
+    for j in 0..ids.len() {
+        let value = rows[j].to_f64() * (1.0 - a) + rows[ids.len() + j].to_f64() * a
+        raw[ids[j].to_u64()] = value.to_f32()
+    }
+    true
+}
+
+pub fn FaceCsv.sample(csv: FaceCsv, t: f64) -> Vec<f32> {
+    let raw = Vec.filled<f32>(SEQUENCE_FACE_CONTROLS, 0.0)
+    let n = csv.times.len()
+    if n < 2 || n > 100000 || csv.width > SEQUENCE_FACE_CONTROLS ||
+        csv.width != csv.ids.len() || csv.data.len() != n * csv.width { return raw }
+    let low: u64 = 0
+    let high: u64 = n - 1
+    while high - low > 1 {
+        let j = (low + high) / 2
+        if csv.times[j] > t { high = j } else { low = j }
+    }
+    let span = csv.times[high] - csv.times[low]
+    if span <= 0.0 { return raw }
+    let a = (t - csv.times[low]) / span
+    let _ = face_csv_interpolate(csv.data[low * csv.width..(high + 1) * csv.width], csv.ids, a, mut raw)
+    raw
+}
+
+pub fn face_csv_template(names: [str]) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("time,")
+    for i in 0..names.len() {
+        if i > 0 { b.push_str(",") }
+        b.push_str(names[i])
+    }
+    b.push_str("\r\n")
+    let times = ["0", "0.4", "0.8", "1.2000000000000002"]
+    for row in 0..times.len() {
+        b.push_str(times[row])
+        for name in names {
+            b.push_str(",")
+            if name == "jawOpen" && row == 1 {
+                b.push_str("0.32")
+            } else if name == "jawOpen" && row == 2 {
+                b.push_str("0.1")
+            } else {
+                b.push_str("0")
+            }
+        }
+        b.push_str("\r\n")
+    }
+    std.bytes.Bytes.to_str(b) ?? ""
+}

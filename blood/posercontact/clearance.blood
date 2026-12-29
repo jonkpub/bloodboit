@@ -1,0 +1,510 @@
+// Port of src/posing/clearance.js
+namespace humanoit.posercontact
+
+@derive(std.Json)
+pub struct ClearanceTopology {
+    pub offsets: Vec<u32>
+    pub neighbors: Vec<u32>
+}
+
+@derive(std.Json)
+pub struct ClearanceData {
+    pub anchor: Vec<f64>
+    pub triangles: Vec<u32> = []
+    pub joint_names: Vec<str> = []
+    pub topology: Option<ClearanceTopology> = .None
+}
+
+@derive(Copy)
+pub struct ClearanceSeg {
+    pub arm: Option<u64>
+    pub thigh: Option<u64>
+    pub calf: Option<u64>
+}
+
+@derive(Copy)
+pub struct FoldPoint {
+    pub i: u64
+    pub crest: f64
+    pub side: f64
+    pub gap: f64
+    pub height: f64
+    pub pressure: f64
+    pub weight: f64
+}
+
+@derive(Copy)
+pub struct BendPoint {
+    pub i: u64
+    pub w: f64
+    pub h: u64
+}
+
+@derive(Copy)
+pub struct InnerPoint {
+    pub i: u64
+    pub h: u64
+    pub gap: f64
+    pub w: f64
+}
+
+@derive(Copy)
+pub struct FlexPoint {
+    pub i: u64
+    pub w: f64
+    pub h: u64
+    pub crease: f64
+}
+
+pub struct Clearance {
+    pub anchor: Vec<f64>
+    pub offsets: Vec<u32>
+    pub neighbors: Vec<u32>
+    pub joint_names: Vec<str>
+    pub seg_l: ClearanceSeg
+    pub seg_r: ClearanceSeg
+    pub arms: Vec<Vec<u64>>
+    pub sides: Vec<Vec<u64>>
+    pub fold: Vec<Vec<FoldPoint>>
+    pub bend: Vec<BendPoint>
+    pub inner: Vec<InnerPoint>
+    pub flex: Vec<FlexPoint>
+    pub landmarks: Vec<Vec<u64>>
+    pub grid: Vec<f32>
+    pub ids: Vec<i32>
+    pub weights: Vec<f32>
+    pub source: Vec<f32>
+    pub count: u64
+}
+
+priv fn clearance_smooth(a: f64, b: f64, x: f64) -> f64 {
+    let t = (x - a) / (b - a)
+    let clamped = if t < 0.0 { 0.0 } else if t > 1.0 { 1.0 } else { t }
+    clamped * clamped * (3.0 - 2.0 * clamped)
+}
+
+priv fn clearance_band(x: f64, a: f64, b: f64, c: f64, d: f64) -> f64 {
+    clearance_smooth(a, b, x) * clearance_smooth(d, c, x)
+}
+
+priv fn clearance_max2(a: f64, b: f64) -> f64 {
+    if a > b { a } else if b > a { b } else { a }
+}
+
+priv fn clearance_max3(a: f64, b: f64, c: f64) -> f64 {
+    clearance_max2(clearance_max2(a, b), c)
+}
+
+priv fn clearance_min2(a: f64, b: f64) -> f64 {
+    if a < b { a } else if b < a { b } else { a }
+}
+
+priv fn clearance_find_joint(names: [str], name: str) -> Option<u64> {
+    let found: Option<u64> = .None
+    let i: u64 = 0
+    while i < names.len() {
+        if names[i] == name { found = .Some(i) }
+        i += 1
+    }
+    found
+}
+
+priv fn clearance_topology(n: u64, triangles: [u32]) -> ClearanceTopology {
+    let offsets = Vec.filled<u32>(n + 1, 0)
+    let neighbors = Vec.filled<u32>(triangles.len() * 2, 0)
+    for vertex in triangles {
+        offsets[vertex.to_u64() + 1] += 2
+    }
+    let i: u64 = 1
+    while i < offsets.len() {
+        offsets[i] += offsets[i - 1]
+        i += 1
+    }
+    let cursor = offsets.clone()
+    let face: u64 = 0
+    while face < triangles.len() / 3 {
+        let start = 3 * face
+        for corner in 0..3u64 {
+            let v = triangles[start + corner]
+            let at = cursor[v.to_u64()].to_u64()
+            neighbors[at] = triangles[start + (corner + 1) % 3]
+            neighbors[at + 1] = triangles[start + (corner + 2) % 3]
+            cursor[v.to_u64()] += 2
+        }
+        face += 1
+    }
+    ClearanceTopology { offsets, neighbors }
+}
+
+priv fn clearance_closest(a: [f64], s: f64, x: f64, y: f64, z: f64) -> u64 {
+    let d: f64 = std.f64.INFINITY
+    let k: u64 = 0
+    let i: u64 = 0
+    while i < a.len() {
+        let dx = a[i] - s * x
+        let dy = a[i + 1] - y
+        let dz = a[i + 2] - z
+        let ds = dx * dx + dy * dy + dz * dz
+        if ds < d {
+            d = ds
+            k = i
+        }
+        i += 3
+    }
+    k
+}
+
+pub fn create_clearance(data: ClearanceData) -> Clearance {
+    let a = data.anchor
+    let topo = if data.topology is .Some(top) {
+        ClearanceTopology { offsets: top.offsets.clone(), neighbors: top.neighbors.clone() }
+    } else {
+        clearance_topology(a.len() / 3, data.triangles)
+    }
+    let joint_names = data.joint_names
+    let seg_l = ClearanceSeg {
+        arm: clearance_find_joint(joint_names, "upperarm_l")
+        thigh: clearance_find_joint(joint_names, "thigh_l")
+        calf: clearance_find_joint(joint_names, "calf_l")
+    }
+    let seg_r = ClearanceSeg {
+        arm: clearance_find_joint(joint_names, "upperarm_r")
+        thigh: clearance_find_joint(joint_names, "thigh_r")
+        calf: clearance_find_joint(joint_names, "calf_r")
+    }
+    let arms: Vec<Vec<u64>> = [Vec.new<u64>(), Vec.new<u64>()]
+    let sides: Vec<Vec<u64>> = [Vec.new<u64>(), Vec.new<u64>()]
+    let fold: Vec<Vec<FoldPoint>> = [Vec.new<FoldPoint>(), Vec.new<FoldPoint>()]
+    let flex = Vec.new<FlexPoint>()
+    let bend = Vec.new<BendPoint>()
+    let inner = Vec.new<InnerPoint>()
+    let i: u64 = 0
+    while i + 2 < a.len() {
+        let x = a[i].abs()
+        let y = a[i + 1]
+        let z = a[i + 2]
+        let h: u64 = if a[i] < 0.0 { 1 } else { 0 }
+        if x > 0.245 && y < 1.162 { arms[h].push(i) }
+        if x > 0.095 && x < 0.21 && y > 0.625 && y < 1.162 { sides[h].push(i) }
+        if y > 0.97 && y < 1.38 && x > 0.05 && x < 0.42 {
+            let t = x - 0.180 - 0.16 * clearance_max2(0.0, 1.244 - y)
+            let w = clearance_band(y, 1.01, 1.095, 1.312, 1.365) *
+                clearance_band(z, -0.152, -0.101, 0.075, 0.117) *
+                clearance_band(t, -0.118, -0.091, 0.147, 0.195)
+            if w > 0.0 {
+                let patch = clearance_band(y, 1.061, 1.19, 1.307, 1.358) *
+                    clearance_band(t, -0.09, -0.027, 0.043, 0.126)
+                let crest = clearance_band(y, 1.205, 1.243, 1.292, 1.335) *
+                    clearance_band(t, -0.047, -0.01, 0.012, 0.044)
+                let side: f64 = if t > 0.0 { 1.0 } else if t < 0.0 { -1.0 } else { 0.0 }
+                let height = clearance_max2(-0.2, clearance_min2(1.75, (1.257 - y) / 0.061))
+                let pressure = w * clearance_band(z, -0.138, -0.093, 0.018, 0.067)
+                fold[h].push(FoldPoint {
+                    i
+                    crest
+                    side
+                    gap: 0.16 * t
+                    height
+                    pressure
+                    weight: w * patch * (0.86 + 0.124 * crest)
+                })
+            }
+        }
+        if y > 0.32 && y < 0.66 {
+            let w = clearance_band(y, 0.367, 0.426, 0.532, 0.59) *
+                clearance_smooth(0.002, -0.027, z)
+            if w > 0.0 { bend.push(BendPoint { i, w, h }) }
+        }
+        if y > 0.6 && y < 0.84 && x < 0.092 && x > 0.0001 {
+            let dz = z - 0.037
+            let apex = 0.7797 + 2.45 * dz * dz
+            let radius = x.hypot(2.0 * (y - apex))
+            let local = clearance_band(y, 0.751, 0.767, 0.79, 0.806) *
+                clearance_band(z, -0.023, 0.008, 0.044, 0.09) *
+                clearance_smooth(0.022, 0.011, x)
+            let gap = 0.0008 + local * clearance_max2(0.0, clearance_min2(0.0042, 0.55 * radius - 0.00125))
+            inner.push(InnerPoint {
+                i
+                h
+                gap
+                w: clearance_band(y, 0.6, 0.668, 0.780, 0.834) * clearance_smooth(0.0001, 0.002, x)
+            })
+        }
+        if y > 0.68 && y < 1.0 && x < 0.17 {
+            let w = clearance_band(y, 0.696, 0.769, 0.889, 0.987) *
+                clearance_smooth(0.155, 0.064, x) *
+                clearance_smooth(-0.065, 0.006, z)
+            if w > 0.0 {
+                flex.push(FlexPoint {
+                    i
+                    w
+                    h
+                    crease: clearance_smooth(0.062, 0.022, x) *
+                        clearance_band(y, 0.69, 0.75, 0.805, 0.9) *
+                        clearance_smooth(0.149, 0.086, z)
+                })
+            }
+        }
+        i += 3
+    }
+    let landmarks = Vec.new<Vec<u64>>()
+    for s in [1.0f64, -1.0f64] {
+        let row = Vec.new<u64>()
+        row.push(clearance_closest(a, s, 0.179, 1.255, -0.034))
+        row.push(clearance_closest(a, s, 0.182, 1.257, -0.037))
+        row.push(clearance_closest(a, s, 0.162, 1.197, -0.03))
+        row.push(clearance_closest(a, s, 0.221, 1.195, -0.037))
+        landmarks.push(row)
+    }
+    let vert_count = a.len() / 3
+    Clearance {
+        anchor: a.clone()
+        joint_names: joint_names.clone()
+        offsets: topo.offsets
+        neighbors: topo.neighbors
+        seg_l
+        seg_r
+        arms
+        sides
+        fold
+        bend
+        inner
+        flex
+        landmarks
+        grid: Vec.filled<f32>(64 * 64, -1.0)
+        ids: Vec.filled<i32>(vert_count, 0)
+        weights: Vec.filled<f32>(vert_count, 0.0)
+        source: Vec.filled<f32>(a.len(), 0.0)
+        count: 0
+    }
+}
+
+priv fn clearance_key(p: [f64], i: u64, y0: f64, z0: f64) -> i64 {
+    let ky = ((p[i + 1] - y0) * 60.0 + 56.0).floor().to_i64()
+    let kz = ((p[i + 2] - z0) * 60.0 + 32.0).floor().to_i64()
+    ky * 64 + kz
+}
+
+pub fn place_arms(mut c: Clearance, p: [f64], joints: [f64], mut angles: [f64]) -> bool {
+    let dirty = false
+    let h: u64 = 0
+    while h < 2 {
+        let seg = if h == 0 { c.seg_l } else { c.seg_r }
+        let .Some(arm) = seg.arm else { h += 1; continue }
+        let s: f64 = if h == 1 { -1.0 } else { 1.0 }
+        let a = 9 * arm + 4
+        if angles[a] < 0.07 {
+            h += 1
+            continue
+        }
+        let y0 = joints[3 * arm + 1]
+        let z0 = joints[3 * arm + 2]
+        let g: u64 = 0
+        while g < c.grid.len() {
+            c.grid[g] = -1.0
+            g += 1
+        }
+        for i in c.sides[h] {
+            let k = clearance_key(p, i, y0, z0)
+            if k < 0 || k >= 4096 { continue }
+            let ku = k.to_u64()
+            let value = p[i] * s
+            let old = c.grid[ku].to_f64()
+            if value > old { c.grid[ku] = value.to_f32() }
+        }
+        let correction: f64 = 0.0
+        for i in c.arms[h] {
+            let dy = y0 - p[i + 1]
+            if dy < 0.245 || dy > 0.9 || (p[i + 2] - z0).abs() > 0.45 { continue }
+            let k = clearance_key(p, i, y0, z0)
+            if k < 65 || k + 65 >= 4096 { continue }
+            let ku = k.to_u64()
+            let mut_x = c.grid[ku].to_f64()
+            mut_x = clearance_max2(mut_x, c.grid[ku + 1].to_f64() - 0.003)
+            mut_x = clearance_max2(mut_x, c.grid[ku - 1].to_f64() - 0.003)
+            mut_x = clearance_max2(mut_x, c.grid[ku - 64].to_f64() - 0.003)
+            mut_x = clearance_max2(mut_x, c.grid[ku + 64].to_f64() - 0.003)
+            correction = clearance_max2(correction, (mut_x - s * p[i] + 0.006) / dy)
+        }
+        if correction > 0.0001 {
+            angles[a] -= clearance_min2(0.20, 1.08 * correction)
+            dirty = true
+        }
+        h += 1
+    }
+    dirty
+}
+
+priv fn clearance_project(p: [f64], i: u64, u: f64, v: f64, w: f64) -> f64 {
+    p[i] * u + p[i + 1] * v + p[i + 2] * w
+}
+
+priv fn clearance_softplus(x: f64) -> f64 {
+    let capped = clearance_min2(40.0, x)
+    std.f64.log1p(std.f64.exp(capped))
+}
+
+priv fn Clearance.add_point(mut c: Clearance, i: u64, w: f64) {
+    if w <= 0.0 { return }
+    let at = c.count
+    if at < c.ids.len() {
+        c.ids[at] = i.to_i32()
+        c.weights[at] = w.to_f32()
+        c.count = at + 1
+    }
+}
+
+priv fn Clearance.relax(mut c: Clearance, mut p: [f64], passes: u64) {
+    let k: u64 = 0
+    while k < c.count {
+        let i = c.ids[k].to_u64()
+        c.source[i] = p[i].to_f32()
+        c.source[i + 1] = p[i + 1].to_f32()
+        c.source[i + 2] = p[i + 2].to_f32()
+        k += 1
+    }
+    let it: u64 = 0
+    while it < passes {
+        let cursor: u64 = 0
+        while cursor < c.count {
+            let k = if (it & 1) != 0 { c.count - cursor - 1 } else { cursor }
+            let i = c.ids[k].to_u64()
+            let j = i / 3
+            let w = c.weights[k].to_f64()
+            let start = c.offsets[j].to_u64()
+            let end = c.offsets[j + 1].to_u64()
+            let x: f64 = 0.0
+            let y: f64 = 0.0
+            let z: f64 = 0.0
+            let q: u64 = start
+            while q < end {
+                let b = 3 * c.neighbors[q].to_u64()
+                x += p[b]
+                y += p[b + 1]
+                z += p[b + 2]
+                q += 1
+            }
+            let r = w / (end - start).to_f64()
+            let t = 1.0 - w
+            p[i] = c.source[i].to_f64() * t + x * r
+            p[i + 1] = c.source[i + 1].to_f64() * t + y * r
+            p[i + 2] = c.source[i + 2].to_f64() * t + z * r
+            cursor += 1
+        }
+        it += 1
+    }
+}
+
+pub fn relief(mut c: Clearance, mut p: [f64], palette: [f64], angles: [f64]) {
+    c.count = 0
+    let spine = clearance_spine_index(c)
+    let h: u64 = 0
+    while h < 2 {
+        let seg = if h == 0 { c.seg_l } else { c.seg_r }
+        let .Some(spine_idx) = spine else { h += 1; continue }
+        let .Some(arm) = seg.arm else { h += 1; continue }
+        let b = 12 * spine_idx
+        let s: f64 = if h == 1 { -1.0 } else { 1.0 }
+        let u = palette[b] * s
+        let v = palette[b + 4] * s
+        let w = palette[b + 8] * s
+        let marks = c.landmarks[h]
+        let c0 = marks[0]
+        let d0 = marks[1]
+        let e0 = marks[2]
+        let f0 = marks[3]
+        let apex = (clearance_project(p, c0, u, v, w) + clearance_project(p, d0, u, v, w)) * 0.5
+        let low = (clearance_project(p, e0, u, v, w) + clearance_project(p, f0, u, v, w)) * 0.5
+        let adduction = angles[9 * arm + 4]
+        let active = clearance_smooth(0.001, 0.084, adduction)
+        let gap_at_fold = clearance_project(p, d0, u, v, w) - clearance_project(p, c0, u, v, w)
+        let crossing = clearance_smooth(0.008, -0.001, gap_at_fold) * active
+        let root_pressure = clearance_smooth(0.012, 0.005, gap_at_fold) * active
+        let forward = clearance_smooth(-0.47, -0.91, angles[9 * arm + 5])
+        if !(clearance_max2(root_pressure, forward) == 0.0) {
+            let idx: u64 = 0
+            while idx < c.fold[h].len() {
+                let item = c.fold[h][idx]
+                let projected = clearance_project(p, item.i, u, v, w)
+                let center = apex + item.height * (low - apex)
+                let depth = (center + item.gap - projected) * item.side
+                let delta = item.side * item.pressure * crossing * 0.002 *
+                    clearance_softplus(depth / 0.002)
+                p[item.i] += u * delta
+                p[item.i + 1] += v * delta
+                p[item.i + 2] += w * delta
+                let weight = item.weight * clearance_max3(crossing, forward, item.crest * root_pressure)
+                c.add_point(item.i, weight)
+                idx += 1
+            }
+        }
+        h += 1
+    }
+    let knee_l = clearance_knee(angles, c.seg_l)
+    let knee_r = clearance_knee(angles, c.seg_r)
+    let idx_b: u64 = 0
+    while idx_b < c.bend.len() {
+        let item = c.bend[idx_b]
+        let knee = if item.h == 0 { knee_l } else { knee_r }
+        c.add_point(item.i, 0.991 * item.w * knee)
+        idx_b += 1
+    }
+    let fl = clearance_flexion(angles, c.seg_l)
+    let fr = clearance_flexion(angles, c.seg_r)
+    let top_flex = clearance_max2(fl, fr)
+    let factor = clearance_smooth(0.008, 0.048, top_flex)
+    let wide = clearance_smooth(0.056, 0.246, top_flex)
+    let idx_f: u64 = 0
+    while idx_f < c.flex.len() {
+        let item = c.flex[idx_f]
+        c.add_point(item.i, 0.989 * item.w * (wide + item.crease * (factor - wide)))
+        idx_f += 1
+    }
+    c.relax(mut p, 19)
+    if factor != 0.0 && !factor.is_nan() {
+        let pelvis = clearance_find_joint(c.joint_names, "pelvis")
+        if pelvis is .Some(pelvis_idx) {
+            let pb = 12 * pelvis_idx
+            let u = palette[pb]
+            let v = palette[pb + 4]
+            let w = palette[pb + 8]
+            let idx_i: u64 = 0
+            while idx_i < c.inner.len() {
+                let item = c.inner[idx_i]
+                let x = (p[item.i] - palette[pb + 3]) * u +
+                    (p[item.i + 1] - palette[pb + 7]) * v +
+                    (p[item.i + 2] - palette[pb + 11]) * w
+                let s: f64 = if item.h == 1 { -1.0 } else { 1.0 }
+                if s * x < item.gap + 0.0052 {
+                    let d = item.w * factor * s *
+                        clearance_smooth(0.659, 0.733, c.anchor[item.i + 1]) * 0.001 *
+                        clearance_softplus((item.gap - s * x) * 1000.0)
+                    p[item.i] += d * u
+                    p[item.i + 1] += d * v
+                    p[item.i + 2] += d * w
+                }
+                idx_i += 1
+            }
+        }
+    }
+}
+
+priv fn clearance_knee(angles: [f64], seg: ClearanceSeg) -> f64 {
+    if seg.calf is .Some(calf) {
+        clearance_smooth(0.81, 1.24, angles[9 * calf + 5].abs())
+    } else {
+        std.f64.NAN
+    }
+}
+
+priv fn clearance_flexion(angles: [f64], seg: ClearanceSeg) -> f64 {
+    if seg.thigh is .Some(thigh) {
+        angles[9 * thigh + 5].abs() + angles[9 * thigh + 4].abs()
+    } else {
+        std.f64.NAN
+    }
+}
+
+priv fn clearance_spine_index(c: Clearance) -> Option<u64> {
+    clearance_find_joint(c.joint_names, "spine_04")
+}

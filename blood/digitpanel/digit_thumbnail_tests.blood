@@ -1,0 +1,68 @@
+// Port of src/app/digit-thumbnail.js (framing fit, cache and schedule logic)
+namespace humanoit.digitpanel
+
+priv fn dt_close(a: f64, b: f64) -> bool {
+    (a - b).abs() < 1e-12
+}
+
+test "fit thumbnail frames a box with the 224x168 aspect and resets depth center" {
+    let camera = ortho_camera_new(-1.0, 1.0, 1.0, -1.0, 0.01, 1.0)
+    let box = box3_empty()
+    box = box3_expand(box, vec3_new(-0.1, -0.2, -0.4))
+    box = box3_expand(box, vec3_new(0.3, 0.4, 0.5))
+    let fitted = digit_thumbnail_fit(camera, box)
+    let h = 168.0 / 224.0
+    let half = (0.6f64).maximum(0.4 * h) * 0.55
+    assert dt_close(fitted.top, half)
+    assert dt_close(fitted.bottom, -half)
+    assert dt_close(fitted.right, half / h)
+    assert dt_close(fitted.left, -half / h)
+    assert dt_close(fitted.projection[0], 2.0 / (fitted.right - fitted.left))
+    assert dt_close(fitted.projection[5], 2.0 / (fitted.top - fitted.bottom))
+    assert dt_close(fitted.projection[10], -2.0 / (fitted.far - fitted.near))
+    assert dt_close(fitted.projection[14], -(fitted.far + fitted.near) / (fitted.far - fitted.near))
+}
+
+test "thumbnail cache key, FIFO eviction, row flip and schedule transitions" {
+    assert digit_thumbnail_key("foot", "left", "{\"seed\":1}") == "[\"foot\",\"left\",{\"seed\":1}]"
+    let keys: Vec<str> = []
+    for i in 0..32 {
+        keys.push("k${i}")
+    }
+    let same = digit_thumbnail_cache_insert(keys, "k5")
+    assert same.keys.len() == 32 && same.evicted.is_none()
+    assert same.keys[0] == "k0"
+    let next = digit_thumbnail_cache_insert(same.keys, "k32")
+    assert next.keys.len() == 32
+    assert next.keys[0] == "k1" && next.keys[31] == "k32"
+    assert (next.evicted ?? "") == "k0"
+    let pixels: [u8; 8] = [1, 2, 3, 4, 5, 6, 7, 8]
+    let flipped = digit_thumbnail_flip_rows(pixels, 1, 2)
+    assert flipped[0] == 5 && flipped[3] == 8 && flipped[4] == 1 && flipped[7] == 4
+
+    let state = ThumbnailSchedulerState {
+        running: false, visible: [ThumbEntry { canvas_id: "c1", key: "k1" }],
+        cache_keys: [], studio_body: .None, studio_active: false, release_pending: false
+    }
+    let start = digit_thumbnail_schedule_begin(state)
+    assert start.start
+    let again = digit_thumbnail_schedule_begin(start.state)
+    assert !again.start
+    let pick = digit_thumbnail_schedule_pick(again.state)
+    assert pick.disconnect_observer
+    assert (pick.entry ?? ThumbEntry { canvas_id: "", key: "" }).canvas_id == "c1"
+    assert pick.state.visible.len() == 0
+    let finish = digit_thumbnail_schedule_finish(pick.state)
+    assert !finish.schedule_next && finish.state.running == false
+    assert digit_thumbnail_draw_mode(false, true, true) == "skip"
+    assert digit_thumbnail_draw_mode(true, true, false) == "error"
+    assert digit_thumbnail_draw_mode(true, true, true) == "draw"
+    assert digit_thumbnail_character_error() == "Preset preview requires an active character."
+    assert digit_thumbnail_unavailable_text() == "Preview unavailable"
+    let released = digit_thumbnail_release(finish.state)
+    assert !released.studio_active && !released.release_pending
+    let hit = digit_thumbnail_intersect([], "c2", true, true)
+    assert hit.schedule && hit.visible.len() == 1
+    let miss = digit_thumbnail_intersect(hit.visible, "c2", false, false)
+    assert miss.disconnect_observer && miss.visible.len() == 0
+}

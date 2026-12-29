@@ -1,0 +1,174 @@
+// Port of src/character/texture-transfer.js tests
+namespace humanoit.facemesh
+
+priv fn tt_test_u32(xs: [f64]) -> Vec<u32> {
+    let v = Vec.with_capacity<u32>(xs.len())
+    for x in xs { v.push(x.to_u32()) }
+    v
+}
+
+priv fn tt_test_f32(xs: [f64]) -> Vec<f32> {
+    let v = Vec.with_capacity<f32>(xs.len())
+    for x in xs { v.push(x.to_f32()) }
+    v
+}
+
+priv fn tt_test_f64(xs: [f64]) -> Vec<f64> {
+    let v = Vec.with_capacity<f64>(xs.len())
+    for x in xs { v.push(x) }
+    v
+}
+
+priv fn tt_test_u8(xs: [f64]) -> Vec<u8> {
+    let v = Vec.with_capacity<u8>(xs.len())
+    for x in xs { v.push(x.to_u8()) }
+    v
+}
+
+priv fn tt_test_square() -> TransferChart {
+    TransferChart {
+        indices: tt_test_u32([0.0, 1.0, 2.0, 0.0, 2.0, 3.0]),
+        uv: tt_test_f32([0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0]),
+    }
+}
+
+priv fn tt_test_plan(a: TransferChart, b: TransferChart, size: u64, padding: u64, geo: Option<TransferGeometry>) -> TransferPlan {
+    match try transfer_plan(a, b, size, padding, geo) {
+        .Ok(v) => v,
+        .Err(_) => { assert false; return TransferPlan { size: 0, n: 0, u: Vec.new<f32>(), v: Vec.new<f32>(), covered: Vec.new<u8>(), basis: .None, offset: .None } },
+    }
+}
+
+priv fn tt_test_run(plan: TransferPlan, data: [u8], width: u64, height: u64,
+                    channels: u64, normal: bool, direct_x: bool, collar: bool, background: u8) -> Option<TransferOutput> {
+    match try transfer(plan, data, width, height, channels, normal, direct_x, collar, background) {
+        .Ok(v) => .Some(v),
+        .Err(_) => .None,
+    }
+}
+
+test "seam split and vertical flip move all channels to the same surface point" {
+    let square = tt_test_square()
+    let target = TransferChart {
+        indices: tt_test_u32([0.0, 1.0, 2.0, 3.0, 4.0, 5.0]),
+        uv: tt_test_f32([0.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0]),
+    }
+    let plan = tt_test_plan(square.clone(), target, 2, 2, .None)
+    let src = tt_test_u8([1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0])
+    let turned = match tt_test_run(plan.clone(), src.view_of(), 2, 2, 2, false, false, false, 0) {
+        .Some(v) => v,
+        .None => { assert false; return },
+    }
+    assert turned.data.view_of() == [5, 6, 7, 8, 1, 2, 3, 4]
+    let same = tt_test_plan(square.clone(), square.clone(), 2, 2, .None)
+    let copied = match tt_test_run(same, src.view_of(), 2, 2, 2, false, false, false, 0) {
+        .Some(v) => v,
+        .None => { assert false; return },
+    }
+    assert copied.data.view_of() == src.view_of()
+    let small = tt_test_plan(square.clone(), square, 1, 2, .None)
+    let one = match tt_test_run(small, src.view_of(), 2, 2, 2, false, false, false, 0) {
+        .Some(v) => v,
+        .None => { assert false; return },
+    }
+    assert one.size == 1 && one.data[0] == 4
+    match try transfer(plan, src.view_of(), 2, 2, 1, false, false, false, 0) {
+        .Ok(_) => assert false,
+        .Err(err) => assert err.message == "Invalid transfer pixels",
+    }
+}
+
+test "gutter expansion cannot cross opposite image edges" {
+    let corner = TransferChart {
+        indices: tt_test_u32([0.0, 1.0, 2.0]),
+        uv: tt_test_f32([0.0, 1.0, 0.51, 1.0, 0.0, 0.49]),
+    }
+    let plan = tt_test_plan(corner.clone(), corner, 4, 1, .None)
+    let data = tt_test_u8([24.0])
+    let out = match tt_test_run(plan, data.view_of(), 1, 1, 1, false, false, false, 128) {
+        .Some(v) => v,
+        .None => { assert false; return },
+    }
+    assert out.data.view_of() == [24, 24, 24, 128, 24, 24, 128, 128, 24, 128, 128, 128, 128, 128, 128, 128]
+}
+
+test "invalid correspondence, out of bounds corners and collapsed charts fail" {
+    let square = tt_test_square()
+    let short = TransferChart { indices: tt_test_u32([0.0, 1.0, 2.0]), uv: square.uv.clone() }
+    match try transfer_plan(square.clone(), short, 8, 2, .None) {
+        .Ok(_) => assert false,
+        .Err(err) => assert err.message == "Invalid transfer dimensions",
+    }
+    let bad = TransferChart {
+        indices: tt_test_u32([0.0, 1.0, 2.0, 0.0, 2.0, 4.0]),
+        uv: square.uv.clone(),
+    }
+    match try transfer_plan(square.clone(), bad, 8, 2, .None) {
+        .Ok(_) => assert false,
+        .Err(err) => assert err.message == "Invalid transfer chart",
+    }
+    let collapsed = TransferChart {
+        indices: square.indices.clone(),
+        uv: tt_test_f32([0.0; 8]),
+    }
+    match try transfer_plan(square, collapsed, 8, 2, .None) {
+        .Ok(_) => assert false,
+        .Err(err) => assert err.message == "Collapsed destination triangle",
+    }
+}
+
+test "normal transfer rotates and reflects directions while preserving cavity" {
+    let square = tt_test_square()
+    let geometry = TransferGeometry {
+        triangles: square.indices.clone(),
+        positions: tt_test_f64([0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 0.0]),
+    }
+    let input = tt_test_u8([200.0, 150.0, 240.0, 41.0, 200.0, 150.0, 240.0, 41.0])
+    let rotate_target = TransferChart {
+        indices: square.indices.clone(),
+        uv: tt_test_f32([1.0, 0.0, 1.0, 1.0, 0.0, 1.0, 0.0, 0.0]),
+    }
+    let rotate_plan = tt_test_plan(square.clone(), rotate_target, 1, 0, .Some(geometry.clone()))
+    let rotated = match tt_test_run(rotate_plan.clone(), input.view_of(), 1, 2, 4, true, false, false, 0) {
+        .Some(v) => v,
+        .None => { assert false; return },
+    }
+    assert rotated.data.view_of() == [105, 200, 240, 41]
+    let direct = match tt_test_run(rotate_plan, input.view_of(), 1, 2, 4, true, true, false, 0) {
+        .Some(v) => v,
+        .None => { assert false; return },
+    }
+    assert direct.data.view_of() == [150, 55, 240, 41]
+    let mirror_target = TransferChart {
+        indices: square.indices.clone(),
+        uv: tt_test_f32([1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0]),
+    }
+    let mirror_plan = tt_test_plan(square.clone(), mirror_target, 1, 0, .Some(geometry.clone()))
+    let mirrored = match tt_test_run(mirror_plan, input.view_of(), 1, 2, 4, true, false, false, 0) {
+        .Some(v) => v,
+        .None => { assert false; return },
+    }
+    assert mirrored.data.view_of() == [55, 150, 240, 41]
+    let plain = tt_test_plan(square.clone(), square, 1, 2, .None)
+    match try transfer(plain, input.view_of(), 1, 2, 4, true, false, false, 0) {
+        .Ok(_) => assert false,
+        .Err(err) => assert err.message == "Invalid transfer pixels",
+    }
+}
+
+test "chest feather follows source UVs even across a flipped tile" {
+    let square = tt_test_square()
+    let target = TransferChart {
+        indices: square.indices.clone(),
+        uv: tt_test_f32([0.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0]),
+    }
+    let plan = tt_test_plan(square, target, 100, 2, .None)
+    let data = tt_test_u8([20.0, 40.0, 60.0, 255.0])
+    let out = match tt_test_run(plan, data.view_of(), 1, 1, 4, false, false, true, 0) {
+        .Some(v) => v,
+        .None => { assert false; return },
+    }
+    assert out.data[0] == 20 && out.data[1] == 40 && out.data[2] == 60 && out.data[3] == 255
+    assert out.data[99 * 400 + 3] == 0
+    assert out.data[6 * 400 + 3] > 100 && out.data[6 * 400 + 3] < 150
+}

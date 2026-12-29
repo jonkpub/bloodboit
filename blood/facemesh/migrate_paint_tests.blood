@@ -1,0 +1,192 @@
+// Port of src/character/migrate-paint.js tests
+namespace humanoit.facemesh
+
+priv fn mp_test_f32(xs: [f64]) -> Vec<f32> {
+    let v = Vec.with_capacity<f32>(xs.len())
+    for x in xs { v.push(x.to_f32()) }
+    v
+}
+
+priv fn mp_test_template() -> PaintTemplate {
+    PaintTemplate {
+        faces: [0, 1, 2, 3],
+        vertex: [0, 1, 2, 3],
+        tex: [0, 1, 2, 3],
+        uv: mp_test_f32([0.0, 0.0, 0.5, 0.0, 0.5, 0.5, 0.0, 0.5]),
+    }
+}
+
+priv fn mp_test_body() -> PaintBody {
+    PaintBody {
+        base: mp_test_f32([0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 0.0]),
+        head_end: 6,
+        uv: mp_test_f32([0.0, 0.0, 0.25, 0.25, 0.5, 0.0, 0.25, 0.5]),
+        chart_source: .None,
+        triangles: [0, 1, 2, 0, 2, 3],
+        indices: [0, 1, 2, 0, 2, 3],
+    }
+}
+
+test "paint transfer plan maps the face tile and validates topology" {
+    let plan = match try paint_transfer_plan(mp_test_body(), mp_test_template(), 0, 8) {
+        .Ok(v) => v,
+        .Err(_) => { assert false; return },
+    }
+    assert plan.size == 8
+    assert plan.n == 64
+    assert plan.basis.is_some()
+    let count: u64 = 0
+    for c in plan.covered.view_of() { if c.to_u64() != 0 { count += 1 } }
+    assert count > 0
+    match try paint_transfer_plan(mp_test_body(), mp_test_template(), 0, 100000) {
+        .Ok(_) => assert false,
+        .Err(err) => assert err.message == "Invalid transfer dimensions",
+    }
+}
+
+priv fn mp_test_state() -> TextureMigrationState {
+    let attachments = Map.new<str, TextureAttachment>()
+    attachments.insert("mapFaceBaseColor", TextureAttachment {
+        id: "file0", name: "tex.jpg", chart: .None,
+    })
+    attachments.insert("mapFaceNormal", TextureAttachment {
+        id: "file1", name: "normal.png", chart: .Some("petite-v1"),
+    })
+    attachments.insert("mapBodyBaseColor", TextureAttachment {
+        id: "body0", name: "", chart: .None,
+    })
+    TextureMigrationState {
+        attachments: attachments,
+        look: TextureLook { texture_direct_x: false },
+        native_templates: false,
+    }
+}
+
+test "migration flow asks for template, reads, converts, encodes and commits atomically" {
+    let state = mp_test_state()
+    let flow = match migrate_start(mp_test_body(), state, false) {
+        .Some(v) => v,
+        .None => { assert false; return },
+    }
+    assert migrate_stage(flow.clone()) == MigrateStage.NeedTemplate
+    // Pending slots are ordered tile 0 then tile 1, preserving slot order.
+    assert flow.order.view_of() == ["mapFaceBaseColor", "mapBodyBaseColor"]
+    let flow2 = match try migrate_apply_template(flow, mp_test_template()) {
+        .Ok(v) => v,
+        .Err(_) => { assert false; return },
+    }
+    assert migrate_stage(flow2.clone()) == MigrateStage.NeedRead
+    match flow2.current.clone() {
+        .Some(cur) => {
+            assert cur.slot == "mapFaceBaseColor"
+            assert cur.file_id == "file0"
+            assert cur.file_name == "tex.jpg"
+            assert cur.tile == 0 && !cur.collar && !cur.normal
+        }
+        .None => assert false,
+    }
+    let magic = Vec.with_capacity<u8>(8)
+    for b in [137u8, 80, 78, 71, 13, 10, 26, 10] { magic.push(b) }
+    let flow3 = match try migrate_file_loaded(flow2.clone(), magic.view_of()) {
+        .Ok(v) => v,
+        .Err(_) => { assert false; return },
+    }
+    assert migrate_stage(flow3.clone()) == MigrateStage.NeedImage
+    let pixels = Vec.filled<u8>(32 * 32 * 4, 255)
+    let flow4 = match try migrate_image_loaded(flow3, 32, 32, pixels.view_of()) {
+        .Ok(v) => v,
+        .Err(_) => { assert false; return },
+    }
+    assert migrate_stage(flow4.clone()) == MigrateStage.NeedEncode
+    match flow4.current.clone() {
+        .Some(cur) => assert cur.width == 512 && cur.height == 512,
+        .None => assert false,
+    }
+    match flow4.encoded.clone() {
+        .Some(enc) => {
+            assert enc.name == "tex.png"
+            assert enc.width == 512 && enc.height == 512
+            assert enc.data.len() == 512 * 512 * 4
+        }
+        .None => assert false,
+    }
+    let blob = Vec.with_capacity<u8>(3)
+    blob.push(1)
+    blob.push(2)
+    blob.push(3)
+    let flow5 = match try migrate_encoded(flow4, .Some(blob)) {
+        .Ok(v) => v,
+        .Err(_) => { assert false; return },
+    }
+    assert migrate_stage(flow5.clone()) == MigrateStage.NeedSave
+    match flow5.state.attachments.lookup("mapFaceBaseColor") {
+        .Some(att) => assert att.chart.is_none(),
+        .None => assert false,
+    }
+    let saved = SavedTexture {
+        id: "new0", name: "tex.png", width: 512, height: 512,
+        chart: "petite-v1", collar: false,
+    }
+    let flow6 = match try migrate_saved(flow5, .Some(saved)) {
+        .Ok(v) => v,
+        .Err(_) => { assert false; return },
+    }
+    assert migrate_stage(flow6.clone()) == MigrateStage.NeedRead
+    // First slot still uncommitted until the second slot finishes.
+    match flow6.state.attachments.lookup("mapFaceBaseColor") {
+        .Some(att) => assert att.chart.is_none(),
+        .None => assert false,
+    }
+    // Existing charted attachments are not pending; no pending slots returns None.
+    let attachments = Map.new<str, TextureAttachment>()
+    attachments.insert("mapFaceNormal", TextureAttachment {
+        id: "n", name: "n.png", chart: .Some("petite-v1"),
+    })
+    let empty_state = TextureMigrationState {
+        attachments: attachments,
+        look: TextureLook { texture_direct_x: false },
+    }
+    assert migrate_start(mp_test_body(), empty_state, false).is_none()
+}
+
+test "migration rejects bad image data and invalid stages without mutating input" {
+    let flow = match migrate_start(mp_test_body(), mp_test_state(), false) {
+        .Some(v) => v,
+        .None => { assert false; return },
+    }
+    let flow2 = match try migrate_apply_template(flow, mp_test_template()) {
+        .Ok(v) => v,
+        .Err(_) => { assert false; return },
+    }
+    let bad_header = Vec.filled<u8>(8, 0)
+    match try migrate_file_loaded(flow2.clone(), bad_header.view_of()) {
+        .Ok(_) => assert false,
+        .Err(err) => assert err.message == "Choose a PNG, JPEG or WebP texture.",
+    }
+    assert migrate_stage(flow2.clone()) == MigrateStage.NeedRead
+    let magic = Vec.with_capacity<u8>(8)
+    for b in [137u8, 80, 78, 71, 13, 10, 26, 10] { magic.push(b) }
+    let flow3 = match try migrate_file_loaded(flow2, magic.view_of()) {
+        .Ok(v) => v,
+        .Err(_) => { assert false; return },
+    }
+    let pixels = Vec.filled<u8>(32 * 32 * 4, 0)
+    match try migrate_image_loaded(flow3.clone(), 31, 32, pixels.view_of()) {
+        .Ok(_) => assert false,
+        .Err(err) => assert err.message == "Use a texture from 32 px to 8K, up to 32 megapixels.",
+    }
+    match try migrate_encoded(flow3.clone(), .Some(Vec.filled<u8>(1, 0))) {
+        .Ok(_) => assert false,
+        .Err(err) => assert err.message == "Invalid migration stage",
+    }
+    let flow4 = match try migrate_image_loaded(flow3, 32, 32, pixels.view_of()) {
+        .Ok(v) => v,
+        .Err(_) => { assert false; return },
+    }
+    match try migrate_encoded(flow4, .None) {
+        .Ok(_) => assert false,
+        .Err(err) => assert err.message == "Cannot save converted texture mapFaceBaseColor",
+    }
+    assert migrate_result_name("photo.jpg", "slot") == "photo.png"
+    assert migrate_result_name("", "mapChestBaseColor") == "mapChestBaseColor.png"
+}

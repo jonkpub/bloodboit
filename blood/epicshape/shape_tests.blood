@@ -1,0 +1,116 @@
+// Port of src/epic/shape.js
+namespace humanoit.epicshape
+
+priv fn shape_close(a: f64, b: f64, tol: f64) -> bool { (a - b).abs() <= tol }
+
+priv fn shape_fixture() -> ShapeData {
+    ShapeData {
+        base: [0.1, 0.2, 0.3, 0.2, 1.0, 0.1, 0.1, 0.3, 1.0],
+        basis: [0.05, 0.02, -0.01, 0.0, 0.03, 0.0, 0.01, 0.0, 0.04],
+        basis_offsets: [0u32, 1, 3, 3],
+        basis_ids: [0u32, 1, 1],
+        raw_names: ["shape_a", "joint_a", "global_a"],
+        shape_count: 1,
+        joint_base: [0.0, 1.6, 0.0],
+        joint_basis: [0.1, 0.2, 0.3, 0.4, 0.5, 0.6],
+        global_basis: [0.0, 0.0, 1.0],
+        global_count: 1,
+        triangles: [0u32, 1, 2],
+        contours: [ContourDef { kind: ContourKind.Semantic, weights: [1.0, 0.0, 0.0], vertex: [0] }],
+        joint_rotation: [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+        joint_names: ["pelvis"],
+    }
+}
+
+test "deform evaluates morph basis and student layers like the typed arrays" {
+    let data = shape_fixture()
+    let raw: [f64] = [0.5, 0.25, 0.4]
+    let out = deform(data, raw)
+    assert out.is_ok()
+    let .Ok(positions) = out else { assert false; return }
+    assert positions.len() == 9
+    assert shape_close(positions[0], 0.125, 1e-7)
+    assert shape_close(positions[1], 0.21, 1e-7)
+    assert shape_close(positions[2], 0.295, 1e-7)
+    assert shape_close(positions[3], 0.2025, 1e-7)
+    assert shape_close(positions[4], 1.0075001, 1e-6)
+    assert shape_close(positions[5], 0.11, 1e-7)
+    assert shape_close(positions[6], 0.1, 1e-7) && shape_close(positions[7], 0.3, 1e-7) && shape_close(positions[8], 1.0, 1e-7)
+    let student = ShapeData {
+        base: [1.0, 2.0, 3.0],
+        basis: [0.0, 0.0, 0.0],
+        basis_offsets: [0u32, 2, 2, 2],
+        basis_ids: [0u32, 1, 0],
+        student: .Some([StudentLayer {
+            rows: 3, cols: 2, rank: 1, encoder: [1.0, 2.0],
+            decoder: [0.5, 1.0, -0.25], vertices: [0u32],
+        }]),
+    }
+    let raw_s: [f64] = [2.0, 3.0]
+    let p2 = deform(student, raw_s)
+    assert p2.is_ok()
+    let .Ok(s2) = p2 else { assert false; return }
+    assert shape_close(s2[0], 5.0, 1e-6)
+    assert shape_close(s2[1], 10.0, 1e-6)
+    assert shape_close(s2[2], 1.0, 1e-6)
+}
+
+test "evaluation deforms, estimates joints, measures and normalizes" {
+    let data = shape_fixture()
+    let solved = ShapeSolved { x: [0.1, 0.2], raw: [0.5, 0.25, 0.4] }
+    let result = evaluate_shape(data, solved)
+    assert result.is_ok()
+    let .Ok(ev) = result else { assert false; return }
+    assert ev.positions.len() == 9
+    assert shape_close(ev.positions[0], 0.00125, 1e-7)
+    assert shape_close(ev.positions[1], 0.0, 1e-7)
+    assert shape_close(ev.positions[2], 0.00295, 1e-7)
+    assert shape_close(ev.positions[4], 0.007975, 1e-6)
+    assert shape_close(ev.positions[8], 0.01, 1e-7)
+    assert shape_close(ev.joints[0], 0.105, 1e-6)
+    assert shape_close(ev.joints[1], 1.835, 1e-6)
+    assert shape_close(ev.joints[2], 0.365, 1e-6)
+    assert shape_close(ev.globals[0], 0.4000000059604645, 1e-6)
+    assert shape_close(ev.stature, 0.7975000143051147, 1e-6)
+    assert ev.values.len() == 1 && shape_close(ev.values[0], 0.5, 1e-7)
+    assert ev.samples.len() == 1 && ev.samples[0].len() == 0
+    assert ev.normals.len() == 9 && shape_close(ev.normals[0], 0.9952219, 1e-5)
+    assert shape_close(ev.normals[1], -0.0859813, 1e-5)
+    assert ev.rotations.len() == 8 && ev.rotations[3] == 1.0
+    assert ev.x.len() == 2 && shape_close(ev.x[0], 0.1, 1e-12) && shape_close(ev.x[1], 0.2, 1e-12)
+}
+
+test "predict layer rejects dimension changes and missing prediction samples" {
+    let layer = StudentLayer {
+        rows: 2, cols: 2, rank: 1, encoder: [1.0, 2.0], decoder: [1.0, 2.0],
+    }
+    let bad = predict_layer(layer, [1.0], false)
+    assert bad.is_err()
+    let data = ShapeData {
+        base: [0.0, 0.0, 0.0],
+        basis: [0.0, 0.0, 0.0],
+        basis_offsets: [0u32, 0],
+        basis_ids: [],
+        contours: [ContourDef { kind: ContourKind.Circumference, weights: [], vertex: [0] }],
+    }
+    let solved = ShapeSolved { raw: [0.0] }
+    let result = evaluate_shape(data, solved)
+    assert result.is_err()
+}
+
+test "layer and joint dimensions are checked before indexing, even for very large ranks" {
+    let layer = StudentLayer {
+        rows: 2, cols: 2, rank: std.u64.MAX, encoder: [], decoder: [],
+    }
+    assert predict_layer(layer, [0.0, 1.0], false).is_err()
+    layer.rank = 1
+    layer.encoder = [1.0, 1.0]
+    layer.decoder = [1.0]
+    assert predict_layer(layer, [0.0, 1.0], true).is_err()
+    layer.decoder = [1.0, 1.0]
+    let data = shape_fixture()
+    data.joint_predictor = .Some(layer)
+    assert estimate_joints(data, data.base, [0.1, 0.2]).is_err()
+    data.shape_count = std.u64.MAX
+    assert estimate_joints(data, data.base, [0.1, 0.2]).is_err()
+}

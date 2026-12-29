@@ -1,0 +1,488 @@
+// Port of src/automation/controls-protocol.js
+// Input/output schema validation and normalization for control and variation
+// commands. The zod schemas are translated into typed JSON validation.
+namespace humanoit.autofiles
+
+priv fn ctl_enum(value: std.json.Value, options: [str]) -> Option<str> {
+    let s = value.as_str() ?? return .None
+    for i in 0..options.len() {
+        if s == options[i] { return .Some(s) }
+    }
+    .None
+}
+
+priv fn ctl_number(value: std.json.Value, min: f64, max: f64) -> Option<f64> {
+    let x = value.as_f64() ?? return .None
+    if !x.is_finite() || x < min || x > max { return .None }
+    .Some(x)
+}
+
+priv fn ctl_int(value: std.json.Value, min: u64, max: u64) -> Option<u64> {
+    let n = af_json_u64(value) ?? return .None
+    if n < min || n > max { return .None }
+    .Some(n)
+}
+
+priv fn ctl_string(value: std.json.Value, min: u64, max: u64) -> Option<str> {
+    let s = value.as_str() ?? return .None
+    let n = af_utf16_len(s)
+    if n < min || n > max { return .None }
+    .Some(s)
+}
+
+priv fn ctl_fill_object(value: std.json.Value, fields: Vec<PreviewField>, partial: bool) -> Option<std.json.Value> {
+    if !value.is_object() { return .None }
+    let entries = af_json_entries(value) ?? return .None
+    let allowed = Vec.new<str>()
+    for i in 0..fields.len() { allowed.push(fields[i].id.clone()) }
+    if !af_json_object_exact_keys(value, allowed.view_of()) { return .None }
+    if !partial && entries.len() != fields.len() { return .None }
+    let out = Vec.new<(str, std.json.Value)>()
+    for (key, raw) in entries {
+        let field = preview_field_by_id(fields, key) ?? return .None
+        match field.kind {
+            .Bool => {
+                let b = raw.as_bool() ?? return .None
+                out.push((key.clone(), std.json.Value.Bool(b)))
+            }
+            .Number => {
+                let x = ctl_number(raw, field.min, field.max) ?? return .None
+                out.push((key.clone(), std.json.Value.from_f64(x)))
+            }
+        }
+    }
+    .Some(af_json_object_from(out))
+}
+
+pub fn validate_preview(value: std.json.Value) -> Option<std.json.Value> {
+    if !value.is_object() || !af_json_object_exact_keys(value,
+        ["mode", "renderStyle", "animeFace", "animeFaceAvailable", "animeFaceActive", "settings"]) { return .None }
+    let mode = ctl_enum(af_json_field(value, "mode") ?? return .None, ["studio", "clay", "wire", "rig"]) ?? return .None
+    let style = ctl_enum(af_json_field(value, "renderStyle") ?? return .None, ["realistic", "anime"]) ?? return .None
+    let anime_face = af_json_bool_field(value, "animeFace") ?? return .None
+    let available = af_json_bool_field(value, "animeFaceAvailable") ?? return .None
+    let active = af_json_bool_field(value, "animeFaceActive") ?? return .None
+    let settings = af_json_field(value, "settings") ?? return .None
+    if !settings.is_object() || !af_json_object_exact_keys(settings, ["realistic", "anime"]) { return .None }
+    let realistic = ctl_fill_object(af_json_field(settings, "realistic") ?? return .None, realistic_fields(), false) ?? return .None
+    let anime = ctl_fill_object(af_json_field(settings, "anime") ?? return .None, anime_fields(), false) ?? return .None
+    let se = Vec.new<(str, std.json.Value)>()
+    se.push(("realistic", realistic))
+    se.push(("anime", anime))
+    let out = Vec.new<(str, std.json.Value)>()
+    out.push(("mode", std.json.Value.Str(mode)))
+    out.push(("renderStyle", std.json.Value.Str(style)))
+    out.push(("animeFace", std.json.Value.Bool(anime_face)))
+    out.push(("animeFaceAvailable", std.json.Value.Bool(available)))
+    out.push(("animeFaceActive", std.json.Value.Bool(active)))
+    out.push(("settings", af_json_object_from(se)))
+    .Some(af_json_object_from(out))
+}
+
+pub fn validate_get_preview_input(value: std.json.Value) -> Option<std.json.Value> {
+    if !value.is_object() || !af_json_object_exact_keys(value, []) { return .None }
+    .Some(af_json_object_from(Vec.new<(str, std.json.Value)>()))
+}
+
+pub fn validate_set_preview_input(value: std.json.Value) -> Option<std.json.Value> {
+    if !value.is_object() || !af_json_object_exact_keys(value,
+        ["renderStyle", "mode", "animeFace", "settings", "expected"]) { return .None }
+    let style = ctl_enum(af_json_field(value, "renderStyle") ?? return .None, ["realistic", "anime"]) ?? return .None
+    let mode = if af_json_field(value, "mode") is .Some(m) {
+        ctl_enum(m, ["studio", "clay", "wire", "rig"]) ?? return .None
+    } else { "studio" }
+    let out = Vec.new<(str, std.json.Value)>()
+    out.push(("renderStyle", std.json.Value.Str(style)))
+    out.push(("mode", std.json.Value.Str(mode)))
+    if af_json_field(value, "animeFace") is .Some(v) {
+        let b = v.as_bool() ?? return .None
+        out.push(("animeFace", std.json.Value.Bool(b)))
+    }
+    if af_json_field(value, "settings") is .Some(v) {
+        let settings = ctl_fill_object(v, combined_preview_fields(), true) ?? return .None
+        out.push(("settings", settings))
+    }
+    if af_json_field(value, "expected") is .Some(v) {
+        let expected = validate_preview(v) ?? return .None
+        out.push(("expected", expected))
+    }
+    .Some(af_json_object_from(out))
+}
+
+pub fn validate_list_controls_input(value: std.json.Value) -> Option<std.json.Value> {
+    if !value.is_object() || !af_json_object_exact_keys(value, ["query", "ids", "offset", "limit"]) { return .None }
+    let out = Vec.new<(str, std.json.Value)>()
+    if af_json_field(value, "query") is .Some(v) {
+        let s = ctl_string(v, 0, 100) ?? return .None
+        out.push(("query", std.json.Value.Str(s)))
+    }
+    if af_json_field(value, "ids") is .Some(v) {
+        if !v.is_array() { return .None }
+        let n = v.len()
+        if n < 1 || n > 128 { return .None }
+        let ids = std.buf.new<std.json.Value>()
+        for i in 0..n {
+            let item = v.at_view(i)?.to_owned()
+            let s = ctl_string(item, 1, 128) ?? return .None
+            ids.push(std.json.Value.Str(s))
+        }
+        out.push(("ids", std.json.Value.List(ids)))
+    }
+    let offset = if af_json_field(value, "offset") is .Some(v) {
+        ctl_int(v, 0, 9007199254740991) ?? return .None
+    } else { 0 }
+    let limit = if af_json_field(value, "limit") is .Some(v) {
+        ctl_int(v, 1, 128) ?? return .None
+    } else { 50 }
+    out.push(("offset", std.json.Value.from_u64(offset)))
+    out.push(("limit", std.json.Value.from_u64(limit)))
+    .Some(af_json_object_from(out))
+}
+
+pub fn validate_change_list(value: std.json.Value, with_expected: bool, require_expected: bool) -> Option<std.json.Value> {
+    if !value.is_array() { return .None }
+    let n = value.len()
+    if n < 1 || n > 128 { return .None }
+    let list = std.buf.new<std.json.Value>()
+    for i in 0..n {
+        let item = value.at_view(i)?.to_owned()
+        if !item.is_object() || !af_json_object_exact_keys(item, ["id", "value", "expected"]) { return .None }
+        let id = ctl_string(af_json_field(item, "id") ?? return .None, 1, 128) ?? return .None
+        let number = ctl_number(af_json_field(item, "value") ?? return .None, -1.7976931348623157e308, 1.7976931348623157e308) ?? return .None
+        let entry = Vec.new<(str, std.json.Value)>()
+        entry.push(("id", std.json.Value.Str(id)))
+        entry.push(("value", std.json.Value.from_f64(number)))
+        let expected = af_json_field(item, "expected")
+        if require_expected {
+            let field = expected ?? return .None
+            let exp = ctl_number(field, -1.7976931348623157e308, 1.7976931348623157e308) ?? return .None
+            entry.push(("expected", std.json.Value.from_f64(exp)))
+        } else if with_expected && expected is .Some(field) {
+            let exp = ctl_number(field, -1.7976931348623157e308, 1.7976931348623157e308) ?? return .None
+            entry.push(("expected", std.json.Value.from_f64(exp)))
+        }
+        list.push(af_json_object_from(entry))
+    }
+    .Some(std.json.Value.List(list))
+}
+
+pub fn validate_set_controls_input(value: std.json.Value) -> Option<std.json.Value> {
+    if !value.is_object() || !af_json_object_exact_keys(value, ["changes"]) { return .None }
+    let changes = validate_change_list(af_json_field(value, "changes") ?? return .None, true, false) ?? return .None
+    let out = Vec.new<(str, std.json.Value)>()
+    out.push(("changes", changes))
+    .Some(af_json_object_from(out))
+}
+
+pub fn validate_set_pose_input(value: std.json.Value) -> Option<std.json.Value> {
+    if !value.is_object() || !af_json_object_exact_keys(value,
+        ["rotations", "space", "source", "frame", "rootOffsetMm"]) { return .None }
+    let has_source = af_json_field(value, "source") is .Some(_)
+    let has_rotations = af_json_field(value, "rotations") is .Some(_)
+    let has_frame = af_json_field(value, "frame") is .Some(_)
+    let has_root = af_json_field(value, "rootOffsetMm") is .Some(_)
+    let out = Vec.new<(str, std.json.Value)>()
+    let rotation_count: u64 = 0
+    if af_json_field(value, "rotations") is .Some(v) {
+        if !v.is_object() { return .None }
+        let entries = af_json_entries(v) ?? return .None
+        let normalized = Vec.new<(str, std.json.Value)>()
+        for (key, arr) in entries {
+            if key.is_empty() || key.len() > 64 { return .None }
+            let first = key.byte(0)
+            if first < 'a' || first > 'z' { return .None }
+            for i in 1..key.len() {
+                let b = key.byte(i)
+                if !((b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_') { return .None }
+            }
+            if !arr.is_array() || arr.len() != 3 { return .None }
+            let list = std.buf.new<std.json.Value>()
+            for i in 0..3 {
+                let x = ctl_number(arr.at_view(i)?.to_owned(), -180.0, 180.0) ?? return .None
+                list.push(std.json.Value.from_f64(x))
+            }
+            normalized.push((key.clone(), std.json.Value.List(list)))
+            rotation_count += 1
+        }
+        out.push(("rotations", af_json_object_from(normalized)))
+    }
+    if af_json_field(value, "space") is .Some(v) {
+        let s = v.as_str() ?? return .None
+        if s != "local" { return .None }
+        out.push(("space", std.json.Value.Str(s)))
+    }
+    if af_json_field(value, "source") is .Some(v) {
+        let s = ctl_string(v, 0, 255) ?? return .None
+        if !fp_valid_asset(s) || !s.ascii_lower_str().ends_with(".glb") { return .None }
+        out.push(("source", std.json.Value.Str(s)))
+    }
+    if af_json_field(value, "frame") is .Some(v) {
+        let x = v.as_f64() ?? return .None
+        if !x.is_finite() || x != x.trunc() || x < -9007199254740991.0 || x > 9007199254740991.0 { return .None }
+        out.push(("frame", std.json.Value.from_f64(x)))
+    }
+    if af_json_field(value, "rootOffsetMm") is .Some(v) {
+        if !v.is_array() || v.len() != 3 { return .None }
+        let list = std.buf.new<std.json.Value>()
+        for i in 0..3 {
+            let x = ctl_number(v.at_view(i)?.to_owned(), -4000.0, 4000.0) ?? return .None
+            list.push(std.json.Value.from_f64(x))
+        }
+        out.push(("rootOffsetMm", std.json.Value.List(list)))
+    }
+    if has_source {
+        if has_rotations { return .None }
+    } else {
+        if has_frame { return .None }
+        if has_rotations {
+            if rotation_count == 0 { return .None }
+        } else if !has_root {
+            return .None
+        }
+    }
+    .Some(af_json_object_from(out))
+}
+
+pub fn validate_smooth_face_input(value: std.json.Value) -> Option<std.json.Value> {
+    if !value.is_object() || !af_json_object_exact_keys(value,
+        ["vertex", "point", "expectedVertex", "radiusMm", "strength", "mirror", "passes", "mode", "preview"]) { return .None }
+    let has_point = af_json_field(value, "point") is .Some(_)
+    let has_vertex = af_json_field(value, "vertex") is .Some(_)
+    let has_expected = af_json_field(value, "expectedVertex") is .Some(_)
+    if has_point {
+        if has_vertex { return .None }
+    } else {
+        if !has_vertex || has_expected { return .None }
+    }
+    let out = Vec.new<(str, std.json.Value)>()
+    if af_json_field(value, "vertex") is .Some(v) {
+        let n = ctl_int(v, 0, 24048) ?? return .None
+        out.push(("vertex", std.json.Value.from_u64(n)))
+    }
+    if af_json_field(value, "point") is .Some(v) {
+        if !v.is_object() || !af_json_object_exact_keys(v,
+            ["x", "y", "focus", "side", "angle", "width", "height"]) { return .None }
+        let x = ctl_number(af_json_field(v, "x") ?? return .None, 0.0, 1.0) ?? return .None
+        let y = ctl_number(af_json_field(v, "y") ?? return .None, 0.0, 1.0) ?? return .None
+        let focus = if af_json_field(v, "focus") is .Some(f) {
+            ctl_enum(f, ["head", "mouth", "eyes"]) ?? return .None
+        } else { "head" }
+        let side = if af_json_field(v, "side") is .Some(f) {
+            ctl_enum(f, ["left", "right", "both"]) ?? return .None
+        } else { "both" }
+        let angle = if af_json_field(v, "angle") is .Some(f) {
+            ctl_enum(f, ["front", "threeQuarter", "45", "left", "right"]) ?? return .None
+        } else { "front" }
+        let width = if af_json_field(v, "width") is .Some(f) {
+            ctl_int(f, 64, 2048) ?? return .None
+        } else { 1024 }
+        let height = if af_json_field(v, "height") is .Some(f) {
+            ctl_int(f, 64, 2048) ?? return .None
+        } else { 1024 }
+        let pe = Vec.new<(str, std.json.Value)>()
+        pe.push(("x", std.json.Value.from_f64(x)))
+        pe.push(("y", std.json.Value.from_f64(y)))
+        pe.push(("focus", std.json.Value.Str(focus)))
+        pe.push(("side", std.json.Value.Str(side)))
+        pe.push(("angle", std.json.Value.Str(angle)))
+        pe.push(("width", std.json.Value.from_u64(width)))
+        pe.push(("height", std.json.Value.from_u64(height)))
+        out.push(("point", af_json_object_from(pe)))
+    }
+    if af_json_field(value, "expectedVertex") is .Some(v) {
+        let n = ctl_int(v, 0, 24048) ?? return .None
+        out.push(("expectedVertex", std.json.Value.from_u64(n)))
+    }
+    let radius = if af_json_field(value, "radiusMm") is .Some(v) {
+        ctl_number(v, 2.0, 40.0) ?? return .None
+    } else { 12.0 }
+    let strength = if af_json_field(value, "strength") is .Some(v) {
+        ctl_number(v, 1.0, 100.0) ?? return .None
+    } else { 40.0 }
+    let mirror = if af_json_field(value, "mirror") is .Some(v) {
+        v.as_bool() ?? return .None
+    } else { false }
+    let passes = if af_json_field(value, "passes") is .Some(v) {
+        ctl_int(v, 1, 32) ?? return .None
+    } else { 1 }
+    let mode = if af_json_field(value, "mode") is .Some(v) {
+        ctl_enum(v, ["smooth", "restore"]) ?? return .None
+    } else { "smooth" }
+    let preview = if af_json_field(value, "preview") is .Some(v) {
+        v.as_bool() ?? return .None
+    } else { false }
+    out.push(("radiusMm", std.json.Value.from_f64(radius)))
+    out.push(("strength", std.json.Value.from_f64(strength)))
+    out.push(("mirror", std.json.Value.Bool(mirror)))
+    out.push(("passes", std.json.Value.from_u64(passes)))
+    out.push(("mode", std.json.Value.Str(mode)))
+    out.push(("preview", std.json.Value.Bool(preview)))
+    .Some(af_json_object_from(out))
+}
+
+pub fn validate_measurements_input(value: std.json.Value) -> Option<std.json.Value> {
+    if !value.is_object() || !af_json_object_exact_keys(value, []) { return .None }
+    .Some(af_json_object_from(Vec.new<(str, std.json.Value)>()))
+}
+
+pub fn validate_measure_extremity_input(value: std.json.Value) -> Option<std.json.Value> {
+    if !value.is_object() || !af_json_object_exact_keys(value, ["area", "side"]) { return .None }
+    let area = ctl_enum(af_json_field(value, "area") ?? return .None, ["hands", "feet"]) ?? return .None
+    let side = ctl_enum(af_json_field(value, "side") ?? return .None, ["left", "right"]) ?? return .None
+    let out = Vec.new<(str, std.json.Value)>()
+    out.push(("area", std.json.Value.Str(area)))
+    out.push(("side", std.json.Value.Str(side)))
+    .Some(af_json_object_from(out))
+}
+
+pub fn validate_check_garment_motion_input(value: std.json.Value) -> Option<std.json.Value> {
+    if !value.is_object() || !af_json_object_exact_keys(value, ["version", "angle", "wizard"]) { return .None }
+    let version = ctl_string(af_json_field(value, "version") ?? return .None, 36, 36) ?? return .None
+    if !is_uuid_v4(version) { return .None }
+    let angle = if af_json_field(value, "angle") is .Some(v) {
+        ctl_enum(v, ["front", "left", "right", "back", "threeQuarter"]) ?? return .None
+    } else { "front" }
+    let out = Vec.new<(str, std.json.Value)>()
+    out.push(("version", std.json.Value.Str(version)))
+    out.push(("angle", std.json.Value.Str(angle.clone())))
+    if af_json_field(value, "wizard") is .Some(v) {
+        if !v.is_object() || !af_json_object_exact_keys(v, ["wizardId", "revision", "nodeId"]) { return .None }
+        let wid = ctl_string(af_json_field(v, "wizardId") ?? return .None, 36, 36) ?? return .None
+        if !is_uuid(wid) { return .None }
+        let rev = ctl_int(af_json_field(v, "revision") ?? return .None, 0, 9007199254740991) ?? return .None
+        let node = ctl_string(af_json_field(v, "nodeId") ?? return .None, 1, 200) ?? return .None
+        if !wizard_is_apparel_id(node) { return .None }
+        if angle != "front" && angle != "left" { return .None }
+        let we = Vec.new<(str, std.json.Value)>()
+        we.push(("wizardId", std.json.Value.Str(wid)))
+        we.push(("revision", std.json.Value.from_u64(rev)))
+        we.push(("nodeId", std.json.Value.Str(node)))
+        out.push(("wizard", af_json_object_from(we)))
+    }
+    .Some(af_json_object_from(out))
+}
+
+pub fn validate_capture_input(value: std.json.Value) -> Option<std.json.Value> {
+    if !value.is_object() || !af_json_object_exact_keys(value, ["angle", "focus", "side", "width", "height"]) { return .None }
+    let angle = if af_json_field(value, "angle") is .Some(v) {
+        ctl_enum(v, ["front", "threeQuarter", "45", "left", "right", "back", "top", "bottom", "triptych", "current"]) ?? return .None
+    } else { "front" }
+    let focus = if af_json_field(value, "focus") is .Some(v) {
+        ctl_enum(v, ["full", "far", "head", "eyes", "mouth", "torso", "hips", "handPair", "hands", "legs", "feet"]) ?? return .None
+    } else { "full" }
+    let side = if af_json_field(value, "side") is .Some(v) {
+        ctl_enum(v, ["left", "right", "both"]) ?? return .None
+    } else { "both" }
+    let width = if af_json_field(value, "width") is .Some(v) {
+        ctl_int(v, 64, 2048) ?? return .None
+    } else { 1024 }
+    let height = if af_json_field(value, "height") is .Some(v) {
+        ctl_int(v, 64, 2048) ?? return .None
+    } else { 1024 }
+    let out = Vec.new<(str, std.json.Value)>()
+    out.push(("angle", std.json.Value.Str(angle)))
+    out.push(("focus", std.json.Value.Str(focus)))
+    out.push(("side", std.json.Value.Str(side)))
+    out.push(("width", std.json.Value.from_u64(width)))
+    out.push(("height", std.json.Value.from_u64(height)))
+    .Some(af_json_object_from(out))
+}
+
+pub fn is_variation_id(s: str) -> bool {
+    if s.is_empty() || s.len() > 80 { return false }
+    if s.starts_with("body.") {
+        let tail = s[5..]
+        if tail.is_empty() { return false }
+        for i in 0..tail.len() {
+            let b = tail.byte(i)
+            if b < '0' || b > '9' { return false }
+        }
+        return true
+    }
+    if s.starts_with("face.") {
+        let tail = s[5..]
+        if tail.is_empty() { return false }
+        for i in 0..tail.len() {
+            let b = tail.byte(i)
+            if !((b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_') { return false }
+        }
+        return true
+    }
+    false
+}
+
+pub fn validate_vary_input(value: std.json.Value) -> Option<std.json.Value> {
+    if !value.is_object() || !af_json_object_exact_keys(value, ["seed", "strength", "scope", "keep", "ranges"]) { return .None }
+    let seed = ctl_int(af_json_field(value, "seed") ?? return .None, 0, 4294967295) ?? return .None
+    let strength = if af_json_field(value, "strength") is .Some(v) {
+        let x = v.as_f64() ?? return .None
+        if !x.is_finite() || x <= 0.0 || x > 1.0 { return .None }
+        x
+    } else { 0.65 }
+    let scope = if af_json_field(value, "scope") is .Some(v) {
+        ctl_enum(v, ["both", "body", "face"]) ?? return .None
+    } else { "both" }
+    let out = Vec.new<(str, std.json.Value)>()
+    out.push(("seed", std.json.Value.from_u64(seed)))
+    out.push(("strength", std.json.Value.from_f64(strength)))
+    out.push(("scope", std.json.Value.Str(scope)))
+    if af_json_field(value, "keep") is .Some(v) {
+        if !v.is_array() || v.len() > 128 { return .None }
+        let list = std.buf.new<std.json.Value>()
+        for i in 0..v.len() {
+            let item = v.at_view(i)?.to_owned()
+            let s = item.as_str() ?? return .None
+            if !is_variation_id(s) { return .None }
+            list.push(std.json.Value.Str(s))
+        }
+        out.push(("keep", std.json.Value.List(list)))
+    } else {
+        out.push(("keep", std.json.Value.List(std.buf.new<std.json.Value>())))
+    }
+    if af_json_field(value, "ranges") is .Some(v) {
+        if !v.is_object() { return .None }
+        let entries = af_json_entries(v) ?? return .None
+        let result = Vec.new<(str, std.json.Value)>()
+        for (key, pair) in entries {
+            if !is_variation_id(key) { return .None }
+            if !pair.is_array() || pair.len() != 2 { return .None }
+            let a = ctl_number(pair.at_view(0)?.to_owned(), -1.7976931348623157e308, 1.7976931348623157e308) ?? return .None
+            let b = ctl_number(pair.at_view(1)?.to_owned(), -1.7976931348623157e308, 1.7976931348623157e308) ?? return .None
+            let list = std.buf.new<std.json.Value>()
+            list.push(std.json.Value.from_f64(a))
+            list.push(std.json.Value.from_f64(b))
+            result.push((key.clone(), std.json.Value.List(list)))
+        }
+        out.push(("ranges", af_json_object_from(result)))
+    } else {
+        out.push(("ranges", af_json_object_from(Vec.new<(str, std.json.Value)>())))
+    }
+    .Some(af_json_object_from(out))
+}
+
+pub fn validate_apply_variation_input(value: std.json.Value) -> Option<std.json.Value> {
+    if !value.is_object() || !af_json_object_exact_keys(value, ["proposal"]) { return .None }
+    let proposal = ctl_string(af_json_field(value, "proposal") ?? return .None, 36, 36) ?? return .None
+    if !is_uuid_v4(proposal) { return .None }
+    let out = Vec.new<(str, std.json.Value)>()
+    out.push(("proposal", std.json.Value.Str(proposal)))
+    .Some(af_json_object_from(out))
+}
+
+pub fn validate_control_input(tool: str, value: std.json.Value) -> Option<std.json.Value> {
+    match tool {
+        "humanoit_get_preview" => validate_get_preview_input(value),
+        "humanoit_set_preview" => validate_set_preview_input(value),
+        "humanoit_list_controls" => validate_list_controls_input(value),
+        "humanoit_set_controls" => validate_set_controls_input(value),
+        "humanoit_set_pose" => validate_set_pose_input(value),
+        "humanoit_smooth_face" => validate_smooth_face_input(value),
+        "humanoit_measurements" => validate_measurements_input(value),
+        "humanoit_measure_extremity" => validate_measure_extremity_input(value),
+        "humanoit_check_garment_motion" => validate_check_garment_motion_input(value),
+        "humanoit_capture" => validate_capture_input(value),
+        "humanoit_vary" => validate_vary_input(value),
+        "humanoit_apply_variation" => validate_apply_variation_input(value),
+        _ => .None,
+    }
+}

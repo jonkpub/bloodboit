@@ -1,0 +1,319 @@
+// Port of src/hair-studio/blend.js, src/hair-studio/blend-file.js and src/hair-studio/blend-panel.js tests
+namespace humanoit.groomdesign
+
+priv fn blendTestGroom() -> Groom {
+    let mut_groom = settings("custom")
+    mut_groom.strand_only = true
+    mut_groom.pending = false
+    mut_groom.fit = .Some(fitDefault())
+    mut_groom
+}
+
+priv fn blendTestAsset() -> StrandData {
+    let src = Vec.filled<f64>(hair_guides * hair_stride, 0.0)
+    for i in 0..hair_guides {
+        for j in 0..hair_n {
+            let k = i * hair_stride + j * 3
+            src[k] = 0.0
+            src[k + 1] = (1.61 - j.to_f64() * 0.01).to_f32().to_f64()
+            src[k + 2] = 0.01
+        }
+    }
+    let base = emptyStrandData(true)
+    let mut_asset = base
+    mut_asset.src = src
+    mut_asset
+}
+
+priv fn blendTestOther() -> Groom {
+    let mut_other = blendTestGroom()
+    let path = Vec.filled<i64>(70, 0)
+    path[0] = 1
+    path[1] = 10000
+    let hits = Vec.new<ShapeHit>()
+    hits.push(ShapeHit { id: 0, path })
+    mut_other.edits.push(Edit {
+        op: "Shape",
+        t: 0.5,
+        delta: V3 { x: 0.0, y: 0.0, z: 0.0 },
+        shape_hits: hits,
+        hits: [],
+        cuts: [],
+    })
+    mut_other
+}
+
+test "groupWeights protects zero-weight groups and rejects conflicts" {
+    let mut_groom = blendTestGroom()
+    mut_groom.lock_groups = [
+        LockGroup { name: "Part", guides: [0] },
+        LockGroup { name: "Sweeps", guides: [1, 2] },
+        LockGroup { name: "Crown", guides: [0, 1] },
+    ]
+    let bad = groupWeights(mut_groom.clone(), [GroupWeight { name: "Crown", weight: 0.2 }, GroupWeight { name: "Part", weight: 0.5 }])
+    match bad {
+        .Err(err) => assert err.message.contains("Conflicting"),
+        .Ok(_) => assert false,
+    }
+    let empty = groupWeights(mut_groom.clone(), [])
+    assert empty.is_err()
+    let missing = groupWeights(mut_groom.clone(), [GroupWeight { name: "Missing", weight: 1.0 }])
+    assert missing.is_err()
+    let negative = groupWeights(mut_groom.clone(), [GroupWeight { name: "Part", weight: -0.1 }])
+    assert negative.is_err()
+    let too_big = groupWeights(mut_groom.clone(), [GroupWeight { name: "Part", weight: 2.0 }])
+    assert too_big.is_err()
+    let protected = groupWeights(mut_groom.clone(), [GroupWeight { name: "Sweeps", weight: 0.5 }, GroupWeight { name: "Crown", weight: 0.0 }])?
+    assert protected.len() == 1
+    assert protected[0].id == 2
+    assert protected[0].value == 0.5
+    let same = groupWeights(mut_groom, [GroupWeight { name: "Part", weight: 0.5 }, GroupWeight { name: "Crown", weight: 0.5 }])?
+    assert same.len() == 2
+    assert same[0].id == 0
+    assert same[0].value == 0.5
+    assert same[1].id == 1
+    assert same[1].value == 0.5
+}
+
+test "mixFinish blends widths, root offsets and both tint directions" {
+    let mut_groom = blendTestGroom()
+    mut_groom.guide_widths = .Some(Vec.filled<f64>(hair_guides, 100.0))
+    mut_groom.root_offsets = Vec.filled<f64>(hair_guides, 10.0)
+    let mut_a_hits = Vec.new<ValueHit>()
+    mut_a_hits.push(ValueHit { id: 0, value: 0.5 })
+    mut_a_hits.push(ValueHit { id: 1, value: 1.0 })
+    mut_a_hits.push(ValueHit { id: 2, value: 0.25 })
+    mut_groom.edits.push(editAdditive("Tint", mut_a_hits))
+    let mut_other = blendTestGroom()
+    mut_other.guide_widths = .Some(Vec.filled<f64>(hair_guides, 120.0))
+    mut_other.root_offsets = Vec.filled<f64>(hair_guides, 30.0)
+    let mut_b_hits = Vec.new<ValueHit>()
+    mut_b_hits.push(ValueHit { id: 0, value: 1.0 })
+    mut_b_hits.push(ValueHit { id: 1, value: 0.5 })
+    mut_b_hits.push(ValueHit { id: 2, value: 1.0 })
+    mut_other.edits.push(editAdditive("Tint", mut_b_hits))
+    let selected = Vec.new<ValueHit>()
+    selected.push(ValueHit { id: 0, value: 0.5 })
+    selected.push(ValueHit { id: 1, value: 0.5 })
+    selected.push(ValueHit { id: 2, value: 0.5 })
+    let initial = Vec.new<u64>()
+    let changed = mixFinish(mut mut_groom, mut_other, selected, mut initial)
+    assert changed.len() == 3
+    let widths = mut_groom.guide_widths ?? []
+    assert widths[0] == 110.0
+    assert widths[1] == 110.0
+    assert widths[2] == 110.0
+    assert widths[3] == 100.0
+    assert mut_groom.root_offsets[0] == 20.0
+    assert mut_groom.root_offsets[1] == 20.0
+    assert mut_groom.root_offsets[2] == 20.0
+    assert mut_groom.root_offsets[3] == 10.0
+    let mask = accentMask(mut_groom.clone())
+    assert (mask[0] - 0.75).abs() < 0.000001
+    assert (mask[1] - 0.75).abs() < 0.000001
+    assert (mask[2] - 0.625).abs() < 0.000001
+    assert mask[3] == 0.0
+    assert mut_groom.edits.len() == 3
+    assert mut_groom.edits[1].op == "Tint"
+    assert mut_groom.edits[2].op == "Untint"
+}
+
+test "planBlend mixes selected guide paths and rejects empty, mismatched and invalid inputs" {
+    let asset = blendTestAsset()
+    let base = blendTestGroom()
+    let other = blendTestOther()
+    let selected = Vec.new<ValueHit>()
+    selected.push(ValueHit { id: 0, value: 0.5 })
+    let result = planBlend(asset.clone(), base.clone(), other.clone(), selected.clone(), false)?
+    assert result.changed == 1
+    assert result.groom.edits.len() == 1
+    let stroke = result.groom.edits[0]
+    assert stroke.op == "Shape"
+    assert stroke.shape_hits.len() == 1
+    assert stroke.shape_hits[0].id == 0
+    assert stroke.shape_hits[0].path.len() == 70
+    assert stroke.shape_hits[0].path[0] == 1
+    assert stroke.shape_hits[0].path[1] == 5000
+    // Same source is not a change.
+    match planBlend(asset.clone(), base.clone(), base.clone(), selected.clone(), false) {
+        .Err(err) => assert err.message.contains("No guide"),
+        .Ok(_) => assert false,
+    }
+    let mut_not_strand = base.clone()
+    mut_not_strand.strand_only = false
+    match planBlend(asset.clone(), mut_not_strand, other.clone(), selected.clone(), false) {
+        .Err(err) => assert err.message.contains("strand-only"),
+        .Ok(_) => assert false,
+    }
+    let bad_selection = Vec.new<ValueHit>()
+    bad_selection.push(ValueHit { id: 480, value: 0.5 })
+    match planBlend(asset, base, other, bad_selection, false) {
+        .Err(err) => assert err.message.contains("Invalid guide"),
+        .Ok(_) => assert false,
+    }
+}
+
+test "strand codec and blend checkPair compare asset bytes and notice bytes" {
+    let empty = encodeStrands(emptyStrandData(true))
+    assert empty.is_err()
+    let base_bytes = std.bytes.of_str("wig-bytes")
+    let files = HairFiles { terms: .Some(std.bytes.of_str("synthetic")) }
+    let other = BlendCheckpoint {
+        recipe: BlendRecipe { version: 1, groom: blendTestGroom(), color: "#aaaaaa" },
+        asset_bytes: std.bytes.of_str("wig-bytes"),
+        files: HairFiles { terms: .Some(std.bytes.of_str("synthetic")) },
+    }
+    assert checkPair(base_bytes.clone(), files.terms.clone(), other.clone()).is_ok()
+    let different_terms = BlendCheckpoint {
+        recipe: other.recipe.clone(),
+        asset_bytes: other.asset_bytes.clone(),
+        files: HairFiles { terms: .Some(std.bytes.of_str("other")) },
+    }
+    match checkPair(base_bytes.clone(), files.terms.clone(), different_terms) {
+        .Err(err) => assert err.message.contains("notices"),
+        .Ok(_) => assert false,
+    }
+    let different_asset = BlendCheckpoint {
+        recipe: other.recipe.clone(),
+        asset_bytes: std.bytes.of_str("wrong"),
+        files: other.files.clone(),
+    }
+    match checkPair(base_bytes, files.terms, different_asset) {
+        .Err(err) => assert err.message.contains("same strand"),
+        .Ok(_) => assert false,
+    }
+    // checkpointArchive rejects non-strand recipes before codec work.
+    let bad_archive = BlendArchive {
+        recipe: BlendRecipe { version: 1, groom: settings("bob"), color: "#aaaaaa" },
+        asset: .None,
+        clip: false,
+        entries: [ArchiveEntryInfo { name: "style.json", original_size: 10 }],
+        terms: .None,
+    }
+    assert checkpointArchive(bad_archive).is_err()
+    // Notice archive validation rejects unexpected or duplicate entries.
+    let mut_bad_entries = BlendArchive {
+        recipe: BlendRecipe { version: 1, groom: blendTestGroom(), color: "#aaaaaa" },
+        asset: .None,
+        clip: false,
+        entries: [ArchiveEntryInfo { name: "shell.exe", original_size: 10 }],
+        terms: .None,
+    }
+    assert checkpointArchive(mut_bad_entries).is_err()
+    let mut_oversized = BlendArchive {
+        recipe: BlendRecipe { version: 1, groom: blendTestGroom(), color: "#aaaaaa" },
+        asset: .Some(blendTestAsset()),
+        clip: false,
+        entries: [ArchiveEntryInfo { name: "TERMS.txt", original_size: 1000001 }],
+        terms: .None,
+    }
+    assert checkpointArchive(mut_oversized).is_err()
+}
+
+test "blend panel state, selection, view and apply transitions" {
+    let groups: Vec<LockGroup> = [
+        LockGroup { name: "Part", guides: [0] },
+        LockGroup { name: "Sweeps", guides: [1, 2] },
+    ]
+    let zones: Vec<u64> = [1, 1, 2, 2]
+    let refresh = blendInit(.None, "asset-1", groups.clone())
+    assert refresh.amount == 50.0
+    assert refresh.protect == ""
+    assert !refresh.finish
+    assert refresh.other is .None
+    let protected = blendSetProtect(refresh, "Sweeps")
+    let kept = blendInit(.Some(protected.clone()), "asset-1", groups.clone())
+    assert kept.protect == "Sweeps"
+    let dropped = blendInit(.Some(protected.clone()), "asset-1", [LockGroup { name: "Part", guides: [0] }])
+    assert dropped.protect == ""
+    let reset = blendInit(.Some(protected.clone()), "asset-2", groups.clone())
+    assert reset.source_id == "asset-2"
+    assert reset.protect == ""
+    assert blendProtectOptions(groups.clone()).len() == 3
+
+    let selection = blendSelection(protected.clone(), groups.clone(), zones, .None, .None)
+    assert selection.len() == 2
+    assert selection[0].id == 0
+    assert selection[0].value == 0.5
+    assert selection[1].id == 3
+    let zone_sel = blendSelection(protected.clone(), groups.clone(), zones, .Some(1), .None)
+    assert zone_sel.len() == 1
+    assert zone_sel[0].id == 0
+    let filter = Vec.new<u64>()
+    filter.push(0)
+    filter.push(1)
+    let filter_sel = blendSelection(protected.clone(), groups.clone(), zones, .None, .Some(filter))
+    assert filter_sel.len() == 1
+    assert filter_sel[0].id == 0
+
+    let view = blendView(protected.clone(), groups.clone(), zones, .None, .None, true)
+    assert view.count == 2
+    assert view.status == "2 guides"
+    assert view.file_text.contains("Take a snapshot")
+    assert !view.snapshot_disabled
+    assert view.apply_disabled
+    assert view.clear_hidden
+    assert view.hint_text.contains("Keeps the current finish")
+    let with_other = blendRemember(protected.clone(), .Some(blendTestOther()), "Snapshot")
+    let view2 = blendView(with_other.clone(), groups.clone(), zones, .None, .None, true)
+    assert view2.file_text == "Snapshot"
+    assert !view2.clear_hidden
+    assert !view2.apply_disabled
+    let finished = blendSetFinish(with_other, true)
+    assert blendView(finished, groups.clone(), zones, .None, .None, true).hint_text.contains("Also blends tint strength")
+    let amount = blendSetAmount(protected.clone(), 75.0)
+    assert amount.amount == 75.0
+    assert blendSetAmount(protected.clone(), 0.0).amount == 1.0
+    assert blendSetAmount(protected.clone(), 150.0).amount == 100.0
+    let cleared = blendClear(with_other.clone())
+    assert cleared.other is .None
+    assert cleared.name == ""
+
+    let ready = BlendReadyInput { ctx_loading: false, local_loading: false, same_groom: true, same_asset: true, root_visible: true, model_preview: false, hair_playback: false, same_session: true }
+    assert blendReady(ready.clone())
+    assert blendEnabled(ready.clone())
+    let mut_loading = ready.clone()
+    mut_loading.local_loading = true
+    assert blendReady(mut_loading.clone())
+    assert !blendEnabled(mut_loading.clone())
+    let mut_ctx = ready.clone()
+    mut_ctx.ctx_loading = true
+    assert !blendReady(mut_ctx)
+    let open_ok = blendOpenCheck(ready.clone(), true, 1000)
+    assert open_ok.proceed
+    let open_big = blendOpenCheck(ready.clone(), true, 130000001)
+    assert !open_big.proceed
+    assert open_big.error.is_some()
+    let open_offline = blendOpenCheck(ready.clone(), false, 1000)
+    assert !open_offline.proceed
+    assert blendOpenAfterRead(ready.clone(), true, true)
+    assert !blendOpenAfterRead(ready, true, false)
+
+    let asset = blendTestAsset()
+    let base = blendTestGroom()
+    let other = blendTestOther()
+    let no_other = blendSetProtect(refresh, "")
+    let noop = blendApply(no_other, ready.clone(), asset.clone(), base.clone(), selection.clone())
+    assert noop.groom is .None
+    assert noop.error is .None
+    let apply_sel = Vec.new<ValueHit>()
+    apply_sel.push(ValueHit { id: 0, value: 0.5 })
+    let session = blendSetProtect(blendRemember(refresh.clone(), .Some(other.clone()), "Other"), "")
+    let outcome = blendApply(session.clone(), ready.clone(), asset.clone(), base.clone(), apply_sel.clone())
+    assert outcome.groom.is_some()
+    assert outcome.error is .None
+    assert outcome.changed == 1
+    if outcome.notify is .Some(msg) {
+        assert msg == "Blended 1 guide."
+    } else {
+        assert false
+    }
+    let same_session = blendRemember(refresh, .Some(base.clone()), "Same")
+    let nochange = blendApply(same_session, ready, asset, base, apply_sel)
+    assert nochange.groom is .None
+    if nochange.error is .Some(msg) {
+        assert msg.contains("No guide")
+    } else {
+        assert false
+    }
+}

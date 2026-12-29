@@ -1,0 +1,237 @@
+// Port of services/safe-hair.mjs
+namespace humanoit.assets
+
+priv fn svc_test_jpeg(id: u8) -> str {
+    let raw = Vec.new<u8>()
+    raw.push(255)
+    raw.push(216)
+    raw.push(255)
+    raw.push(id)
+    let b64 = std.enc.base64_str(raw, .Standard)
+    "data:image/jpeg;base64,${b64}"
+}
+
+priv fn svc_test_record(bytes: Vec<u8>, legacy_size: u64, has_pigment: bool) -> HairStrandRecord {
+    HairStrandRecord {
+        n: 1,
+        steps: 48,
+        seed: 7,
+        bytes: bytes.clone(),
+        legacy_size,
+        has_pigment,
+        pigment: if has_pigment {
+            .Some(HairPigmentInfo {
+                color: "#e5cfbe",
+                root_color: "#33261b",
+                accent_color: .None,
+                length: 18,
+                feather: 24,
+                rows: Vec.new<u8>(),
+            })
+        } else { .None },
+        edge: .Some(-131.0),
+    }
+}
+
+test "safe hair service validates portraits and deduplicates active solves" {
+    let missing = hair_service_state()
+    let valid = svc_test_jpeg(1)
+    let decision = hair_service_start(missing, HairServiceInput { key_count: 1, image: .Some(valid.clone()) }, "darwin", "arm64")
+    match decision {
+        .Error { message } => assert message == "Install the local SAFE-Hair runtime or set HUMANOIT_SAFE_HAIR_HOME.",
+        _ => assert false,
+    }
+    let state = hair_service_state()
+    state.setup_available = true
+    let extra = hair_service_start(state, HairServiceInput { key_count: 2, image: .Some(valid.clone()) }, "darwin", "arm64")
+    match extra {
+        .Error { message } => assert message == "Choose a JPEG or PNG portrait.",
+        _ => assert false,
+    }
+    let bad_images: Vec<Option<str>> = [
+        .None,
+        .Some("https://example.invalid/photo.jpg"),
+        .Some("data:image/png;base64,/9j/"),
+        .Some("data:image/jpeg;base64,AA=="),
+        .Some("data:image/jpeg;base64,/9j/AQ==?"),
+    ]
+    for image in bad_images {
+        let result = hair_service_start(state, HairServiceInput { key_count: 1, image: image.clone() }, "darwin", "arm64")
+        match result {
+            .Error { message } => assert message == "Choose a JPEG or PNG up to 12 MiB.",
+            _ => assert false,
+        }
+    }
+    let accepted = hair_service_start(state, HairServiceInput { key_count: 1, image: .Some(valid.clone()) }, "darwin", "arm64")
+    let .Accepted { state: running, task, hash } = accepted else { assert false; return }
+    assert task == "safe-hair-job-1" && hash.len() == 64
+    assert running.active && hair_service_busy(running)
+    let repeat = hair_service_start(running, HairServiceInput { key_count: 1, image: .Some(valid) }, "darwin", "arm64")
+    match repeat {
+        .Existing { task: same } => assert same == task,
+        _ => assert false,
+    }
+    let other = hair_service_start(running, HairServiceInput { key_count: 1, image: .Some(svc_test_jpeg(2)) }, "darwin", "arm64")
+    match other {
+        .Error { message } => assert message == "A SAFE-Hair solve is already running. Wait for it to finish.",
+        _ => assert false,
+    }
+}
+
+test "safe hair service parses worker lines and process outcomes" {
+    let events = hair_service_handle_line(HairSolveEvents {}, "{\"stage\":\"export\",\"message\":\"Exporting\",\"iteration\":2,\"edge\":-131}")
+    match events.status {
+        .Some(status) => {
+            assert status.stage == "export" && status.message == "Exporting"
+            assert status.iteration == .Some(2)
+        }
+        .None => assert false,
+    }
+    assert events.edge == .Some(-131.0)
+    let errored = hair_service_handle_line(events, "{\"stage\":\"error\",\"message\":\"No face detected.\"}")
+    assert errored.rejection == .Some("No face detected.")
+    assert errored.status == events.status
+    let invalid = hair_service_handle_line(errored, "not json")
+    assert invalid.rejection == errored.rejection
+    let incomplete = hair_service_handle_line(HairSolveEvents {}, "{\"stage\":\"export\"}")
+    assert incomplete.status is .None
+    let non_integer = hair_service_handle_line(HairSolveEvents {}, "{\"stage\":\"export\",\"message\":\"m\",\"iteration\":1.5,\"edge\":\"x\"}")
+    match non_integer.status {
+        .Some(status) => assert status.iteration is .None,
+        .None => assert false,
+    }
+    assert non_integer.edge is .None
+    let ready = hair_service_process_result(events, false, false)
+    match ready {
+        .Ready { edge } => assert edge == .Some(-131.0),
+        _ => assert false,
+    }
+    let timeout = hair_service_process_result(errored, true, true)
+    match timeout {
+        .Timeout { message } => assert message == "The local SAFE-Hair solve timed out.",
+        _ => assert false,
+    }
+    let rejected = hair_service_process_result(errored, true, false)
+    match rejected {
+        .Rejected { message } => assert message == "No face detected.",
+        _ => assert false,
+    }
+    assert hair_service_process_result(HairSolveEvents {}, true, false) is .WorkerFailed
+}
+
+test "safe hair service caches completed bytes, slices legacy pigment and reports failures" {
+    let state = hair_service_state()
+    state.setup_available = true
+    let accepted = hair_service_start(state, HairServiceInput { key_count: 1, image: .Some(svc_test_jpeg(1)) }, "darwin", "arm64")
+    let .Accepted { state: running, task, .. } = accepted else { assert false; return }
+    let pending = hair_service_poll(running, task, false)
+    match pending {
+        .Status { status } => assert status.stage == "loading" && status.message == "Reading the portrait",
+        _ => assert false,
+    }
+    let mut_bytes = Vec.new<u8>()
+    for i in 0..6u8 { mut_bytes.push(i + 1) }
+    let record = svc_test_record(mut_bytes, 4, true)
+    let done = hair_service_complete(running, task, record)
+    assert !done.active
+    let legacy = hair_service_poll(done, task, false)
+    match legacy {
+        .Bytes { record: old, legacy_only } => {
+            assert legacy_only && old.bytes.len() == 4
+            assert old.bytes[0] == 1 && old.bytes[3] == 4
+            assert !old.has_pigment && old.pigment is .None
+            assert old.edge == .Some(-131.0)
+        }
+        _ => assert false,
+    }
+    let enhanced = hair_service_poll(done, task, true)
+    match enhanced {
+        .Bytes { record: full, legacy_only } => {
+            assert !legacy_only && full.bytes.len() == 6 && full.has_pigment
+            assert full.pigment is .Some(_)
+        }
+        _ => assert false,
+    }
+    let failed = hair_service_fail(done, task, .Generic, "")
+    let error_poll = hair_service_poll(failed, task, false)
+    match error_poll {
+        .Error { message } => assert message == "SAFE-Hair failed while reading the portrait. Check the local runtime.",
+        _ => assert false,
+    }
+    let unknown = hair_service_poll(hair_service_state(), "missing", false)
+    match unknown {
+        .Error { message } => assert message == "Unknown or expired SAFE-Hair job. Choose the portrait again.",
+        _ => assert false,
+    }
+    let blank_state = hair_service_state()
+    blank_state.setup_available = true
+    let third = hair_service_start(blank_state, HairServiceInput { key_count: 1, image: .Some(svc_test_jpeg(3)) }, "darwin", "arm64")
+    let .Accepted { state: third_state, task: third_task, .. } = third else { assert false; return }
+    let solve_fail = hair_service_fail(third_state, third_task, .SolveError, "No face detected.")
+    match hair_service_poll(solve_fail, third_task, false) {
+        .Error { message } => assert message == "No face detected.",
+        _ => assert false,
+    }
+}
+
+test "safe hair service bounds retained jobs and keeps failed retries distinct" {
+    let state = hair_service_state()
+    state.setup_available = true
+    let mut_state = state
+    let first = hair_service_start(mut_state, HairServiceInput { key_count: 1, image: .Some(svc_test_jpeg(1)) }, "darwin", "arm64")
+    let .Accepted { state: s1, task: first_task, .. } = first else { assert false; return }
+    let failed = hair_service_fail(s1, first_task, .SolveError, "No face detected.")
+    let retry = hair_service_start(failed, HairServiceInput { key_count: 1, image: .Some(svc_test_jpeg(1)) }, "darwin", "arm64")
+    let .Accepted { state: s2, task: retry_task, .. } = retry else { assert false; return }
+    assert retry_task != first_task
+    let failed2 = hair_service_fail(s2, retry_task, .SolveError, "No face detected.")
+    let s3 = hair_service_complete(failed2, "unused", svc_test_record(Vec.new<u8>(), 0, false))
+    // Add three more distinct jobs; the cache keeps the newest four entries.
+    let current = s3
+    let j3 = hair_service_start(current, HairServiceInput { key_count: 1, image: .Some(svc_test_jpeg(3)) }, "darwin", "arm64")
+    let .Accepted { state: c3, task: t3, .. } = j3 else { assert false; return }
+    let f3 = hair_service_fail(c3, t3, .SolveError, "e")
+    let j4 = hair_service_start(f3, HairServiceInput { key_count: 1, image: .Some(svc_test_jpeg(4)) }, "darwin", "arm64")
+    let .Accepted { state: c4, task: t4, .. } = j4 else { assert false; return }
+    let f4 = hair_service_fail(c4, t4, .SolveError, "e")
+    let j5 = hair_service_start(f4, HairServiceInput { key_count: 1, image: .Some(svc_test_jpeg(5)) }, "darwin", "arm64")
+    let .Accepted { state: c5, task: t5, .. } = j5 else { assert false; return }
+    assert c5.jobs.len() == 4
+    match hair_service_poll(c5, first_task, false) {
+        .Error { message } => assert message == "Unknown or expired SAFE-Hair job. Choose the portrait again.",
+        _ => assert false,
+    }
+    assert c5.jobs[3].task == t5
+    let closed = hair_service_close(c5)
+    assert closed.lifetime_aborted
+    let status = hair_setup_status(hair_setup_state("/h", true, ""), "darwin", "arm64")
+    let enhanced = hair_service_setup_status(status)
+    assert enhanced.pigment == 0
+    let ready_status = HairSetupStatus {
+        state: "ready", source: .None, message: .None, backend: .Some("metal"),
+        cancel_id: .None, bytes: .None, total_bytes: .None, include_package: false,
+    }
+    let ready_view = hair_service_setup_status(ready_status)
+    assert ready_view.pigment == 1 && ready_view.notice is .Some(_)
+    assert hair_service_available(c5) == true
+    assert hair_service_busy(c5)
+}
+
+test "safe hair service request JSON parses lines, processes and starts portraits" {
+    let line = request("safe_hair_service.line", "{\"line\":\"{\\\"stage\\\":\\\"export\\\",\\\"message\\\":\\\"Exporting\\\",\\\"edge\\\":-131}\"}") ?? ""
+    assert std.json.Cursor.new(line).field("stage")?.as_str()? == "export"
+    assert std.json.Cursor.new(line).field("hasEdge")?.as_bool()?
+    assert std.json.Cursor.new(line).field("edge")?.as_f64()? == -131.0
+    let timeout = request("safe_hair_service.process_result", "{\"failed\":true,\"killed\":true}") ?? ""
+    assert std.json.Cursor.new(timeout).field("kind")?.as_str()? == "timeout"
+    let started = request("safe_hair_service.start", "{\"image\":\"data:image/jpeg;base64,/9j/AQ==\"}") ?? ""
+    assert std.json.Cursor.new(started).field("ok")?.as_bool()?
+    assert std.json.Cursor.new(started).field("task")?.as_str()? == "safe-hair-job-1"
+    let invalid = request("safe_hair_service.start", "{\"image\":\"data:image/jpeg;base64,AA==\"}") ?? ""
+    assert !(std.json.Cursor.new(invalid).field("ok")?.as_bool()?)
+    assert std.json.Cursor.new(invalid).field("error")?.as_str()? == "Choose a JPEG or PNG up to 12 MiB."
+    let extra = request("safe_hair_service.start", "{\"image\":\"data:image/jpeg;base64,/9j/AQ==\",\"output\":\"custom\"}") ?? ""
+    assert std.json.Cursor.new(extra).field("error")?.as_str()? == "Choose a JPEG or PNG portrait."
+    assert request("safe_hair_service.line", "{} {}").is_none()
+    assert request("safe_hair_service.unknown", "{}").is_none()
+}

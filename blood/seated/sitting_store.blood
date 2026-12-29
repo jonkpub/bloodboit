@@ -1,0 +1,1251 @@
+// Port of src/motion/sitting-store.js
+namespace humanoit.seated
+
+pub const CACHE_LIMIT_BYTES: u64 = 8 * 1024 * 1024 * 1024
+pub const LOCK_MAGIC: i16 = 19505
+pub const LOCK_MAX_LOCKS: u64 = 960
+pub const LOCK_WIDTH: u64 = 24 * 4
+pub const LOCK_RAW: i16 = -32768
+
+priv fn store_js_round(x: f64) -> f64 {
+    if !x.is_finite() { x } else { (x + 0.5).floor() }
+}
+
+priv fn store_max(a: f64, b: f64) -> f64 {
+    if a.is_nan() || b.is_nan() { std.f64.NAN } else if a > b { a } else { b }
+}
+
+priv fn i16_bits(word: u16) -> i16 {
+    if word > 32767 { (word.to_i64() - 65536).to_i16() } else { word.to_i16() }
+}
+
+priv fn u16_bits(word: i16) -> u16 {
+    let v = word.to_i64()
+    if v < 0 { (v + 65536).to_u16() } else { v.to_u16() }
+}
+
+pub fn valid_fan(fan: [u8], width: u64) -> bool {
+    !fan.is_empty() && fan.len() * 4 == width
+}
+
+pub fn valid_fans(samples: [StreamSample]) -> bool {
+    if samples.is_empty() { return true }
+    if !samples[0].has_fan {
+        for s in samples {
+            if s.has_fan { return false }
+        }
+        return true
+    }
+    let width = samples[0].motion.len()
+    for s in samples {
+        if s.motion.len() != width || !s.has_fan || !valid_fan(s.fan.view_of(), width) {
+            return false
+        }
+    }
+    true
+}
+
+@derive(std.Json)
+pub struct HairRig {
+    pub parent: Vec<u32>
+    pub parent_representatives: Option<Vec<u32>>
+}
+
+priv fn lock_shared(motion: [f32], a: u64, b: u64) -> bool {
+    for j in 0..LOCK_WIDTH {
+        if !((motion[a + j].to_f64() - motion[b + j].to_f64()).abs() <= 1e-6) {
+            return false
+        }
+    }
+    true
+}
+
+// The public format is the existing L1 sequence of little-endian signed
+// words. Each key is independently decodable and aliases use absolute rows.
+pub fn lock_packet_capacity(samples: u64) -> u64 fails { Error } {
+    if samples == 0 || samples % LOCK_WIDTH != 0 || samples / LOCK_WIDTH > LOCK_MAX_LOCKS {
+        fail .InvalidMotion
+    }
+    2 + (samples / LOCK_WIDTH) * (2 * LOCK_WIDTH + 1)
+}
+
+pub fn pack_lock_motion(motion: [f32], rig: Option<HairRig>) -> Vec<i16> fails { Error } {
+    let words = Vec.filled<i16>(lock_packet_capacity(motion.len())?, 0)
+    if rig is .Some(binding) {
+        if binding.parent_representatives is .Some(reps) {
+            let size = pack_lock_rows(motion, binding.parent, reps, mut words)?
+            return words.slice(0, size)
+        }
+    }
+    let size = pack_lock_rows(motion, [], [], mut words)?
+    words.slice(0, size)
+}
+
+pub fn pack_lock_rows(motion: [f32], parent: [u32], reps: [u32], mut words: [i16]) -> u64 fails { Error } {
+    let capacity = lock_packet_capacity(motion.len())?
+    if words.len() < capacity { fail .InvalidPacket }
+    let count = motion.len() / LOCK_WIDTH
+    let has_reps = !reps.is_empty()
+    if has_reps && parent.len() != count || !has_reps && !parent.is_empty() { fail .InvalidMotion }
+    words[0] = LOCK_MAGIC
+    words[1] = count.to_i16()
+    let p = 2 + count
+    for i in 0..count {
+        let start = i * LOCK_WIDTH
+        let leader: u64 = if !has_reps {
+            i
+        } else {
+            if i >= parent.len() { fail Error.InvalidMotion }
+            let parent_index = parent[i].to_u64()
+            if parent_index >= reps.len() { fail Error.InvalidMotion }
+            let v = reps[parent_index]
+            v.to_u64()
+        }
+        if leader != i {
+            if leader >= count { fail Error.InvalidMotion }
+            let parent_i = parent[i]
+            let parent_leader = parent[leader]
+            if parent_leader != parent_i { fail Error.InvalidMotion }
+            if lock_shared(motion, start, leader * LOCK_WIDTH) {
+                words[2 + i] = (0 - 1 - leader.to_i64()).to_i16()
+                continue
+            }
+        }
+        let low = p
+        p += 1
+        let mask: u32 = 0
+        let raw_flag = false
+        let step: u64 = 0
+        while step < 24 {
+            let k = start + step * 4
+            let x = store_js_round(motion[k].to_f64() * 65536.0)
+            let y = store_js_round(motion[k + 1].to_f64() * 65536.0)
+            let z = store_js_round(motion[k + 2].to_f64() * 65536.0)
+            let t = store_js_round(motion[k + 3].to_f64() * 32768.0)
+            let maxv = store_max(store_max(x.abs(), y.abs()), store_max(z.abs(), t.abs()))
+            if !(maxv <= 32767.0) {
+                for q in 0..LOCK_WIDTH {
+                    if !motion[start + q].is_finite() { fail Error.InvalidMotion }
+                }
+                for q in 0..LOCK_WIDTH {
+                    let bits = motion[start + q].to_bits()
+                    let lo = (bits & 65535).to_u16()
+                    let hi = ((bits >> 16) & 65535).to_u16()
+                    words[low + q * 2] = i16_bits(lo)
+                    words[low + q * 2 + 1] = i16_bits(hi)
+                }
+                p = low + 2 * LOCK_WIDTH
+                raw_flag = true
+                break
+            }
+            if !(x == 0.0 && y == 0.0 && z == 0.0 && t == 0.0) {
+                let one: u32 = 1
+                mask |= one << step.to_u32()
+                words[p] = x.to_i64().to_i16()
+                words[p + 1] = y.to_i64().to_i16()
+                words[p + 2] = z.to_i64().to_i16()
+                words[p + 3] = t.to_i64().to_i16()
+                p += 4
+            }
+            step += 1
+        }
+        if raw_flag {
+            words[2 + i] = LOCK_RAW
+        } else if mask != 0 {
+            let high = (mask >> 16) + 1
+            words[2 + i] = high.to_i16()
+            words[low] = i16_bits((mask & 65535).to_u16())
+        } else {
+            words[2 + i] = 0
+            p = low
+        }
+    }
+    p
+}
+
+@derive(std.Json)
+pub struct LockLayout {
+    pub width: u64
+    pub maxLocks: u64
+}
+
+pub fn lock_layout() -> LockLayout {
+    LockLayout { width: LOCK_WIDTH, maxLocks: LOCK_MAX_LOCKS }
+}
+
+pub fn lock_key_length(magic: i32, count: i32, words: u64) -> u64 fails { Error } {
+    if magic != LOCK_MAGIC.to_i32() || count <= 0 || count.to_u64() > LOCK_MAX_LOCKS ||
+       words < 2 + count.to_u64() { fail .InvalidPacket }
+    count.to_u64() * LOCK_WIDTH
+}
+
+pub fn lock_motion_length(packet: [i16]) -> u64 fails { Error } {
+    if packet.len() < 2 { fail .InvalidPacket }
+    lock_key_length(packet[0].to_i32(), packet[1].to_i32(), packet.len())?
+}
+
+pub fn unpack_lock_motion_into(packet: [i16], mut out: [f32]) fails { Error } {
+    let length = lock_motion_length(packet)?
+    if out.len() != length { fail Error.InvalidPacket }
+    for i in 0..out.len() { out[i] = 0.0 }
+    let count = packet[1].to_u64()
+    let p = 2 + count
+    for i in 0..count {
+        let tag = packet[2 + i]
+        let start = i * LOCK_WIDTH
+        if tag == LOCK_RAW {
+            if p + 2 * LOCK_WIDTH > packet.len() { fail Error.InvalidPacket }
+            for q in 0..LOCK_WIDTH {
+                let lo = u16_bits(packet[p + q * 2])
+                let hi = u16_bits(packet[p + q * 2 + 1])
+                let bits = lo.to_u32() | (hi.to_u32() << 16)
+                out[start + q] = std.f32.from_bits(bits)
+            }
+            p += 2 * LOCK_WIDTH
+            for q in 0..LOCK_WIDTH {
+                if !out[start + q].is_finite() { fail Error.InvalidPacket }
+            }
+        } else if tag > 0 {
+            if tag > 256 || p >= packet.len() { fail Error.InvalidPacket }
+            let low_word = u16_bits(packet[p]).to_u32()
+            p += 1
+            let mask = ((tag.to_i64() - 1).to_u64() << 16) | low_word.to_u64()
+            if mask == 0 { fail Error.InvalidPacket }
+            let bit: u64 = 0
+            while bit < 24 {
+                if (mask & (1 << bit)) != 0 {
+                    let j = start + 4 * bit
+                    if p + 4 > packet.len() { fail Error.InvalidPacket }
+                    out[j] = (packet[p].to_f64() / 65536.0).to_f32()
+                    out[j + 1] = (packet[p + 1].to_f64() / 65536.0).to_f32()
+                    out[j + 2] = (packet[p + 2].to_f64() / 65536.0).to_f32()
+                    out[j + 3] = (packet[p + 3].to_f64() / 32768.0).to_f32()
+                    p += 4
+                }
+                bit += 1
+            }
+        }
+    }
+    if p != packet.len() { fail Error.InvalidPacket }
+    for i in 0..count {
+        let tag = packet[2 + i]
+        if tag >= 0 || tag == LOCK_RAW { continue }
+        let ref = (0 - 1 - tag.to_i64()).to_u64()
+        if ref >= count { fail Error.InvalidPacket }
+        let ref_tag = packet[2 + ref]
+        if ref_tag < 0 && ref_tag != LOCK_RAW { fail Error.InvalidPacket }
+        for q in 0..LOCK_WIDTH {
+            out[i * LOCK_WIDTH + q] = out[ref * LOCK_WIDTH + q]
+        }
+    }
+}
+
+pub fn unpack_lock_motion(packet: [i16]) -> Vec<f32> fails { Error } {
+    let length = lock_motion_length(packet)?
+    let out = Vec.filled<f32>(length, 0.0)
+    unpack_lock_motion_into(packet, mut out)?
+    out
+}
+
+@derive(std.Json)
+pub enum EncodedPositions {
+    Quantized(Vec<i16>)
+    Source(Vec<f32>)
+}
+
+pub fn quantize_positions(p: [f32], mut values: [i16]) -> bool {
+    if p.len() != values.len() { return false }
+    for i in 0..p.len() {
+        let offset = if i % 3 == 1 { 0.8 } else { 0.0 }
+        let value = store_js_round((p[i].to_f64() - offset) * 20000.0)
+        if !value.is_finite() || value.abs() > 32767.0 { return false }
+        values[i] = value.to_i64().to_i16()
+    }
+    true
+}
+
+pub fn restore_positions(values: [i16], mut out: [f32]) -> bool {
+    if out.len() != values.len() { return false }
+    for i in 0..values.len() {
+        let offset = if i % 3 == 1 { 0.8 } else { 0.0 }
+        out[i] = (values[i].to_f64() / 20000.0 + offset).to_f32()
+    }
+    true
+}
+
+pub fn pack_positions(p: [f32]) -> EncodedPositions {
+    let values = Vec.filled<i16>(p.len(), 0)
+    if quantize_positions(p, mut values) { .Quantized(values) } else { .Source(p.to_vec()) }
+}
+
+pub fn unpack_positions(encoded: EncodedPositions) -> Vec<f32> {
+    match encoded {
+        .Source(values) => values.clone(),
+        .Quantized(values) => {
+            let out = Vec.filled<f32>(values.len(), 0.0)
+            let _ = restore_positions(values, mut out)
+            out
+        },
+    }
+}
+
+pub fn encoded_len(encoded: EncodedPositions) -> u64 {
+    match encoded {
+        .Quantized(v) => v.len(),
+        .Source(v) => v.len(),
+    }
+}
+
+pub fn encoded_bytes(encoded: EncodedPositions) -> u64 {
+    match encoded {
+        .Quantized(v) => v.len() * 2,
+        .Source(v) => v.len() * 4,
+    }
+}
+
+pub fn encoded_at(encoded: EncodedPositions, index: u64) -> Option<f32> {
+    if index >= encoded_len(encoded) { return .None }
+    match encoded {
+        .Quantized(v) => .Some(v[index].to_f64().to_f32()),
+        .Source(v) => .Some(v[index]),
+    }
+}
+
+@derive(std.Json)
+pub struct PreviewGroup {
+    pub start: u64
+    pub count: u64
+    pub material_index: u64
+}
+
+@derive(std.Json)
+pub struct PreviewAttribute {
+    pub name: str
+    pub item_size: u64
+    pub len: u64
+    pub kind: u32
+    pub values: Vec<f64>
+}
+
+@derive(std.Json)
+pub struct PreviewMesh {
+    pub render_order: f64
+    pub cast_shadow: bool
+    pub dyed: Vec<f64>
+    pub id: u64
+    pub tear_ids: Vec<u32>
+    pub count: u64
+    pub regions: Vec<f64>
+    pub index: Vec<u32>
+    pub has_wale: bool
+    pub wale_indices: Vec<u32>
+    pub groups: Vec<PreviewGroup>
+    pub attributes: Vec<PreviewAttribute>
+}
+
+@derive(std.Json)
+pub struct PreviewLayout {
+    pub mask: Vec<u8>
+    pub weights: Vec<f64>
+    pub meshes: Vec<PreviewMesh>
+}
+
+priv fn mesh_attr(mesh: PreviewMesh, name: str) -> Option<PreviewAttribute> {
+    for attr in mesh.attributes {
+        if attr.name == name { return .Some(attr.clone()) }
+    }
+    .None
+}
+
+priv fn f64_equal(a: [f64], b: [f64]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a[i] != b[i] { return false } }
+    true
+}
+
+priv fn u32_equal(a: [u32], b: [u32]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a[i] != b[i] { return false } }
+    true
+}
+
+priv fn u8_equal(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a[i] != b[i] { return false } }
+    true
+}
+
+pub fn same_preview_layout(a: PreviewLayout, b: PreviewLayout) -> bool {
+    if !u8_equal(a.mask.view_of(), b.mask.view_of()) { return false }
+    if !f64_equal(a.weights.view_of(), b.weights.view_of()) { return false }
+    if a.meshes.len() != b.meshes.len() { return false }
+    for i in 0..a.meshes.len() {
+        let x = a.meshes[i]
+        let y = b.meshes[i]
+        if x.render_order != y.render_order || x.cast_shadow != y.cast_shadow { return false }
+        if !f64_equal(x.dyed.view_of(), y.dyed.view_of()) { return false }
+        if x.id != y.id || !u32_equal(x.tear_ids.view_of(), y.tear_ids.view_of()) { return false }
+        if x.count != y.count || !f64_equal(x.regions.view_of(), y.regions.view_of()) { return false }
+        if !u32_equal(x.index.view_of(), y.index.view_of()) { return false }
+        if x.has_wale != y.has_wale || !u32_equal(x.wale_indices.view_of(), y.wale_indices.view_of()) { return false }
+        if x.groups.len() != y.groups.len() { return false }
+        for g in 0..x.groups.len() {
+            let ga = x.groups[g]
+            let gb = y.groups[g]
+            if ga.start != gb.start || ga.count != gb.count || ga.material_index != gb.material_index {
+                return false
+            }
+        }
+        if x.attributes.len() != y.attributes.len() { return false }
+        for xi in x.attributes {
+            let found = mesh_attr(y, xi.name)
+            let .Some(yi) = found else { return false }
+            if xi.item_size != yi.item_size || xi.len != yi.len || xi.kind != yi.kind { return false }
+            let critical = xi.name == "ankleRest" || xi.name == "uv" || xi.name == "color" ||
+                (x.has_wale && (xi.name == "tearSupport" || xi.name == "damage"))
+            if critical && !f64_equal(xi.values.view_of(), yi.values.view_of()) { return false }
+        }
+    }
+    true
+}
+
+pub fn knit_length(layout: PreviewLayout) -> u64 {
+    let size = 0
+    for mesh in layout.meshes {
+        if mesh.has_wale {
+            size += mesh.count + mesh.wale_indices.len()
+        }
+    }
+    size
+}
+
+pub fn valid_knit_track(samples: [StreamSample], layouts: [PreviewLayout]) -> bool {
+    if layouts.is_empty() || samples.is_empty() { return false }
+    let sizes = Vec.with_capacity<u64>(layouts.len())
+    for layout in layouts {
+        for mesh in layout.meshes {
+            if mesh_attr(mesh, "waleStrain") is .Some(_) ||
+               mesh_attr(mesh, "knitMagnitude") is .Some(_) { return false }
+            if !mesh.has_wale { continue }
+            if mesh.count == 0 { return false }
+            let .Some(strain_attr) = mesh_attr(mesh, "strain") else { return false }
+            if strain_attr.item_size != 1 || strain_attr.len != mesh.count { return false }
+            for i in 0..mesh.wale_indices.len() {
+                if mesh.wale_indices[i] >= mesh.count { return false }
+                if i > 0 && mesh.wale_indices[i] <= mesh.wale_indices[i - 1] { return false }
+            }
+        }
+        sizes.push(knit_length(layout))
+    }
+    for s in samples {
+        if s.id >= sizes.len() { return false }
+        let n = sizes[s.id]
+        if n == 0 {
+            if s.has_knit { return false }
+            continue
+        }
+        if !s.has_knit || s.knit.len() != n { return false }
+        let layout = layouts[s.id]
+        for i in 0..layout.meshes.len() {
+            let mesh = layout.meshes[i]
+            if !mesh.has_wale { continue }
+            if 6 + i >= s.positions.len() || s.positions[6 + i].len() != mesh.count * 3 { return false }
+            if i >= s.strain.len() || s.strain[i].len() != mesh.count { return false }
+        }
+    }
+    true
+}
+
+pub fn valid_knit_body(samples: [BodySample], layouts: [PreviewLayout]) -> bool {
+    if layouts.is_empty() || samples.is_empty() { return false }
+    let sizes = Vec.with_capacity<u64>(layouts.len())
+    for layout in layouts {
+        for mesh in layout.meshes {
+            if mesh_attr(mesh, "waleStrain") is .Some(_) ||
+               mesh_attr(mesh, "knitMagnitude") is .Some(_) { return false }
+            if !mesh.has_wale { continue }
+            if mesh.count == 0 { return false }
+            let .Some(strain_attr) = mesh_attr(mesh, "strain") else { return false }
+            if strain_attr.item_size != 1 || strain_attr.len != mesh.count { return false }
+            for i in 0..mesh.wale_indices.len() {
+                if mesh.wale_indices[i] >= mesh.count { return false }
+                if i > 0 && mesh.wale_indices[i] <= mesh.wale_indices[i - 1] { return false }
+            }
+        }
+        sizes.push(knit_length(layout))
+    }
+    for s in samples {
+        if s.id >= sizes.len() { return false }
+        let n = sizes[s.id]
+        if n == 0 {
+            if s.has_knit { return false }
+            continue
+        }
+        if !s.has_knit || s.knit.len() != n { return false }
+        let layout = layouts[s.id]
+        for i in 0..layout.meshes.len() {
+            let mesh = layout.meshes[i]
+            if !mesh.has_wale { continue }
+            if 6 + i >= s.positions.len() || encoded_len(s.positions[6 + i]) != mesh.count * 3 { return false }
+            if i >= s.strain.len() || s.strain[i].len() != mesh.count { return false }
+        }
+    }
+    true
+}
+
+@derive(std.Json)
+pub struct StreamSample {
+    pub id: u64
+    pub positions: Vec<Vec<f32>>
+    pub motion: Vec<f32>
+    pub support: Vec<u8>
+    pub has_fan: bool
+    pub fan: Vec<u8>
+    pub strain: Vec<Vec<f32>>
+    pub has_knit: bool
+    pub knit: Vec<f32>
+}
+
+@derive(std.Json)
+pub struct BodySample {
+    pub id: u64
+    pub positions: Vec<EncodedPositions>
+    pub has_motion: bool
+    pub motion: Vec<f32>
+    pub has_support: bool
+    pub support: Vec<u8>
+    pub has_fan: bool
+    pub fan: Vec<u8>
+    pub strain: Vec<Vec<f32>>
+    pub has_knit: bool
+    pub knit: Vec<f32>
+}
+
+@derive(std.Json)
+pub struct BodyRecord {
+    pub samples: Vec<BodySample>
+    pub layouts: Vec<PreviewLayout>
+}
+
+@derive(std.Json)
+pub struct StreamData {
+    pub samples: Vec<StreamSample>
+    pub layouts: Vec<PreviewLayout>
+    pub checkpoint: Option<HairCheckpoint>
+    pub body_cached: bool
+    pub packed_body: Option<BodyRecord>
+    pub packed_motion: Vec<Vec<i16>>
+}
+
+pub fn sample_size(sample: StreamSample) -> u64 {
+    let total = 0
+    for p in sample.positions { total += p.len() * 4 }
+    total += sample.motion.len() * 4
+    total += sample.support.len()
+    for s in sample.strain { total += s.len() * 4 }
+    if sample.has_knit { total += sample.knit.len() * 4 }
+    total
+}
+
+pub fn body_record_size(record: BodyRecord) -> u64 {
+    let total = 0
+    for sample in record.samples {
+        for p in sample.positions {
+            total += encoded_bytes(p)
+        }
+        if sample.has_motion { total += sample.motion.len() * 4 }
+        if sample.has_support { total += sample.support.len() }
+        if sample.has_fan { total += sample.fan.len() }
+        for s in sample.strain { total += s.len() * 4 }
+        if sample.has_knit { total += sample.knit.len() * 4 }
+    }
+    for layout in record.layouts {
+        for mesh in layout.meshes {
+            total += mesh.index.len() * 4
+            if mesh.has_wale { total += mesh.wale_indices.len() * 4 }
+            for attr in mesh.attributes { total += attr.values.len() * 8 }
+        }
+    }
+    total
+}
+
+/// bodyRecord({samples,layouts},canonical): quantize every position stream and,
+/// for canonical hair records, overwrite the section buffer with the decoded
+/// quantized values while dropping motion/support/fan from the body page.
+pub fn body_record(data: StreamData, canonical: bool) -> BodyRecord {
+    let work = data.clone()
+    let samples = Vec.with_capacity<BodySample>(work.samples.len())
+    for si in 0..work.samples.len() {
+        let source_positions = work.samples[si].positions.clone()
+        let positions = Vec.with_capacity<EncodedPositions>(source_positions.len())
+        for pi in 0..source_positions.len() {
+            let source = source_positions[pi].clone()
+            let encoded = pack_positions(source.view_of())
+            let _ = pi
+            positions.push(encoded)
+        }
+        let s = work.samples[si].clone()
+        let body = BodySample {
+            id: s.id,
+            positions,
+            has_motion: !canonical,
+            motion: if canonical { Vec.new() } else { s.motion.clone() },
+            has_support: !canonical,
+            support: if canonical { Vec.new() } else { s.support.clone() },
+            has_fan: false,
+            fan: Vec.new(),
+            strain: s.strain.clone(),
+            has_knit: s.has_knit,
+            knit: s.knit.clone(),
+        }
+        samples.push(body)
+    }
+    let layouts = Vec.with_capacity<PreviewLayout>(work.layouts.len())
+    for l in work.layouts.view_of() { layouts.push(l.clone()) }
+    BodyRecord { samples, layouts }
+}
+
+pub fn prepare_stream_body(mut data: StreamData) {
+    if !data.body_cached {
+        let record = body_record(data, true)
+        for si in 0..data.samples.len() {
+            for pi in 0..data.samples[si].positions.len() {
+                let encoded = record.samples[si].positions[pi].clone()
+                data.samples[si].positions[pi] = unpack_positions(encoded)
+            }
+        }
+        data.packed_body = .Some(record)
+    }
+}
+
+/// packStreamHair({samples},rig): return one Int16 packet per key and quantize
+/// the in-memory motion copies to exactly what a reopened page would decode.
+pub fn pack_stream_hair(mut samples: Vec<StreamSample>, rig: Option<HairRig>) -> Vec<Vec<i16>> fails { Error } {
+    let packets = Vec.with_capacity<Vec<i16>>(samples.len())
+    for i in 0..samples.len() {
+        let packet = pack_lock_motion(samples[i].motion, rig)?
+        let decoded = unpack_lock_motion(packet.view_of())?
+        samples[i].motion = decoded
+        packets.push(packet)
+    }
+    packets
+}
+
+@derive(std.Json)
+pub struct CacheTrack {
+    pub key: str
+    pub bytes: u64
+    pub saved: f64
+    pub anchored: bool
+}
+
+@derive(std.Json)
+pub struct CacheRow {
+    pub key: str
+    pub id: u64
+    pub body_bytes: u64
+    pub saved: f64
+    pub tracks: Vec<CacheTrack>
+    pub bytes: u64
+    pub legacy_hair: Option<str>
+}
+
+@derive(std.Json)
+pub struct CacheBodyPage {
+    pub key: str
+    pub id: u64
+    pub data: BodyRecord
+}
+
+@derive(std.Json)
+pub struct HairLocks {
+    pub hair: str
+    pub checkpoint: Option<HairCheckpoint>
+    pub motion: Vec<Vec<i16>>
+    pub support: Vec<Vec<u8>>
+    pub has_fan: bool
+    pub fan: Vec<Vec<u8>>
+}
+
+@derive(std.Json)
+pub struct CacheHairPage {
+    pub key: str
+    pub id: u64
+    pub locks: HairLocks
+}
+
+@derive(std.Json)
+pub struct SeatedDatabase {
+    pub rows: Vec<CacheRow>
+    pub pages: Vec<CacheBodyPage>
+    pub locks: Vec<CacheHairPage>
+    pub available: bool
+}
+
+pub fn seated_database() -> SeatedDatabase {
+    SeatedDatabase { rows: Vec.new(), pages: Vec.new(), locks: Vec.new(), available: true }
+}
+
+@derive(std.Json)
+pub struct SittingCache {
+    pub key: str
+    pub hair: Option<str>
+    pub budget: u64
+    pub offline: bool
+    pub reusable: u64
+    pub quota: Option<f64>
+    pub usage: Option<f64>
+}
+
+pub fn sitting_cache(key: str, hair: Option<str>, budget: Option<u64>,
+                     quota: Option<f64>, usage: Option<f64>) -> SittingCache {
+    SittingCache {
+        key: key.clone(),
+        hair: hair.clone(),
+        budget: budget ?? CACHE_LIMIT_BYTES,
+        offline: false,
+        reusable: 0,
+        quota,
+        usage,
+    }
+}
+
+@derive(std.Json)
+pub struct CacheCoverageEntry {
+    pub id: u64
+    pub bytes: u64
+}
+
+@derive(std.Json)
+pub struct CacheCoverage {
+    pub present: Vec<CacheCoverageEntry>
+}
+
+pub fn coverage_bytes(coverage: CacheCoverage, id: u64) -> Option<u64> {
+    for entry in coverage.present {
+        if entry.id == id { return .Some(entry.bytes) }
+    }
+    .None
+}
+
+pub fn coverage_size(coverage: CacheCoverage) -> u64 {
+    coverage.present.len()
+}
+
+priv fn locks_size(locks: HairLocks) -> u64 {
+    let total = 0
+    for packet in locks.motion { total += packet.len() * 2 }
+    for support in locks.support { total += support.len() }
+    if locks.has_fan {
+        for fan in locks.fan { total += fan.len() }
+    }
+    if locks.checkpoint is .Some(cp) {
+        total += cp.state.len() * 4
+        total += cp.support.len()
+    }
+    total
+}
+
+/// coverage(anchored): count matching body pages once per id and update reusable.
+pub fn cache_coverage(mut cache: SittingCache, mut db: SeatedDatabase, anchored: bool) -> CacheCoverage {
+    let empty = CacheCoverage { present: Vec.new() }
+    if cache.offline { cache.reusable = 0; return empty }
+    if !db.available {
+        cache.offline = true
+        cache.reusable = 0
+        return empty
+    }
+    cache.reusable = 0
+    let present = Vec.with_capacity<CacheCoverageEntry>(db.rows.len())
+    let hair_opt = cache.hair.clone()
+    for row in db.rows.clone() {
+        if row.key != cache.key { continue }
+        let track_bytes: u64 = match hair_opt {
+            .Some(hair_key) => {
+                let found = 0
+                for t in row.tracks.clone() {
+                    if t.key == hair_key { found = t.bytes }
+                }
+                found
+            },
+            .None => 0,
+        }
+        let bytes = row.body_bytes + track_bytes
+        cache.reusable += bytes
+        let matches = match hair_opt {
+            .None => true,
+            .Some(hair_key) => {
+                let ok = false
+                for t in row.tracks.clone() {
+                    if t.key == hair_key && (!anchored || t.anchored) { ok = true }
+                }
+                ok
+            },
+        }
+        if matches {
+            let existing: u64 = 0
+            for entry in present {
+                if entry.id == row.id { existing += 1 }
+            }
+            if existing == 0 { present.push(CacheCoverageEntry { id: row.id, bytes }) }
+            else {
+                for i in 0..present.len() {
+                    if present[i].id == row.id { present[i] = CacheCoverageEntry { id: row.id, bytes } }
+                }
+            }
+        }
+    }
+    CacheCoverage { present }
+}
+
+pub fn cache_room(cache: SittingCache) -> f64 {
+    let limit_f = CACHE_LIMIT_BYTES.to_f64()
+    match (cache.quota, cache.usage) {
+        (.Some(quota), .Some(usage)) => {
+            if !quota.is_finite() || !usage.is_finite() { limit_f }
+            else { std.num.min(limit_f, std.num.max(0.0, quota - usage) * 0.85) }
+        },
+        _ => limit_f,
+    }
+}
+
+pub fn cache_checkpoint(cache: SittingCache, db: SeatedDatabase, id: u64) -> Option<HairCheckpoint> {
+    if cache.offline || !db.available { return .None }
+    let .Some(hair) = cache.hair else { return .None }
+    for page in db.locks {
+        if page.key == cache.key && page.id == id && page.locks.hair == hair {
+            return page.locks.checkpoint.clone()
+        }
+    }
+    .None
+}
+
+priv fn body_to_stream(body: CacheBodyPage) -> StreamData {
+    let samples = Vec.with_capacity<StreamSample>(body.data.samples.len())
+    for sample in body.data.samples {
+        let positions = Vec.with_capacity<Vec<f32>>(sample.positions.len())
+        for p in sample.positions { positions.push(unpack_positions(p)) }
+        samples.push(StreamSample {
+            id: sample.id,
+            positions,
+            motion: sample.motion.clone(),
+            support: sample.support.clone(),
+            has_fan: false,
+            fan: Vec.new(),
+            strain: sample.strain.clone(),
+            has_knit: sample.has_knit,
+            knit: sample.knit.clone(),
+        })
+    }
+    let layouts = body.data.layouts.clone()
+    StreamData {
+        samples,
+        layouts,
+        checkpoint: .None,
+        body_cached: false,
+        packed_body: .None,
+        packed_motion: Vec.new(),
+    }
+}
+
+/// read(id,withHair): validate the body topology, unpack positions and attach
+/// the matching hairstyle lock track only when its packet and fan layout agree.
+pub fn cache_read(cache: SittingCache, db: SeatedDatabase, id: u64, with_hair: bool) -> Option<StreamData> fails { Error } {
+    if cache.offline || !db.available { return .None }
+    let body_found: u64 = 0
+    for page in db.pages.clone() {
+        if page.key == cache.key && page.id == id { body_found += 1 }
+    }
+    if body_found == 0 { return .None }
+    let body = {
+        let found: Option<CacheBodyPage> = .None
+        for page in db.pages.clone() {
+            if page.key == cache.key && page.id == id { found = .Some(page.clone()) }
+        }
+        match found { .Some(p) => p, .None => return .None }
+    }
+    if body.data.samples.is_empty() || body.data.layouts.is_empty() { return .None }
+    if !valid_knit_body(body.data.samples.view_of(), body.data.layouts.view_of()) { return .None }
+    let value = body_to_stream(body)
+    let .Some(hair) = cache.hair else {
+        return .Some(value)
+    }
+    value.body_cached = true
+    if !with_hair { return .Some(value) }
+    let lock_found: u64 = 0
+    for page in db.locks.clone() {
+        if page.key == cache.key && page.id == id && page.locks.hair == hair { lock_found += 1 }
+    }
+    if lock_found == 0 { return .Some(value) }
+    let page = {
+        let found: Option<HairLocks> = .None
+        for lock in db.locks.clone() {
+            if lock.key == cache.key && lock.id == id && lock.locks.hair == hair {
+                found = .Some(lock.locks.clone())
+            }
+        }
+        match found { .Some(p) => p, .None => return .Some(value) }
+    }
+    let .Some(checkpoint) = page.checkpoint else { return .Some(value) }
+    if page.motion.len() != value.samples.len() || page.support.len() != value.samples.len() {
+        return .Some(value)
+    }
+    if page.has_fan {
+        if page.fan.len() != value.samples.len() { return .Some(value) }
+        for i in 0..page.motion.len() {
+            let width = lock_motion_length(page.motion[i].view_of())?
+            if !valid_fan(page.fan[i].view_of(), width) { return .Some(value) }
+        }
+    }
+    value.checkpoint = .Some(checkpoint)
+    for i in 0..value.samples.len() {
+        let motion = unpack_lock_motion(page.motion[i].view_of())?
+        value.samples[i].motion = motion
+        value.samples[i].support = page.support[i].clone()
+        if page.has_fan {
+            value.samples[i].has_fan = true
+            value.samples[i].fan = page.fan[i].clone()
+        }
+    }
+    .Some(value)
+}
+
+@derive(std.Json)
+pub struct CacheWriteResult {
+    pub bytes: u64
+    pub trimmed: Vec<u64>
+}
+
+priv fn sort_rows_saved(mut rows: Vec<CacheRow>) -> Vec<CacheRow> {
+    let n = rows.len()
+    if n < 2 { return rows.clone() }
+    let i: u64 = 1
+    while i < n {
+        let key = rows[i].clone()
+        let j = i
+        while j > 0 && rows[j - 1].saved > key.saved {
+            rows[j] = rows[j - 1].clone()
+            j -= 1
+        }
+        rows[j] = key
+        i += 1
+    }
+    rows.clone()
+}
+
+priv fn row_find(db: SeatedDatabase, key: str, id: u64) -> Option<CacheRow> {
+    for row in db.rows {
+        if row.key == key && row.id == id { return .Some(row.clone()) }
+    }
+    .None
+}
+
+pub fn cache_row_find(db: SeatedDatabase, key: str, id: u64) -> Option<CacheRow> {
+    row_find(db, key, id)
+}
+
+priv fn remove_lock_index(mut db: SeatedDatabase, index: u64) {
+    let kept = Vec.with_capacity<CacheHairPage>(db.locks.len())
+    for i in 0..db.locks.len() {
+        if i != index { kept.push(db.locks[i].clone()) }
+    }
+    db.locks = kept
+}
+
+priv fn drop_body(mut db: SeatedDatabase, key: str, id: u64) {
+    let rows = Vec.with_capacity<CacheRow>(db.rows.len())
+    for row in db.rows.clone() {
+        if !(row.key == key && row.id == id) { rows.push(row.clone()) }
+    }
+    db.rows = rows
+    let pages = Vec.with_capacity<CacheBodyPage>(db.pages.len())
+    for page in db.pages.clone() {
+        if !(page.key == key && page.id == id) { pages.push(page.clone()) }
+    }
+    db.pages = pages
+    let locks = Vec.with_capacity<CacheHairPage>(db.locks.len())
+    for page in db.locks.clone() {
+        if !(page.key == key && page.id == id) { locks.push(page.clone()) }
+    }
+    db.locks = locks
+}
+
+/// write(id,data,protect,rebuild): atomically replace one page, protect older
+/// anchored tracks from downgrade, evict unrelated takes before stale variants,
+/// and trim same-key pages only when protect is false.
+pub fn cache_write(mut cache: SittingCache, mut db: SeatedDatabase, id: u64, data: StreamData,
+                   protect: bool, rebuild: bool, save_time: f64) -> Option<CacheWriteResult> fails { Error } {
+    if cache.offline { return .None }
+    if !db.available {
+        cache.offline = true
+        return .None
+    }
+    let hair_opt = cache.hair.clone()
+    let new_anchored = match data.checkpoint {
+        .Some(cp) => cp.anchored,
+        .None => false,
+    }
+    let locks_opt: Option<HairLocks> = match hair_opt {
+        .Some(hair_key) => {
+            if !valid_fans(data.samples.view_of()) { fail Error.InvalidFan }
+            let has_fan = !data.samples.is_empty() && data.samples[0].has_fan
+            let fan = Vec.new<Vec<u8>>()
+            if has_fan {
+                if data.packed_motion.len() != data.samples.len() { fail Error.InvalidFan }
+                let width = data.samples[0].motion.len()
+                for p in data.packed_motion.clone() {
+                    if lock_motion_length(p.view_of())? != width { fail Error.InvalidFan }
+                }
+                for s in data.samples.clone() { fan.push(s.fan.clone()) }
+            }
+            let support = Vec.with_capacity<Vec<u8>>(data.samples.len())
+            for s in data.samples.clone() { support.push(s.support.clone()) }
+            .Some(HairLocks {
+                hair: hair_key.clone(),
+                checkpoint: data.checkpoint.clone(),
+                motion: data.packed_motion.clone(),
+                support,
+                has_fan,
+                fan,
+            })
+        },
+        .None => .None,
+    }
+    let hair_bytes: u64 = match locks_opt {
+        .Some(locks) => locks_size(locks),
+        .None => 0,
+    }
+    let has_hair = hair_opt is .Some(_)
+    let body_rec: Option<BodyRecord> = if data.body_cached {
+        .None
+    } else if data.packed_body is .Some(_) {
+        data.packed_body.clone()
+    } else {
+        .Some(body_record(data, has_hair))
+    }
+    let old = row_find(db, cache.key, id)
+    if old is .Some(old_row) {
+        if hair_opt is .Some(hair_key) {
+            for t in old_row.tracks.clone() {
+                if t.key == hair_key && t.anchored && !new_anchored && !rebuild {
+                    return .Some(CacheWriteResult {
+                        bytes: old_row.body_bytes + t.bytes,
+                        trimmed: Vec.new(),
+                    })
+                }
+            }
+        }
+    }
+    let body_bytes: Option<u64> = if data.body_cached && !rebuild {
+        match old.clone() { .Some(r) => .Some(r.body_bytes), .None => .None }
+    } else { .None }
+    if body_bytes is .None {
+        if body_rec is .None { body_rec = .Some(body_record(data, has_hair)) }
+        let rec = match body_rec.clone() { .Some(r) => r, .None => fail Error.InvalidLayout }
+        body_bytes = .Some(body_record_size(rec))
+    }
+    let body_size = body_bytes ?? 0
+    let old_tracks: Vec<CacheTrack> = match old.clone() {
+        .Some(r) => r.tracks.clone(),
+        .None => Vec.new(),
+    }
+    let prior = Vec.with_capacity<CacheTrack>(old_tracks.len())
+    for t in old_tracks {
+        let keep = match hair_opt {
+            .Some(hair_key) => t.key != hair_key,
+            .None => true,
+        }
+        if keep { prior.push(t.clone()) }
+    }
+    let base_tracks: Vec<CacheTrack> = if rebuild {
+        Vec.new()
+    } else { prior.clone() }
+    let new_tracks = Vec.with_capacity<CacheTrack>(base_tracks.len() + 1)
+    if hair_opt is .Some(hair_key) {
+        new_tracks.push(CacheTrack {
+            key: hair_key.clone(),
+            bytes: hair_bytes,
+            saved: save_time,
+            anchored: new_anchored,
+        })
+    }
+    for t in base_tracks { new_tracks.push(t.clone()) }
+    let row = CacheRow {
+        key: cache.key.clone(),
+        id,
+        body_bytes: body_size,
+        saved: save_time,
+        tracks: new_tracks,
+        bytes: 0,
+        legacy_hair: .None,
+    }
+    let track_total: u64 = 0
+    for t in row.tracks.clone() { track_total += t.bytes }
+    row.bytes = body_size + track_total
+
+    let others = Vec.with_capacity<CacheRow>(db.rows.len())
+    for r in db.rows.clone() {
+        if !(r.key == cache.key && r.id == id) { others.push(r.clone()) }
+    }
+    let excess: i64 = row.bytes.to_i64() - cache.budget.to_i64()
+    for r in others { excess += r.bytes.to_i64() }
+    let pages_to_drop = Vec.new<CacheRow>()
+    let tracks_to_drop = Vec.new<(u64, str)>()
+    let edited_indices = Vec.new<u64>()
+    if rebuild {
+        for t in prior {
+            tracks_to_drop.push((id, t.key.clone()))
+        }
+    }
+    if excess > 0 { others = sort_rows_saved(mut others) }
+    for r in others {
+        if excess <= 0 { break }
+        if r.key == cache.key { continue }
+        pages_to_drop.push(r.clone())
+        excess -= r.bytes.to_i64()
+    }
+    if excess > 0 {
+        let all_variants = Vec.new<(u8, u64, CacheTrack)>()
+        if hair_opt is .Some(hair_key) {
+            for t in row.tracks.clone() {
+                if t.key != hair_key { all_variants.push((0, 0, t.clone())) }
+            }
+        } else {
+            for t in row.tracks.clone() { all_variants.push((0, 0, t.clone())) }
+        }
+        for oi in 0..others.len() {
+            if others[oi].key != cache.key { continue }
+            for t in others[oi].tracks.clone() {
+                let is_hair = match hair_opt {
+                    .Some(hair_key) => t.key == hair_key,
+                    .None => false,
+                }
+                if !is_hair { all_variants.push((1, oi, t.clone())) }
+            }
+        }
+        let n = all_variants.len()
+        if n > 1 {
+            let i: u64 = 1
+            while i < n {
+                let key_v = all_variants[i].clone()
+                let j = i
+                while j > 0 && all_variants[j - 1].2.saved > key_v.2.saved {
+                    all_variants[j] = all_variants[j - 1].clone()
+                    j -= 1
+                }
+                all_variants[j] = key_v
+                i += 1
+            }
+        }
+        for v in all_variants {
+            if excess <= 0 { break }
+                        let v_owned = v.clone()
+            let (kind, oi, t) = v_owned
+            if kind == 0 {
+                let kept = Vec.with_capacity<CacheTrack>(row.tracks.len())
+                let removed = false
+                for rt in row.tracks.clone() {
+                    if rt.key != t.key { kept.push(rt.clone()) } else { removed = true }
+                }
+                if removed {
+                    row.tracks = kept
+                    if row.bytes >= t.bytes { row.bytes -= t.bytes }
+                    excess -= t.bytes.to_i64()
+                    tracks_to_drop.push((id, t.key.clone()))
+                }
+            } else {
+                if oi >= others.len() { continue }
+                let target_id = others[oi].id
+                let kept = Vec.with_capacity<CacheTrack>(others[oi].tracks.len())
+                let removed = false
+                for rt in others[oi].tracks.clone() {
+                    if rt.key != t.key { kept.push(rt.clone()) } else { removed = true }
+                }
+                if removed {
+                    others[oi].tracks = kept
+                    if others[oi].bytes >= t.bytes { others[oi].bytes -= t.bytes }
+                    excess -= t.bytes.to_i64()
+                    tracks_to_drop.push((target_id, t.key.clone()))
+                    let marked = false
+                    for e in edited_indices { if e == oi { marked = true } }
+                    if !marked { edited_indices.push(oi) }
+                }
+            }
+        }
+    }
+    let trimmed = Vec.new<u64>()
+    if !protect {
+        for r in others {
+            if excess <= 0 { break }
+            if r.key != cache.key { continue }
+            pages_to_drop.push(r.clone())
+            excess -= r.bytes.to_i64()
+            trimmed.push(r.id)
+        }
+    }
+    if excess > 0 { return .None }
+    for (target_id, hair_key) in tracks_to_drop.clone() {
+        let idx_found: u64 = 0
+        let found = false
+        for i in 0..db.locks.len() {
+            if db.locks[i].key == cache.key && db.locks[i].id == target_id &&
+               db.locks[i].locks.hair == hair_key {
+                idx_found = i
+                found = true
+            }
+        }
+        if found { remove_lock_index(mut db, idx_found) }
+    }
+    for r in pages_to_drop {
+        drop_body(mut db, r.key, r.id)
+    }
+    for oi in edited_indices {
+        if oi >= others.len() { continue }
+        let edited = others[oi].clone()
+        let updated = false
+        for i in 0..db.rows.len() {
+            if db.rows[i].key == edited.key && db.rows[i].id == edited.id {
+                db.rows[i] = edited.clone()
+                updated = true
+            }
+        }
+        let _ = updated
+    }
+    let old_removed: u64 = 0
+    for i in 0..db.rows.len() {
+        if db.rows[i].key == row.key && db.rows[i].id == row.id {
+            db.rows[i] = row.clone()
+            old_removed += 1
+            break
+        }
+    }
+    if old_removed == 0 { db.rows.push(row.clone()) }
+    if body_rec is .Some(rec) {
+        let replaced = false
+        for i in 0..db.pages.len() {
+            if db.pages[i].key == cache.key && db.pages[i].id == id {
+                db.pages[i] = CacheBodyPage { key: cache.key.clone(), id, data: rec.clone() }
+                replaced = true
+                break
+            }
+        }
+        if !replaced {
+            db.pages.push(CacheBodyPage { key: cache.key.clone(), id, data: rec })
+        }
+    }
+    if locks_opt is .Some(locks) {
+        let hair_key = locks.hair.clone()
+        let replaced = false
+        for i in 0..db.locks.len() {
+            if db.locks[i].key == cache.key && db.locks[i].id == id && db.locks[i].locks.hair == hair_key {
+                db.locks[i] = CacheHairPage { key: cache.key.clone(), id, locks: locks.clone() }
+                replaced = true
+                break
+            }
+        }
+        if !replaced {
+            db.locks.push(CacheHairPage { key: cache.key.clone(), id, locks })
+        }
+    }
+    .Some(CacheWriteResult { bytes: body_size + hair_bytes, trimmed })
+}

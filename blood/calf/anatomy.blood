@@ -1,0 +1,321 @@
+// Port of src/dynamics/calf-anatomy.js and src/extremities/lower-leg-anatomy.js (model subset)
+namespace humanoit.calf
+
+pub struct AnatomyPart {
+    pub kind: str
+    pub label: str
+    pub layer: str
+    pub key: str
+    pub positions: Vec<f64>
+    pub local: Vec<f64>
+    pub indices: Vec<u64>
+    pub activation: f64
+    pub thickness: f64
+    pub ground: f64
+    pub pressure: f64
+}
+
+pub struct AnatomyBinding {
+    pub part: u64
+    pub k: u64
+    pub ids: Vec<u64>
+    pub weights: Vec<f64>
+}
+
+pub struct AnatomyEmbed {
+    pub bindings: Vec<AnatomyBinding>
+}
+
+@derive(Copy)
+pub struct AnatomySpace {
+    pub out: Vec3
+    pub up: Vec3
+    pub front: Vec3
+}
+
+pub struct AnatomyModel {
+    pub parts: Vec<AnatomyPart>
+}
+
+pub struct CalfAnatomy {
+    pub model: AnatomyModel
+    pub basis: LegBasis
+    pub has_bound: bool
+    pub bound_owner: u64
+    pub embed: AnatomyEmbed
+    pub passive_drive: CalfDrive
+}
+
+pub struct AnatomyFrame {
+    pub owner: u64
+    pub cage: Cage
+    pub rest: Vec<f64>
+    pub source: LegBasis
+    pub reference: LegBasis
+    pub space: AnatomySpace
+    pub tissue_displacement: Vec<f64>
+}
+
+
+priv fn embed_value(rest: [f64], grid: CageGrid, row: u64, r: u64, d: u64, i: u64, h: f64) -> f64 {
+    let a = 3 * cage_node(grid, row, i, r) + d
+    let b = 3 * cage_node(grid, row + 1, i, r) + d
+    rest[a] * (1.0 - h) + rest[b] * h
+}
+
+priv fn embed_ring(rest: [f64], grid: CageGrid, row: u64, r: u64, h: f64) -> (f64, f64, f64, f64) {
+    let half = grid.sides / 2
+    let quarter = grid.sides / 4
+    let three_q = 3 * grid.sides / 4
+    let x1 = embed_value(rest, grid, row, r, 0, 0, h)
+    let x0 = embed_value(rest, grid, row, r, 0, half, h)
+    let z1 = embed_value(rest, grid, row, r, 2, quarter, h)
+    let z0 = embed_value(rest, grid, row, r, 2, three_q, h)
+    ((x1 + x0) * 0.5, (z1 + z0) * 0.5, (x1 - x0) * 0.5, (z1 - z0) * 0.5)
+}
+
+priv fn ring_radius(x: f64, z: f64, ring: (f64, f64, f64, f64)) -> f64 {
+    let u = (x - ring.0) / ring.2
+    let w = (z - ring.1) / ring.3
+    u * u + w * w
+}
+
+priv fn node_i64(grid: CageGrid, j: u64, i: i64, r: u64) -> u64 {
+    let sides_i = grid.sides.to_i64()
+    let wrapped = ((i % sides_i) + sides_i) % sides_i
+    grid.rings * (j * grid.sides + wrapped.to_u64()) + r
+}
+
+pub fn empty_anatomy_embed() -> AnatomyEmbed {
+    AnatomyEmbed { bindings: [] }
+}
+
+/// Invert the concentric section interpolation at rest landmarks.
+pub fn anatomy_embed_new(
+    cage: Cage,
+    rest: [f64],
+    parts: [AnatomyPart],
+    basis: LegBasis
+) -> AnatomyEmbed fails { MeshError } {
+    let grid = cage_grid(cage.sides, cage.rows, cage.rings)
+    if cage.rows == 0 || grid.sides < 4 || rest.len() < 3 * cage.nodes.len() {
+        fail MeshError.DegenerateReferenceCell
+    }
+    let bindings: Vec<AnatomyBinding> = []
+    let bottom = rest[1]
+    let top_node = cage_node(grid, cage.rows, 0, 0)
+    let step = (rest[3 * top_node + 1] - bottom) / cage.rows.to_f64()
+    if !(step.abs() > 1e-18) { fail MeshError.DegenerateReferenceCell }
+    let part_index: u64 = 0
+    while part_index < parts.len() {
+        let part = parts[part_index].clone()
+        if part.kind != "bone" {
+            let k: u64 = 0
+            while k + 2 < part.positions.len() {
+                let px = part.positions[k] - basis.ankle.x
+                let py = part.positions[k + 1] - basis.ankle.y
+                let pz = part.positions[k + 2] - basis.ankle.z
+                let x = px * basis.out.x + py * basis.out.y + pz * basis.out.z
+                let height = px * basis.up.x + py * basis.up.y + pz * basis.up.z
+                let z = px * basis.front.x + py * basis.front.y + pz * basis.front.z
+                let y = (height - bottom) / step
+                if y > 0.0 && y < cage.rows.to_f64() {
+                    let row = y.floor().to_u64()
+                    let h = y - row.to_f64()
+                    let ring0 = embed_ring(rest, grid, row, 0, h)
+                    let ring1 = embed_ring(rest, grid, row, 1, h)
+                    let ring2 = embed_ring(rest, grid, row, 2, h)
+                    let ring3 = embed_ring(rest, grid, row, 3, h)
+                    if ring_radius(x, z, ring0) > 1.0 {
+                        let rings = [ring0, ring1, ring2, ring3]
+                        let r: u64 = if ring_radius(x, z, ring1) <= 1.0 { 0 } else if ring_radius(x, z, ring2) <= 1.0 { 1 } else { 2 }
+                        let a = rings[r]
+                        let b = rings[r + 1]
+                        let lo = 0.0
+                        let hi = 1.0
+                        let angle = 0.0
+                        let j: u64 = 0
+                        while j < 12 {
+                            let f = (lo + hi) * 0.5
+                            let u = (x - a.0 - f * (b.0 - a.0)) / (a.2 + f * (b.2 - a.2))
+                            let w = (z - a.1 - f * (b.1 - a.1)) / (a.3 + f * (b.3 - a.3))
+                            angle = w.atan2(u) * grid.sides.to_f64() / (2.0 * std.f64.PI)
+                            if u * u + w * w > 1.0 { lo = f } else { hi = f }
+                            j += 1
+                        }
+                        let ifloor = angle.floor()
+                        let i = ifloor.to_i64()
+                        let ids: Vec<u64> = []
+                        let weights: Vec<f64> = []
+                        for m in 0..2 {
+                            for n in 0..2 {
+                                for o in 0..2 {
+                                    let mw: f64 = if m != 0 { h } else { 1.0 - h }
+                                    let nw: f64 = if n != 0 { angle - ifloor } else { 1.0 - angle + ifloor }
+                                    let ow: f64 = if o != 0 { hi } else { 1.0 - hi }
+                                    weights.push(mw * nw * ow)
+                                    ids.push(3 * node_i64(grid, row + m, i + n.to_i64(), r + o))
+                                }
+                            }
+                        }
+                        bindings.push(AnatomyBinding { part: part_index, k, ids, weights })
+                    }
+                }
+                k += 3
+            }
+        }
+        part_index += 1
+    }
+    AnatomyEmbed { bindings }
+}
+
+pub fn anatomy_transfer(
+    embed: AnatomyEmbed,
+    mut parts: [AnatomyPart],
+    space: AnatomySpace,
+    x: [f64]
+) {
+    for bind in embed.bindings {
+        let a = 0.0
+        let b = 0.0
+        let c = 0.0
+        let j: u64 = 0
+        while j < 8 {
+            let i = bind.ids[j]
+            let w = bind.weights[j]
+            a += w * x[i]
+            b += w * x[i + 1]
+            c += w * x[i + 2]
+            j += 1
+        }
+        let k = bind.k
+        let part = bind.part
+        parts[part].positions[k] += space.out.x * a + space.up.x * b + space.front.x * c
+        parts[part].positions[k + 1] += space.out.y * a + space.up.y * b + space.front.y * c
+        parts[part].positions[k + 2] += space.out.z * a + space.up.z * b + space.front.z * c
+    }
+}
+
+priv fn anatomy_part_from_path(
+    kind: str,
+    label: str,
+    layer: str,
+    key: str,
+    rows: [Ctrl],
+    section_rows: [Sec4],
+    basis: LegBasis,
+    count: u64
+) -> AnatomyPart {
+    let lo = rows[0].t.floor().to_u64()
+    let hi = rows[rows.len() - 1].t.round().to_u64()
+    let stations = if hi >= lo { hi - lo + 1 } else { 1 }
+    let n = stations * count
+    let local = Vec.filled<f64>(3 * (n + 2), 0.0)
+    let indices: Vec<u64> = []
+    let j: u64 = 0
+    while j < stations {
+        let station = lo + j
+        let st = station.to_f64() / 100.0
+        let sec = section_at(section_rows, st)
+        let row_t = rows[0].t
+        let _ = row_t
+        let pr = contour_profile(rows, station.to_f64())
+        let i: u64 = 0
+        while i < count {
+            let angle = 2.0 * std.f64.PI * i.to_f64() / count.to_f64()
+            let x = (pr.0 + pr.2 * angle.cos()) * sec.rx
+            let z = (pr.1 + pr.3 * angle.sin()) * sec.rz
+            let y = st * basis.length
+            let idx = 3 * (j * count + i)
+            local[idx] = x
+            local[idx + 1] = y
+            local[idx + 2] = z
+            let a = j * count + i
+            let b = j * count + (i + 1) % count
+            if j == 0 { indices.push(n); indices.push(a); indices.push(b) }
+            if j == stations - 1 {
+                indices.push(n + 1); indices.push(b); indices.push(a)
+            } else {
+                indices.push(a); indices.push(b); indices.push(a + count)
+                indices.push(b); indices.push(b + count); indices.push(a + count)
+            }
+            i += 1
+        }
+        j += 1
+    }
+    let positions = Vec.filled<f64>(local.len(), 0.0)
+    let k: u64 = 0
+    while k + 2 < local.len() {
+        let lx = local[k]
+        let ly = local[k + 1]
+        let lz = local[k + 2]
+        positions[k] = basis.ankle.x + basis.out.x * lx + basis.up.x * ly + basis.front.x * lz
+        positions[k + 1] = basis.ankle.y + basis.out.y * lx + basis.up.y * ly + basis.front.y * lz
+        positions[k + 2] = basis.ankle.z + basis.out.z * lx + basis.up.z * ly + basis.front.z * lz
+        k += 3
+    }
+    AnatomyPart {
+        kind: kind.clone(), label: label.clone(), layer: layer.clone(), key: key.clone(),
+        positions, local, indices, activation: 0.0, thickness: 0.0, ground: 0.0, pressure: 0.0,
+    }
+}
+
+pub fn anatomy_model_new(leg: LowerLeg) -> AnatomyModel {
+    let parts: Vec<AnatomyPart> = []
+    let layout = leg.layout.clone()
+    let bones = bone_paths()
+    parts.push(anatomy_part_from_path("bone", "Tibia", "", "tibia", bones.0, leg.section_rows, leg.basis, 24))
+    parts.push(anatomy_part_from_path("bone", "Fibula", "fibula", "fibula", bones.1, leg.section_rows, leg.basis, 24))
+    parts.push(anatomy_part_from_path("muscle", "Soleus", "soleus", "soleus", layout.soleus.clone(), leg.section_rows, leg.basis, 24))
+    parts.push(anatomy_part_from_path("muscle", "Gastrocnemius medial", "medial", "gastro", layout.medial.clone(), leg.section_rows, leg.basis, 24))
+    parts.push(anatomy_part_from_path("muscle", "Gastrocnemius lateral", "lateral", "gastro", layout.lateral.clone(), leg.section_rows, leg.basis, 24))
+    parts.push(anatomy_part_from_path("muscle", "Tibialis anterior", "anterior", "anterior", layout.anterior.clone(), leg.section_rows, leg.basis, 24))
+    parts.push(anatomy_part_from_path("tendon", "Achilles tendon", "achilles", "achilles", path_achilles(), leg.section_rows, leg.basis, 24))
+    AnatomyModel { parts }
+}
+
+pub fn anatomy_model_update(mut model: AnatomyModel, basis: LegBasis) {
+    let pi: u64 = 0
+    while pi < model.parts.len() {
+        let local = model.parts[pi].local.clone()
+        let k: u64 = 0
+        while k + 2 < local.len() {
+            let lx = local[k]
+            let ly = local[k + 1]
+            let lz = local[k + 2]
+            model.parts[pi].positions[k] = basis.ankle.x + basis.out.x * lx + basis.up.x * ly + basis.front.x * lz
+            model.parts[pi].positions[k + 1] = basis.ankle.y + basis.out.y * lx + basis.up.y * ly + basis.front.y * lz
+            model.parts[pi].positions[k + 2] = basis.ankle.z + basis.out.z * lx + basis.up.z * ly + basis.front.z * lz
+            k += 3
+        }
+        pi += 1
+    }
+}
+
+pub fn calf_anatomy_new(leg: LowerLeg) -> CalfAnatomy {
+    let model = anatomy_model_new(leg)
+    let basis = leg.basis
+    CalfAnatomy {
+        model, basis, has_bound: false, bound_owner: 0,
+        embed: empty_anatomy_embed(), passive_drive: empty_calf_drive(),
+    }
+}
+
+pub fn calf_anatomy_update(
+    mut anatomy: CalfAnatomy,
+    frame: AnatomyFrame,
+    after: bool
+) -> () fails { MeshError } {
+    if !after {
+        anatomy_model_update(mut anatomy.model, frame.source)
+        return
+    }
+    if !anatomy.has_bound || anatomy.bound_owner != frame.owner {
+        anatomy_model_update(mut anatomy.model, anatomy.basis)
+        anatomy.bound_owner = frame.owner
+        anatomy.has_bound = true
+        anatomy.embed = anatomy_embed_new(frame.cage, frame.rest, anatomy.model.parts, anatomy.basis)?
+    }
+    anatomy_model_update(mut anatomy.model, frame.reference)
+    anatomy_transfer(anatomy.embed, mut anatomy.model.parts, frame.space, frame.tissue_displacement)
+}

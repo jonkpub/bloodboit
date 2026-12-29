@@ -1,0 +1,366 @@
+// Port of src/character/texture-transfer.js
+// Three.js Vector3 arithmetic is represented by plain f64 fields; the
+// optional remap callback and renderer frame objects are host concerns.
+namespace humanoit.facemesh
+
+@derive(std.Json)
+pub struct TransferChart {
+    pub indices: Vec<u32>
+    pub uv: Vec<f32>
+}
+
+@derive(std.Json)
+pub struct TransferGeometry {
+    pub triangles: Vec<u32>
+    pub positions: Vec<f64>
+}
+
+pub struct TransferPlan {
+    pub size: u64
+    pub n: u64
+    pub u: Vec<f32>
+    pub v: Vec<f32>
+    pub covered: Vec<u8>
+    pub basis: Option<Vec<f32>>
+    pub offset: Option<Vec<u32>>
+}
+
+@derive(std.Json)
+pub struct TransferOutput {
+    pub size: u64
+    pub channels: u64
+    pub data: Vec<u8>
+}
+
+@derive(Copy)
+priv struct TTVec {
+    x: f64
+    y: f64
+    z: f64
+}
+
+priv fn tt_sub(a: TTVec, b: TTVec) -> TTVec {
+    TTVec { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z }
+}
+
+priv fn tt_dot(a: TTVec, b: TTVec) -> f64 {
+    a.x * b.x + a.y * b.y + a.z * b.z
+}
+
+priv fn tt_cross(a: TTVec, b: TTVec) -> TTVec {
+    TTVec { x: a.y * b.z - a.z * b.y, y: a.z * b.x - a.x * b.z, z: a.x * b.y - a.y * b.x }
+}
+
+priv fn tt_normalize(a: TTVec) -> TTVec {
+    let len2 = a.x * a.x + a.y * a.y + a.z * a.z
+    if len2 == 0.0 { return TTVec { x: 0.0, y: 0.0, z: 0.0 } }
+    let len = len2.sqrt()
+    TTVec { x: a.x / len, y: a.y / len, z: a.z / len }
+}
+
+priv fn tt_scale(a: TTVec, s: f64) -> TTVec {
+    TTVec { x: a.x * s, y: a.y * s, z: a.z * s }
+}
+
+priv fn tt_frame(chart: TransferChart, i: u64, ab: TTVec, ac: TTVec, n: TTVec) -> (TTVec, TTVec) {
+    let ia = chart.indices[i].to_u64()
+    let ib = chart.indices[i + 1].to_u64()
+    let ic = chart.indices[i + 2].to_u64()
+    let a = 2 * ia
+    let b = 2 * ib
+    let c = 2 * ic
+    let du = chart.uv[b].to_f64() - chart.uv[a].to_f64()
+    let dv = chart.uv[b + 1].to_f64() - chart.uv[a + 1].to_f64()
+    let eu = chart.uv[c].to_f64() - chart.uv[a].to_f64()
+    let ev = chart.uv[c + 1].to_f64() - chart.uv[a + 1].to_f64()
+    let det = du * ev - eu * dv
+    let sign: f64 = if det > 0.0 { 1.0 } else if det < 0.0 { -1.0 } else { 0.0 }
+    let raw = TTVec {
+        x: ab.x * ev + ac.x * (-dv),
+        y: ab.y * ev + ac.y * (-dv),
+        z: ab.z * ev + ac.z * (-dv),
+    }
+    let t = tt_normalize(tt_scale(raw, sign))
+    let bvec = tt_scale(tt_cross(n, t), sign)
+    (t, bvec)
+}
+
+priv fn tt_chart_valid(chart: TransferChart) -> bool {
+    if chart.uv.len() % 2 != 0 { return false }
+    for id in chart.indices.view_of() {
+        let i = id.to_u64()
+        if 2 * i + 1 >= chart.uv.len() { return false }
+        let u = chart.uv[2 * i].to_f64()
+        let v = chart.uv[2 * i + 1].to_f64()
+        if !(u.is_finite() && u >= 0.0 && u <= 1.0 && v.is_finite() && v >= 0.0 && v <= 1.0) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn tt_normal_basis(source: TransferChart, target: TransferChart,
+                        geometry: TransferGeometry) -> Vec<f32> fails { Error } {
+    if geometry.triangles.len() != target.indices.len() {
+        fail Error { message: "Invalid transfer geometry" }
+    }
+    for id in geometry.triangles.view_of() {
+        let i = id.to_u64()
+        if 3 * i + 2 >= geometry.positions.len() {
+            fail Error { message: "Invalid transfer geometry" }
+        }
+    }
+    let basis = Vec.filled<f32>(4 * geometry.triangles.len() / 3, 0.0)
+    let tlen = geometry.triangles.len()
+    let mut_i: u64 = 0
+    let mut_k: u64 = 0
+    while mut_i < tlen {
+        let i0 = geometry.triangles[mut_i].to_u64()
+        let i1 = geometry.triangles[mut_i + 1].to_u64()
+        let i2 = geometry.triangles[mut_i + 2].to_u64()
+        let a = TTVec {
+            x: geometry.positions[3 * i0],
+            y: geometry.positions[3 * i0 + 1],
+            z: geometry.positions[3 * i0 + 2],
+        }
+        let b = TTVec {
+            x: geometry.positions[3 * i1],
+            y: geometry.positions[3 * i1 + 1],
+            z: geometry.positions[3 * i1 + 2],
+        }
+        let c = TTVec {
+            x: geometry.positions[3 * i2],
+            y: geometry.positions[3 * i2 + 1],
+            z: geometry.positions[3 * i2 + 2],
+        }
+        let ab = tt_sub(b, a)
+        let ac = tt_sub(c, a)
+        let n = tt_normalize(tt_cross(ab, ac))
+        let sf = tt_frame(source, mut_i, ab, ac, n)
+        let tf = tt_frame(target, mut_i, ab, ac, n)
+        let t = sf.0
+        let bv = sf.1
+        let u = tf.0
+        let v = tf.1
+        if tt_dot(bv, bv) == 0.0 || tt_dot(v, v) == 0.0 {
+            basis[mut_k] = 1.0
+            basis[mut_k + 3] = 1.0
+        } else {
+            basis[mut_k] = tt_dot(t, u).to_f32()
+            basis[mut_k + 1] = tt_dot(bv, u).to_f32()
+            basis[mut_k + 2] = tt_dot(t, v).to_f32()
+            basis[mut_k + 3] = tt_dot(bv, v).to_f32()
+        }
+        mut_i += 3
+        mut_k += 4
+    }
+    basis
+}
+
+pub fn transfer_plan(source: TransferChart, target: TransferChart, size: u64,
+                     padding: u64, geometry: Option<TransferGeometry>) -> TransferPlan fails { Error } {
+    if size < 1 || size > 8192 || padding > 16 ||
+        target.indices.len() == 0 || target.indices.len() % 3 != 0 ||
+        target.indices.len() != source.indices.len() {
+        fail Error { message: "Invalid transfer dimensions" }
+    }
+    if !tt_chart_valid(source) || !tt_chart_valid(target) {
+        fail Error { message: "Invalid transfer chart" }
+    }
+    let n = size * size
+    let u = Vec.filled<f32>(n, 0.0)
+    let v = Vec.filled<f32>(n, 0.0)
+    let covered = Vec.filled<u8>(n, 0)
+    let basis: Option<Vec<f32>> = match geometry {
+        .Some(g) => .Some(tt_normal_basis(source, target, g)?),
+        .None => .None,
+    }
+    let offset = Vec.filled<u32>(n, 0)
+    let ti = target.indices.clone()
+    let tuv = target.uv.clone()
+    let suv = source.uv.clone()
+    let si = source.indices.clone()
+    let sf = size.to_f64()
+    let i: u64 = 0
+    while i < ti.len() {
+        let a = 2 * ti[i].to_u64()
+        let b = 2 * ti[i + 1].to_u64()
+        let c = 2 * ti[i + 2].to_u64()
+        let x0 = tuv[a].to_f64() * sf - 0.5
+        let x1 = tuv[b].to_f64() * sf - 0.5
+        let x2 = tuv[c].to_f64() * sf - 0.5
+        let y0 = (1.0 - tuv[a + 1].to_f64()) * sf - 0.5
+        let y1 = (1.0 - tuv[b + 1].to_f64()) * sf - 0.5
+        let y2 = (1.0 - tuv[c + 1].to_f64()) * sf - 0.5
+        let det = (x1 - x0) * (y2 - y0) - (x2 - x0) * (y1 - y0)
+        if det == 0.0 || det.is_nan() { fail Error { message: "Collapsed destination triangle" } }
+        let aa = 2 * si[i].to_u64()
+        let bb = 2 * si[i + 1].to_u64()
+        let cc = 2 * si[i + 2].to_u64()
+        let end_x_f = x0.maximum(x1).maximum(x2)
+        let end_y_f = y0.maximum(y1).maximum(y2)
+        let start_x_f = x0.minimum(x1).minimum(x2)
+        let start_y_f = y0.minimum(y1).minimum(y2)
+        let end_x = end_x_f.floor().to_i64()
+        let end_y = end_y_f.floor().to_i64()
+        let mut_y = start_y_f.ceil().to_i64()
+        while mut_y <= end_y {
+            let mut_x = start_x_f.ceil().to_i64()
+            while mut_x <= end_x {
+                let xf = mut_x.to_f64()
+                let yf = mut_y.to_f64()
+                let w1 = ((xf - x0) * (y2 - y0) - (x2 - x0) * (yf - y0)) / det
+                let w2 = ((x1 - x0) * (yf - y0) - (xf - x0) * (y1 - y0)) / det
+                let w0 = 1.0 - w1 - w2
+                if !(w0.minimum(w1).minimum(w2) < -1e-7) {
+                    if mut_x >= 0 && mut_y >= 0 && mut_x < size.to_i64() && mut_y < size.to_i64() {
+                        let k = mut_y.to_u64() * size + mut_x.to_u64()
+                        u[k] = (suv[aa].to_f64() * w0 + suv[bb].to_f64() * w1 +
+                            suv[cc].to_f64() * w2).to_f32()
+                        v[k] = (1.0 - (suv[aa + 1].to_f64() * w0 + suv[bb + 1].to_f64() * w1 +
+                            suv[cc + 1].to_f64() * w2)).to_f32()
+                        covered[k] = 1
+                        if basis.is_some() {
+                            offset[k] = (4 * (i / 3)).to_u32()
+                        }
+                    }
+                }
+                mut_x += 1
+            }
+            mut_y += 1
+        }
+        i += 3
+    }
+    // Extend UV samples into the chart gutters before mip generation.
+    let mut_pass: u64 = 1
+    while mut_pass <= padding {
+        let pass_u8 = mut_pass.to_u8()
+        let ni: u64 = 0
+        while ni < n {
+            if covered[ni] == pass_u8 {
+                let candidates: [i64; 4] = [
+                    ni.to_i64() - 1,
+                    ni.to_i64() + 1,
+                    ni.to_i64() - size.to_i64(),
+                    ni.to_i64() + size.to_i64(),
+                ]
+                for jj in candidates {
+                    if jj < 0 || jj >= n.to_i64() { continue }
+                    let j = jj.to_u64()
+                    if covered[j] != 0 { continue }
+                    if (ni.to_i64() - j.to_i64()).abs() == 1 && ni / size != j / size { continue }
+                    if basis.is_some() {
+                        offset[j] = offset[ni]
+                    }
+                    covered[j] = (mut_pass + 1).to_u8()
+                    u[j] = u[ni]
+                    v[j] = v[ni]
+                }
+            }
+            ni += 1
+        }
+        mut_pass += 1
+    }
+    let out_offset: Option<Vec<u32>> = if basis.is_some() { .Some(offset) } else { .None }
+    TransferPlan {
+        size: size, n: n, u: u, v: v, covered: covered,
+        basis: basis, offset: out_offset,
+    }
+}
+
+priv fn tt_byte(x: f64) -> u8 {
+    let rounded = js_round(x + 127.5)
+    if rounded.is_nan() { return 0 }
+    if rounded < 0.0 { return 0 }
+    if rounded > 255.0 { return 255 }
+    rounded.to_u8()
+}
+
+priv fn tt_round_u8(value: f64) -> u8 {
+    if value.is_nan() { return 0 }
+    let clamped = value.maximum(0.0).minimum(255.0)
+    clamped.to_u8()
+}
+
+pub fn transfer(plan: TransferPlan, data: [u8], width: u64, height: u64,
+                channels: u64, normal: bool, direct_x: bool, collar: bool,
+                background: u8) -> TransferOutput fails { Error } {
+    if width < 1 || height < 1 || width > 1_000_000_000 || height > 1_000_000_000 ||
+        (collar && channels != 4) || (normal && (plan.basis.is_none() || channels < 3)) ||
+        !(channels >= 1 && channels <= 4) ||
+        data.len().to_f64() != width.to_f64() * height.to_f64() * channels.to_f64() {
+        fail Error { message: "Invalid transfer pixels" }
+    }
+    let n = plan.n
+    let out = Vec.filled<u8>(n * channels, background)
+    let green: f64 = if direct_x { -1.0 } else { 1.0 }
+    let basis = match plan.basis {
+        .Some(b) => b,
+        .None => Vec.new<f32>(),
+    }
+    let offset = match plan.offset {
+        .Some(o) => o,
+        .None => Vec.new<u32>(),
+    }
+    let mut_i: u64 = 0
+    while mut_i < n {
+        let p = mut_i * channels
+        if plan.covered[mut_i] == 0 {
+            if normal {
+                out[p] = 128
+                out[p + 1] = 128
+                out[p + 2] = 255
+            }
+            mut_i += 1
+            continue
+        }
+        let uf = plan.u[mut_i].to_f64()
+        let vf = plan.v[mut_i].to_f64()
+        let x_raw = uf * width.to_f64() - 0.5
+        let y_raw = vf * height.to_f64() - 0.5
+        let x = x_raw.maximum(0.0).minimum((width - 1).to_f64())
+        let y = y_raw.maximum(0.0).minimum((height - 1).to_f64())
+        let l_i = x.floor().to_i64()
+        let t_i = y.floor().to_i64()
+        if l_i < 0 || t_i < 0 || l_i >= width.to_i64() || t_i >= height.to_i64() {
+            fail Error { message: "Invalid transfer pixels" }
+        }
+        let l = l_i.to_u64()
+        let t = t_i.to_u64()
+        let dx = x - l.to_f64()
+        let dy = y - t.to_f64()
+        let a = (t * width + l) * channels
+        let b = if l == width - 1 { a } else { a + channels }
+        let step = if t == height - 1 { 0 } else { width * channels }
+        if a + channels > data.len() || b + channels > data.len() ||
+            a + step + channels > data.len() || b + step + channels > data.len() {
+            fail Error { message: "Invalid transfer pixels" }
+        }
+        let mut_j: u64 = 0
+        while mut_j < channels {
+            let top = data[a + mut_j].to_f64() * (1.0 - dx) + data[b + mut_j].to_f64() * dx
+            let bottom = data[a + step + mut_j].to_f64() * (1.0 - dx) +
+                data[b + step + mut_j].to_f64() * dx
+            out[p + mut_j] = tt_round_u8(js_round(top * (1.0 - dy) + bottom * dy))
+            mut_j += 1
+        }
+        if collar {
+            let alpha = ((vf / 0.985 - 0.9) * 10.0).maximum(0.0).minimum(1.0)
+            out[p + 3] = tt_round_u8(js_round(255.0 * alpha))
+        }
+        if normal {
+            let k = offset[mut_i].to_u64()
+            if k + 3 >= basis.len() { fail Error { message: "Invalid transfer pixels" } }
+            let nx = out[p].to_f64() - 127.5
+            let ny = green * (out[p + 1].to_f64() - 127.5)
+            let b0 = basis[k].to_f64()
+            let b1 = basis[k + 1].to_f64()
+            let b2 = basis[k + 2].to_f64()
+            let b3 = basis[k + 3].to_f64()
+            out[p] = tt_byte(nx * b0 + ny * b1)
+            out[p + 1] = tt_byte(green * (nx * b2 + ny * b3))
+        }
+        mut_i += 1
+    }
+    TransferOutput { size: plan.size, channels: channels, data: out }
+}

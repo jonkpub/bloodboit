@@ -1,0 +1,479 @@
+// Port of src/dynamics/air-toes.js, ankle-mechanics.js, arch-load.js, finger-roll.js,
+// pad-contact.js, palm.js, plantar.js, sole-samples.js, toe-spring.js (JSON dispatch)
+namespace humanoit.footloads
+
+pub fn request(operation: str, input: [u8]) -> Option<str> {
+    let doc = std.json.Cursor.new(input)
+    dispatch(operation, doc) ?? Option.None
+}
+
+priv fn dispatch(operation: str, doc: std.json.Cursor) -> Option<str> fails { std.json.Bad } {
+    match operation {
+        "toe_locks" => {
+            let req: ToeLocksRequest = doc.decode<ToeLocksRequest>()?
+            Option.Some(std.json.encode(toe_bend_locks(req.digits, req.side)))
+        },
+        "spring_profile" => {
+            let req: SpringProfileRequest = doc.decode<SpringProfileRequest>()?
+            Option.Some(std.json.encode(spring_profile(req.digits, req.side, req.preset)))
+        },
+        "supported_curl" => {
+            let req: SupportedCurlRequest = doc.decode<SupportedCurlRequest>()?
+            if !(req.d >= 0 && req.d < 5 && req.load.is_finite() && req.gap.is_finite() &&
+                req.arm.is_finite() && req.depth.is_finite() && req.extension.is_finite() &&
+                req.p.k.is_finite() && req.p.k > 0.0 && req.p.damping.is_finite() &&
+                req.p.friction.is_finite() && req.p.yield_m.is_finite() && req.p.rest.len() >= 5) {
+                return Option.None
+            }
+            let value = supported_curl(req.p, req.d.to_u64(), req.load, req.gap, req.arm, req.depth, req.extension, req.moving)
+            Option.Some(std.json.encode(value))
+        },
+        "solve_ankle" => {
+            let req: SolveAnkleRequest = doc.decode<SolveAnkleRequest>()?
+            if !valid_ankle_setup(req.length, req.area_scale, req.offsets) {
+                return Option.None
+            }
+            let units = ankle_units(req.length, req.area_scale, req.offsets)
+            let solved = solve_ankle(units, req.input, req.last) catch {
+                AnkleError.InvalidInput => return Option.None
+                AnkleError.InvalidStep => return Option.None
+            }
+            Option.Some(std.json.encode(solved))
+        },
+        "pedal_step" => {
+            let req: PedalRequest = doc.decode<PedalRequest>()?
+            if !valid_ankle_setup(req.length, req.area_scale, req.offsets) {
+                return Option.None
+            }
+            let units = ankle_units(req.length, req.area_scale, req.offsets)
+            let next = pedal_step(units, req.last, req.input) catch {
+                AnkleError.InvalidInput => return Option.None
+                AnkleError.InvalidStep => return Option.None
+            }
+            Option.Some(std.json.encode(next))
+        },
+        "arch_solve" => {
+            let req: ArchSolveRequest = doc.decode<ArchSolveRequest>()?
+            if !valid_arch_setup(req.span, req.width, req.height) {
+                return Option.None
+            }
+            let model = foot_links(req.span, req.width, req.height, Option.None)
+            let solved = solve_arch(model, req.loads, req.firmness) catch {
+                ArchError.InvalidInput => return Option.None
+            }
+            Option.Some(std.json.encode(solved))
+        },
+        "arch_energy" => {
+            let req: ArchEnergyRequest = doc.decode<ArchEnergyRequest>()?
+            if !valid_arch_setup(req.span, req.width, req.height) || req.q.len() != 18 {
+                return Option.None
+            }
+            let i: u64 = 0
+            while i < req.q.len() {
+                if !req.q[i].is_finite() {
+                    return Option.None
+                }
+                i += 1
+            }
+            let model = foot_links(req.span, req.width, req.height, Option.None)
+            Option.Some(std.json.encode(arch_energy(model, req.loads, req.firmness, req.q)))
+        },
+        "foot_axes" => {
+            let req: FootAxesRequest = doc.decode<FootAxesRequest>()?
+            if !vec3_finite(req.ankle) || !vec3_finite(req.ball) {
+                return Option.None
+            }
+            Option.Some(std.json.encode(foot_axes(req.ankle, req.ball, req.index)))
+        },
+        "roll_finger" => {
+            let req: RollFingerRequest = doc.decode<RollFingerRequest>()?
+            if !req.compliance.is_finite() {
+                return Option.None
+            }
+            let i: u64 = 0
+            while i < req.arms.len() {
+                if 3 * req.arms[i] + 2 >= req.frame.positions.len() ||
+                    req.arms[i] >= req.frame.pressure.len() {
+                    return Option.None
+                }
+                i += 1
+            }
+            Option.Some(std.json.encode(roll_finger_pads(req.frame, req.ids, req.arms, req.compliance)))
+        },
+        "palm_contact" => {
+            let req: PalmContactRequest = doc.decode<PalmContactRequest>()?
+            if !req.softness.is_finite() {
+                return Option.None
+            }
+            let contact = create_palm_contact(req.body, req.model, req.ids, req.regions)
+            let out = palm_contact_apply(contact, req.frame, req.ids, req.softness)
+            Option.Some(std.json.encode(out))
+        },
+        "plantar_apply" => {
+            let req: PlantarFieldRequest = doc.decode<PlantarFieldRequest>()?
+            if !valid_plantar_request(req) {
+                return Option.None
+            }
+            let field = create_plantar_field(req.anchor, req.groups, req.freedom, req.heel_weight)
+            let chambers = plantar_apply(field, mut req.positions, mut req.pressure, req.side, req.params)
+            Option.Some(std.json.encode(PlantarResponse {
+                positions: req.positions
+                pressure: req.pressure
+                chambers
+            }))
+        },
+        "heel_sink" => {
+            let req: HeelSinkRequest = doc.decode<HeelSinkRequest>()?
+            if !req.load.is_finite() || !req.gap.is_finite() {
+                return Option.None
+            }
+            let prev = req.previous_load ?? req.load
+            if !prev.is_finite() {
+                return Option.None
+            }
+            let out = heel_sink(req.side, req.load, req.gap, prev)
+            Option.Some(std.json.encode(out))
+        },
+        "motion_pad" => {
+            let req: MotionPadRequest = doc.decode<MotionPadRequest>()?
+            Option.Some(std.json.encode(motion_pad_inputs(req.digits, req.base)))
+        },
+        "pad_contact" => {
+            let req: PadContactRequest = doc.decode<PadContactRequest>()?
+            if !valid_pad_contact(req) {
+                return Option.None
+            }
+            let contact = create_pad_contact(req.surface_id, req.surface)
+            let result = pad_contact_apply(
+                contact, req.frame_surface_id, req.positions, req.pressure, req.settings, req.options
+            ) catch {
+                PadError.SurfaceMismatch => return Option.None
+            }
+            Option.Some(std.json.encode(result))
+        },
+        "sole_sample" => {
+            let req: SoleSampleRequest = doc.decode<SoleSampleRequest>()?
+            if !valid_sole_request(req) {
+                return Option.None
+            }
+            let sampler = fit_sole(req.body, req.rest, req.leg, req.index)
+            let sample = sole_sample(sampler, req.frame)
+            Option.Some(std.json.encode(sample))
+        },
+        "load_toe_support" => {
+            let req: ToeSupportRequest = doc.decode<ToeSupportRequest>()?
+            let support = load_toe_support(req.meta, req.buffer) catch {
+                ToeSupportError.InvalidData => return Option.None
+            }
+            Option.Some(std.json.encode(support))
+        },
+        "footsie_at" => {
+            let req: FootsieRequest = doc.decode<FootsieRequest>()?
+            if !req.time.is_finite() {
+                return Option.None
+            }
+            let support: Option<ToeSupport> = if req.support is .Some(sr) {
+                let loaded = load_toe_support(sr.meta, sr.buffer) catch {
+                    ToeSupportError.InvalidData => return Option.None
+                }
+                Option.Some(loaded)
+            } else {
+                Option.None
+            }
+            let player = build_footsie(req.digits, support, req.sample_frames)
+            Option.Some(std.json.encode(footsie_at(player, req.time, req.side)))
+        },
+        "rest_profile" => {
+            let req: RestProfileRequest = doc.decode<RestProfileRequest>()?
+            Option.Some(std.json.encode(rest_profile(req.digits, req.side)))
+        },
+        "motion_toe_inputs" => {
+            let req: MotionToeRequest = doc.decode<MotionToeRequest>()?
+            Option.Some(std.json.encode(motion_toe_inputs(req.digits, req.springs_only)))
+        },
+        "free_toe_bends" => {
+            let req: FreeToeRequest = doc.decode<FreeToeRequest>()?
+            Option.Some(std.json.encode(free_toe_bends(req.digits, req.side)))
+        },
+        "keep_air_toes" => {
+            let req: KeepAirRequest = doc.decode<KeepAirRequest>()?
+            Option.Some(std.json.encode(keep_air_toes(req.project, req.left, req.right)))
+        },
+        _ => Option.None,
+    }
+}
+
+priv fn vec3_finite(v: Vec3) -> bool {
+    v.x.is_finite() && v.y.is_finite() && v.z.is_finite()
+}
+
+priv fn valid_ankle_setup(length: f64, area_scale: f64, offsets: AnkleOffsets) -> bool {
+    length.is_finite() && length > 0.0 && area_scale.is_finite() && area_scale >= 0.0 &&
+        offsets.medial.is_finite() && offsets.lateral.is_finite() &&
+        offsets.soleus.is_finite() && offsets.anterior.is_finite()
+}
+
+priv fn valid_arch_setup(span: f64, width: f64, height: f64) -> bool {
+    span.is_finite() && span > 0.0 && width.is_finite() && width > 0.0 &&
+        height.is_finite() && height > 0.0
+}
+
+priv fn valid_plantar_request(req: PlantarFieldRequest) -> bool {
+    let ok = req.anchor.len() == req.positions.len() && req.anchor.len() % 3 == 0 &&
+        req.groups.len() <= 8 && req.freedom.len() >= req.positions.len() / 3 &&
+        req.pressure.len() >= req.positions.len() / 3 &&
+        req.params.floor.is_finite() && req.params.share.is_finite() &&
+        req.params.dt.is_finite() && req.params.heel.is_finite() &&
+        req.params.whole.is_finite() && req.params.softness.is_finite()
+    if !ok {
+        return false
+    }
+    if req.params.previous is .Some(prev) && !prev.is_finite() {
+        return false
+    }
+    let gi: u64 = 0
+    while gi < req.groups.len() {
+        let group = req.groups[gi]
+        let ki: u64 = 0
+        while ki < group.len() {
+            let k = group[ki]
+            if k % 3 != 0 || k + 2 >= req.anchor.len() || k + 2 >= req.positions.len() {
+                return false
+            }
+            ki += 1
+        }
+        gi += 1
+    }
+    true
+}
+
+priv fn valid_pad_contact(req: PadContactRequest) -> bool {
+    if req.positions.len() != req.surface.rest.len() ||
+        req.pressure.len() < req.surface.rest.len() / 3 ||
+        req.surface.freedom.len() < req.surface.rest.len() / 3 ||
+        req.surface.rest.len() % 3 != 0 ||
+        !req.options.share.is_finite() || !req.options.floor.is_finite() {
+        return false
+    }
+    let gi: u64 = 0
+    while gi < req.surface.regions.len() {
+        let group = req.surface.regions[gi]
+        let ki: u64 = 0
+        while ki < group.len() {
+            let k = group[ki]
+            if k % 3 != 0 || k + 2 >= req.surface.rest.len() || k + 2 >= req.positions.len() {
+                return false
+            }
+            ki += 1
+        }
+        gi += 1
+    }
+    true
+}
+
+priv fn valid_sole_request(req: SoleSampleRequest) -> bool {
+    let n = req.body.anchor.len()
+    if n % 3 != 0 || req.rest.positions.len() != n || req.frame.positions.len() != n ||
+        req.leg.foot >= req.rest.joints.len() / 3 || req.leg.ball >= req.rest.joints.len() / 3 ||
+        req.frame.joints.len() < req.rest.joints.len() {
+        return false
+    }
+    let ti: u64 = 0
+    while ti + 2 < req.body.triangles.len() {
+        let a = req.body.triangles[ti]
+        let b = req.body.triangles[ti + 1]
+        let c = req.body.triangles[ti + 2]
+        if a >= n / 3 || b >= n / 3 || c >= n / 3 {
+            return false
+        }
+        ti += 3
+    }
+    let mi: u64 = 0
+    while mi < req.leg.map.len() {
+        if req.leg.map[mi] >= n / 3 {
+            return false
+        }
+        mi += 1
+    }
+    true
+}
+
+@derive(std.Json)
+priv struct ToeLocksRequest {
+    pub digits: Digits
+    pub side: str
+}
+
+@derive(std.Json)
+priv struct SpringProfileRequest {
+    pub digits: Digits
+    pub side: str
+    pub preset: Option<AdiposePreset> = .None
+}
+
+@derive(std.Json)
+priv struct SupportedCurlRequest {
+    pub p: SpringProfile
+    pub d: i64
+    pub load: f64
+    pub gap: f64
+    pub arm: f64
+    pub depth: f64
+    pub extension: f64
+    pub moving: bool = false
+}
+
+@derive(std.Json)
+priv struct SolveAnkleRequest {
+    pub length: f64
+    pub area_scale: f64 = 1.0
+    pub offsets: AnkleOffsets = AnkleOffsets {}
+    pub input: AnkleInput
+    pub last: Option<AnkleResult> = .None
+}
+
+@derive(std.Json)
+priv struct PedalRequest {
+    pub length: f64
+    pub area_scale: f64 = 1.0
+    pub offsets: AnkleOffsets = AnkleOffsets {}
+    pub last: AnkleResult
+    pub input: PedalInput
+}
+
+@derive(std.Json)
+priv struct ArchSolveRequest {
+    pub span: f64
+    pub width: f64
+    pub height: f64
+    pub loads: Vec<f64>
+    pub firmness: f64 = 1.0
+}
+
+@derive(std.Json)
+priv struct ArchEnergyRequest {
+    pub span: f64
+    pub width: f64
+    pub height: f64
+    pub loads: Vec<f64>
+    pub firmness: f64
+    pub q: Vec<f64>
+}
+
+@derive(std.Json)
+priv struct FootAxesRequest {
+    pub ankle: Vec3
+    pub ball: Vec3
+    pub index: bool
+}
+
+@derive(std.Json)
+priv struct RollFingerRequest {
+    pub frame: FingerFrame
+    pub ids: JointIds
+    pub arms: Vec<u64>
+    pub compliance: f64
+}
+
+@derive(std.Json)
+priv struct PalmContactRequest {
+    pub body: PalmBody
+    pub model: PalmModel
+    pub ids: JointIds
+    pub regions: PalmRegions
+    pub frame: PalmFrame
+    pub softness: f64
+}
+
+@derive(std.Json)
+priv struct PlantarFieldRequest {
+    pub anchor: Vec<f64>
+    pub groups: Vec<Vec<u64>>
+    pub freedom: Vec<f64>
+    pub heel_weight: Option<Vec<f64>> = .None
+    pub side: DigitValues
+    pub positions: Vec<f64>
+    pub pressure: Vec<f64>
+    pub params: PlantarParams
+}
+
+@derive(std.Json)
+priv struct PlantarResponse {
+    pub positions: Vec<f64>
+    pub pressure: Vec<f64>
+    pub chambers: Vec<Chamber>
+}
+
+@derive(std.Json)
+priv struct HeelSinkRequest {
+    pub side: DigitValues
+    pub load: f64
+    pub gap: f64 = 0.0
+    pub previous_load: Option<f64> = .None
+}
+
+@derive(std.Json)
+priv struct MotionPadRequest {
+    pub digits: Digits
+    pub base: Option<Digits> = .None
+}
+
+@derive(std.Json)
+priv struct PadContactRequest {
+    pub surface_id: str
+    pub surface: ContactSurface
+    pub frame_surface_id: str
+    pub positions: Vec<f64>
+    pub pressure: Vec<f64>
+    pub settings: DigitValues
+    pub options: PadContactOptions
+}
+
+@derive(std.Json)
+priv struct SoleSampleRequest {
+    pub body: SoleBody
+    pub rest: SoleRest
+    pub leg: SoleLeg
+    pub index: bool
+    pub frame: SoleFrame
+}
+
+@derive(std.Json)
+priv struct ToeSupportRequest {
+    pub meta: SupportMeta
+    pub buffer: Vec<u8>
+}
+
+@derive(std.Json)
+priv struct FootsieRequest {
+    pub digits: Digits
+    pub sample_frames: Vec<SampleFrame>
+    pub time: f64
+    pub side: str
+    pub support: Option<ToeSupportRequest> = .None
+}
+
+@derive(std.Json)
+priv struct RestProfileRequest {
+    pub digits: Digits
+    pub side: str
+}
+
+@derive(std.Json)
+priv struct MotionToeRequest {
+    pub digits: Digits
+    pub springs_only: bool = false
+}
+
+@derive(std.Json)
+priv struct FreeToeRequest {
+    pub digits: Digits
+    pub side: str
+}
+
+@derive(std.Json)
+priv struct KeepAirRequest {
+    pub project: AirProject
+    pub left: Option<DigitValues> = .None
+    pub right: Option<DigitValues> = .None
+}

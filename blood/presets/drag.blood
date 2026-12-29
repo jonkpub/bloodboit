@@ -1,0 +1,476 @@
+// Port of src/presets/epic.js
+// Regional drag fields, gesture pose reconstruction and posed morph targets.
+namespace humanoit.presets
+
+priv fn drag_f32(value: f64) -> f64 {
+    value.to_f32().to_f64()
+}
+
+priv fn drag_fields_combined(
+    body: Body,
+    raw: [f32],
+    offset: ResidualOffset,
+    points: [f32],
+    strength: f64,
+) -> Vec<f32> {
+    let scaled = ResidualOffset {
+        raw: [],
+        v: offset.v.clone(),
+        j: offset.j.clone(),
+        seam: offset.seam.clone(),
+        scale: 1.0,
+        floor: offset.floor,
+    }
+    let rebuilt = reconstruct(body, raw, scaled, points, strength)
+    let out = Vec.filled<f32>(rebuilt.positions.len() + rebuilt.rest_joints.len(), 0.0)
+    for i in 0..rebuilt.positions.len() {
+        out[i] = (rebuilt.positions[i].to_f64() * 0.01).to_f32()
+    }
+    for i in 0..rebuilt.rest_joints.len() {
+        out[rebuilt.positions.len() + i] = rebuilt.rest_joints[i]
+    }
+    return out
+}
+
+pub fn drag_fields(
+    body: Body,
+    masks: RegionMasks,
+    base: Frame,
+    donors: [Frame],
+    op: DragOperation,
+    strength: f64,
+) -> DragFields fails { PresetError } {
+    let selection = select_region(masks, op.region, op.symmetry)?
+    let channels: Vec<u64> = []
+    for name in selection.regions {
+        let row_opt = region_row(masks, name)
+        let .Some(row) = row_opt else { continue }
+        if op.kind != "Skeleton" {
+            for channel in row.shape { channels.push(channel) }
+        }
+        if op.kind != "Shape" {
+            for channel in row.skeleton { channels.push(channel) }
+        }
+    }
+    let original = residuals(body, base)?
+    let start_points = deform(body, base.raw)
+    let start = drag_fields_combined(body, base.raw, original, start_points, strength)
+    let mut_linear = true
+    let endpoints: Vec<DragEndpoint> = []
+    for donor in donors {
+        let raw = base.raw.clone()
+        for channel in channels {
+            let i = channel
+            if i < raw.len() && i < donor.raw.len() { raw[i] = donor.raw[i] }
+        }
+        let donor_offset = residuals(body, donor)?
+        let active: Vec<ActiveSource> = [ActiveSource {
+            file: donor.clone(),
+            alpha: 1.0,
+            offset: donor_offset,
+        }]
+        let result = blend_fields(masks, base.raw, original, active, selection, op.kind)
+        let points = deform(body, raw)
+        let target = drag_fields_combined(body, raw, original, points.clone(), strength)
+        let extra = drag_fields_combined(body, raw, result, points, strength)
+        if result.scale != original.scale { mut_linear = false }
+        let mut_target = target
+        let mut_extra = extra
+        for i in 0..mut_extra.len() {
+            if i < mut_target.len() {
+                mut_extra[i] = (mut_extra[i].to_f64() - mut_target[i].to_f64()).to_f32()
+                if donors.len() > 1 && mut_extra[i].to_f64().abs() > 1e-6 {
+                    mut_linear = false
+                }
+                if i < start.len() {
+                    mut_target[i] = (mut_target[i].to_f64() - start[i].to_f64()).to_f32()
+                }
+            }
+        }
+        endpoints.push(DragEndpoint {
+            raw: raw.clone(),
+            target: mut_target,
+            extra: mut_extra,
+            scale: result.scale,
+        })
+    }
+    return DragFields {
+        linear: mut_linear,
+        channels,
+        endpoints,
+        start,
+        original_scale: original.scale,
+        original_floor: original.floor,
+        split: body.vertex_count * 3,
+        base_raw: base.raw.clone(),
+        kind: op.kind.clone(),
+        global: selection.global,
+    }
+}
+
+pub fn drag_controls(fields: DragFields, sources: [SourceWeight]) -> DragControl {
+    let raw = fields.base_raw.clone()
+    let mut_scale = fields.original_scale
+    for k in 0..sources.len() {
+        if k >= fields.endpoints.len() { break }
+        let w = drag_f32(sources[k].weight)
+        if w == 0.0 || w.is_nan() { continue }
+        let endpoint = fields.endpoints[k]
+        for channel in fields.channels {
+            let i = channel
+            if i < raw.len() && i < endpoint.raw.len() {
+                let diff = drag_f32(endpoint.raw[i].to_f64() - raw[i].to_f64())
+                let delta = drag_f32(w * diff)
+                raw[i] = (raw[i].to_f64() + delta).to_f32()
+            }
+        }
+        if fields.global && fields.kind != "Shape" {
+            let diff = drag_f32(endpoint.scale - mut_scale)
+            let delta = drag_f32(w * diff)
+            mut_scale = drag_f32(mut_scale + delta)
+        }
+    }
+    return DragControl { raw, scale: mut_scale }
+}
+
+pub fn drag_sample(fields: DragFields, sources: [SourceWeight]) -> DragSample {
+    let out = fields.start.clone()
+    let mut_remaining: f64 = 1.0
+    let mut_k = sources.len()
+    while mut_k > 0 {
+        mut_k -= 1
+        if mut_k >= fields.endpoints.len() { continue }
+        let w = drag_f32(sources[mut_k].weight)
+        if w == 0.0 || w.is_nan() { continue }
+        let endpoint = fields.endpoints[mut_k]
+        let amount = w * mut_remaining
+        for i in 0..out.len() {
+            if i < endpoint.target.len() && i < endpoint.extra.len() {
+                out[i] = (out[i].to_f64() + amount * endpoint.target[i].to_f64() +
+                    w * endpoint.extra[i].to_f64()).to_f32()
+            }
+        }
+        mut_remaining *= 1.0 - w
+    }
+    let control = drag_controls(fields, sources)
+    let split = if fields.split <= out.len() { fields.split } else { out.len() }
+    let positions = Vec.filled<f32>(split, 0.0)
+    for i in 0..split { positions[i] = out[i] }
+    let rest_joints = Vec.filled<f32>(out.len() - split, 0.0)
+    for i in split..out.len() { rest_joints[i - split] = out[i] }
+    return DragSample {
+        raw: control.raw,
+        scale: control.scale,
+        positions,
+        rest_joints,
+    }
+}
+
+priv fn drag_delta(a: [f32], b: [f32]) -> Vec<f32> {
+    let out = Vec.filled<f32>(a.len(), 0.0)
+    for i in 0..a.len() {
+        let bv = if i < b.len() { b[i].to_f64() } else { std.f64.NAN }
+        out[i] = (a[i].to_f64() - bv).to_f32()
+    }
+    return out
+}
+
+pub fn drag_pose_state(
+    body: Body,
+    file: Frame,
+    frame: EvaluatedFrame,
+    strength: f64,
+) -> DragPoseState fails { PresetError } {
+    let preview_skin = frame.skin.clone()
+    let reference_positions: Vec<f32> = []
+    let reference_joints: Vec<f32> = []
+    if strength != 1.0 {
+        let offset = residuals(body, file)?
+        let points = deform(body, file.raw)
+        let rebuilt = reconstruct(body, file.raw, offset, points, strength)
+        reference_positions = Vec.filled<f32>(rebuilt.positions.len(), 0.0)
+        for i in 0..rebuilt.positions.len() {
+            reference_positions[i] = (rebuilt.positions[i].to_f64() * 0.01).to_f32()
+        }
+        reference_joints = rebuilt.rest_joints
+    } else {
+        reference_positions = file.rest_positions.clone()
+        reference_joints = file.rest_joints.clone()
+    }
+    let surface = drag_delta(frame.rest_positions, reference_positions)
+    let bind = drag_delta(frame.rest_joints, reference_joints)
+    return DragPoseState {
+        surface,
+        bind,
+        settled: .None,
+        preview_skin,
+    }
+}
+
+pub fn drag_pose_rest(
+    state: DragPoseState,
+    sample: DragSample,
+    globals: [f32],
+) -> DragPoseRest {
+    let positions = Vec.filled<f32>(sample.positions.len(), 0.0)
+    for i in 0..sample.positions.len() {
+        let surface = if i < state.surface.len() { state.surface[i].to_f64() } else { std.f64.NAN }
+        positions[i] = (sample.positions[i].to_f64() * sample.scale + surface).to_f32()
+    }
+    let rest_joints = Vec.filled<f32>(sample.rest_joints.len(), 0.0)
+    for i in 0..sample.rest_joints.len() {
+        let bind = if i < state.bind.len() { state.bind[i].to_f64() } else { std.f64.NAN }
+        rest_joints[i] = (sample.rest_joints[i].to_f64() * sample.scale + bind).to_f32()
+    }
+    return DragPoseRest {
+        raw: sample.raw.clone(),
+        scale: sample.scale,
+        positions,
+        rest_joints,
+        globals: globals.to_vec(),
+    }
+}
+
+pub fn drag_pose_settle(
+    state: DragPoseState,
+    frame_positions: [f32],
+    placed_positions: [f32],
+) -> DragPoseState {
+    if state.settled is .Some(_) { return state.clone() }
+    let settled = drag_delta(frame_positions, placed_positions)
+    return DragPoseState {
+        surface: state.surface.clone(),
+        bind: state.bind.clone(),
+        settled: Option.Some(settled),
+        preview_skin: state.preview_skin.clone(),
+    }
+}
+
+pub fn drag_pose_finish(
+    body: Body,
+    state: DragPoseState,
+    frame: EvaluatedFrame,
+    rest_request: DragPoseRest,
+    out_pose: PoseFrame,
+) -> EvaluatedFrame {
+    let out_positions = Vec.filled<f32>(out_pose.positions.len(), 0.0)
+    for i in 0..out_pose.positions.len() { out_positions[i] = out_pose.positions[i] }
+    if state.settled is .Some(settled) {
+        for i in 0..out_positions.len() {
+            if i < settled.len() {
+                out_positions[i] = (out_positions[i].to_f64() + settled[i].to_f64()).to_f32()
+            }
+        }
+    }
+    let normals = mesh_normals(out_positions, body.triangles)
+    let mut_rest = if frame.rest.positions.len() > 0 {
+        frame.rest.clone()
+    } else {
+        RestSurface {}
+    }
+    mut_rest.positions = rest_request.positions.clone()
+    mut_rest.joints = rest_request.rest_joints.clone()
+    mut_rest.globals = rest_request.globals.clone()
+    mut_rest.raw = rest_request.raw.clone()
+    let skin: Option<Skin> = if out_pose.skin is .Some(value) {
+        Option.Some(value.clone())
+    } else {
+        state.preview_skin.clone()
+    }
+    return EvaluatedFrame {
+        positions: out_positions,
+        joints: out_pose.joints.clone(),
+        rotations: out_pose.rotations.clone(),
+        normals,
+        rest_positions: rest_request.positions.clone(),
+        rest_joints: rest_request.rest_joints.clone(),
+        rest_rotations: frame.rest_rotations.clone(),
+        skin,
+        rest: mut_rest,
+        head: frame.head.clone(),
+        values: frame.values.clone(),
+        samples: frame.samples.clone(),
+        stature: frame.stature,
+        raw: rest_request.raw.clone(),
+        globals: rest_request.globals.clone(),
+        digits: frame.digits.clone(),
+        blend_preview: true,
+    }
+}
+
+pub fn posed_copy(frame: PosedFrame) -> PosedFrame {
+    PosedFrame {
+        positions: frame.positions.clone(),
+        normals: frame.normals.clone(),
+        joints: frame.joints.clone(),
+        rest_positions: frame.rest_positions.clone(),
+        rest_joints: frame.rest_joints.clone(),
+        rotations: frame.rotations.clone(),
+        skin_matrices: frame.skin_matrices.clone(),
+        pose_euler: frame.pose_euler.clone(),
+        rest: frame.rest.clone(),
+        raw: frame.raw.clone(),
+        globals: frame.globals.clone(),
+        blend_preview: frame.blend_preview,
+    }
+}
+
+pub fn posed_targets_started(zero: PosedFrame) -> PosedTargetsState {
+    let start = PosedFrame {
+        positions: zero.positions.clone(),
+        normals: zero.normals.clone(),
+        joints: zero.joints.clone(),
+        rest_positions: zero.rest_positions.clone(),
+        rest_joints: zero.rest_joints.clone(),
+        rotations: [],
+        skin_matrices: [],
+        pose_euler: [],
+        rest: .None,
+        raw: [],
+        globals: [],
+        blend_preview: false,
+    }
+    let live = PosedFrame {
+        positions: zero.positions.clone(),
+        normals: zero.normals.clone(),
+        joints: zero.joints.clone(),
+        rest_positions: zero.rest_positions.clone(),
+        rest_joints: zero.rest_joints.clone(),
+        rotations: zero.rotations.clone(),
+        skin_matrices: zero.skin_matrices.clone(),
+        pose_euler: zero.pose_euler.clone(),
+        rest: zero.rest.clone(),
+        raw: zero.raw.clone(),
+        globals: zero.globals.clone(),
+        blend_preview: true,
+    }
+    return PosedTargetsState {
+        start: .Some(start),
+        live: .Some(live),
+        cached_keys: [],
+        cached_frames: [],
+    }
+}
+
+priv fn posed_donor_key(donor: Frame, index: u64) -> str {
+    if !donor.id.is_empty() { return std.text.concat("id:", donor.id) }
+    std.text.concat("index:", std.text.show(index))
+}
+
+priv fn posed_find(cache_keys: [str], key: str) -> Option<u64> {
+    for i in 0..cache_keys.len() {
+        if cache_keys[i] == key { return .Some(i) }
+    }
+    .None
+}
+
+pub fn posed_targets_missing(
+    state: PosedTargetsState,
+    donors: [Frame],
+    sources: [SourceWeight],
+) -> Vec<u64> {
+    let missing: Vec<u64> = []
+    for k in 0..sources.len() {
+        if k >= donors.len() { break }
+        let w = drag_f32(sources[k].weight)
+        if w == 0.0 || w.is_nan() { continue }
+        let key = posed_donor_key(donors[k], k)
+        if posed_find(state.cached_keys, key) is .None {
+            if !missing.contains(k) { missing.push(k) }
+        }
+    }
+    return missing
+}
+
+pub fn posed_targets_add(
+    state: PosedTargetsState,
+    donors: [Frame],
+    index: u64,
+    endpoint: PosedFrame,
+) -> PosedTargetsState {
+    if index >= donors.len() { return state.clone() }
+    let key = posed_donor_key(donors[index], index)
+    if posed_find(state.cached_keys, key) is .Some(_) { return state.clone() }
+    let keys = state.cached_keys.clone()
+    let frames = state.cached_frames.clone()
+    keys.push(key)
+    frames.push(posed_copy(endpoint))
+    return PosedTargetsState {
+        start: state.start.clone(),
+        live: state.live.clone(),
+        cached_keys: keys,
+        cached_frames: frames,
+    }
+}
+
+pub fn posed_targets_apply(
+    body: Body,
+    state: PosedTargetsState,
+    donors: [Frame],
+    sources: [SourceWeight],
+    controls: DragControl,
+    globals: [f32],
+) -> PosedTargetsState {
+    let .Some(mut_live) = state.live.clone() else { return state.clone() }
+    let mut_start = state.start.clone()
+    if mut_start is .Some(zero) {
+        mut_live.positions = zero.positions.clone()
+        mut_live.normals = zero.normals.clone()
+        mut_live.joints = zero.joints.clone()
+        mut_live.rest_positions = zero.rest_positions.clone()
+        mut_live.rest_joints = zero.rest_joints.clone()
+    }
+    for k in 0..sources.len() {
+        if k >= donors.len() { break }
+        let w = drag_f32(sources[k].weight)
+        if w == 0.0 || w.is_nan() { continue }
+        let key = posed_donor_key(donors[k], k)
+        let found = posed_find(state.cached_keys, key)
+        let .Some(cache_index) = found else { continue }
+        let endpoint = state.cached_frames[cache_index]
+        mut_live.positions = posed_mix_key(mut_live.positions, endpoint.positions, w)
+        mut_live.normals = posed_mix_key(mut_live.normals, endpoint.normals, w)
+        mut_live.joints = posed_mix_key(mut_live.joints, endpoint.joints, w)
+        mut_live.rest_positions = posed_mix_key(mut_live.rest_positions, endpoint.rest_positions, w)
+        mut_live.rest_joints = posed_mix_key(mut_live.rest_joints, endpoint.rest_joints, w)
+    }
+    let rest_positions = mut_live.rest_positions.clone()
+    let rest_joints = mut_live.rest_joints.clone()
+    let mut_rest = if mut_live.rest is .Some(rest) { rest.clone() } else { RestSurface {} }
+    mut_rest.positions = rest_positions
+    mut_rest.joints = rest_joints
+    mut_rest.raw = controls.raw.clone()
+    mut_rest.globals = globals.to_vec()
+    let out = PosedFrame {
+        positions: mut_live.positions.clone(),
+        normals: mut_live.normals.clone(),
+        joints: mut_live.joints.clone(),
+        rest_positions: mut_live.rest_positions.clone(),
+        rest_joints: mut_live.rest_joints.clone(),
+        rotations: mut_live.rotations.clone(),
+        skin_matrices: mut_live.skin_matrices.clone(),
+        pose_euler: mut_live.pose_euler.clone(),
+        rest: .Some(mut_rest),
+        raw: controls.raw.clone(),
+        globals: globals.to_vec(),
+        blend_preview: true,
+    }
+    return PosedTargetsState {
+        start: state.start.clone(),
+        live: .Some(out),
+        cached_keys: state.cached_keys.clone(),
+        cached_frames: state.cached_frames.clone(),
+    }
+}
+
+priv fn posed_mix_key(a: [f32], b: [f32], w: f64) -> Vec<f32> {
+    let out = Vec.filled<f32>(a.len(), 0.0)
+    for i in 0..a.len() {
+        if i < b.len() {
+            out[i] = (a[i].to_f64() + w * (b[i].to_f64() - a[i].to_f64())).to_f32()
+        } else {
+            out[i] = a[i]
+        }
+    }
+    return out
+}

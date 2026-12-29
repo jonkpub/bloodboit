@@ -1,0 +1,245 @@
+// Port of src/character/isolated.js tests (legacy profile, pose/skinning motion networks, twist joints)
+namespace humanoit.scan
+
+priv fn iso_test_joints() -> Vec<str> {
+    let names = Vec.new<str>()
+    names.push("root")
+    for side in ["_l", "_r"] {
+        for part in ["upperarm", "lowerarm", "hand", "thigh", "calf", "foot"] {
+            names.push("${part}${side}")
+        }
+        for part in ["upperarm", "lowerarm", "thigh", "calf"] {
+            names.push("${part}_correctiveRoot${side}")
+            names.push("${part}_twist_01${side}")
+            names.push("${part}_twist_02${side}")
+        }
+    }
+    names
+}
+
+
+priv fn iso_test_index(names: [str], name: str) -> f64 {
+    for i in 0..names.len() {
+        if names[i] == name { return i.to_f64() }
+    }
+    -1.0
+}
+
+priv fn iso_test_ref() -> ArrayRef {
+    ArrayRef { kind: "u4", start: 0.0, count: 1.0 }
+}
+
+priv fn iso_test_legacy_geometry(petite: bool) -> LegacyGeometry {
+    let keys = Vec.with_capacity<str>(4)
+    if petite {
+        keys.push("blocks")
+        keys.push("bind")
+        keys.push("bindJoints")
+        keys.push("identity")
+        LegacyGeometry {
+            keys: keys,
+            triangles: .None,
+            bind: .Some(ArrayRef { kind: "u4", start: 0.0, count: 4.0 }),
+            blocks: .Some(Vec.filled<f64>(2, 1.0)),
+        }
+    } else {
+        keys.push("triangles")
+        keys.push("bind")
+        keys.push("bindJoints")
+        keys.push("identity")
+        LegacyGeometry {
+            keys: keys,
+            triangles: .Some(ArrayRef { kind: "u4", start: 0.0, count: 2.0 }),
+            bind: .Some(ArrayRef { kind: "u4", start: 8.0, count: 4.0 }),
+            blocks: .None,
+        }
+    }
+}
+
+test "isolated: legacy and point-only petite profiles validate manifests" {
+    let geometry = iso_test_legacy_geometry(false)
+    let face = LegacyFace { has_petite_frame: false, native_present: true, mean_present: true }
+    let body = LegacyBody {}
+    let legacy = legacy_profile(geometry, face, body, PUBLISHED_REVISION)?
+    assert legacy
+    match try legacy_profile(geometry, face, body, "other") {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.message.contains("Petite facial calibration"),
+    }
+    let bad_keys = geometry.clone()
+    bad_keys.keys.push("extra")
+    match try legacy_profile(bad_keys, face, body, PUBLISHED_REVISION) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.message.contains("Petite facial calibration"),
+    }
+    match try legacy_profile(geometry, face, LegacyBody { surface_flow_present: true }, PUBLISHED_REVISION) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.message.contains("Petite facial calibration"),
+    }
+    let point = iso_test_legacy_geometry(true)
+    let point_face = LegacyFace { has_petite_frame: true, native_present: false, mean_present: false }
+    let is_legacy = legacy_profile(point, point_face, LegacyBody { surface_flow_present: true }, PUBLISHED_REVISION)?
+    assert !is_legacy
+    let point_extra = point.clone()
+    point_extra.keys.push("triangles")
+    match try legacy_profile(point_extra, point_face, body, PUBLISHED_REVISION) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.message.contains("point-only Petite profile"),
+    }
+    let missing_blocks = LegacyGeometry {
+        keys: point.keys.clone(), triangles: .None, bind: point.bind.clone(), blocks: .None,
+    }
+    match try legacy_profile(missing_blocks, point_face, LegacyBody {}, PUBLISHED_REVISION) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.message.contains("point-only Petite profile"),
+    }
+}
+
+priv fn iso_test_find(entries: [TwistEntry], joint: f64) -> Option<TwistEntry> {
+    for entry in entries {
+        if entry.joint == joint { return .Some(entry.clone()) }
+    }
+    .None
+}
+
+test "isolated: twist joints preserve anatomical rules and fitted weights" {
+    let names = iso_test_joints()
+    let entries = twist_joints(names.view_of(), .None)?
+    assert entries.len() == 12
+    let upper_id = iso_test_index(names.view_of(), "upperarm_l")
+    assert upper_id >= 0.0
+    let entry = iso_test_find(entries.view_of(), upper_id) ?? TwistEntry { joint: 0.0 }
+    let swing = entry.swing ?? TwistRule {}
+    assert swing.ids.len() == 1
+    assert swing.weights.len() == 1 && swing.weights[0] == 0.5
+    let twist = entry.twist ?? TwistRule {}
+    assert twist.ids.len() == 2
+    assert (twist.weights[1] - 0.800000011920929).abs() < 1e-12
+    match try twist_joints(["root"].to_vec().view_of(), .None) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.message == "Missing twist joint",
+    }
+    let dist = TwistDistribution { version: 2.0, weights: .None }
+    match try twist_joints(names.view_of(), .Some(dist)) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.message == "Invalid twist distribution",
+    }
+    let weights = Map.new<str, f64>()
+    weights.insert("upperarm_correctiveRoot_l", 0.4)
+    let bad_dist = TwistDistribution { version: 1.0, weights: .Some(weights) }
+    match try twist_joints(names.view_of(), .Some(bad_dist)) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.message == "Invalid twist weight",
+    }
+}
+
+priv fn iso_test_u32_le(xs: [u32]) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    for v in xs {
+        out.push((v & 0xff).to_u8())
+        out.push(((v >> 8) & 0xff).to_u8())
+        out.push(((v >> 16) & 0xff).to_u8())
+        out.push(((v >> 24) & 0xff).to_u8())
+    }
+    out
+}
+
+priv fn iso_test_u16_le(xs: [u16]) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    for v in xs {
+        out.push((v & 0xff).to_u8())
+        out.push(((v >> 8) & 0xff).to_u8())
+    }
+    out
+}
+
+priv fn iso_test_f32_bytes(xs: [f64]) -> Vec<u8> {
+    f64_to_f32_le_bytes(xs)
+}
+
+priv fn iso_test_layer_block(group: str, rows: f64) -> StudentBlock {
+    StudentBlock {
+        group: group.clone(), cols: 16.0, rows: rows, rank: 1.0, offset: 0.0,
+        float: true, wide: false, position: false,
+        vertices: Vec.new<f64>(), channels: Vec.new<f64>(),
+    }
+}
+
+test "isolated: pose motion network restores rows, basis and twist helpers" {
+    let names = iso_test_joints()
+    let offsets = Vec.filled<u32>(9 * names.len() + 1, 0)
+    offsets[offsets.len() - 1] = 2
+    let starts_bytes = iso_test_u32_le(offsets.view_of())
+    let inputs_bytes = iso_test_u16_le([1u16, 2])
+    let calibration = Vec.new<u8>()
+    calibration.push_bytes(starts_bytes.view_of())
+    calibration.push_bytes(inputs_bytes.view_of())
+    let blocks = Vec.with_capacity<StudentBlock>(1)
+    blocks.push(iso_test_layer_block("pose", 2.0))
+    let enc = Vec.filled<f64>(18, 0.0)
+    enc[0] = 1.0
+    enc[16] = 1.0
+    enc[17] = 2.0
+    let student = f64_to_f32_le_bytes(enc.view_of())
+    let spec = MotionSpec {
+        body: MotionBodySpec { joint_names: names.clone(), vertex_count: 10.0 },
+        pose: MotionLayerSpec {
+            starts: ArrayRef { kind: "u4", start: 0.0, count: offsets.len().to_f64() },
+            inputs: ArrayRef { kind: "u2", start: starts_bytes.len().to_f64(), count: 2.0 },
+            student: blocks,
+            distribution: .None,
+        },
+    }
+    let pose = motion_network("pose", spec, calibration.view_of(), student.view_of())?
+    assert pose.pose
+    assert pose.count == 2.0
+    assert pose.columns == vec_u16([1, 2])
+    assert pose.rows == vec_u16([332, 332])
+    assert pose.predictor.is_some()
+    assert pose.basis.len() == 2 * 16
+    assert pose.twists.len() == 12
+}
+
+test "isolated: skinning motion network validates dimensions and binds predictor" {
+    let names = iso_test_joints()
+    let offsets = iso_test_u32_le([0u32, 2])
+    let inputs = iso_test_u16_le([2u16, 0])
+    let calibration = Vec.new<u8>()
+    calibration.push_bytes(offsets.view_of())
+    calibration.push_bytes(inputs.view_of())
+    let blocks = Vec.with_capacity<StudentBlock>(1)
+    blocks.push(iso_test_layer_block("skinning", 2.0))
+    let vals = Vec.filled<f64>(18, 0.0)
+    vals[0] = 1.0
+    vals[16] = 0.5
+    vals[17] = 0.25
+    let student = f64_to_f32_le_bytes(vals.view_of())
+    let spec = MotionSpec {
+        body: MotionBodySpec { joint_names: names, vertex_count: 1.0 },
+        skinning: MotionLayerSpec {
+            starts: ArrayRef { kind: "u4", start: 0.0, count: 2.0 },
+            inputs: ArrayRef { kind: "u2", start: offsets.len().to_f64(), count: 2.0 },
+            student: blocks,
+            distribution: .None,
+        },
+    }
+    let skin = motion_network("skinning", spec, calibration.view_of(), student.view_of())?
+    assert !skin.pose
+    assert skin.offsets == vec_u32([0, 2])
+    assert skin.joint_ids == vec_u16([2, 0])
+    assert skin.predictor.is_some()
+
+    let bad_spec = MotionSpec {
+        body: MotionBodySpec { joint_names: iso_test_joints(), vertex_count: 3.0 },
+        skinning: MotionLayerSpec {
+            starts: ArrayRef { kind: "u4", start: 0.0, count: 2.0 },
+            inputs: ArrayRef { kind: "u2", start: offsets.len().to_f64(), count: 2.0 },
+            student: Vec.new<StudentBlock>(),
+            distribution: .None,
+        },
+    }
+    match try motion_network("skinning", bad_spec, calibration.view_of(), student.view_of()) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.message == "Invalid motion dimensions",
+    }
+}

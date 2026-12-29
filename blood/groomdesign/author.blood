@@ -1,0 +1,389 @@
+// Port of src/hair-studio/author.js
+namespace humanoit.groomdesign
+
+@derive(std.Json)
+pub struct AuthorLock {
+    pub name: str,
+    pub mirror: Option<str>,
+    pub points: Vec<V3>,
+    pub width: Option<f64>,
+    pub depth: Option<f64>,
+    pub weight: Option<f64>,
+    pub stagger: Option<f64>,
+    pub root_length: Option<f64>,
+    pub tint: Option<f64>,
+    pub pin: Option<f64>,
+    pub variation: Option<f64>,
+    pub curled: Option<bool>,
+}
+
+@derive(std.Json)
+pub struct AuthorRecipe {
+    pub version: u64,
+    pub name: str,
+    pub seed: Option<u64>,
+    pub color: Option<str>,
+    pub root_color: Option<str>,
+    pub accent: Option<str>,
+    pub locks: Vec<AuthorLock>,
+}
+
+pub struct AuthorRow {
+    pub name: str,
+    pub curled: Option<bool>,
+    pub path: Vec<V3>,
+    pub width: f64,
+    pub depth: f64,
+    pub weight: f64,
+    pub stagger: f64,
+    pub variation: f64,
+    pub root_length: f64,
+    pub tint: f64,
+    pub pin: f64,
+}
+
+pub struct ParsedAuthorRecipe {
+    pub name: str,
+    pub seed: u64,
+    pub color: str,
+    pub root_color: str,
+    pub accent: str,
+    pub locks: Vec<AuthorRow>,
+}
+
+pub struct AuthorStation {
+    pub center: V3,
+    pub tangent: V3,
+    pub axis: V3,
+    pub normal: V3,
+    pub u: f64,
+    pub length: f64,
+}
+
+priv fn authorF32(x: f64) -> f64 {
+    x.to_f32().to_f64()
+}
+
+priv fn authorBetween(v: f64, a: f64, b: f64) -> bool {
+    std.f64.is_finite(v) && v >= a && v <= b
+}
+
+priv fn authorCheck(ok: bool, message: str) -> Result<(), GroomError> {
+    if ok {
+        .Ok(())
+    } else {
+        .Err(GroomError { message: "Lock recipe: $message" })
+    }
+}
+
+priv fn authorRng(mut state: u64) -> f64 {
+    state = mdNextSeed(state)
+    mdRand(state)
+}
+
+priv fn authorUniqueName(names: Vec<str>, name: str) -> bool {
+    for existing in names {
+        if sameNameFold(existing, name) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn parseAuthorRecipe(recipe: AuthorRecipe) -> Result<ParsedAuthorRecipe, GroomError> {
+    authorCheck(recipe.version == 1 && validLockGroupName(recipe.name), "use version 1 and a name of 1–64 characters.")?
+    let seed = recipe.seed ?? 1
+    authorCheck(seed <= 4294967295, "seed must be an unsigned 32-bit integer.")?
+    let color: str = recipe.color.clone() ?? "#714d38"
+    let root_color: str = recipe.root_color.clone() ?? "#322620"
+    let accent: str = recipe.accent.clone() ?? "#c39464"
+    authorCheck(validHexColor(color) && validHexColor(root_color) && validHexColor(accent), "use #RRGGBB colors.")?
+    authorCheck(recipe.locks.len() >= 1 && recipe.locks.len() <= 128, "provide 1–128 locks.")?
+    let names = Vec.new<str>()
+    let rows = Vec.new<AuthorRow>()
+    for item in recipe.locks {
+        let width = item.width ?? 18.0
+        let depth = item.depth ?? 7.0
+        let weight = item.weight ?? width
+        let stagger = item.stagger ?? 8.0
+        let variation = item.variation ?? 0.0
+        let root_length = item.root_length ?? 0.0
+        let tint = item.tint ?? 0.0
+        let pin = item.pin ?? 0.0
+        authorCheck(authorBetween(width, 1.0, 100.0) && authorBetween(depth, 1.0, 60.0) && authorBetween(weight, 0.01, 1000.0), "invalid lock width, depth or weight.")?
+        authorCheck(authorBetween(variation, 0.0, 1.0), "variation must be between 0 and 1.")?
+        authorCheck(authorBetween(stagger, 0.0, 40.0) && authorBetween(root_length, 0.0, 120.0) && authorBetween(tint, 0.0, 1.0) && authorBetween(pin, 0.0, 1.0), "invalid stagger, root length, tint or pin.")?
+        authorCheck(item.points.len() >= 2 && item.points.len() <= 64, "use 2–64 points per lock.")?
+        for p in item.points {
+            authorCheck(authorBetween(p.x, -2000.0, 2000.0) && authorBetween(p.y, -2000.0, 2000.0) && authorBetween(p.z, -2000.0, 2000.0), "expected [x,y,z] offsets in millimetres.")?
+        }
+        let root = item.points[0]
+        let root_len = mdHypot3(root.x, root.y, root.z)
+        authorCheck(authorBetween(root_len, 50.0, 150.0) && root.y >= -90.0, "start each path near the scalp, relative to its center in mm.")?
+        for i in 1..item.points.len() {
+            authorCheck(v3Distance(item.points[i], item.points[i - 1]) >= 1.0, "consecutive points must be at least 1 mm apart.")?
+        }
+        authorCheck(validLockGroupName(item.name) && authorUniqueName(names, item.name), "use unique lock names of 1–64 characters.")?
+        names.push(item.name.clone())
+        let row = AuthorRow {
+            name: item.name.clone(),
+            curled: item.curled,
+            path: item.points.clone(),
+            width,
+            depth,
+            weight,
+            stagger,
+            variation,
+            root_length,
+            tint,
+            pin,
+        }
+        rows.push(row)
+        if item.mirror is .Some(mirror_name) {
+            authorCheck(validLockGroupName(mirror_name) && authorUniqueName(names, mirror_name), "use unique lock names of 1–64 characters.")?
+            names.push(mirror_name.clone())
+            let mirrored = Vec.with_capacity<V3>(item.points.len())
+            for p in item.points {
+                mirrored.push(V3 { x: -p.x, y: p.y, z: p.z })
+            }
+            rows.push(AuthorRow {
+                name: mirror_name.clone(),
+                curled: item.curled,
+                path: mirrored,
+                width,
+                depth,
+                weight,
+                stagger,
+                variation,
+                root_length,
+                tint,
+                pin,
+            })
+        }
+    }
+    authorCheck(rows.len() <= 128, "at most 128 locks including mirrors.")?
+    .Ok(ParsedAuthorRecipe { name: recipe.name.clone(), seed, color: color.clone(), root_color: root_color.clone(), accent: accent.clone(), locks: rows })
+}
+
+pub fn authorFrames(path: Vec<V3>) -> Result<Vec<AuthorStation>, GroomError> {
+    let curve = curveNew(path)
+    let lengths = curveLengths(curve, curve_divisions)
+    let length = lengths[lengths.len() - 1]
+    authorCheck(authorBetween(length, 10.0, 3000.0), "path length must be 10–3000 mm.")?
+    let stations = Vec.with_capacity<AuthorStation>(hair_n)
+    let mut_axis = V3 { x: 0.0, y: 0.0, z: 0.0 }
+    let mut_has_axis = false
+    for j in 0..hair_n {
+        let t = j.to_f64() / (hair_n - 1).to_f64()
+        let u = t * (0.6 + 0.4 * t)
+        let center = curvePointAt(curve, u, lengths)
+        let tangent = curveTangentAt(curve, u, lengths)
+        authorCheck(v3LengthSq(tangent) > 0.99, "degenerate path tangent.")?
+        if !mut_has_axis {
+            mut_axis = v3Cross(tangent, center)
+            mut_has_axis = true
+        } else {
+            mut_axis = v3AddScaled(mut_axis, tangent, -v3Dot(mut_axis, tangent))
+        }
+        if v3LengthSq(mut_axis) < 1e-8 {
+            mut_axis = V3 { x: 1.0, y: 0.0, z: 0.0 }
+            if tangent.x.abs() > 0.9 {
+                mut_axis = V3 { x: 0.0, y: 0.0, z: 1.0 }
+            }
+            mut_axis = v3AddScaled(mut_axis, tangent, -v3Dot(mut_axis, tangent))
+        }
+        mut_axis = v3Normalize(mut_axis)
+        let normal = v3Cross(tangent, mut_axis)
+        stations.push(AuthorStation { center, tangent, axis: mut_axis, normal, u, length })
+    }
+    .Ok(stations)
+}
+
+priv fn writeFiber(mut out: Vec<f64>, start: u64, lock: AuthorRow, stations: Vec<AuthorStation>, a: f64, b: f64, phase: f64, mut rng: u64) -> Result<(), GroomError> {
+    let micro = tau * authorRng(mut rng)
+    let mut_tip = (2.0 * authorRng(mut rng) - 1.0) * std.num.min(lock.stagger, stations[0].length * 0.12)
+    let v = lock.variation
+    let frequency = 5.0 + micro * 1.55
+    let loose = std.num.max(0.0, ((micro * 17.0 + phase).sin() - 0.98) * 50.0)
+    let shift = V3 { x: 0.0, y: 0.0, z: 0.0 }
+    let mut_shift = shift
+    for j in 0..hair_n {
+        let st = stations[j]
+        let taper = 1.0 - (0.78 - 0.47 * v) * mdSmooth(0.60, 1.0, st.u)
+        let free = mdSmooth(0.0, 0.25, st.u) * std.num.min(1.0, st.length / 150.0)
+        let drift = 0.08 * free * (9.0 * st.u + phase).sin()
+        let noise = 0.02 * free * (21.0 * st.u + micro).sin()
+        let mut_p = v3Add(st.center, v3Scale(st.axis, lock.width * (a * taper + drift + noise)))
+        mut_p = v3Add(mut_p, v3Scale(st.normal, lock.depth * (b * taper + 0.1 * free * (12.0 * st.u + phase).cos() - noise)))
+        mut_p = v3Add(mut_p, v3Scale(st.tangent, mut_tip * mdSmooth(0.55, 1.0, st.u)))
+        if v != 0.0 && j > 0 {
+            let strength = v * mdSmooth(0.0, 0.12, st.u) * std.num.min(1.0, st.length / 140.0)
+            let lift = strength * (1.45 + loose * 11.0 + 2.8 * mdSmooth(0.58, 1.0, st.u))
+            mut_p = v3Add(mut_p, v3Scale(st.axis, lift * (frequency * st.u + micro).sin()))
+            mut_p = v3Add(mut_p, v3Scale(st.normal, lift * (phase + micro * 4.0 + st.u * 8.0).sin()))
+            mut_p = v3Add(mut_p, v3Scale(st.normal, strength * 2.1 * (13.0 * st.u + phase).cos()))
+        }
+        if j == 0 {
+            let r = mdHypot3(mut_p.x / 84.0, mut_p.y / 111.0, mut_p.z / 105.0)
+            authorCheck(r > 0.1, "root spread crosses the center of the scalp.")?
+            mut_shift = v3Scale(mut_p, 1.0 / r - 1.0)
+        }
+        mut_p = v3Add(mut_p, v3Scale(mut_shift, 1.0 - mdSmooth(0.0, 0.29, st.u)))
+        let k = start + 3 * j
+        out[k] = authorF32(scalp_origin_x + mut_p.x * 0.001)
+        out[k + 1] = authorF32(scalp_origin_y + mut_p.y * 0.001)
+        out[k + 2] = authorF32(scalp_origin_z + mut_p.z * 0.001)
+    }
+    .Ok(())
+}
+
+pub fn authorHair(recipe: AuthorRecipe) -> Result<AuthorResult, GroomError> {
+    let parsed = parseAuthorRecipe(recipe)?
+    let mut_rng = parsed.seed
+    let src = Vec.filled<f64>(hair_guides * hair_stride, 0.0)
+    let fibers = Vec.filled<f64>(hair_count * hair_stride, 0.0)
+    let guide_lock_id = Vec.filled<u64>(hair_guides, 0)
+    let render_lock_id = Vec.filled<u64>(hair_count, 0)
+    let links = Vec.filled<u64>(hair_count, 0)
+    let follicle_ids = Vec.filled<u64>(hair_count, 0)
+    let lock_groups = Vec.new<LockGroup>()
+    let root_offsets = Vec.with_capacity<f64>(hair_guides)
+    let tints = Vec.new<ValueHit>()
+    let pins = Vec.new<ValueHit>()
+    let mut_total: f64 = 0.0
+    for lock in parsed.locks {
+        mut_total += lock.weight
+    }
+    let mut_weight: f64 = 0.0
+    let mut_id: u64 = 0
+    let mut_index: u64 = 0
+    let rows_len = parsed.locks.len()
+    for label in 0..rows_len {
+        let lock = parsed.locks[label]
+        let stations = authorFrames(lock.path.clone())?
+        lock_groups.push(LockGroup { name: lock.name.clone(), guides: [] })
+        mut_weight += lock.weight
+        let end = label + 1 + mdRound((hair_guides - rows_len).to_f64() * mut_weight / mut_total).to_u64()
+        let first = mut_id
+        while mut_id < end {
+            let group_idx = lock_groups.len() - 1
+            lock_groups[group_idx].guides.push(mut_id)
+            guide_lock_id[mut_id] = label
+            root_offsets.push(lock.root_length)
+            if lock.tint != 0.0 {
+                tints.push(ValueHit { id: mut_id, value: lock.tint })
+            }
+            if lock.pin != 0.0 {
+                pins.push(ValueHit { id: mut_id, value: lock.pin })
+            }
+            let a = ((mut_id - first).to_f64() + 0.5) / (end - first).to_f64() - 0.5
+            let b = (authorRng(mut mut_rng) - 0.5) * 0.8
+            let phase = tau * authorRng(mut mut_rng)
+            let stop = mdRound((mut_id + 1).to_f64() * hair_count.to_f64() / hair_guides.to_f64()).to_u64()
+            let mut_j: u64 = 0
+            while mut_index < stop {
+                let slot = (mut_index * 7919) % hair_count
+                let k = slot * hair_stride
+                links[slot] = mut_id
+                follicle_ids[slot] = mut_index
+                render_lock_id[slot] = label
+                let x = if mut_j != 0 {
+                    a + (authorRng(mut mut_rng) - 0.5) * std.num.min(1.0, 0.12 + 1.0 / (end - first).to_f64())
+                } else {
+                    a
+                }
+                let y = if mut_j != 0 {
+                    b + (authorRng(mut mut_rng) - 0.5) * 0.32
+                } else {
+                    b
+                }
+                writeFiber(mut fibers, k, lock, stations, x, y, phase, mut mut_rng)?
+                if mut_j == 0 {
+                    for d in 0..hair_stride {
+                        src[mut_id * hair_stride + d] = fibers[k + d]
+                    }
+                }
+                mut_index += 1
+                mut_j += 1
+            }
+            mut_id += 1
+        }
+    }
+    let edits = Vec.new<Edit>()
+    if tints.len() > 0 {
+        edits.push(editAdditive("Tint", tints))
+    }
+    if pins.len() > 0 {
+        edits.push(editAdditive("Pin", pins))
+    }
+    let curl_guides = Vec.new<u64>()
+    let mut_has_curled = false
+    for l in parsed.locks {
+        if l.curled is .Some(true) {
+            mut_has_curled = true
+        }
+    }
+    if mut_has_curled {
+        for i in 0..parsed.locks.len() {
+            if parsed.locks[i].curled is .Some(true) {
+                for id in lock_groups[i].guides {
+                    curl_guides.push(id)
+                }
+            }
+        }
+    }
+    let hold = rootHold(fibers)
+    let base = settings("custom")
+    let fit = FitSettings { follow: false, ..fitDefault() }
+    let groom = Groom {
+        cut: base.cut,
+        source: "authored",
+        title: parsed.name.clone(),
+        library_id: "",
+        recent_id: "",
+        strand_only: true,
+        pending: false,
+        density: 20000,
+        width: base.width,
+        length: base.length,
+        volume: base.volume,
+        part: base.part,
+        curl: base.curl,
+        clump: 0.0,
+        frizz: 0.0,
+        gloss: base.gloss,
+        roots: base.roots,
+        tips: base.tips,
+        stiffness: base.stiffness,
+        damping: base.damping,
+        friction: base.friction,
+        wind: base.wind,
+        hold,
+        coverage: base.coverage,
+        render_mode: "strands",
+        strand_detail: .Some(true),
+        adaptive_strands: base.adaptive_strands,
+        root_color: parsed.root_color.clone(),
+        accent: parsed.accent.clone(),
+        root_length: .Some(0.0),
+        root_offsets,
+        guide_widths: base.guide_widths,
+        lock_groups,
+        curl_guides,
+        edits,
+        zones: base.zones,
+        fit: .Some(fit),
+        end_height: base.end_height,
+        edge_height: base.edge_height,
+        tip_variation: base.tip_variation,
+        root_feather: base.root_feather,
+        strand_depth: base.strand_depth,
+        strand_chroma: base.strand_chroma,
+        tip_fullness: base.tip_fullness,
+        root_fade: base.root_fade,
+    }
+    validateGroom(groom, true, false)?
+    let data = StrandData { strand_only: true, positions: [], indices: [], src: src.clone(), fibers: fibers.clone(), links, guide_lock_id, render_lock_id, follicle_ids }
+    validateGroomAsset(groom, .Some(data.clone()))?
+    .Ok(AuthorResult { groom, data, color: parsed.color.clone(), name: parsed.name.clone() })
+}

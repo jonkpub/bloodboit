@@ -47,6 +47,8 @@ pub enum BridgeEffect {
     CallRejected { request_id: str, message: str }
     PairResolved
     PairRejected { message: str }
+    HostValidateInput { validation_id: str, name: str, input_json: str }
+    HostValidateOutput { request_id: str, name: str, result_json: str }
 }
 
 pub struct ConnState {
@@ -81,6 +83,7 @@ pub struct PendingCall {
     pub timer_deadline: u64
     pub rejected_already: bool
     pub suppress_progress: bool
+    pub awaiting_validation: bool
 }
 
 pub struct BridgeState {
@@ -358,7 +361,7 @@ pub fn bridge_tick(mut state: BridgeState, now: u64) -> Vec<BridgeEffect> {
         }
     }
     let pending_due = if state.pending is .Some(pending) {
-        now >= pending.limit_deadline || now >= pending.timer_deadline
+        !pending.awaiting_validation && (now >= pending.limit_deadline || now >= pending.timer_deadline)
     } else { false }
     if pending_due {
         let pending = state.pending.take() ?? return effects
@@ -388,7 +391,7 @@ priv fn bridge_invalid(mut state: BridgeState) -> Vec<BridgeEffect> {
     bridge_close_internal(mut state, INVALID_SESSION_REASON)
 }
 
-pub fn bridge_call_start(mut state: BridgeState, name: str, args: std.json.Value, request_id: str, now: u64, signal_aborted: bool) -> CallStart fails { McpError } {
+pub fn bridge_call_precheck(state: BridgeState, name: str) -> ToolDef fails { McpError } {
     let waiting = state.suspended || (state.has_peer && !state.peer_writable)
     let is_read = name == "humanoit_inspect" || name == "humanoit_wizard_poll"
     if waiting && !is_read {
@@ -416,7 +419,13 @@ pub fn bridge_call_start(mut state: BridgeState, name: str, args: std.json.Value
     } else {
         found = tool_table_find(state.tools, name)
     }
-    let tool = found ?? fail McpError { message: "Unknown editor command." }
+    found ?? fail McpError { message: "Unknown editor command." }
+}
+
+pub fn bridge_call_start(mut state: BridgeState, name: str, args: std.json.Value, request_id: str, now: u64, signal_aborted: bool) -> CallStart fails { McpError } {
+    let waiting = state.suspended || (state.has_peer && !state.peer_writable)
+    let is_read = name == "humanoit_inspect" || name == "humanoit_wizard_poll"
+    let tool = bridge_call_precheck(state, name)?
     let cleaned = validate_tool_input(tool, args) ?? fail McpError { message: "Invalid editor arguments." }
     let packet = bridge_call_packet(request_id, name, cleaned)
     if packet.len() > MAX_INPUT {
@@ -438,6 +447,7 @@ pub fn bridge_call_start(mut state: BridgeState, name: str, args: std.json.Value
         timer_deadline: now + timer,
         rejected_already: false,
         suppress_progress: false,
+        awaiting_validation: false,
     })
     let effects = Vec.new<BridgeEffect>()
     if waiting {
@@ -516,6 +526,22 @@ pub fn bridge_on_message(mut state: BridgeState, conn_id: u64, binary: bool, byt
         }
         return match reply {
             .Result { value, .. } => {
+                if pending.output_rule == .HostValidated {
+                    let effects = Vec.new<BridgeEffect>()
+                    if pending.rejected_already {
+                        state.pending = .None
+                    } else {
+                        let kept = pending.clone()
+                        kept.awaiting_validation = true
+                        state.pending = .Some(kept)
+                        effects.push(BridgeEffect.HostValidateOutput {
+                            request_id: pending.id.clone(),
+                            name: pending.name.clone(),
+                            result_json: std.json.Value.encode(value),
+                        })
+                    }
+                    return effects
+                }
                 let ok = validate_output_rule(pending.output_rule, value)
                 state.pending = .None
                 let effects = Vec.new<BridgeEffect>()
@@ -620,6 +646,29 @@ pub fn bridge_on_message(mut state: BridgeState, conn_id: u64, binary: bool, byt
         effects.push(BridgeEffect.SendText { conn: conn_id, text })
     }
     if discovery_finished { effects.push(BridgeEffect.DiscoveryReady) }
+    effects
+}
+
+pub fn bridge_on_output_validation_result(mut state: BridgeState, request_id: str, ok: bool, value: std.json.Value) -> Vec<BridgeEffect> {
+    let effects = Vec.new<BridgeEffect>()
+    let pending = state.pending.clone() ?? return effects
+    if pending.id != request_id || !pending.awaiting_validation { return effects }
+    state.pending = .None
+    if pending.rejected_already { return effects }
+    if ok {
+        let parsed = validate_output_rule(.HostValidated, value)
+        if parsed is .Some(cleaned) {
+            effects.push(BridgeEffect.CallResolved {
+                request_id: pending.id.clone(),
+                result_json: std.json.Value.encode(cleaned),
+            })
+            return effects
+        }
+    }
+    effects.push(BridgeEffect.CallRejected {
+        request_id: pending.id.clone(),
+        message: INVALID_RESULT.clone(),
+    })
     effects
 }
 

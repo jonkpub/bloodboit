@@ -1,0 +1,278 @@
+// Port of src/dynamics/calf-projection.js
+namespace humanoit.calf
+
+const PROJECT_GROUPS: u64 = 8
+
+priv fn proj_columns(nodes: [CageNode], cells: [FitCell], fit: CalfFit) -> Option<Vec<Vec<f64>>> {
+    let n = fit.n
+    let rhs: Vec<Vec<f64>> = []
+    let q: u64 = 0
+    while q < PROJECT_GROUPS + 3 {
+        rhs.push(Vec.filled<f64>(n, 0.0))
+        q += 1
+    }
+    let i: u64 = 0
+    while i < fit.mass.len() {
+        let d: u64 = 0
+        while d < 3 {
+            rhs[PROJECT_GROUPS + d][3 * i + d] = fit.mass[i]
+            d += 1
+        }
+        i += 1
+    }
+    for cell in cells {
+        if !cell.cover {
+            let ids = [cell.ids.0, cell.ids.1, cell.ids.2, cell.ids.3]
+            let a: u64 = 0
+            while a < 4 {
+                let p = fit.free[ids[a]]
+                if p >= 0 {
+                    let pu = p.to_u64()
+                    let x = cell.grad[a * 3]
+                    let y = cell.grad[a * 3 + 1]
+                    let z = cell.grad[a * 3 + 2]
+                    let h: u64 = 0
+                    while h < PROJECT_GROUPS {
+                        let u = cell.shear * cell.active[h] / 8.0
+                        rhs[h][pu] += x * u
+                        rhs[h][pu + 1] -= 2.0 * y * u
+                        rhs[h][pu + 2] += z * u
+                        h += 1
+                    }
+                }
+                a += 1
+            }
+        }
+    }
+    let last = nodes[nodes.len() - 1]
+    let length = last.y / 0.94
+    let ts = [0.38f64, 0.63, 0.78]
+    let angles = [0.0f64, -1.17, 1.17, std.f64.PI]
+    for t in ts {
+        for angle in angles {
+            let a = angle.sin()
+            let b = -angle.cos()
+            let load = Vec.filled<f64>(n, 0.0)
+            let ni: u64 = 0
+            while ni < nodes.len() {
+                let node = nodes[ni]
+                let f = fit.free[ni]
+                if node.skin && f >= 0 {
+                    let fu = f.to_u64()
+                    let radial = (node.x * node.x + node.z * node.z).sqrt()
+                    let denom = if radial > 1e-6 { radial } else { 1e-6 }
+                    let dy = node.y / length - t
+                    let exponent = 5.0 * ((a * node.x + b * node.z) / denom - 1.0) - dy * dy / 0.008
+                    let w = exponent.exp()
+                    load[fu] -= a * w
+                    load[fu + 2] -= b * w
+                }
+                ni += 1
+            }
+            rhs.push(load)
+        }
+    }
+    let basis: Vec<Vec<f64>> = []
+    for f in rhs {
+        basis.push(f.clone())
+    }
+    let k = fit.k.clone()
+    if !band_solve(mut k, n, fit.width, mut basis, false) { return .None }
+    let extra: Vec<Vec<f64>> = []
+    let e: u64 = 0
+    while e < PROJECT_GROUPS + 3 {
+        extra.push(Vec.filled<f64>(n, 0.0))
+        e += 1
+    }
+    let strain = Vec.filled<f64>(6, 0.0)
+    for cell in cells {
+        if !cell.cover {
+            let ids = [cell.ids.0, cell.ids.1, cell.ids.2, cell.ids.3]
+            let h: u64 = 0
+            while h < extra.len() {
+                tissue_strain(mut strain, cell.ids, cell.grad, fit.free, basis[h])
+                let weight = if h < PROJECT_GROUPS {
+                    cell.shear * cell.active[h]
+                } else {
+                    cell.shear * (cell.active[0] + cell.active[1] + cell.active[2])
+                }
+                let a: u64 = 0
+                while a < 4 {
+                    let j = fit.free[ids[a]]
+                    if j >= 0 {
+                        let ju = j.to_u64()
+                        let x = cell.grad[a * 3]
+                        let y = cell.grad[a * 3 + 1]
+                        let z = cell.grad[a * 3 + 2]
+                        extra[h][ju] += weight * (2.0 * strain[0] * x + strain[3] * y + strain[4] * z)
+                        extra[h][ju + 1] += weight * (strain[3] * x + 2.0 * strain[1] * y + strain[5] * z)
+                        extra[h][ju + 2] += weight * (strain[4] * x + strain[5] * y + 2.0 * strain[2] * z)
+                    }
+                    a += 1
+                }
+                h += 1
+            }
+        }
+    }
+    let sensitivity: Vec<Vec<f64>> = []
+    for f in extra {
+        sensitivity.push(f.clone())
+    }
+    if !band_solve(mut k, n, fit.width, mut sensitivity, true) { return .None }
+    let ei: u64 = 0
+    while ei < extra.len() {
+        rhs.push(extra[ei].clone())
+        basis.push(sensitivity[ei].clone())
+        ei += 1
+    }
+    let modes: Vec<Vec<f64>> = []
+    let forces: Vec<Vec<f64>> = []
+    let bi: u64 = 0
+    while bi < basis.len() {
+        let u = basis[bi].clone()
+        let f = rhs[bi].clone()
+        let start = dot_slice(u, f)
+        let pass: u64 = 0
+        while pass < 2 {
+            let j: u64 = 0
+            while j < modes.len() {
+                let s = dot_slice(modes[j], f)
+                let p: u64 = 0
+                while p < n {
+                    u[p] -= s * modes[j][p]
+                    f[p] -= s * forces[j][p]
+                    p += 1
+                }
+                j += 1
+            }
+            pass += 1
+        }
+        let norm = dot_slice(u, f)
+        if norm > 1e-11 * start {
+            let factor = 1.0 / norm.sqrt()
+            let p: u64 = 0
+            while p < n {
+                u[p] *= factor
+                f[p] *= factor
+                p += 1
+            }
+            modes.push(u)
+            forces.push(f)
+        }
+        bi += 1
+    }
+    if modes.len() == 0 { .None } else { .Some(modes) }
+}
+
+/// Build the reduced basis and, unless surface_only, its mass, stiffness
+/// and activation operators. Returns .None for a degenerate cage.
+pub fn project_calf(cage: Cage, surface_only: bool) -> Option<CalfFit> {
+    let tangent = rest_tangent(cage.nodes, cage.cells, cage.sides, cage.rows, cage.rings)
+    let .Some(result) = tangent else { return .None }
+    let fit = result.fit
+    let modes = proj_columns(cage.nodes, result.cells, fit)?
+    if modes.len() == 0 { return .None }
+    if surface_only {
+        return .Some(CalfFit {
+            n: modes.len(),
+            free: fit.free.clone(),
+            modes,
+            ..empty_fit()
+        })
+    }
+    let n = modes.len()
+    let m_matrix = Vec.filled<f64>(n * n, 0.0)
+    let passive = Vec.filled<f64>(n * n, 0.0)
+    let b_matrix = Vec.filled<f64>(3 * n, 0.0)
+    let activation: Vec<Vec<f64>> = []
+    let loads: Vec<Vec<f64>> = []
+    let h0: u64 = 0
+    while h0 < PROJECT_GROUPS {
+        activation.push(Vec.filled<f64>(n * n, 0.0))
+        loads.push(Vec.filled<f64>(n * (1 + PROJECT_GROUPS), 0.0))
+        h0 += 1
+    }
+    let i: u64 = 0
+    while i < n {
+        let a = modes[i]
+        let j: u64 = 0
+        while j <= i {
+            let b = modes[j]
+            let m = 0.0
+            let p: u64 = 0
+            let h: u64 = 0
+            while p < a.len() {
+                m += fit.mass[h] * (a[p] * b[p] + a[p + 1] * b[p + 1] + a[p + 2] * b[p + 2])
+                p += 3
+                h += 1
+            }
+            m_matrix[i * n + j] = m
+            m_matrix[j * n + i] = m
+            j += 1
+        }
+        let p: u64 = 0
+        let h: u64 = 0
+        while p < a.len() {
+            let d: u64 = 0
+            while d < 3 {
+                b_matrix[3 * i + d] += fit.mass[h] * a[p + d]
+                d += 1
+            }
+            p += 3
+            h += 1
+        }
+        i += 1
+    }
+    let terms: Vec<Vec<f64>> = []
+    let ti: u64 = 0
+    while ti < n {
+        terms.push(Vec.filled<f64>(6, 0.0))
+        ti += 1
+    }
+    for cell in result.cells {
+        let ii: u64 = 0
+        while ii < n {
+            let a = terms[ii].clone()
+            tissue_strain(mut a, cell.ids, cell.grad, fit.free, modes[ii])
+            terms[ii] = a.clone()
+            if !cell.cover {
+                let h: u64 = 0
+                while h < PROJECT_GROUPS {
+                    let w = cell.shear * (a[0] - 2.0 * a[1] + a[2]) * cell.active[h] / 8.0
+                    loads[h][ii] += w
+                    let j: u64 = 0
+                    while j < PROJECT_GROUPS {
+                        loads[h][(1 + j) * n + ii] += w * cell.active[j]
+                        j += 1
+                    }
+                    h += 1
+                }
+            }
+            let j: u64 = 0
+            while j <= ii {
+                let b = terms[j]
+                let r = ii * n + j
+                let s = cell.shear * (
+                    2.0 * (a[0] * b[0] + a[1] * b[1] + a[2] * b[2])
+                    + a[3] * b[3] + a[4] * b[4] + a[5] * b[5]
+                )
+                passive[r] += s
+                if !cell.cover {
+                    let v = 0.5 * cell.bulk * (a[0] + a[1] + a[2]) * (b[0] + b[1] + b[2])
+                    let h: u64 = 0
+                    while h < PROJECT_GROUPS {
+                        activation[h][r] += (s + v) * cell.active[h]
+                        h += 1
+                    }
+                }
+                j += 1
+            }
+            ii += 1
+        }
+    }
+    return .Some(CalfFit {
+        n, m: m_matrix, b: b_matrix, passive, activation, loads,
+        free: fit.free, rest: fit.rest, modes,
+        ..empty_fit()
+    })
+}

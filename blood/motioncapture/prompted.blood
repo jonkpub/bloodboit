@@ -1,0 +1,222 @@
+// Port of src/motion/prompted.js
+namespace humanoit.motioncapture
+
+@derive(Eq, Show)
+pub enum PromptError {
+    Provider { status: u32, message: str }
+    Stopped
+    NotGlb
+}
+
+@derive(Eq, Show)
+pub enum PromptRead {
+    Off
+    Loading
+    Failed { error: str }
+    Invalid
+    Ready
+}
+
+pub enum PromptField {
+    Missing
+    Null
+    Bool(bool)
+    String(str)
+    Other
+}
+
+pub struct PromptHttpResponse {
+    pub status: u32
+    pub content_type: Option<str>
+    pub body: Option<str>
+}
+
+pub struct PromptStatusInput {
+    pub own: Option<bool>
+    pub hostname: str
+    pub local_error: bool
+    pub local_response: Option<PromptHttpResponse>
+    pub ensure_error: bool
+    pub ensure_result: bool
+    pub remote_error: bool
+    pub remote_response: Option<PromptHttpResponse>
+    pub companion_connection: bool
+    pub companion_motion: bool
+}
+
+pub struct PromptStatusOutcome {
+    pub state: str
+    pub error: Option<str>
+    pub own: Option<bool>
+}
+
+pub struct PromptMotionPayload {
+    pub request_json: str
+    pub bytes: Vec<u8>
+}
+
+@derive(std.Json)
+priv struct PromptMotionBody {
+    prompt: str
+    seconds: f64
+}
+
+pub fn prompt_local_host(hostname: str) -> bool {
+    hostname == "localhost" || hostname == "127.0.0.1" || hostname == "[::1]"
+}
+
+pub fn prompt_fallback(companion_connection: bool, companion_motion: bool) -> str {
+    if !companion_connection { "connect" } else if companion_motion { "loading" } else { "update" }
+}
+
+priv fn prompt_field(cur: std.json.Cursor, key: str) -> PromptField {
+    let field = cur.get_field(key) catch { err => { let _ = err; return .Missing } }
+    match field {
+        .None => .Missing,
+        .Some(c) => {
+            let kind = c.kind() catch { err => { let _ = err; return .Other } }
+            match kind {
+                .Null => .Null,
+                .Bool => .Bool(c.as_bool() catch { err => { let _ = err; false } }),
+                .Str => {
+                    let text = try { c.as_str()? } catch { err => { let _ = err; return .Other } }
+                    .String(text)
+                },
+                _ => .Other,
+            }
+        },
+    }
+}
+
+priv fn prompt_fields(body: Option<str>) -> (PromptField, PromptField) {
+    let text = match body { .Some(v) => v, .None => return (.Missing, .Missing) }
+    let bytes = std.bytes.of_str(text)
+    let cur = std.json.Cursor.new(bytes)
+    let kind = cur.kind() catch { err => { let _ = err; return (.Missing, .Missing) } }
+    if !(kind == .Object) { return (.Missing, .Missing) }
+    (prompt_field(cur, "ready"), prompt_field(cur, "error"))
+}
+
+pub fn prompt_read_response(status: u32, body: Option<str>) -> PromptRead {
+    let fields = prompt_fields(body)
+    let ready = fields.0
+    let error = fields.1
+    if status == 503 { return .Off }
+    if status == 504 { return .Loading }
+    let message: Option<str> = match error {
+        .String(s) => if !s.is_empty() { .Some(s.clone()) } else { .None },
+        _ => .None,
+    }
+    let ok = status >= 200 && status < 300
+    if !ok {
+        if message is .Some(msg) { return .Failed { error: msg } }
+        return .Invalid
+    }
+    let ready_value: Option<bool> = match ready {
+        .Bool(v) => .Some(v),
+        _ => .None,
+    }
+    let bad_error = match error {
+        .Missing | .Null | .String(_) => false,
+        _ => true,
+    }
+    let is_ready = match ready_value { .Some(v) => v, .None => return .Invalid }
+    if bad_error { return .Invalid }
+    if is_ready { return .Ready }
+    if message is .Some(msg) { return .Failed { error: msg } }
+    .Loading
+}
+
+priv fn prompt_outcome_from_read(read: PromptRead, own: Option<bool>) -> PromptStatusOutcome {
+    match read {
+        .Off => PromptStatusOutcome { state: "off", error: .None, own },
+        .Loading => PromptStatusOutcome { state: "loading", error: .None, own },
+        .Failed { error } => PromptStatusOutcome { state: "failed", error: .Some(error.clone()), own },
+        .Invalid => PromptStatusOutcome { state: "invalid", error: .None, own },
+        .Ready => PromptStatusOutcome { state: "ready", error: .None, own },
+    }
+}
+
+priv fn prompt_status_fallback(input: PromptStatusInput, own: Option<bool>) -> PromptStatusOutcome {
+    PromptStatusOutcome {
+        state: prompt_fallback(input.companion_connection, input.companion_motion).clone(),
+        error: .None,
+        own,
+    }
+}
+
+pub fn prompt_status(input: PromptStatusInput) -> PromptStatusOutcome {
+    let initial = match input.own {
+        .Some(v) => v,
+        .None => prompt_local_host(input.hostname),
+    }
+    let own: Option<bool> = .Some(initial)
+    if initial {
+        if input.local_error || input.local_response is .None {
+            return PromptStatusOutcome { state: "lost", error: .None, own: .Some(true) }
+        }
+        let response = match input.local_response { .Some(v) => v.clone(), .None => return PromptStatusOutcome { state: "lost", error: .None, own: .Some(true) } }
+        let content_type = match response.content_type { .Some(v) => v, .None => "" }
+        let json_type = content_type.contains("json")
+        let next_own = response.status != 404 && json_type
+        if next_own {
+            let read = prompt_read_response(response.status, response.body)
+            return prompt_outcome_from_read(read, .Some(true))
+        }
+    }
+    if input.ensure_error {
+        if own is .Some(true) {
+            return PromptStatusOutcome { state: "lost", error: .None, own }
+        }
+        return prompt_status_fallback(input, own)
+    }
+    if input.ensure_result {
+        if input.remote_error || input.remote_response is .None {
+            if own is .Some(true) {
+                return PromptStatusOutcome { state: "lost", error: .None, own }
+            }
+            return prompt_status_fallback(input, own)
+        }
+        let response = match input.remote_response { .Some(v) => v.clone(), .None => return prompt_status_fallback(input, own) }
+        let read = prompt_read_response(response.status, response.body)
+        return prompt_outcome_from_read(read, own)
+    }
+    prompt_status_fallback(input, own)
+}
+
+pub fn prompt_motion_request(prompt: str, seconds: f64) -> str {
+    std.json.encode(PromptMotionBody { prompt: prompt.clone(), seconds })
+}
+
+priv fn prompt_json_error(body: Option<str>) -> Option<str> {
+    let fields = prompt_fields(body)
+    match fields.1 {
+        .String(s) => if !s.is_empty() { .Some(s) } else { .None },
+        _ => .None,
+    }
+}
+
+pub fn make_motion(
+    prompt: str,
+    seconds: f64,
+    status: u32,
+    json_body: Option<str>,
+    bytes: Option<Vec<u8>>,
+    aborted: bool
+) -> PromptMotionPayload fails { PromptError } {
+    let ok = status >= 200 && status < 300
+    if !ok {
+        let message = match prompt_json_error(json_body) {
+            .Some(v) => v,
+            .None => "The motion provider answered with an error ($status).",
+        }
+        fail .Provider { status, message }
+    }
+    if aborted || bytes is .None { fail .Stopped }
+    let payload = match bytes { .Some(v) => v.clone(), .None => fail .Stopped }
+    if payload.len() < 4 || payload[0] != 'g' || payload[1] != 'l' ||
+       payload[2] != 'T' || payload[3] != 'F' {
+        fail .NotGlb
+    }
+    PromptMotionPayload { request_json: prompt_motion_request(prompt, seconds), bytes: payload }
+}

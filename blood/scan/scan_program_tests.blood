@@ -1,0 +1,213 @@
+// Port of src/character/scan-program.js tests (synthetic fixtures)
+namespace humanoit.scan
+
+priv fn prog_test_f64(xs: [f64]) -> Vec<f64> {
+    let v = Vec.with_capacity<f64>(xs.len())
+    for x in xs { v.push(x) }
+    v
+}
+
+priv fn prog_test_names(n: u64, prefix: str) -> Vec<str> {
+    let v = Vec.with_capacity<str>(n)
+    let i: u64 = 0
+    while i < n {
+        v.push("$prefix$i")
+        i += 1
+    }
+    v
+}
+
+priv fn prog_test_body() -> ScanPassBody {
+    let hand = Vec.filled<f64>(9, 0.0)
+    let foot = Vec.filled<f64>(9, 0.0)
+    for i in 6..9 { hand[i] = 1.0 }
+    let offsets = Vec.with_capacity<f64>(10)
+    for i in 0..10 { offsets.push(i.to_f64()) }
+    ScanPassBody {
+        vertex_count: 9.0,
+        base: prog_test_f64([
+            0.0, 145.0, 0.0, 0.2, 145.0, 0.0, 0.0, 145.2, 0.0,
+            0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0,
+            8.0, 3.0, 0.0, 8.5, 3.0, 0.0, 8.0, 3.5, 0.0,
+        ]),
+        triangles: prog_test_f64([0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]),
+        regions_hand: hand,
+        regions_foot: foot,
+        joint_names: [
+            "root", "pelvis", "spine_01", "hand_l", "index_01_l", "foot_l",
+        ],
+        joint_ids: prog_test_f64([2.0, 2.0, 2.0, 1.0, 1.0, 1.0, 3.0, 4.0, 4.0]),
+        weights: Vec.filled<f64>(9, 1.0),
+        offsets: offsets,
+    }
+}
+
+priv fn prog_test_program() -> ScanProgram {
+    ScanProgram { version: 1.0, height: 170.0, face: 0.5, digits: 0.2, body: 8.0 }
+}
+
+priv fn prog_test_groups() -> Map<str, Vec<f64>> {
+    let groups = Map.new<str, Vec<f64>>()
+    groups.insert("frame", prog_test_f64([0.0, 2.0]))
+    groups.insert("trunk", prog_test_f64([0.0, 2.0]))
+    groups.insert("full", prog_test_f64([0.0, 2.0]))
+    groups.insert("bodyOnly", prog_test_f64([0.0, 2.0]))
+    groups.insert("extremities", prog_test_f64([0.0, 2.0]))
+    groups.insert("head", prog_test_f64([0.0, 2.0]))
+    groups
+}
+
+priv fn prog_test_stage_kinds(stages: [ScanStage]) -> u64 {
+    let count: u64 = 0
+    for s in stages {
+        if s.kind >= 0.0 && s.kind <= 4.0 { count += 1 }
+    }
+    count
+}
+
+
+priv fn prog_test_at(names: [str], f: [f32], key: str, v: u64) -> f64 {
+    let idx: u64 = 0
+    for i in 0..names.len() {
+        if names[i] == key { idx = i }
+    }
+    f[idx * 9 + v].to_f64()
+}
+
+test "scan program: fitted plans replace serialized pipelines and keep masks consistent" {
+    let input = ScanProgramInput {
+        program: .Some(prog_test_program()),
+        has_pipelines: false, has_mask_names: false,
+        control_groups: prog_test_groups(),
+    }
+    let result = scan_program(input)?
+    assert result.had_program
+    assert result.mask_names.len() == 6
+    let pipelines = result.pipelines ?? ScanPipelines {
+        combined: [], body: [], head_body: [], head: [],
+    }
+    assert pipelines.combined.len() == 6
+    assert pipelines.body.len() == 5
+    assert pipelines.head_body.len() == 6
+    assert pipelines.head.len() == 4
+    assert prog_test_stage_kinds(pipelines.combined.view_of()) == 6
+    assert pipelines.body[0].settings.is_some()
+    let s0 = pipelines.combined[0].settings ?? Map.new<str, f64>()
+    assert s0.get("iterations")? > 0.0
+    assert pipelines.body[0].name == "Align proportions"
+    assert pipelines.body[0].active == "trunk"
+    assert pipelines.head[0].name == "Place head"
+    assert pipelines.head[1].name == "Face"
+    assert pipelines.head[3].name == "Blend neck"
+
+    let pass = ScanProgramInput { program: .None, has_pipelines: true, has_mask_names: false, control_groups: Map.new<str, Vec<f64>>() }
+    assert !scan_program(pass)?.had_program
+
+    let bad_version = ScanProgramInput {
+        program: .Some(ScanProgram { version: 2.0, height: 170.0, face: 0.5, digits: 0.2, body: 8.0 }),
+        control_groups: prog_test_groups(),
+    }
+    match try scan_program(bad_version) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.message == "Invalid fitted scan program",
+    }
+    let bad_face = ScanProgramInput {
+        program: .Some(ScanProgram { version: 1.0, height: 170.0, face: 0.0, digits: 0.2, body: 8.0 }),
+        control_groups: prog_test_groups(),
+    }
+    match try scan_program(bad_face) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.message == "Invalid fitted scan program",
+    }
+    let bad_groups = prog_test_groups()
+    bad_groups.insert("full", prog_test_f64([580.0]))
+    let bad = ScanProgramInput {
+        program: .Some(prog_test_program()),
+        control_groups: bad_groups,
+    }
+    match try scan_program(bad) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.message == "Invalid scan control group",
+    }
+}
+
+test "scan program: masks follow skinning and geometry and preserve complementary digits" {
+    let body = prog_test_body()
+    let names = scan_program_fields()
+    let bytes = scan_build_passes(body, 3.0, names.view_of())?
+    assert bytes.len() == 9 * 6 * 4
+    let f = Vec.with_capacity<f32>(9 * 6)
+    for i in 0..9 * 6 {
+        let at = 4 * i
+        let bits = bytes[at].to_u32() | (bytes[at + 1].to_u32() << 8) |
+            (bytes[at + 2].to_u32() << 16) | (bytes[at + 3].to_u32() << 24)
+        f.push(std.f32.from_bits(bits))
+    }
+    assert prog_test_at(names.view_of(), f.view_of(), "wholeSurface", 0) == 1.0
+    assert prog_test_at(names.view_of(), f.view_of(), "bodySurface", 0) == 0.0
+    assert prog_test_at(names.view_of(), f.view_of(), "bodySurface", 4) == 1.0
+    assert prog_test_at(names.view_of(), f.view_of(), "handsAndFeet", 6) == 1.0
+    assert prog_test_at(names.view_of(), f.view_of(), "digits", 6) == 0.0
+    assert prog_test_at(names.view_of(), f.view_of(), "digits", 7) == 1.0
+    for i in 0..9 {
+        assert (prog_test_at(names.view_of(), f.view_of(), "digits", i) + prog_test_at(names.view_of(), f.view_of(), "withoutDigits", i) - 1.0).abs() < 1e-6
+    }
+
+    let bad_names = Vec.with_capacity<str>(6)
+    for i in 1..6 { bad_names.push(names[i].clone()) }
+    bad_names.push(names[2].clone())
+    match try scan_build_passes(body, 3.0, bad_names.view_of()) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.message == "Invalid scan weights or fields",
+    }
+    let bad_joint = prog_test_body()
+    bad_joint.joint_ids[1] = 300.0
+    match try scan_build_passes(bad_joint, 3.0, names.view_of()) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.message == "Invalid scan joint influence",
+    }
+}
+
+test "scan program: template sampling is spatial deterministic and confined to measured points" {
+    let n = 200.0
+    let base = Vec.with_capacity<f64>(600)
+    for k in 0..600 {
+        if k % 3 == 0 { base.push((k / 3).to_f64()) } else { base.push(0.0) }
+    }
+    let known = Vec.with_capacity<u8>(200)
+    for i in 0..200 { known.push(if i % 2 == 1 { 1 } else { 0 }) }
+    let surface = TemplateSurface { vertex_count: n, base: base.clone() }
+    let result = sample_template(surface, known)?
+    let result2 = sample_template(surface, known)?
+    assert result == result2
+    let sum: u64 = 0
+    for i in 0..200 {
+        if result[i] != 0 {
+            sum += 1
+            assert known[i] != 0
+        }
+    }
+    assert sum == 10
+    let moved = base.clone()
+    for i in 0..600 {
+        if i % 3 == 0 { moved[i] = moved[i] * 3.0 + 8.0 }
+    }
+    let result_moved = sample_template(TemplateSurface { vertex_count: n, base: moved }, known)?
+    assert result_moved == result
+    let sparse = known.clone()
+    for i in 0..200 {
+        if i >= 15 { sparse[i] = 0 }
+    }
+    let sparse_result = sample_template(TemplateSurface { vertex_count: n, base: base.clone() }, sparse)?
+    assert sparse_result == sparse
+    let empty = Vec.filled<u8>(200, 0)
+    match try sample_template(TemplateSurface { vertex_count: n, base: base.clone() }, empty) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.message == "Too few measured template points",
+    }
+    let short = known.slice(1, known.len())
+    match try sample_template(TemplateSurface { vertex_count: n, base: base }, short) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.message == "Invalid sample surface",
+    }
+}

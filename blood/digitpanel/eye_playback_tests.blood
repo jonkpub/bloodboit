@@ -1,0 +1,79 @@
+// Port of src/app/eye-playback.js (state transitions and pointer mapping)
+namespace humanoit.digitpanel
+
+test "eye playback mode transitions, frame clock and visibility suspension" {
+    let s0 = eye_playback_initial(false)
+    assert s0.mode == "off" && !s0.has_step
+    let bad = eye_playback_set(s0, "dance", 1)
+    assert !bad.changed && bad.state.mode == "off"
+    let same = eye_playback_set(s0, "off", 99)
+    assert !same.changed && same.reset.is_none()
+    let idle = eye_playback_set(s0, "idle", 12345)
+    assert idle.changed && idle.create_step && idle.state.mode == "idle"
+    assert idle.state.last_mode == "idle" && idle.state.has_step
+    assert idle.state.raf == 1 && idle.state.host_attached == false
+    let idle_reset = idle.reset ?? EyePlaybackReset {
+        state: s0, cancel_frame: false, detach_pointer: false, attach_pointer: false,
+        schedule_frame: false, draw_null: false
+    }
+    assert idle_reset.schedule_frame && !idle_reset.draw_null && idle_reset.cancel_frame
+
+    let follow = eye_playback_set(idle.state, "follow", 777)
+    assert follow.changed && !follow.create_step
+    assert follow.state.mode == "follow" && follow.state.has_step
+    assert follow.state.host_attached
+    let off = eye_playback_set(follow.state, "off", 1)
+    assert off.changed && off.state.mode == "off" && off.state.last_mode == "follow"
+    assert off.state.raf == 0 && (off.reset ?? idle_reset).draw_null
+
+    let first = eye_playback_tick(idle.state, 1000.0)
+    assert first.run_step && first.dt == 0.0 && first.schedule_next
+    let second = eye_playback_tick(first.state, 1010.0)
+    assert (second.dt - 0.01).abs() < 1e-12
+    let slow = eye_playback_tick(first.state, 2000.0)
+    assert slow.dt == 0.066
+    let hidden = EyePlaybackState {
+        mode: idle.state.mode.clone(), last_mode: idle.state.last_mode.clone(), has_step: idle.state.has_step,
+        raf: idle.state.raf, last_ms: idle.state.last_ms, paused: idle.state.paused,
+        point: idle.state.point, host_attached: idle.state.host_attached,
+        hidden: true, seed: idle.state.seed
+    }
+    let stopped = eye_playback_tick(hidden, 2000.0)
+    assert !stopped.run_step && stopped.state.raf == 0 && !stopped.schedule_next
+    let vis = eye_playback_visibility(idle.state, true)
+    assert vis.reset is .Some && vis.state.raf == 0
+    assert vis.reset is .Some(action) && action.draw_null
+}
+
+test "eye playback pointer clamping, pause still and seed conversion" {
+    let idle = eye_playback_set(eye_playback_initial(false), "follow", 5).state
+    let p = eye_playback_pointer_move(idle, 50.0, 50.0, 0.0, 0.0, 100.0, 100.0, false, true)
+    let point = p.point ?? PlaybackPoint { x: 0.0, y: 0.0 }
+    assert point.x.abs() < 1e-15 && point.y.abs() < 1e-15
+    let edge = eye_playback_pointer_move(idle, -1000.0, 1000.0, 0.0, 0.0, 100.0, 100.0, false, true)
+    let edge_pt = edge.point ?? PlaybackPoint { x: 0.0, y: 0.0 }
+    assert edge_pt.x == 0.66 && edge_pt.y == -0.47
+    let ignored = eye_playback_pointer_move(idle, 50.0, 50.0, 0.0, 0.0, 100.0, 100.0, true, true)
+    assert ignored.point.is_none()
+    let nonprimary = eye_playback_pointer_move(idle, 50.0, 50.0, 0.0, 0.0, 100.0, 100.0, false, false)
+    assert nonprimary.point.is_none()
+    let left = eye_playback_leave(edge)
+    assert left.point.is_none()
+    assert eye_playback_seed(0.5) == 2147483647
+    assert eye_playback_seed(0.0) == 0
+    assert eye_playback_modes().len() == 3
+
+    let off = eye_playback_initial(false)
+    let direct = eye_playback_begin_still(off)
+    assert direct.run_direct && direct.reset.is_none()
+    let begin = eye_playback_begin_still(idle)
+    assert !begin.run_direct && begin.state.paused == 1
+    let begin_reset = begin.reset ?? EyePlaybackReset {
+        state: idle, cancel_frame: false, detach_pointer: false, attach_pointer: false,
+        schedule_frame: false, draw_null: false
+    }
+    assert begin_reset.draw_null
+    let end = eye_playback_end_still(begin.state)
+    assert end.state.paused == 0 && end.reset.schedule_frame
+    assert end.reset.attach_pointer
+}

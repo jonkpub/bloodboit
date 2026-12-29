@@ -84,7 +84,9 @@ JSON or a 32 MiB GLB and rejects duplicate and unknown recipe fields.
 
 ## In a Blood project
 
-Use Blood 0.0.25. The [hands package](../blood/hands/package.blood) has no
+Use Blood 0.0.26. If your compiler rejects the checkout pin, [select the
+matching toolchain](blood.md#build) in a shell dedicated to the exported
+project. The [hands package](../blood/hands/package.blood) has no
 host capabilities or external dependencies. Unpack `hand_study.zip` in a
 new directory. From its `native/` folder:
 
@@ -139,7 +141,8 @@ the landmarks are reference points, without a skinning rig or keyframes.
 
 ## In Bloodshot
 
-Use a configured Bloodshot checkout and its own pinned compiler. The film
+Use a configured Bloodshot checkout and its own pinned compiler. Open a
+fresh shell if you set `BLOOD_TOOLCHAIN` for Bloodboit. The film
 uses Bloodshot's `Geometry3D.glb` loader and has no Bloodboit package
 dependency. Copy the ZIP's `bloodshot/src/examples/studies/` pair into the
 matching directory in Bloodshot. Alternatively, from the Bloodboit root
@@ -183,6 +186,12 @@ posed fingers, deforms the surrounding skin and supplies the vein and skin
 shader code. You can transfer a hand or foot identity to another character
 without copying the body, materials library or global pose.
 
+The hand library frames each preview from the wrist and knuckles, then
+fits the crop to the posed skin and the transformed edges of raised nails.
+The [preview code](../blood/digitpanel/) mirrors the camera and lighting
+for the opposite hand. After a pose change, run the nail overlap check
+again: its result only applies to the pose that was checked.
+
 Drawing alignment can use a visible thumb gap and individual fingertip
 tracks to constrain a pose. It samples each requested image row once,
 compares the projected arm with the marked outline and checks for crossed
@@ -206,7 +215,7 @@ installation. Use a separate `HUMANOIT_HOME` when testing local Companion
 staging.
 
 ```sh
-blood --frozen test blood/hands blood/handalign blood/handdetail --all-reaching --engine native
+blood --frozen test blood/hands blood/handalign blood/handdetail blood/digitpanel --all-reaching --engine native
 npm run build:blood
 npm run test:hands
 npm run build:web

@@ -1,0 +1,405 @@
+// Port of src/assembly/model.js
+// Reads the writer's finished body or head DNA, including preserved source
+// layers. Every detail level uses the stored bind pose, joint lists, normals
+// and skin weights; the viewport mesh is never decimated.
+namespace humanoit.assembly
+
+@derive(std.Json)
+pub struct LevelMesh {
+    pub index: u64
+    pub name: str
+    pub points: u64
+}
+
+@derive(std.Json)
+pub struct Level {
+    pub level: u64
+    pub joints: Vec<u16>
+    pub points: u64
+    pub meshes: Vec<LevelMesh>
+}
+
+@derive(std.Json)
+pub struct Definition {
+    pub joints: Vec<Vec<u16>>
+    pub levels: Vec<Vec<u16>>
+    pub names: Vec<str>
+    pub meshes: Vec<str>
+    pub parents: Vec<u16>
+    pub translation: Vec<f32>
+    pub rotation: Vec<f32>
+}
+
+@derive(std.Json)
+pub struct PartSkin {
+    pub max: u64
+    pub offsets: Vec<u32>
+    pub joints: Vec<u16>
+    pub weights: Vec<f32>
+}
+
+@derive(std.Json)
+pub struct Part {
+    pub name: str
+    pub points: u64
+    pub position: Vec<f32>
+    pub uv: Vec<f32>
+    pub normal: Vec<f32>
+    pub vertex: Vec<u32>
+    pub texture: Vec<u32>
+    pub direction: Vec<u32>
+    pub polygons: u64
+    pub triangles: Vec<u32>
+    pub skin: PartSkin
+}
+
+pub struct Model {
+    pub kind: str
+    pub name: str
+    pub levels: Vec<Level>
+    pub def: Definition
+    pub parts: Vec<Vec<u8>>
+}
+
+@derive(std.Json)
+pub struct ModelRecord {
+    pub kind: str
+    pub name: str
+    pub levels: Vec<Level>
+    pub def: Definition
+}
+
+@derive(std.Json)
+priv struct ModelInput {
+    pub kind: str
+    pub bytes: Vec<u8>
+}
+
+@derive(std.Json)
+priv struct LevelInput {
+    pub kind: str
+    pub bytes: Vec<u8>
+    pub level: u64
+}
+
+priv fn model_count(mut r: humanoit.dna.Reader, max: u64) -> u64 fails { humanoit.dna.DnaError } {
+    let n = r.u32()?.to_u64()
+    humanoit.dna.require_dna(n <= max, "An array exceeds the expected assembly limits.")?
+    n
+}
+
+priv fn model_shorts(mut r: humanoit.dna.Reader, max: u64 = 4096) -> Vec<u16> fails { humanoit.dna.DnaError } {
+    let n = model_count(mut r, max)?
+    let out = Vec.filled<u16>(n, 0)
+    let i: u64 = 0
+    while i < n {
+        out[i] = r.u16()?
+        i += 1
+    }
+    out
+}
+
+priv fn model_mapping(mut r: humanoit.dna.Reader) -> Vec<Vec<u16>> fails { humanoit.dna.DnaError } {
+    let ids = model_shorts(mut r, 8)?
+    let list_count = model_count(mut r, 8)?
+    let lists: Vec<Vec<u16>> = Vec.with_capacity(list_count)
+    let index: u64 = 0
+    while index < list_count {
+        lists.push(model_shorts(mut r, 4096)?)
+        index += 1
+    }
+    let out: Vec<Vec<u16>> = Vec.with_capacity(ids.len())
+    for id in ids {
+        if id.to_u64() >= lists.len() {
+            fail humanoit.dna.DnaError { message: "Body DNA · Invalid level mapping." }
+        }
+        out.push(lists[id.to_u64()].clone())
+    }
+    out
+}
+
+priv fn model_text_list(mut r: humanoit.dna.Reader) -> Vec<str> fails { humanoit.dna.DnaError } {
+    let n = model_count(mut r, 4096)?
+    let out: Vec<str> = Vec.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        out.push(r.text()?)
+        i += 1
+    }
+    out
+}
+
+priv fn model_definition(bytes: [u8], face: bool) -> Definition fails { humanoit.dna.DnaError } {
+    let r = humanoit.dna.Reader.new(bytes)
+    let joints = model_mapping(mut r)?
+    let _ignored1 = model_mapping(mut r)?
+    let _ignored2 = model_mapping(mut r)?
+    let levels = model_mapping(mut r)?
+    let _list1 = model_text_list(mut r)?
+    let _list2 = model_text_list(mut r)?
+    let names = model_text_list(mut r)?
+    let _list3 = model_text_list(mut r)?
+    let _list4 = model_text_list(mut r)?
+    let meshes = model_text_list(mut r)?
+    r.expect(0)?
+    r.expect(0)?
+    let parents = model_shorts(mut r, 4096)?
+    let n = names.len()
+    let expected_joints: u64 = if face { 870 } else { 342 }
+    humanoit.dna.require_dna(n == expected_joints && parents.len() == n, "Unexpected bind skeleton.")?
+    let expected_levels: u64 = if face { 8 } else { 4 }
+    humanoit.dna.require_dna(levels.len() == expected_levels && levels.len() == joints.len(), "Unexpected number of levels.")?
+    let translation = r.xyz(n)?
+    let rotation = r.xyz(n)?
+    let i: u64 = 1
+    while i < n {
+        humanoit.dna.require_dna(parents[i].to_u64() < i, "Invalid parent in bind pose.")?
+        i += 1
+    }
+    r.done()?
+    Definition { joints, levels, names, meshes, parents, translation, rotation }
+}
+
+priv fn model_vectors(mut r: humanoit.dna.Reader, n: u64, max: f64) -> Vec<f32> fails { humanoit.dna.DnaError } {
+    let out = Vec.filled<f32>(n * 3, 0.0)
+    for axis in 0..3 {
+        if axis > 0 {
+            r.expect(n)?
+        }
+        let i: u64 = axis
+        while i < out.len() {
+            out[i] = r.float(max)?.to_f32()
+            i += 3
+        }
+    }
+    out
+}
+
+priv fn model_indices(mut r: humanoit.dna.Reader, n: u64, limit: u64) -> Vec<u32> fails { humanoit.dna.DnaError } {
+    r.expect(n)?
+    let out = Vec.filled<u32>(n, 0)
+    let j: u64 = 0
+    while j < n {
+        let value = r.u32()?
+        if value.to_u64() >= limit {
+            fail humanoit.dna.DnaError { message: "Body DNA · Vertex layout points outside the mesh." }
+        }
+        out[j] = value
+        j += 1
+    }
+    out
+}
+
+priv fn model_read_part(bytes: [u8], name: str, n_joints: u64) -> Part fails { humanoit.dna.DnaError } {
+    let r = humanoit.dna.Reader.new(bytes)
+    let points = model_count(mut r, 60_000)?
+    let position = model_vectors(mut r, points, 2000.0)?
+    let n = model_count(mut r, 75_000)?
+    let uv = Vec.filled<f32>(n * 2, 0.0)
+    let i: u64 = 0
+    while i < n {
+        uv[2 * i] = r.float()?.to_f32()
+        i += 1
+    }
+    r.expect(n)?
+    let i2: u64 = 0
+    while i2 < n {
+        uv[2 * i2 + 1] = r.float()?.to_f32()
+        i2 += 1
+    }
+    let normals = model_count(mut r, 75_000)?
+    let normal = model_vectors(mut r, normals, 1.01)?
+    let size = model_count(mut r, 80_000)?
+    r.p -= 4
+    let vertex = model_indices(mut r, size, points)?
+    let texture = model_indices(mut r, size, n)?
+    let direction = model_indices(mut r, size, normals)?
+    let polygons = model_count(mut r, 125_000)?
+    let storage = Vec.filled<u32>(polygons * 6, 0)
+    let k: u64 = 0
+    let poly: u64 = 0
+    while poly < polygons {
+        let degree = r.u32()?
+        let a = r.u32()?
+        let b = r.u32()?
+        let c = r.u32()?
+        let valid = (degree == 3 || degree == 4) &&
+            a.to_u64() < size && b.to_u64() < size && c.to_u64() < size
+        humanoit.dna.require_dna(valid, "Invalid triangle.")?
+        storage[k] = a
+        storage[k + 1] = b
+        storage[k + 2] = c
+        k += 3
+        if degree == 4 {
+            let d = r.u32()?
+            humanoit.dna.require_dna(d.to_u64() < size, "Invalid quad.")?
+            storage[k] = a
+            storage[k + 1] = c
+            storage[k + 2] = d
+            k += 3
+        }
+        poly += 1
+    }
+    let limit = r.u16()?.to_u64()
+    humanoit.dna.require_dna(limit >= 1 && limit <= 16, "Unexpected skin influence limit.")?
+    r.expect(points)?
+    let capacity = points * limit
+    let offsets = Vec.filled<u32>(points + 1, 0)
+    let joints = Vec.filled<u16>(capacity, 0)
+    let weights = Vec.filled<f32>(capacity, 0.0)
+    let current: u64 = 0
+    let max_used: u64 = 0
+    let vertex_index: u64 = 0
+    while vertex_index < points {
+        let used = model_count(mut r, limit)?
+        if used > max_used { max_used = used }
+        let sum: f64 = 0.0
+        let j: u64 = current
+        while j < current + used {
+            let value = r.float(1.01)?
+            let weight = value.to_f32()
+            weights[j] = weight
+            let rounded = weight.to_f64()
+            sum += rounded
+            humanoit.dna.require_dna(rounded >= 0.0, "Invalid skin weight.")?
+            j += 1
+        }
+        humanoit.dna.require_dna((sum - 1.0).abs() < 0.002, "Invalid skin influence sum.")?
+        r.expect(used)?
+        let j2: u64 = current
+        while j2 < current + used {
+            let joint = r.u16()?
+            joints[j2] = joint
+            humanoit.dna.require_dna(joint.to_u64() < n_joints, "Invalid joint binding.")?
+            j2 += 1
+        }
+        current += used
+        offsets[vertex_index + 1] = current.to_u32()
+        vertex_index += 1
+    }
+    r.expect(0)?
+    r.done()?
+    Part {
+        name: name.clone(),
+        points,
+        position,
+        uv,
+        normal,
+        vertex,
+        texture,
+        direction,
+        polygons,
+        triangles: storage.view_of()[0..k].to_vec(),
+        skin: PartSkin {
+            max: max_used,
+            offsets,
+            joints: joints.view_of()[0..current].to_vec(),
+            weights: weights.view_of()[0..current].to_vec()
+        }
+    }
+}
+
+priv fn model_layer_index(dir: humanoit.dna.Directory, key: str) -> u64 fails { humanoit.dna.DnaError } {
+    if dir.layer_index(key) is .Some(index) { return index }
+    fail humanoit.dna.DnaError { message: "Body DNA · Missing or incompatible ${key} layer." }
+}
+
+pub fn read_model(bytes: [u8], kind: str) -> Model fails { humanoit.dna.DnaError } {
+    let dir = humanoit.dna.directory(bytes)?
+    let face = kind == "Head"
+    let desc_index = model_layer_index(dir, "desc")?
+    let desc = humanoit.dna.descriptor(dir.layers[desc_index].payload.view_of(), if face { 8 } else { 4 })?
+    let defn_index = model_layer_index(dir, "defn")?
+    let def = model_definition(dir.layers[defn_index].payload.view_of(), face)?
+    let geom_index = model_layer_index(dir, "geom")?
+    let r = humanoit.dna.Reader.new(dir.layers[geom_index].payload.view_of())
+    r.expect(def.meshes.len())?
+    let parts: Vec<Vec<u8>> = Vec.with_capacity(def.meshes.len())
+    let mesh_index: u64 = 0
+    while mesh_index < def.meshes.len() {
+        let size = r.u32()?.to_u64()
+        parts.push(r.take(size)?)
+        mesh_index += 1
+    }
+    r.done()?
+    let levels: Vec<Level> = Vec.with_capacity(def.levels.len())
+    let level_index: u64 = 0
+    while level_index < def.levels.len() {
+        let ids = def.levels[level_index].clone()
+        let meshes: Vec<LevelMesh> = Vec.with_capacity(ids.len())
+        let id_index: u64 = 0
+        while id_index < ids.len() {
+            let index = ids[id_index].to_u64()
+            if index >= parts.len() {
+                fail humanoit.dna.DnaError { message: "Body DNA · A detail level references an invalid mesh." }
+            }
+            let part_reader = humanoit.dna.Reader.new(parts[index].view_of())
+            let points = part_reader.u32()?.to_u64()
+            meshes.push(LevelMesh { index, name: def.meshes[index].clone(), points })
+            id_index += 1
+        }
+        let total: u64 = 0
+        for mesh in meshes {
+            total += mesh.points
+        }
+        levels.push(Level {
+            level: level_index,
+            joints: def.joints[level_index].clone(),
+            points: total,
+            meshes
+        })
+        level_index += 1
+    }
+    Model { kind: kind.clone(), name: desc.name.clone(), levels, def, parts }
+}
+
+pub fn Model.read(m: Model, level: u64) -> Vec<Part> fails { humanoit.dna.DnaError } {
+    if level >= m.levels.len() {
+        fail humanoit.dna.DnaError { message: "Body DNA · This detail level does not exist." }
+    }
+    let selected = m.levels[level].clone()
+    let out: Vec<Part> = Vec.with_capacity(selected.meshes.len())
+    for mesh in selected.meshes {
+        if mesh.index >= m.parts.len() {
+            fail humanoit.dna.DnaError { message: "Body DNA · A detail level references an invalid mesh." }
+        }
+        out.push(model_read_part(m.parts[mesh.index].view_of(), mesh.name, m.def.names.len())?)
+    }
+    out
+}
+
+priv fn model_record(m: Model) -> ModelRecord {
+    ModelRecord {
+        kind: m.kind.clone(),
+        name: m.name.clone(),
+        levels: m.levels.clone(),
+        def: m.def.clone()
+    }
+}
+
+priv fn model_request(
+    operation: str,
+    doc: std.json.Cursor
+) -> Option<str> fails { humanoit.dna.DnaError, std.json.Bad } {
+    match operation {
+        "read_model" => {
+            let input = doc.decode<ModelInput>()?
+            let model = read_model(input.bytes, input.kind)?
+            .Some(std.json.encode(model_record(model)))
+        },
+        "read_level" => {
+            let input = doc.decode<LevelInput>()?
+            let model = read_model(input.bytes, input.kind)?
+            let parts = Model.read(model, input.level)?
+            .Some(std.json.encode(parts))
+        },
+        _ => .None,
+    }
+}
+
+pub fn request(operation: str, input: [u8]) -> Option<str> {
+    let cursor = std.json.Cursor.new(input)
+    let .Some(doc) = cursor.next_doc() ?? .None else { return .None }
+    if !cursor.at_end() { return .None }
+    model_request(operation, doc) ?? .None
+}

@@ -7,7 +7,7 @@ import {readFile} from 'node:fs/promises'
 import {chromium} from 'playwright-core'
 
 async function setup(t,editor='https://editor.test'){
-  const browser=await chromium.launch({channel:'chrome',headless:true})
+  const browser=await chromium.launch({channel:process.env.COMPANION_CHANNEL||undefined,headless:true})
   t.after(()=>browser.close())
   const page=await browser.newPage()
   page.setDefaultTimeout(12000)
@@ -24,6 +24,9 @@ async function setup(t,editor='https://editor.test'){
     if(pathname==='/')return route.fulfill({contentType:'text/html',
       body:'<title>Companion test</title><script type="importmap">{"imports":{"fflate":"/fflate.js"}}</script><script src="/icons.js"></script>'})
     const script=body=>route.fulfill({contentType:'text/javascript',body})
+    if(pathname==='/output/blood/humanoit.wasm')return route.fulfill({
+      contentType:'application/wasm',body:await readFile('output/blood/humanoit.wasm'),
+    })
     if(pathname==='/fflate.js')return script(await readFile('node_modules/fflate/esm/browser.js'))
     if(pathname==='/icons.js')return script(await readFile('node_modules/lucide/dist/umd/lucide.min.js'))
     if(pathname.endsWith('.css'))return script('')
@@ -46,7 +49,9 @@ async function setup(t,editor='https://editor.test'){
       }}}
       return popup
     }
+    const asset=window.fetch.bind(window)
     window.fetch=async(url,{headers,method='GET'}={})=>{
+      if(url instanceof URL&&url.origin===location.origin&&url.pathname==='/output/blood/humanoit.wasm')return asset(url)
       if(url==='/companion/manifest.json'){
         if(!window.release)return new Response(null,{status:404})
         window.manifests=(window.manifests||0)+1

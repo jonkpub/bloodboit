@@ -1,12 +1,17 @@
+import {request} from '../blood.js'
 import {CommandError} from './errors.js'
 import {projectStore} from '../app/project-catalog.js'
 import {isRigged} from '../rig/modes.js'
-import {validAsset} from '../platform/project-file.js'
+
+function decide(operation,data){
+  const result=request('autofiles.'+operation,data)
+  if(result?.ok===false)throw new CommandError(result.error)
+  return result
+}
 
 export async function run(ctx,name,args,{signal,progress,guard}){
   signal.throwIfAborted()
-  if(!projectStore||projectStore.connected===false)
-    throw new CommandError('Choose and authorize a Projects folder in Open or Save As, or set HUMANOIT_PROJECTS for Companion.')
+  decide('file_store',{connected:!!projectStore&&projectStore.connected!==false})
   const folderId=projectStore.id
   const current=()=>ctx.origin.folderId===folderId?ctx.origin.file??null:null
   switch(name){
@@ -14,49 +19,32 @@ export async function run(ctx,name,args,{signal,progress,guard}){
       const {importBeard}=await import('./import-beard.js')
       const {groomRevision,forgetBrushView}=await import('./face-groom.js')
       guard()
-      if(ctx.s.engine!=='epic'||!ctx.body?.head||!ctx.model?.head)throw new CommandError('Choose a character with a fitted face.')
+      decide('file_face',{epic:ctx.s.engine==='epic',body:!!ctx.body?.head,model:!!ctx.model?.head})
       const result=await importBeard(ctx,args,guard,groomRevision)
       if(result.applied)forgetBrushView(ctx)
       return result
     }
     case 'humanoit_list_projects':{
       const rows=await projectStore.list()
-      const start=args.offset??0,end=start+100
-      return {files:rows.map(row=>row.file).sort().slice(start,end),
-        nextOffset:end<rows.length?end:null,current:current()}
+      return decide('project_page',{rows:rows.map(row=>row.file),offset:args.offset??0,current:current()})
     }
     case 'humanoit_open_project':{
       progress('Opening project…')
       const opened=await ctx.files.open({file:args.name,folderId},signal)
-      if(!opened||current()!==args.name)throw new CommandError('Could not open this file. Check the project list and any editor warnings.')
-      return {file:current()}
+      return {file:decide('file_open',{name:args.name,opened:!!opened,current:current()})}
     }
     case 'humanoit_save_project':{
-      if(args.expectedFile!==undefined&&current()!==args.expectedFile)
-        throw new CommandError('The active project changed. Nothing was saved. Verify the working copy with humanoit_list_projects.')
-      if(!args.name&&(!current()?.endsWith('.humanoit')||!ctx.origin.version))
-        throw new CommandError('Supply a new name to save this document as a .humanoit project.')
-      if(args.mode&&(!args.expectedFile?.endsWith('.humanoit')||!ctx.origin.version||
-        (args.mode==='checkpoint')!==!!args.name))throw new CommandError('Verify the active working file and save mode.')
-      progress(args.mode==='autosave'?'Checking project recovery…':'Saving project…')
+      const plan=decide('save_plan',{...args,current:current(),versioned:!!ctx.origin.version})
+      progress(plan.action==='autosave'?'Checking project recovery…':'Saving project…')
+      let status
       try{
-        if(args.mode==='autosave'){
-          const status=await ctx.files.queueSave(signal)
-          return {file:args.expectedFile,status}
-        }
-        if(args.mode==='checkpoint'){
-          await ctx.files.checkpoint(args.name,signal)
-          return {file:args.name+'.humanoit',status:'saved'}
-        }
-        await ctx.files.saveProject(args.name,signal)
-        if(args.mode==='flush')return {file:args.expectedFile,status:'saved'}
+        if(plan.action==='autosave')status=await ctx.files.queueSave(signal)
+        else if(plan.action==='checkpoint')await ctx.files.checkpoint(plan.name,signal)
+        else await ctx.files.saveProject(plan.name??undefined,signal)
+      }catch(error){
+        return decide('save_finish',{...plan,failed:true,conflict:error.status===409})
       }
-      catch(e){
-        if(e.status===409)throw new CommandError('That name is taken or the file changed on disk. Save As with a new name.')
-        if(args.mode==='autosave')throw new CommandError('Autosave could not be verified. Check the working file and flush before continuing.')
-        throw new CommandError('Could not save. Check folder permissions and editor warnings.')
-      }
-      return {file:current()}
+      return decide('save_finish',{...plan,current:current(),status})
     }
     case 'humanoit_export':return exportGlb(ctx,args,folderId,signal,progress)
     default:throw new CommandError('Unknown file operation.')
@@ -64,17 +52,15 @@ export async function run(ctx,name,args,{signal,progress,guard}){
 }
 
 async function exportGlb(ctx,{preset,name,textureSize=ctx.resolution,textures,boneNames,hair,cards},folderId,signal,progress){
-  if(preset!=='rigged'&&ctx.s.engine!=='epic')
-    throw new CommandError('This character supports the rigged preset only.')
-  if(preset==='animation'&&!isRigged(ctx.s))
-    throw new CommandError('Build the animation rig in Pose → Rigging first.')
+  const capabilities={preset,epic:ctx.s.engine==='epic',rigged:preset==='animation'&&isRigged(ctx.s)}
+  const format=decide('export_check',capabilities)
   const {pendingExportTerms}=await import('../app/download.js')
   signal.throwIfAborted()
-  const terms=pendingExportTerms(ctx,preset==='rigged'?'glb':preset)
+  const terms=pendingExportTerms(ctx,format)
   if(terms.length){
-    // Show the first notice without waiting, so MCP can report the blocker immediately.
+    // Show the first notice without waiting so MCP can immediately report the blocker.
     terms[0]()
-    throw new CommandError(`Accept the ${terms.map(term=>term.title).join(' and ')} in the editor, then retry.`)
+    decide('export_check',{...capabilities,terms:terms.map(term=>term.title)})
   }
   const result=await ctx.task('Preparing GLB export…',async()=>{
     const {exportAsset}=await import('../app/export.js')
@@ -83,26 +69,27 @@ async function exportGlb(ctx,{preset,name,textureSize=ctx.resolution,textures,bo
     try{
       ctx.resolution=textureSize
       progress('Preparing GLB…')
-      return await exportAsset(ctx,preset==='rigged'?'glb':preset,async(data,suggested)=>{
-        const file=name?name+'.glb':suggested
-        if(!validAsset(file)||!file.endsWith('.glb'))throw new CommandError('Supply a valid export name.')
+      return await exportAsset(ctx,format,async(data,suggested)=>{
+        const file=decide('export_name',{name,suggested})
         const bytes=data instanceof Uint8Array?data:new Uint8Array(data)
         signal.throwIfAborted()
         progress('Writing GLB to Projects…')
         const saved=await projectStore.saveGlb(file,bytes,folderId,signal)
-        if(saved.file!==file||!saved.version)throw Error('Could not verify GLB.')
+        const receipt=decide('export_finish',{
+          file,bytes:bytes.byteLength,preset,textures,textureSize,hair,cards,
+          saved:saved.file,versioned:!!saved.version,
+        })
         ctx.notify('Exported '+file+' to Projects.')
-        return {file,bytes:bytes.byteLength,preset,...(textures==='none'?{textures}:{textureSize}),...(hair&&{hair}),...(cards&&{cards})}
+        return receipt
       },{names:boneNames,textures:textures!=='none',hair,cards})
     }catch(error){
       if(error instanceof CommandError)return error
-      if(error.status===409)return new CommandError('Choose a new export name. Existing files are never replaced.')
-      if(error.status===413)return new CommandError('GLB exceeds 256 MB. Reduce the texture size.')
+      if(error.status===409||error.status===413)
+        return new CommandError(request('autofiles.export_error',{kind:'status',status:error.status}).error)
       throw error
     }finally{ctx.resolution=resolution}
   })
   if(result instanceof CommandError)throw result
-  if(result===false)throw new CommandError('Export cancelled in the editor.')
-  if(!result)throw new CommandError('Could not export the GLB. Check editor warnings.')
+  if(!result)return decide('export_error',{kind:result===false?'cancelled':'missing'})
   return result
 }

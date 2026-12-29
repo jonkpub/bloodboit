@@ -1,0 +1,123 @@
+// Port of services/gcloud.mjs
+namespace humanoit.assets
+
+pub const GCLOUD_COMMAND: str = "gcloud auth print-access-token"
+pub const GCLOUD_SIGN_IN_MESSAGE: str = "Sign in to gcloud for the selected Gemini project."
+
+pub struct GcloudOptions {
+    pub env_path: Option<str> = .None
+    pub aborted: bool = false
+}
+
+pub struct GcloudCommandRequest {
+    pub command: str
+    pub windows_hide: bool
+    pub env_path: Option<str>
+    pub aborted: bool
+}
+
+pub struct GcloudExecResponse {
+    pub stdout: str
+    pub failed: bool
+    pub aborted: bool = false
+}
+
+@derive(Eq, Copy)
+pub enum GcloudError {
+    SignIn
+}
+
+pub enum GcloudOutcome {
+    Token { value: str }
+    Failed { message: str }
+}
+
+@derive(std.Json)
+pub struct GcloudCommandView {
+    pub command: str
+    pub windowsHide: bool
+    pub envPath: str
+    pub hasEnvPath: bool
+    pub aborted: bool
+}
+
+@derive(std.Json)
+pub struct GcloudTokenView {
+    pub ok: bool
+    pub token: str
+}
+
+@derive(std.Json)
+pub struct GcloudErrorView {
+    pub ok: bool
+    pub error: str
+}
+
+pub fn gcloud_error_message(error: GcloudError) -> str {
+    match error {
+        .SignIn => GCLOUD_SIGN_IN_MESSAGE,
+    }
+}
+
+/// Needs a shell: on Windows gcloud is a .cmd script, which execFile cannot start.
+pub fn gcloud_command(options: GcloudOptions) -> GcloudCommandRequest {
+    GcloudCommandRequest {
+        command: GCLOUD_COMMAND,
+        windows_hide: true,
+        env_path: options.env_path.clone(),
+        aborted: options.aborted,
+    }
+}
+
+pub fn gcloud_handle_result(request: GcloudCommandRequest, response: GcloudExecResponse) -> GcloudOutcome {
+    if request.aborted || response.aborted || response.failed {
+        return .Failed { message: GCLOUD_SIGN_IN_MESSAGE }
+    }
+    .Token { value: response.stdout.trim().clone() }
+}
+
+pub fn gcloud_token(request: GcloudCommandRequest, response: GcloudExecResponse) -> str fails { GcloudError } {
+    match gcloud_handle_result(request, response) {
+        .Token { value } => value,
+        .Failed { message } => {
+            let _ = message
+            fail .SignIn
+        },
+    }
+}
+
+priv fn gcloud_request(operation: str, request: std.json.Cursor) -> Option<str> fails { std.json.Bad } {
+    if !(request.kind()? is .Object) { return .None }
+    if operation == "command" {
+        let env_path = request.opt_str("envPath")?
+        let aborted = request.opt_bool("aborted")? ?? false
+        let command = gcloud_command(GcloudOptions { env_path, aborted })
+        let view = GcloudCommandView {
+            command: command.command.clone(),
+            windowsHide: command.windows_hide,
+            envPath: command.env_path.clone() ?? "",
+            hasEnvPath: command.env_path.is_some(),
+            aborted: command.aborted,
+        }
+        return .Some(std.json.encode(view))
+    }
+    if operation == "token" {
+        let stdout = request.opt_str("stdout")? ?? ""
+        let failed = request.opt_bool("failed")? ?? false
+        let aborted = request.opt_bool("aborted")? ?? false
+        let command = gcloud_command(GcloudOptions { env_path: .None, aborted })
+        match gcloud_handle_result(command, GcloudExecResponse { stdout, failed, aborted }) {
+            .Token { value } => .Some(std.json.encode(GcloudTokenView { ok: true, token: value })),
+            .Failed { message } => .Some(std.json.encode(GcloudErrorView { ok: false, error: message })),
+        }
+    } else {
+        .None
+    }
+}
+
+pub fn gcloud_request_json(operation: str, input: [u8]) -> Option<str> {
+    let cursor = std.json.Cursor.new(input)
+    let .Some(doc) = cursor.next_doc() ?? .None else { return .None }
+    if !cursor.at_end() { return .None }
+    gcloud_request(operation, doc) ?? .None
+}

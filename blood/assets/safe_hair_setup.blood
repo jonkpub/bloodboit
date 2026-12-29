@@ -1,0 +1,1042 @@
+// Port of services/safe-hair-setup.mjs
+namespace humanoit.assets
+
+pub const HAIR_SETUP_BACKENDS: [str; 3] = ["metal", "cuda", "cpu"]
+pub const HAIR_SETUP_TIMEOUT_MS: u64 = 2100000
+pub const HAIR_SETUP_MAX_BUFFER: u64 = 524288
+
+pub enum HairSetupError {
+    Message { text: str }
+}
+
+pub struct HairHomeEnv {
+    pub humanoit_home: Option<str> = .None
+    pub humanoit_projects: Option<str> = .None
+    pub home: str = ""
+    pub platform: str = "darwin"
+    pub arch: str = "arm64"
+    pub cwd: str = ""
+    pub localappdata: Option<str> = .None
+    pub safe_hair_override: Option<str> = .None
+    pub process_path: Option<str> = .None
+    pub system_root: Option<str> = .None
+    pub windir: Option<str> = .None
+    pub system_drive: Option<str> = .None
+    pub comspec: Option<str> = .None
+}
+
+pub struct HairWorkerOptions {
+    pub cwd: str
+    pub env: Vec<(str, str)>
+    pub windows_hide: bool
+    pub kill_signal: str
+    pub max_buffer: u64
+}
+
+pub struct HairSetupProcessPlan {
+    pub program: str
+    pub args: Vec<str>
+    pub cwd: str
+    pub env: Vec<(str, str)>
+    pub windows_hide: bool
+    pub kill_signal: str
+    pub max_buffer: u64
+    pub timeout_ms: u64
+}
+
+pub struct HairSetupFileInfo {
+    pub is_file: bool
+    pub size: u64
+}
+
+pub struct HairInstalledProbe {
+    pub python_executable: bool = false
+    pub worker_complete: bool = false
+    pub templates_complete: Vec<bool> = []
+    pub assets_complete: bool = false
+    pub external_complete: Vec<bool> = []
+}
+
+pub struct HairCheckReady {
+    pub backend: Option<str> = .None
+    pub message: Option<str> = .None
+}
+
+pub struct HairCheckState {
+    pub ready: Option<HairCheckReady> = .None
+    pub problem: Option<str> = .None
+    pub progress: Vec<str> = []
+}
+
+pub enum HairCheckLineOutcome {
+    Ready
+    Problem
+    Progress { message: str }
+    Ignored
+}
+
+pub struct HairCheckFailure {
+    pub killed: bool = false
+    pub signal_aborted: bool = false
+}
+
+pub enum HairCheckResult {
+    Ready { backend: Option<str> }
+    Aborted
+    Timeout { message: str }
+    Failed { message: str }
+    Incomplete { message: str }
+}
+
+pub enum HairOwnerProbe {
+    Alive
+    Dead
+    Permission
+    Unknown
+}
+
+pub enum HairClaimDecision {
+    Write
+    RemoveStaleThenWrite
+    Rejected { message: str }
+    WriteError { code: str }
+}
+
+pub struct HairSetupRunning {
+    pub cancel_id: Option<str> = .None
+    pub message: str = ""
+    pub bytes: Option<u64> = .None
+    pub total_bytes: Option<u64> = .None
+}
+
+pub struct HairSetupState {
+    pub home: str
+    pub managed: bool
+    pub unsupported: str
+    pub problem: Option<str>
+    pub damaged: Option<u64>
+    pub running: Option<HairSetupRunning>
+    pub lock_owner_alive: bool
+    pub receipt_exists: bool
+    pub receipt_ok: bool
+    pub receipt_backend: Option<str>
+    pub receipt_mtime_ms: Option<u64>
+    pub installed_managed: bool
+    pub installed_external: bool
+}
+
+pub struct HairSetupStatus {
+    pub state: str
+    pub source: Option<str>
+    pub message: Option<str>
+    pub backend: Option<str>
+    pub cancel_id: Option<str>
+    pub bytes: Option<u64>
+    pub total_bytes: Option<u64>
+    pub include_package: bool
+}
+
+pub struct HairSetupFailure {
+    pub code: Option<str> = .None
+    pub message: str = ""
+}
+
+pub enum HairSetupStartInput {
+    Cancel { id: str, key_count: u64 }
+    Setup { accepted: bool, revision: str, key_count: u64 }
+    Invalid
+}
+
+pub enum HairSetupStartDecision {
+    Error { message: str }
+    Status { status: HairSetupStatus }
+    Begin { state: HairSetupState, cancel_id: str }
+}
+
+pub enum HairPrepareDecision {
+    Unchanged
+    Ready
+    Aborted
+    Failed { state: HairSetupState, message: str }
+}
+
+pub enum HairInstallFinishDecision {
+    RecordReceipt { state: HairSetupState, backend: str }
+    Failed { state: HairSetupState, failure: HairSetupFailure }
+}
+
+@derive(std.Json)
+pub struct HairSetupEnvKeyValue {
+    pub name: str
+    pub value: str
+}
+
+@derive(std.Json)
+pub struct HairSetupHomeView {
+    pub managedHome: str
+    pub externalHome: str
+    pub hasExternal: bool
+}
+
+@derive(std.Json)
+pub struct HairSetupClaimView {
+    pub decision: str
+    pub message: str
+}
+
+@derive(std.Json)
+pub struct HairSetupOwnerView {
+    pub alive: bool
+}
+
+@derive(std.Json)
+pub struct HairSetupWorkerOptionsView {
+    pub cwd: str
+    pub env: Vec<HairSetupEnvKeyValue>
+    pub windowsHide: bool
+    pub killSignal: str
+    pub maxBuffer: u64
+}
+
+@derive(std.Json)
+pub struct HairSetupLineView {
+    pub outcome: str
+    pub message: str
+    pub backend: str
+    pub progressCount: u64
+}
+
+@derive(std.Json)
+pub struct HairSetupMessagesView {
+    pub provision: Vec<str>
+    pub builderArgs: Vec<str>
+    pub workerArgs: Vec<str>
+}
+
+@derive(std.Json)
+pub struct HairSetupFailureView {
+    pub message: str
+}
+
+pub fn hair_setup_error_message(error: HairSetupError) -> str {
+    match error {
+        .Message { text } => text.clone(),
+    }
+}
+
+pub fn hair_setup_worker_path(repo_root: str) -> str {
+    std.path.join(std.path.join(repo_root, "scripts"), std.path.join("hair-studio", "safe-hair.py"))
+}
+
+pub fn hair_setup_builder_path(repo_root: str) -> str {
+    std.path.join(std.path.join(repo_root, "scripts"), std.path.join("hair-studio", "build-safe-template.py"))
+}
+
+pub fn hair_setup_external_files() -> Vec<str> {
+    [
+        "model/source/SAFE-Hair/safe_hair/wild.py",
+        "features/dinov2/models/vision_transformer.py",
+        "assets/safehair_hair20k.pt",
+        "assets/curl_bank.npz",
+        "assets/face_landmarker.task",
+        "assets/face-parsing/config.json",
+        "assets/face-parsing/preprocessor_config.json",
+        "assets/face-parsing/model.safetensors",
+    ]
+}
+
+priv fn hair_setup_flavor(platform: str) -> std.path.PathFlavor {
+    if platform == "win32" { .Windows } else { .Posix }
+}
+
+priv fn hair_setup_pjoin(platform: str, base: str, child: str) -> str {
+    std.path.join_in(hair_setup_flavor(platform), base, child)
+}
+
+priv fn hair_setup_join3(platform: str, a: str, b: str, c: str) -> str {
+    hair_setup_pjoin(platform, hair_setup_pjoin(platform, a, b), c)
+}
+
+priv fn hair_setup_resolve(platform: str, base: str, path: str) -> str {
+    if std.path.is_abs_in(hair_setup_flavor(platform), path) {
+        std.path.normalize_in(hair_setup_flavor(platform), path)
+    } else {
+        std.path.normalize_in(hair_setup_flavor(platform), hair_setup_pjoin(platform, base, path))
+    }
+}
+
+priv fn hair_setup_non_empty(value: Option<str>) -> Option<str> {
+    match value {
+        .Some(text) if !text.is_empty() => .Some(text.clone()),
+        _ => .None,
+    }
+}
+
+priv fn hair_setup_is_sep(b: u8) -> bool {
+    b == 47u8 || b == 92u8
+}
+
+priv fn hair_setup_absolute_root(value: str, platform: str) -> bool {
+    if platform != "win32" { return value.starts_with("/") }
+    if value.len() < 2 { return false }
+    if hair_setup_is_sep(value.byte(0)) && hair_setup_is_sep(value.byte(1)) { return true }
+    if value.len() < 3 { return false }
+    let c = value.byte(0)
+    let letter = (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8)
+    letter && value.byte(1) == 58u8 && hair_setup_is_sep(value.byte(2))
+}
+
+/// The safeHair fragment of services/humanoit-home.mjs humanoitPaths().
+pub fn hair_setup_managed_home(
+    env: HairHomeEnv,
+    exists_current: bool,
+    exists_legacy: bool,
+) -> str fails { HairSetupError } {
+    let env_home = hair_setup_non_empty(env.humanoit_home)
+    if env_home is .Some(value) {
+        if !hair_setup_absolute_root(value, env.platform) {
+            fail .Message { text: "HUMANOIT_HOME requires an absolute path." }
+        }
+    }
+    let explicit_home = env_home.is_some()
+    let default_root = hair_setup_pjoin(env.platform, env.home, "Humanoit")
+    let root = match env_home {
+        .Some(value) => hair_setup_resolve(env.platform, default_root, value),
+        .None => default_root,
+    }
+    let current = hair_setup_join3(env.platform, root, "Runtimes", "safe-hair")
+    let legacy: Option<str> = if env.platform == "darwin" {
+        .Some(hair_setup_pjoin(env.platform,
+            hair_setup_pjoin(env.platform,
+                hair_setup_pjoin(env.platform,
+                    hair_setup_pjoin(env.platform, env.home, "Library"),
+                    "Application Support"),
+                "Humanoit"),
+            "safe-hair"))
+    } else if env.platform == "win32" {
+        let local = match hair_setup_non_empty(env.localappdata) {
+            .Some(value) => value,
+            .None => hair_setup_join3(env.platform, env.home, "AppData", "Local"),
+        }
+        .Some(hair_setup_pjoin(env.platform, hair_setup_pjoin(env.platform, local, "Humanoit"), "safe-hair"))
+    } else { .None }
+    let base = if explicit_home {
+        current
+    } else {
+        let mut_selected = current
+        match legacy {
+            .Some(old) => if !exists_current && exists_legacy { mut_selected = old } else {},
+            .None => {}
+        }
+        mut_selected
+    }
+    let version = "v1-${env.arch}"
+    hair_setup_pjoin(env.platform, base, version)
+}
+
+pub fn hair_setup_external_home(env: HairHomeEnv) -> Option<str> {
+    match hair_setup_non_empty(env.safe_hair_override) {
+        .Some(value) => {
+            let cwd = if env.cwd.is_empty() { "/" } else { env.cwd.clone() }
+            .Some(hair_setup_resolve(env.platform, cwd, value))
+        }
+        .None => .None,
+    }
+}
+
+pub fn hair_setup_complete(info: Option<HairSetupFileInfo>) -> bool {
+    match info {
+        .Some(file) => file.is_file && file.size > 0,
+        .None => false,
+    }
+}
+
+pub fn hair_setup_installed(
+    managed: bool,
+    probe: HairInstalledProbe,
+) -> bool {
+    if !probe.python_executable || !probe.worker_complete { return false }
+    if probe.templates_complete.len() != hair_package_templates().len() { return false }
+    for done in probe.templates_complete {
+        if !done { return false }
+    }
+    if managed { return probe.assets_complete }
+    if probe.external_complete.len() != hair_setup_external_files().len() { return false }
+    for done in probe.external_complete {
+        if !done { return false }
+    }
+    true
+}
+
+priv fn hair_setup_dirname(path: str) -> str {
+    let parent = std.path.parent_in(std.path.host_flavor(), path) catch {
+        std.NotFound { .. } => return ".",
+    }
+    parent
+}
+
+// Keep provider secrets out of child processes. Windows needs SystemRoot and
+// a temp directory even with Python's isolated mode.
+pub fn hair_setup_worker_options(
+    cwd: str,
+    python: str,
+    platform: str,
+    process_path: Option<str>,
+    system_root: Option<str>,
+    windir: Option<str>,
+    system_drive: Option<str>,
+    comspec: Option<str>,
+) -> HairWorkerOptions {
+    let env = Vec.new<(str, str)>()
+    if platform == "darwin" {
+        env.push(("PATH", hair_setup_dirname(python)))
+    } else if process_path is .Some(value) {
+        env.push(("PATH", value.clone()))
+    }
+    env.push(("MPL_IGNORE_SYSTEM_FONTS", "1"))
+    env.push(("MPLBACKEND", "Agg"))
+    env.push(("LANG", "en_US.UTF-8"))
+    env.push(("TMPDIR", cwd.clone()))
+    env.push(("TMP", cwd.clone()))
+    env.push(("TEMP", cwd.clone()))
+    if system_root is .Some(value) {
+        if !value.is_empty() { env.push(("SystemRoot", value.clone())) }
+    }
+    if windir is .Some(value) {
+        if !value.is_empty() { env.push(("WINDIR", value.clone())) }
+    }
+    if system_drive is .Some(value) {
+        if !value.is_empty() { env.push(("SystemDrive", value.clone())) }
+    }
+    if comspec is .Some(value) {
+        if !value.is_empty() { env.push(("ComSpec", value.clone())) }
+    }
+    HairWorkerOptions {
+        cwd: cwd.clone(),
+        env,
+        windows_hide: true,
+        kill_signal: "SIGKILL",
+        max_buffer: HAIR_SETUP_MAX_BUFFER,
+    }
+}
+
+pub fn hair_setup_check_root(home: str, is_builder: bool, tmp_root: str) -> str {
+    if is_builder { std.path.join(home, "assets") } else { tmp_root.clone() }
+}
+
+pub fn hair_setup_check_request(
+    python: str,
+    script: str,
+    args: Vec<str>,
+    home: str,
+    cwd: str,
+    options: HairWorkerOptions,
+) -> HairSetupProcessPlan {
+    let all_args = Vec.new<str>()
+    all_args.push("-IBu")
+    all_args.push(script.clone())
+    for arg in args { all_args.push(arg.clone()) }
+    all_args.push(home.clone())
+    HairSetupProcessPlan {
+        program: python.clone(),
+        args: all_args,
+        cwd: cwd.clone(),
+        env: options.env.clone(),
+        windows_hide: options.windows_hide,
+        kill_signal: options.kill_signal.clone(),
+        max_buffer: options.max_buffer,
+        timeout_ms: HAIR_SETUP_TIMEOUT_MS,
+    }
+}
+
+enum HairCheckParsed {
+    Parsed { stage: Option<str>, message: Option<str>, backend: Option<str> }
+    NotObject
+}
+
+priv fn hair_setup_parse_check_line(line: str) -> Option<HairCheckParsed> fails { std.json.Bad } {
+    let cursor = std.json.Cursor.new(line)
+    let .Some(doc) = cursor.next_doc()? else { return .None }
+    if !cursor.at_end() { return .None }
+    if !(doc.kind()? is .Object) { return .Some(.NotObject) }
+    let stage = doc.opt_str("stage")?
+    let message = doc.opt_str("message")?
+    let backend = doc.opt_str("backend")?
+    .Some(.Parsed { stage, message, backend })
+}
+
+pub fn hair_setup_check_line(mut state: HairCheckState, line: str) -> HairCheckLineOutcome {
+    let parsed = hair_setup_parse_check_line(line) catch {
+        std.json.Bad { .. } => return .Ignored,
+    }
+    match parsed {
+        .None => return .Ignored,
+        .Some(.NotObject) => return .Ignored,
+        .Some(.Parsed { stage, message, backend }) => {
+            if stage is .Some(value) {
+                if value == "ready" {
+                    state.ready = .Some(HairCheckReady { backend, message })
+                    return .Ready
+                }
+                if value == "error" {
+                    state.problem = message
+                    return .Problem
+                }
+            }
+            if message is .Some(text) {
+                state.progress.push(text.clone())
+                return .Progress { message: text }
+            }
+            return .Ignored
+        }
+    }
+}
+
+pub fn hair_setup_check_outcome(
+    state: HairCheckState,
+    failed: bool,
+    failure: HairCheckFailure,
+    label: str,
+) -> HairCheckResult {
+    if failed {
+        if failure.signal_aborted { return .Aborted }
+        if failure.killed { return .Timeout { message: "${label} timed out. Try setup again." } }
+        let problem: Option<str> = match state.problem {
+            .Some(value) => if !value.is_empty() { .Some(value.clone()) } else { .None },
+            .None => .None,
+        }
+        let message = match problem {
+            .Some(value) => value,
+            .None => "${label} failed. Check the local Python installation and retry.",
+        }
+        return .Failed { message }
+    }
+    match state.ready {
+        .Some(ready) => .Ready { backend: ready.backend.clone() },
+        .None => {
+            let problem: Option<str> = match state.problem {
+                .Some(value) => if !value.is_empty() { .Some(value.clone()) } else { .None },
+                .None => .None,
+            }
+            let message = match problem {
+                .Some(value) => value,
+                .None => "${label} did not complete.",
+            }
+            .Incomplete { message }
+        }
+    }
+}
+
+pub fn hair_setup_provision_messages() -> Vec<str> {
+    [
+        "Setting up Python and local dependencies…",
+        "Checking model files…",
+        "Building the head template on this computer…",
+        "Testing the models and compute device…",
+    ]
+}
+
+pub fn hair_setup_provision_checks() -> Vec<Vec<str>> {
+    let out = Vec.new<Vec<str>>()
+    out.push(Vec.new<str>())
+    let probe = Vec.new<str>()
+    probe.push("--probe")
+    out.push(probe)
+    out
+}
+
+pub fn hair_setup_read_owner(content: Option<str>, probe: HairOwnerProbe) -> bool {
+    let text = match content {
+        .Some(value) => value,
+        .None => return false,
+    }
+    let trimmed = text.trim()
+    if trimmed.is_empty() { return false }
+    let number = std.num.parse_f64(trimmed) catch {
+        std.Malformed { .. } => return false,
+    }
+    if !number.is_finite() || number <= 0.0 || number > 9007199254740991.0 { return false }
+    if std.f64.floor(number) != number { return false }
+    match probe {
+        .Alive => true,
+        .Permission => true,
+        .Dead => false,
+        .Unknown => false,
+    }
+}
+
+pub fn hair_setup_claim_plan(
+    owner_alive: bool,
+    lock_exists: bool,
+    lock_age_ms: i64,
+    write_error_code: Option<str>,
+) -> HairClaimDecision {
+    let stale = !owner_alive && lock_exists && lock_age_ms > 5000
+    match write_error_code {
+        .Some(code) => {
+            if code == "EEXIST" {
+                return .Rejected { message: "Another Companion is setting up hair. Check again when it finishes." }
+            }
+            return .WriteError { code: code.clone() }
+        }
+        .None => if stale { .RemoveStaleThenWrite } else { .Write },
+    }
+}
+
+pub fn hair_setup_state(home: str, managed: bool, unsupported: str) -> HairSetupState {
+    HairSetupState {
+        home: home.clone(),
+        managed,
+        unsupported: unsupported.clone(),
+        problem: .None,
+        damaged: .None,
+        running: .None,
+        lock_owner_alive: false,
+        receipt_exists: false,
+        receipt_ok: false,
+        receipt_backend: .None,
+        receipt_mtime_ms: .None,
+        installed_managed: false,
+        installed_external: false,
+    }
+}
+
+pub fn hair_setup_status(state: HairSetupState, platform: str, arch: str) -> HairSetupStatus {
+    if state.running is .Some(running) {
+        return HairSetupStatus {
+            state: "installing",
+            source: .None,
+            message: .Some(running.message.clone()),
+            backend: .None,
+            cancel_id: running.cancel_id.clone(),
+            bytes: running.bytes,
+            total_bytes: running.total_bytes,
+            include_package: false,
+        }
+    }
+    if !state.managed {
+        if state.installed_external {
+            return HairSetupStatus {
+                state: "ready",
+                source: .Some("external"),
+                message: .Some("Using the configured SAFE-Hair runtime."),
+                backend: .None,
+                cancel_id: .None,
+                bytes: .None,
+                total_bytes: .None,
+                include_package: false,
+            }
+        }
+        return HairSetupStatus {
+            state: "unsupported",
+            source: .None,
+            message: .Some("Check HUMANOIT_SAFE_HAIR_HOME or remove the override and restart to run setup."),
+            backend: .None,
+            cancel_id: .None,
+            bytes: .None,
+            total_bytes: .None,
+            include_package: false,
+        }
+    }
+    if !state.unsupported.is_empty() {
+        return HairSetupStatus {
+            state: "unsupported",
+            source: .None,
+            message: .Some(state.unsupported.clone()),
+            backend: .None,
+            cancel_id: .None,
+            bytes: .None,
+            total_bytes: .None,
+            include_package: false,
+        }
+    }
+    if state.lock_owner_alive {
+        return HairSetupStatus {
+            state: "installing",
+            source: .None,
+            message: .Some("Another Companion is setting up hair on this computer…"),
+            backend: .None,
+            cancel_id: .None,
+            bytes: .None,
+            total_bytes: .None,
+            include_package: false,
+        }
+    }
+    let mut_problem: Option<str> = state.problem.clone()
+    if state.receipt_exists {
+        let undamaged = match (state.damaged, state.receipt_mtime_ms) {
+            (.Some(damaged), .Some(current)) => damaged != current,
+            (.Some(_), .None) => true,
+            (.None, .Some(_)) => true,
+            (.None, .None) => false,
+        }
+        if state.receipt_ok && state.installed_managed && undamaged {
+            return HairSetupStatus {
+                state: "ready",
+                source: .None,
+                message: .None,
+                backend: state.receipt_backend.clone(),
+                cancel_id: .None,
+                bytes: .None,
+                total_bytes: .None,
+                include_package: false,
+            }
+        }
+        if mut_problem is .None {
+            mut_problem = .Some("The local hair package is incomplete or outdated. Review setup to repair it.")
+        }
+    }
+    HairSetupStatus {
+        state: if mut_problem.is_some() { "error" } else { "idle" },
+        source: .None,
+        message: mut_problem,
+        backend: .None,
+        cancel_id: .None,
+        bytes: .None,
+        total_bytes: .None,
+        include_package: true,
+    }
+}
+
+pub fn hair_setup_apply_progress(
+    state: HairSetupState,
+    message: str,
+    bytes: Option<u64>,
+    total_bytes: Option<u64>,
+    aborted: bool,
+) -> HairSetupState {
+    let next = state.clone()
+    if aborted { return next }
+    if next.running is .Some(running) {
+        next.running = .Some(HairSetupRunning {
+            cancel_id: running.cancel_id.clone(),
+            message: message.clone(),
+            bytes,
+            total_bytes,
+        })
+    }
+    next
+}
+
+pub fn hair_setup_prepare(
+    state: HairSetupState,
+    verify_ok: bool,
+    receipt_mtime_ms: Option<u64>,
+    signal_aborted: bool,
+) -> HairPrepareDecision {
+    if !state.managed { return .Unchanged }
+    if verify_ok { return .Ready }
+    if signal_aborted { return .Aborted }
+    let next = state.clone()
+    next.damaged = receipt_mtime_ms
+    next.problem = .Some("SAFE-Hair failed its integrity check. Review setup to repair the installation.")
+    .Failed { state: next, message: "SAFE-Hair failed its integrity check. Review setup to repair the installation." }
+}
+
+pub fn hair_setup_start(
+    state: HairSetupState,
+    input: HairSetupStartInput,
+    current_revision: str,
+    new_cancel_id: str,
+    platform: str,
+    arch: str,
+) -> HairSetupStartDecision {
+    let next = state.clone()
+    match input {
+        .Cancel { id, key_count } => {
+            if key_count == 1 {
+                let handled = false
+                match next.running {
+                    .Some(running) => {
+                        if running.cancel_id is .Some(active) {
+                            if active == id {
+                                next.running = .Some(HairSetupRunning {
+                                    cancel_id: .None,
+                                    message: "Stopping setup…",
+                                    bytes: .None,
+                                    total_bytes: .None,
+                                })
+                                handled = true
+                            }
+                        }
+                    }
+                    .None => {}
+                }
+                if handled {
+                    let status = hair_setup_status(next, platform, arch)
+                    return .Status { status }
+                }
+                return .Error { message: "That installation has already finished. Check setup again." }
+            }
+        }
+        .Setup { accepted, revision, key_count } => {
+            if accepted && revision == current_revision && key_count == 2 {
+                let current = hair_setup_status(next, platform, arch)
+                if current.state == "unsupported" {
+                    return .Error { message: current.message ?? "" }
+                }
+                if current.state == "ready" || current.state == "installing" {
+                    return .Status { status: current }
+                }
+                next.problem = .None
+                next.running = .Some(HairSetupRunning {
+                    cancel_id: .Some(new_cancel_id.clone()),
+                    message: "Starting setup…",
+                    bytes: .None,
+                    total_bytes: .None,
+                })
+                return .Begin { state: next, cancel_id: new_cancel_id.clone() }
+            }
+        }
+        .Invalid => {}
+    }
+    .Error { message: "Review and accept the current SAFE-Hair terms to start setup." }
+}
+
+pub fn hair_setup_failure_message(
+    failure: HairSetupFailure,
+    controller_aborted: bool,
+    signal_aborted: bool,
+) -> str {
+    if controller_aborted { return "Setup cancelled. Verified files will be reused when you resume." }
+    if signal_aborted { return "Setup was interrupted. Start it again to continue." }
+    match failure.code {
+        .Some(code) => {
+            if code == "ENOSPC" { return "Not enough free space. Free up disk space and retry." }
+            return "Could not write the local SAFE-Hair installation. Check disk space and permissions."
+        }
+        .None => {}
+    }
+    failure.message.clone()
+}
+
+pub fn hair_setup_finish_failure(
+    state: HairSetupState,
+    failure: HairSetupFailure,
+    controller_aborted: bool,
+    signal_aborted: bool,
+) -> HairSetupState {
+    let next = state.clone()
+    next.problem = .Some(hair_setup_failure_message(failure, controller_aborted, signal_aborted))
+    next.running = .None
+    next
+}
+
+pub fn hair_setup_after_install(
+    state: HairSetupState,
+    backend: str,
+    check_ok: bool,
+) -> HairInstallFinishDecision {
+    let valid_backend = backend == "metal" || backend == "cuda" || backend == "cpu"
+    if !valid_backend || !check_ok {
+        let finished = hair_setup_finish_failure(
+            state,
+            HairSetupFailure { code: .None, message: "The local SAFE-Hair verification failed." },
+            false,
+            false,
+        )
+        return .Failed { state: finished, failure: HairSetupFailure { code: .None, message: "The local SAFE-Hair verification failed." } }
+    }
+    let next = state.clone()
+    if next.running is .Some(_) {
+        next.running = .Some(HairSetupRunning {
+            cancel_id: .None,
+            message: "Recording verified local files…",
+            bytes: .None,
+            total_bytes: .None,
+        })
+    }
+    .RecordReceipt { state: next, backend: backend.clone() }
+}
+
+pub fn hair_setup_complete_receipt(
+    state: HairSetupState,
+    backend: str,
+    receipt_mtime_ms: Option<u64>,
+) -> HairSetupState {
+    let next = state.clone()
+    next.damaged = .None
+    next.running = .None
+    next.receipt_exists = true
+    next.receipt_ok = true
+    next.receipt_backend = .Some(backend.clone())
+    next.receipt_mtime_ms = receipt_mtime_ms
+    next
+}
+
+pub fn hair_setup_begin_job(state: HairSetupState) -> HairSetupState {
+    let next = state.clone()
+    next.receipt_exists = false
+    next.receipt_ok = false
+    next.receipt_backend = .None
+    next
+}
+
+priv fn hair_setup_env_view(opts: HairWorkerOptions) -> HairSetupWorkerOptionsView {
+    let env = Vec.new<HairSetupEnvKeyValue>()
+    for pair in opts.env {
+        env.push(HairSetupEnvKeyValue { name: pair.0.clone(), value: pair.1.clone() })
+    }
+    HairSetupWorkerOptionsView {
+        cwd: opts.cwd.clone(),
+        env,
+        windowsHide: opts.windows_hide,
+        killSignal: opts.kill_signal.clone(),
+        maxBuffer: opts.max_buffer,
+    }
+}
+
+priv fn hair_setup_request(operation: str, request: std.json.Cursor) -> Option<str> fails { std.json.Bad } {
+    if !(request.kind()? is .Object) { return .None }
+    if operation == "managed_home" {
+        let env = HairHomeEnv {
+            humanoit_home: request.opt_str("humanoitHome")?,
+            humanoit_projects: request.opt_str("humanoitProjects")?,
+            home: request.opt_str("home")? ?? "",
+            platform: request.opt_str("platform")? ?? "darwin",
+            arch: request.opt_str("arch")? ?? "arm64",
+            cwd: request.opt_str("cwd")? ?? "",
+            localappdata: request.opt_str("localAppData")?,
+            safe_hair_override: request.opt_str("safeHairHome")?,
+            process_path: .None,
+            system_root: .None,
+            windir: .None,
+            system_drive: .None,
+            comspec: .None,
+        }
+        let exists_current = request.opt_bool("existsCurrent")? ?? false
+        let exists_legacy = request.opt_bool("existsLegacy")? ?? false
+        let result = try hair_setup_managed_home(env.clone(), exists_current, exists_legacy)
+        if result.is_err() { return .None }
+        let managed_home = result.ok() ?? ""
+        let external = hair_setup_external_home(env.clone())
+        return .Some(std.json.encode(HairSetupHomeView {
+            managedHome: managed_home,
+            externalHome: external.clone() ?? "",
+            hasExternal: external.is_some(),
+        }))
+    }
+    if operation == "worker_options" {
+        let cwd = request.opt_str("cwd")? ?? ""
+        let python = request.opt_str("python")? ?? ""
+        if cwd.is_empty() || python.is_empty() { return .None }
+        let platform = request.opt_str("platform")? ?? "darwin"
+        let opts = hair_setup_worker_options(
+            cwd,
+            python,
+            platform,
+            request.opt_str("processPath")?,
+            request.opt_str("systemRoot")?,
+            request.opt_str("windir")?,
+            request.opt_str("systemDrive")?,
+            request.opt_str("comspec")?,
+        )
+        return .Some(std.json.encode(hair_setup_env_view(opts)))
+    }
+    if operation == "owner" {
+        let probe = match request.opt_str("probe")? ?? "" {
+            "alive" => HairOwnerProbe.Alive,
+            "permission" => HairOwnerProbe.Permission,
+            "dead" => HairOwnerProbe.Dead,
+            _ => HairOwnerProbe.Unknown,
+        }
+        return .Some(std.json.encode(HairSetupOwnerView {
+            alive: hair_setup_read_owner(request.opt_str("content")?, probe),
+        }))
+    }
+    if operation == "claim" {
+        let owner_alive = request.opt_bool("ownerAlive")? ?? false
+        let lock_exists = request.opt_bool("lockExists")? ?? false
+        let age = request.opt_i64("ageMs")? ?? 0
+        let write_code = request.opt_str("writeErrorCode")?
+        match hair_setup_claim_plan(owner_alive, lock_exists, age, write_code) {
+            .Write => return .Some(std.json.encode(HairSetupClaimView { decision: "write", message: "" })),
+            .RemoveStaleThenWrite => return .Some(std.json.encode(HairSetupClaimView { decision: "remove_stale_then_write", message: "" })),
+            .Rejected { message } => return .Some(std.json.encode(HairSetupClaimView { decision: "rejected", message })),
+            .WriteError { code } => return .Some(std.json.encode(HairSetupClaimView { decision: "write_error", message: code })),
+        }
+    }
+    if operation == "line" {
+        let line = request.opt_str("line")? ?? ""
+        let state = HairCheckState { ready: .None, problem: .None, progress: Vec.new<str>() }
+        let outcome = hair_setup_check_line(mut state, line)
+        let (name, message, backend) = match outcome {
+            .Ready => ("ready", "", match state.ready {
+                .Some(ready) => ready.backend ?? "",
+                .None => "",
+            }),
+            .Problem => ("problem", state.problem ?? "", ""),
+            .Progress { message } => ("progress", message.clone(), ""),
+            .Ignored => ("ignored", "", ""),
+        }
+        return .Some(std.json.encode(HairSetupLineView {
+            outcome: name,
+            message,
+            backend,
+            progressCount: state.progress.len(),
+        }))
+    }
+    if operation == "provision" {
+        let checks = hair_setup_provision_checks()
+        return .Some(std.json.encode(HairSetupMessagesView {
+            provision: hair_setup_provision_messages(),
+            builderArgs: checks[0].clone(),
+            workerArgs: checks[1].clone(),
+        }))
+    }
+    if operation == "failure" {
+        let failure = HairSetupFailure {
+            code: request.opt_str("code")?,
+            message: request.opt_str("message")? ?? "",
+        }
+        let controller_aborted = request.opt_bool("cancelled")? ?? false
+        let signal_aborted = request.opt_bool("interrupted")? ?? false
+        return .Some(std.json.encode(HairSetupFailureView {
+            message: hair_setup_failure_message(failure, controller_aborted, signal_aborted),
+        }))
+    }
+    if operation == "status" {
+        let home = request.opt_str("home")? ?? ""
+        if home.is_empty() { return .None }
+        let managed = request.opt_bool("managed")? ?? true
+        let state = hair_setup_state(home, managed, request.opt_str("unsupported")? ?? "")
+        state.lock_owner_alive = request.opt_bool("lockOwnerAlive")? ?? false
+        state.receipt_exists = request.opt_bool("receiptExists")? ?? false
+        state.receipt_ok = request.opt_bool("receiptOk")? ?? false
+        state.receipt_backend = request.opt_str("receiptBackend")?
+        state.receipt_mtime_ms = request.opt_u64("receiptMtimeMs")?
+        state.damaged = request.opt_u64("damagedMtimeMs")?
+        state.installed_managed = request.opt_bool("installedManaged")? ?? false
+        state.installed_external = request.opt_bool("installedExternal")? ?? false
+        state.problem = request.opt_str("problem")?
+        let status = hair_setup_status(state, request.opt_str("platform")? ?? "darwin", request.opt_str("arch")? ?? "arm64")
+        let view = HairSetupStatusView {
+            state: status.state.clone(),
+            source: status.source.clone() ?? "",
+            hasSource: status.source.is_some(),
+            message: status.message.clone() ?? "",
+            backend: status.backend.clone() ?? "",
+            includePackage: status.include_package,
+        }
+        return .Some(std.json.encode(view))
+    } else {
+        .None
+    }
+}
+
+@derive(std.Json)
+pub struct HairSetupStatusView {
+    pub state: str
+    pub source: str
+    pub hasSource: bool
+    pub message: str
+    pub backend: str
+    pub includePackage: bool
+}
+
+pub fn safe_hair_setup_request_json(operation: str, input: [u8]) -> Option<str> {
+    let cursor = std.json.Cursor.new(input)
+    let .Some(doc) = cursor.next_doc() ?? .None else { return .None }
+    if !cursor.at_end() { return .None }
+    hair_setup_request(operation, doc) ?? .None
+}

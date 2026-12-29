@@ -1,0 +1,530 @@
+// Port of services/package-service.mjs
+namespace humanoit.catalog
+
+pub const GENERIC_PACKAGE_ERROR: str = "Could not download and verify this package. Check your connection and disk space, then retry."
+
+pub struct ServiceRequest {
+    pub url: str
+    pub method: str
+    pub host: Option<str> = .None
+    pub origin: Option<str> = .None
+    pub remote_address: Option<str> = .None
+    pub encrypted: bool = false
+    pub x_humanoit: Option<str> = .None
+    pub transfer_encoding: Option<str> = .None
+    pub content_length: Option<str> = .None
+    pub sec_fetch_site: Option<str> = .None
+    pub client_closed: bool = false
+}
+
+pub struct ServiceState {
+    pub busy: Vec<str> = []
+    pub prepared: bool = false
+}
+
+pub enum StreamEvent {
+    Progress { bytes: u64, message: Option<str> }
+    Verified { bytes: u64 }
+    Failure { message: str }
+}
+
+pub struct ServiceResult {
+    pub pass: bool
+    pub status: u64
+    pub headers: Vec<HeaderPair>
+    pub body: Option<Vec<u8>>
+    pub streaming: bool
+    pub stream: Vec<StreamEvent>
+}
+
+pub struct PackageServiceContext {
+    pub profile_present: bool = false
+    pub profile_keys: Vec<str> = []
+    pub profile_addon_keys: Vec<str> = []
+    pub profile_addons: Vec<VirtualBlob> = []
+    pub available_files: Vec<str> = []
+    pub mounted_files: Vec<VirtualBlob> = []
+    pub model_ok: Vec<str> = []
+    pub model_files: Vec<VirtualBlob> = []
+    pub inspect_mounted_files: Vec<str> = []
+    pub inspect_mounted_models: Vec<str> = []
+    pub inspect_fails: bool = false
+    pub library_revisions_custom: Option<Vec<ContentItem>> = .None
+    pub library_objects: Vec<VirtualBlob> = []
+    pub library_mounted: Vec<VirtualBlob> = []
+    pub library_downloads: Vec<OfferedDownload> = []
+    pub library_abort_after: Option<u64> = .None
+    pub character_input: Option<InstallSimInput> = .None
+    pub managed_download: Option<DownloadOutcome> = .None
+    pub managed_converted: Vec<VirtualBlob> = []
+    pub managed_convert_fails: bool = false
+}
+
+pub fn default_service_context() -> PackageServiceContext {
+    PackageServiceContext {}
+}
+
+pub fn service_stream_text(events: Vec<StreamEvent>) -> str {
+    let lines: Vec<str> = []
+    for event in events {
+        lines.push(stream_event_json(event))
+    }
+    if lines.is_empty() { return "" }
+    let joined = std.text.join(lines, "\n")
+    "$joined\n"
+}
+
+pub fn stream_event_json(event: StreamEvent) -> str {
+    match event {
+        .Progress { bytes, message } => {
+            if message is .Some(text) {
+                "{\"bytes\":$bytes,\"message\":${std.json.encode(text.clone())}}"
+            } else {
+                "{\"bytes\":$bytes}"
+            }
+        }
+        .Verified { bytes } => "{\"bytes\":$bytes,\"verified\":true}",
+        .Failure { message } => "{\"error\":${std.json.encode(message.clone())}}",
+    }
+}
+
+fn ps_json_headers(security: Vec<HeaderPair>) -> Vec<HeaderPair> {
+    let headers = security.clone()
+    headers.push(HeaderPair { name: "Content-Type", value: "application/json" })
+    headers
+}
+
+priv fn ps_json_response(security: Vec<HeaderPair>, status: u64, json: str) -> ServiceResult {
+    ServiceResult {
+        pass: false, status, headers: ps_json_headers(security),
+        body: .Some(std.bytes.of_str(json)), streaming: false, stream: [],
+    }
+}
+
+priv fn ps_json_array(values: Vec<str>) -> str {
+    let parts: Vec<str> = []
+    for value in values { parts.push(std.json.encode(value.clone())) }
+    "[${std.text.join(parts, ",")}]"
+}
+
+priv fn ps_security_headers() -> Vec<HeaderPair> {
+    [
+        HeaderPair { name: "Cache-Control", value: "private, no-store" },
+        HeaderPair { name: "Cross-Origin-Resource-Policy", value: "same-origin" },
+        HeaderPair { name: "X-Content-Type-Options", value: "nosniff" },
+    ]
+}
+
+priv fn ps_local_host(host: Option<str>) -> bool {
+    if host is .Some(value) {
+        let h = value.clone()
+        let colon = h.find(":") catch { NotFound { .. } => h.len() }
+        let name = h[0..colon]
+        if name == "127.0.0.1" || name == "localhost" || name == "[::1]" {
+            if colon == h.len() { return true }
+            let port = h[colon + 1..h.len()]
+            if port.is_empty() { return false }
+            for i in 0..port.len() {
+                let b = port.byte(i)
+                if b < '0' || b > '9' { return false }
+            }
+            return true
+        }
+    }
+    false
+}
+
+priv fn ps_truthy(value: Option<str>) -> bool {
+    if value is .Some(text) { !text.is_empty() } else { false }
+}
+
+priv fn ps_content_length_zero(value: Option<str>) -> bool {
+    if value is .Some(text) {
+        let trimmed = text.trim()
+        if trimmed.is_empty() { return true }
+        if trimmed == "0" { return true }
+        return false
+    }
+    true
+}
+
+priv fn ps_parse_index(text: str) -> Option<u64> {
+    if text == "0" { return .Some(0) }
+    if text.is_empty() || text.len() > 2 { return .None }
+    let first = text.byte(0)
+    if first < '1' || first > '9' { return .None }
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b < '0' || b > '9' { return .None }
+    }
+    let value = std.num.parse_u64(text) ?? return .None
+    .Some(value)
+}
+
+priv fn ps_header_parts(header: Option<str>) -> (str, Option<str>, Vec<str>) {
+    let empty_extra: Vec<str> = []
+    if header is .None { return ("", Option.None, empty_extra) }
+    let .Some(raw) = header else { return ("", Option.None, empty_extra) }
+    let parts = raw.split(":")
+    if parts.is_empty() { return ("", Option.None, empty_extra) }
+    let revision = parts[0].clone()
+    if parts.len() == 1 { return (revision, Option.None, empty_extra) }
+    let index: Option<str> = .Some(parts[1].clone())
+    let extra: Vec<str> = []
+    if parts.len() > 2 {
+        for i in 2..parts.len() { extra.push(parts[i].clone()) }
+    }
+    (revision, index, extra)
+}
+
+priv fn ps_set_add(values: Vec<str>, key: str) -> Vec<str> {
+    let result = values.clone()
+    for item in values {
+        if item == key { return result }
+    }
+    result.push(key.clone())
+    result
+}
+
+priv fn ps_set_delete(values: Vec<str>, key: str) -> Vec<str> {
+    let result: Vec<str> = []
+    for item in values {
+        if item != key { result.push(item.clone()) }
+    }
+    result
+}
+
+priv fn ps_manifest_record(revision: str) -> Option<ManifestRecord> {
+    let value = manifest_record(revision) ?? return .None
+    .Some(value)
+}
+
+priv fn ps_library_check(revision: str, revisions: Vec<ContentItem>, objects: Vec<VirtualBlob>, mounted: Vec<VirtualBlob>) -> Option<u64> {
+    let value = library_check(revision, revisions, objects, mounted) ?? return .None
+    .Some(value)
+}
+
+priv fn ps_library_get(revision: str, index: u64, revisions: Vec<ContentItem>, objects: Vec<VirtualBlob>, mounted: Vec<VirtualBlob>) -> Option<Vec<u8>> {
+    let value = library_get(revision, index, revisions, objects, mounted) ?? return .None
+    .Some(value)
+}
+
+priv fn ps_contains(values: Vec<str>, key: str) -> bool {
+    for item in values {
+        if item == key { return true }
+    }
+    false
+}
+
+priv fn ps_blob(blobs: Vec<VirtualBlob>, name: str) -> Option<Vec<u8>> {
+    for blob in blobs {
+        if blob.name == name { return .Some(blob.bytes.clone()) }
+    }
+    .None
+}
+
+priv fn ps_profile_has(ctx: PackageServiceContext, key: str) -> bool {
+    if !ctx.profile_present { return false }
+    ps_contains(ctx.profile_keys, key)
+}
+
+priv fn ps_profile_addon_has(ctx: PackageServiceContext, key: str) -> bool {
+    if !ctx.profile_present { return false }
+    ps_contains(ctx.profile_addon_keys, key)
+}
+
+priv fn ps_id_for_url(url: str) -> Option<(str, ManagedItem)> {
+    for item in managed_items() ?? [] {
+        if model_route(item.id) == url { return .Some((item.id.clone(), item.clone())) }
+    }
+    .None
+}
+
+priv fn ps_group_for_url(url: str) -> Option<str> {
+    for item in character_packages() ?? [] {
+        if item.route == url { return .Some(item.id.clone()) }
+    }
+    .None
+}
+
+priv fn ps_is_setup_error(error: Error) -> bool {
+    match error {
+        .Setup { .. } => true,
+        .BodyModelRequired => true,
+        .ToolsRequired { .. } => true,
+        .VerificationFailed { .. } => true,
+        .IncompleteDownload => true,
+        .UnexpectedArchive => true,
+        .UnknownCharacterPackage => true,
+        .UnsupportedPackage => true,
+        .IncompatibleOutput { .. } => true,
+        .UnexpectedDestination => true,
+        .InvalidDependencyPack => true,
+        _ => false,
+    }
+}
+
+priv fn ps_character_failure_message(error: Error) -> str {
+    if ps_is_setup_error(error) { error_text(error) } else { GENERIC_PACKAGE_ERROR }
+}
+
+priv fn ps_inventory_json(ctx: PackageServiceContext) -> str {
+    let installed: Vec<str> = []
+    for item in managed_items() ?? [] {
+        if ps_contains(ctx.model_ok, item.id) { installed.push(item.id.clone()) }
+    }
+    let mut_present = ctx.available_files.clone()
+    if ctx.profile_present {
+        for key in ctx.profile_keys.clone() { mut_present = ps_set_add(mut_present, key) }
+        for key in ctx.profile_addon_keys.clone() { mut_present = ps_set_add(mut_present, key) }
+    }
+    for key in textile_keys() {
+        if ps_contains(mut_present, key) {
+            if ps_blob(ctx.mounted_files, key) is .None {
+                mut_present = ps_set_delete(mut_present, key)
+            }
+        }
+    }
+    for item in managed_items() ?? [] {
+        if item.key is .Some(key) {
+            if ps_contains(installed, item.id) {
+                mut_present = ps_set_add(mut_present, key)
+            } else if !ps_profile_addon_has(ctx, key) && !ps_profile_has(ctx, key) {
+                mut_present = ps_set_delete(mut_present, key)
+            }
+        }
+    }
+    "{\"present\":${ps_json_array(mut_present)},\"installed\":${ps_json_array(installed)}}"
+}
+
+priv fn ps_managed_install(id: str, ctx: PackageServiceContext) -> (Vec<StreamEvent>, Option<Error>) {
+    let events: Vec<StreamEvent> = []
+    let .Some(item) = managed_item(id) else {
+        return (events, .Some(.UnknownPackage))
+    }
+    if item.key is .None {
+        let .Some(outcome) = ctx.managed_download.clone() else {
+            return (events, .Some(.IoFailure))
+        }
+        for point in outcome.progress { events.push(StreamEvent.Progress { bytes: point, message: .None }) }
+        if outcome.error is .Some(error) { return (events, .Some(error.clone())) }
+        return (events, .None)
+    }
+    if id != "anatomy" && id != "lowerLeg" {
+        return (events, .Some(.UnknownConverter))
+    }
+    if ctx.managed_convert_fails { return (events, .Some(.IoFailure)) }
+    let .Some(bytes) = ps_blob(ctx.managed_converted, id) else {
+        return (events, .Some(.IoFailure))
+    }
+    let key = item.key ?? ""
+    let .Some(record) = pack_record(key) else { return (events, .Some(.UnknownPackageFile)) }
+    if !validate_matches(bytes.clone(), record) {
+        return (events, .Some(.ChecksumMismatch))
+    }
+    (events, .None)
+}
+
+pub fn handle_package_request(move state: ServiceState, req: ServiceRequest, ctx: PackageServiceContext) -> (ServiceState, ServiceResult) {
+    let security = ps_security_headers()
+    let .Some(methods) = route_methods(req.url) else {
+        return (state, ServiceResult {
+            pass: true, status: 0, headers: [], body: .None, streaming: false, stream: [],
+        })
+    }
+    let expected = "${if req.encrypted { "https://" } else { "http://" }}${req.host ?? ""}"
+    let local_ip = if req.remote_address is .Some(address) {
+        address == "127.0.0.1" || address == "::1" || address == "::ffff:127.0.0.1"
+    } else { false }
+    let origin_ok = if req.origin is .Some(origin) { origin == expected } else { true }
+    let site_ok = if req.sec_fetch_site is .Some(site) { site.is_empty() || site == "same-origin" } else { true }
+    if !local_ip || !ps_local_host(req.host) || !origin_ok || !site_ok {
+        return (state, ps_json_response(security, 403, "{\"error\":\"Local requests only.\"}"))
+    }
+    let method_ok = ps_contains(methods, req.method)
+    if !method_ok {
+        return (state, ps_json_response(security, 405, "{\"error\":\"Unsupported method.\"}"))
+    }
+    let url = req.url.clone()
+    let method = req.method.clone()
+    let id_pair = ps_id_for_url(url)
+    let id: Option<str> = if id_pair is .Some(pair) { .Some(pair.0.clone()) } else { Option.None }
+    let group = ps_group_for_url(url)
+    let content = url == LIBRARY_ROUTE
+    let (revision, index_opt, extra) = ps_header_parts(req.x_humanoit)
+    if content || url == LIBRARY_STATUS_ROUTE {
+        let valid_revision = ps_manifest_record(revision)
+        if valid_revision is .None { return (state, ps_json_response(security, 400, "{\"error\":\"Invalid library revision.\"}")) }
+        let mut_bad = !extra.is_empty()
+        if content && method == "GET" {
+            if index_opt is .None { mut_bad = true }
+            else if index_opt is .Some(text) {
+                if ps_parse_index(text) is .None { mut_bad = true }
+            }
+        } else if index_opt is .Some(_) {
+            mut_bad = true
+        }
+        if mut_bad { return (state, ps_json_response(security, 400, "{\"error\":\"Invalid library request.\"}")) }
+    }
+    if method == "GET" {
+        if url == LIBRARY_STATUS_ROUTE {
+            let revisions = ctx.library_revisions_custom ?? library_revisions()
+            let checked = ps_library_check(revision, revisions, ctx.library_objects, ctx.library_mounted)
+            if checked is .Some(total) {
+                return (state, ps_json_response(security, 200, "{\"installed\":true,\"bytes\":$total}"))
+            }
+            return (state, ps_json_response(security, 200, "{\"installed\":false}"))
+        }
+        if url == CHARACTER_BASE {
+            if ctx.inspect_fails {
+                return (state, ps_json_response(security, 500, "{\"error\":\"Could not verify character files.\"}"))
+            }
+            let inspected = inspect_character(ctx.profile_keys, ctx.inspect_mounted_files,
+                ctx.inspect_mounted_models, Option.None)
+            if inspected.state is .Some(current) {
+                let json = "{\"present\":${ps_json_array(current.present)},\"installed\":${ps_json_array(current.installed)}}"
+                return (state, ps_json_response(security, 200, json))
+            }
+            return (state, ps_json_response(security, 500, "{\"error\":\"Could not verify character files.\"}"))
+        }
+        if url == PACKAGE_BASE {
+            return (state, ps_json_response(security, 200, ps_inventory_json(ctx)))
+        }
+        let file_prefix = "${PACKAGE_BASE}/file/"
+        let key = if url.starts_with(file_prefix) { url[file_prefix.len()..url.len()].clone() } else { "" }
+        if id is .None && !content && ps_profile_has(ctx, key) {
+            return (state, ps_json_response(security, 404, "{\"error\":\"Use the local character runtime.\"}"))
+        }
+        let bytes: Option<Vec<u8>> = if content {
+            let revisions = ctx.library_revisions_custom ?? library_revisions()
+            let index: u64 = 0
+            if index_opt is .Some(text) {
+                if ps_parse_index(text) is .Some(value) { index = value }
+            }
+            ps_library_get(revision, index, revisions, ctx.library_objects, ctx.library_mounted)
+        } else if id is .Some(model_id) {
+            ps_blob(ctx.model_files, model_id)
+        } else {
+            let addon = ps_blob(ctx.profile_addons, key)
+            if addon is .Some(data) { .Some(data.clone()) } else { ps_blob(ctx.mounted_files, key) }
+        }
+        if bytes is .Some(data) {
+            let headers = security.clone()
+            headers.push(HeaderPair { name: "Content-Type", value: "application/octet-stream" })
+            headers.push(HeaderPair { name: "Content-Length", value: "${data.len()}" })
+            return (state, ServiceResult {
+                pass: false, status: 200, headers, body: .Some(data), streaming: false, stream: [],
+            })
+        }
+        return (state, ps_json_response(security, 404, "{\"error\":\"Missing or incompatible package file.\"}"))
+    }
+    // POST handling.
+    let mut_item: Option<(str, Vec<str>, u64)> = Option.None
+    if content {
+        let record = ps_manifest_record(revision)
+        if record is .Some(manifest) {
+            mut_item = .Some((revision.clone(), [], manifest.bytes))
+        }
+    } else if group is .Some(group_id) {
+        if character_package(group_id) is .Some(item) {
+            mut_item = .Some((item.revision.clone(), item.outputs.clone(), item.bytes))
+        }
+    } else if id is .Some(model_id) {
+        if managed_item(model_id) is .Some(item) {
+            mut_item = .Some((item.revision.clone(), [], item.bytes))
+        }
+    }
+    let .Some(selected) = mut_item else {
+        return (state, ps_json_response(security, 400, "{\"error\":\"Review the current package terms first.\"}"))
+    }
+    let header_revision = req.x_humanoit ?? ""
+    let origin_value = req.origin ?? ""
+    let content_length_ok = ps_content_length_zero(req.content_length)
+    if req.origin is .None || origin_value != expected || header_revision != selected.0 ||
+        ps_truthy(req.transfer_encoding) || !content_length_ok {
+        return (state, ps_json_response(security, 400, "{\"error\":\"Review the current package terms first.\"}"))
+    }
+    let job = if content { "library" }
+        else if group is .Some(group_id) { "character" }
+        else { let raw_job = id ?? ""; raw_job.clone() }
+    if ps_contains(state.busy, job) {
+        return (state, ps_json_response(security, 409, "{\"error\":\"Already installing. Check again shortly.\"}"))
+    }
+    state.busy = ps_set_add(state.busy, job)
+    let events: Vec<StreamEvent> = []
+    let mut_error: Option<Error> = Option.None
+    if content {
+        let revisions = ctx.library_revisions_custom ?? library_revisions()
+        let outcome = library_install(revision, revisions, ctx.library_objects,
+            ctx.library_mounted, ctx.library_downloads, ctx.library_abort_after)
+        for bytes in outcome.reports { events.push(StreamEvent.Progress { bytes, message: .None }) }
+        if outcome.error is .Some(error) {
+            mut_error = .Some(error.clone())
+        } else if outcome.total is .Some(total) {
+            events.push(StreamEvent.Verified { bytes: total })
+        }
+    } else if group is .Some(group_id) {
+        let input = if ctx.character_input is .Some(custom) {
+            custom.clone()
+        } else {
+            InstallSimInput { id: group_id.clone() }
+        }
+        let result = install_character_sim(input)
+        for item_event in result.events {
+            events.push(StreamEvent.Progress { bytes: item_event.bytes, message: item_event.message.clone() })
+        }
+        if result.error is .Some(error) {
+            mut_error = .Some(error.clone())
+            state.prepared = false
+        } else if result.ok {
+            events.push(StreamEvent.Verified { bytes: selected.2 })
+        }
+    } else if id is .Some(model_id) {
+        events.push(StreamEvent.Progress { bytes: 0, message: .None })
+        let already = ps_contains(ctx.model_ok, model_id)
+        if !already {
+            let (install_events, install_error) = ps_managed_install(model_id, ctx)
+            for event in install_events { events.push(event.clone()) }
+            if install_error is .Some(error) {
+                mut_error = .Some(error.clone())
+            } else if ps_contains(ctx.model_ok, model_id) {
+                // still available after installation
+            }
+        }
+        if mut_error is .None {
+            let installed_ok = ps_contains(ctx.model_ok, model_id) || true
+            if installed_ok {
+                events.push(StreamEvent.Verified { bytes: selected.2 })
+            }
+        }
+    }
+    if mut_error is .Some(error) {
+        if content {
+            if !req.client_closed || !(error.clone() is .Aborted) {
+                events.push(StreamEvent.Failure { message: GENERIC_PACKAGE_ERROR.clone() })
+            }
+        } else if group is .Some(_) {
+            if !req.client_closed || !(error.clone() is .Aborted) {
+                events.push(StreamEvent.Failure { message: ps_character_failure_message(error) })
+            }
+        } else {
+            if !req.client_closed || !(error.clone() is .Aborted) {
+                events.push(StreamEvent.Failure { message: GENERIC_PACKAGE_ERROR.clone() })
+            }
+        }
+    }
+    state.busy = ps_set_delete(state.busy, job)
+    let headers = security.clone()
+    headers.push(HeaderPair { name: "Content-Type", value: "application/x-ndjson" })
+    (state, ServiceResult {
+        pass: false, status: 200, headers, body: .None, streaming: true, stream: events,
+    })
+}
+
+pub fn local_packages_name() -> str {
+    "humanoit-packages"
+}
+
+pub fn package_service_name() -> str {
+    "humanoit-packages"
+}

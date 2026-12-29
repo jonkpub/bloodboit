@@ -1,0 +1,316 @@
+// Port of services/character-download.mjs
+namespace humanoit.catalog
+
+pub struct SourceProgress {
+    pub bytes: u64
+    pub message: Option<str>
+}
+
+pub struct ReceiveOutcome {
+    pub bytes: Option<Vec<u8>>
+    pub progress: Vec<u64>
+    pub error: Option<Error>
+}
+
+pub struct FileObservation {
+    pub exists: bool
+    pub is_file: bool
+    pub size: u64
+    pub bytes: Vec<u8>
+    pub error_code: Option<str>
+}
+
+pub struct PackResponse {
+    pub pack: str
+    pub status: u64
+    pub content_length: Option<str>
+    pub chunks: Vec<Vec<u8>>
+    pub abort_after_receive: bool
+}
+
+pub struct SourcePath {
+    pub name: str
+    pub path: str
+}
+
+pub struct FetchSimResult {
+    pub sources: Vec<SourcePath>
+    pub events: Vec<SourceProgress>
+    pub files: Vec<VirtualBlob>
+    pub error: Option<Error>
+}
+
+pub struct PrivateDirectoryOutcome {
+    pub path: Option<str>
+    pub error: Option<Error>
+}
+
+pub struct SaveBlobOutcome {
+    pub files: Vec<VirtualBlob>
+    pub error: Option<Error>
+    pub temp_removed: bool
+}
+
+pub fn cd_join(parent: str, name: str) -> str {
+    if parent.ends_with("/") {
+        if parent == "/" { return "/$name" }
+        return "$parent$name"
+    }
+    "$parent/$name"
+}
+
+pub fn private_directory_outcome(parent_real: str, name: str, resolved: str) -> PrivateDirectoryOutcome {
+    let path = cd_join(parent_real, name)
+    if resolved != path {
+        return PrivateDirectoryOutcome {
+            path: .None,
+            error: .Some(.Setup { text: "Unexpected link in the local package directory." }),
+        }
+    }
+    PrivateDirectoryOutcome { path: .Some(path), error: .None }
+}
+
+pub fn verified_source_observation(observation: Option<FileObservation>, item: CharacterSource) -> bool fails { Error } {
+    if observation is .Some(state) {
+        if state.error_code is .Some(code) {
+            if code == "ENOENT" { return false }
+            fail .Setup { text: "Filesystem error: $code" }
+        }
+        if !state.exists || !state.is_file || state.size != item.bytes { return false }
+        return sha256_hex(state.bytes) == item.sha256
+    }
+    false
+}
+
+pub fn check_blob(bytes: [u8], item: CharacterSource) -> Vec<u8> fails { Error } {
+    if bytes.len() != item.bytes || sha256_hex(bytes) != item.sha256 {
+        fail .VerificationFailed { name: item.name.clone() }
+    }
+    let copy = std.bytes.Bytes.new()
+    copy.push_bytes(bytes)
+    std.bytes.Bytes.into_vec(move copy)
+}
+
+pub fn character_source_url(item: CharacterSource) -> str fails { Error } {
+    let remote = item.remote
+    if !remote.starts_with("UnrealEngine-") || remote.len() <= "UnrealEngine-".len() {
+        fail .InvalidSourceUrl
+    }
+    for i in "UnrealEngine-".len()..remote.len() {
+        let b = remote.byte(i)
+        if !(b >= '0' && b <= '9') { fail .InvalidSourceUrl }
+    }
+    let pack = item.pack
+    if pack.len() != 40 { fail .InvalidSourceUrl }
+    for i in 0..pack.len() {
+        let b = pack.byte(i)
+        let word = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') ||
+            (b >= '0' && b <= '9') || b == '_'
+        if !word { fail .InvalidSourceUrl }
+    }
+    "$SOURCE_HOST/$remote/$pack"
+}
+
+pub fn unpack_sources(items: Vec<CharacterSource>, compressed: [u8]) -> Vec<Vec<u8>> fails { Error } {
+    if items.is_empty() { fail .InvalidSourceUrl }
+    let spec = items[0].clone()
+    if compressed.len() != spec.compressed { fail .IncompleteDownload }
+    // Each pinned pack expands to less than the 64 MiB library file cap.
+    if spec.expanded > LIBRARY_MAX_FILE_BYTES { fail .UnexpectedArchive }
+    let raw = std.compress.gzip.decompress(compressed, spec.expanded) catch { _ => fail .UnexpectedArchive }
+    if raw.len() != spec.expanded || sha1_hex(raw) != spec.pack { fail .UnexpectedArchive }
+    let parts: Vec<Vec<u8>> = []
+    for item in items {
+        if item.offset > raw.len() || item.bytes > raw.len() - item.offset { fail .UnexpectedArchive }
+        let part = check_blob(raw[item.offset..item.offset + item.bytes], item)?
+        parts.push(part)
+    }
+    parts
+}
+
+priv fn cd_parse_len(text: str) -> Option<u64> {
+    let trimmed = text.trim()
+    if trimmed.is_empty() { return .None }
+    for i in 0..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b < '0' || b > '9' { return .None }
+    }
+    let value = std.num.parse_u64(trimmed) ?? return .None
+    .Some(value)
+}
+
+pub fn receive_validation(item: CharacterSource, status: u64, content_length: Option<str>) -> Option<Error> {
+    let length_mismatch = if content_length is .Some(text) {
+        let parsed = cd_parse_len(text)
+        if parsed is .Some(value) { value != item.compressed } else { true }
+    } else { false }
+    if status != 200 || length_mismatch {
+        return .Some(.Setup {
+            text: "Publisher response changed or was unavailable for ${item.name} (HTTP $status).",
+        })
+    }
+    .None
+}
+
+pub fn receive_chunks(item: CharacterSource, status: u64, content_length: Option<str>,
+        chunks: Vec<Vec<u8>>) -> ReceiveOutcome {
+    let progress: Vec<u64> = []
+    if receive_validation(item, status, content_length) is .Some(error) {
+        return ReceiveOutcome { bytes: .None, progress, error: .Some(error) }
+    }
+    // Keep the declared size as a ceiling. Allocate only for bytes received.
+    let out = std.bytes.Bytes.new()
+    for chunk in chunks {
+        if chunk.len() > item.compressed - out.len() {
+            return ReceiveOutcome {
+                bytes: .None, progress,
+                error: .Some(.Setup { text: "Publisher response exceeded the expected size." }),
+            }
+        }
+        out.push_bytes(chunk)
+        progress.push(out.len())
+    }
+    if out.len() != item.compressed {
+        return ReceiveOutcome { bytes: .None, progress, error: .Some(.IncompleteDownload) }
+    }
+    ReceiveOutcome { bytes: .Some(std.bytes.Bytes.into_vec(move out)), progress, error: .None }
+}
+
+pub fn save_blob_outcome(root: str, item: CharacterSource, bytes: Vec<u8>,
+        existing: Vec<VirtualBlob>, aborted_before_write: bool, aborted_before_rename: bool,
+        write_fails: bool) -> SaveBlobOutcome {
+    if bytes.len() != item.bytes || sha256_hex(bytes) != item.sha256 {
+        return SaveBlobOutcome {
+            files: existing.clone(), temp_removed: true,
+            error: .Some(.VerificationFailed { name: item.name.clone() }),
+        }
+    }
+    if aborted_before_write {
+        return SaveBlobOutcome { files: existing.clone(), temp_removed: true, error: .Some(.Aborted) }
+    }
+    if write_fails {
+        return SaveBlobOutcome {
+            files: existing.clone(), temp_removed: true,
+            error: .Some(.Setup { text: "Filesystem write failed." }),
+        }
+    }
+    if aborted_before_rename {
+        return SaveBlobOutcome { files: existing.clone(), temp_removed: true, error: .Some(.Aborted) }
+    }
+    let path = cd_join(root, item.sha256)
+    let result = cs_write_virtual(existing, path, bytes)
+    SaveBlobOutcome { files: result, temp_removed: true, error: .None }
+}
+
+pub fn cs_write_virtual(files: Vec<VirtualBlob>, name: str, bytes: Vec<u8>) -> Vec<VirtualBlob> {
+    let result: Vec<VirtualBlob> = []
+    let replaced = false
+    for blob in files {
+        if blob.name == name {
+            if !replaced {
+                result.push(VirtualBlob { name: blob.name.clone(), bytes: bytes.clone() })
+                replaced = true
+            }
+        } else {
+            result.push(VirtualBlob { name: blob.name.clone(), bytes: blob.bytes.clone() })
+        }
+    }
+    if !replaced { result.push(VirtualBlob { name: name.clone(), bytes: bytes.clone() }) }
+    result
+}
+
+priv fn cd_find_file(files: Vec<VirtualBlob>, name: str) -> Option<VirtualBlob> {
+    for blob in files {
+        if blob.name == name { return .Some(blob.clone()) }
+    }
+    .None
+}
+
+pub fn fetch_sources_sim(root: str, items: Vec<CharacterSource>, existing: Vec<VirtualBlob>,
+        responses: Vec<PackResponse>, abort_before_group: Option<u64>) -> FetchSimResult {
+    let files = existing.clone()
+    let events: Vec<SourceProgress> = []
+    let packs: Vec<str> = []
+    let groups: Vec<Vec<CharacterSource>> = []
+    for item in items {
+        let found: u64 = packs.len()
+        for i in 0..packs.len() {
+            if packs[i] == item.pack { found = i }
+        }
+        if found < packs.len() {
+            groups[found].push(item.clone())
+        } else {
+            packs.push(item.pack.clone())
+            groups.push([item.clone()])
+        }
+    }
+    let done: u64 = 0
+    let group_index: u64 = 0
+    for group in groups {
+        if abort_before_group is .Some(limit) && group_index >= limit {
+            return FetchSimResult { sources: [], events, files: files.clone(), error: .Some(.Aborted) }
+        }
+        let first = group[0].clone()
+        let missing: Vec<CharacterSource> = []
+        for item in group {
+            let path = cd_join(root, item.sha256)
+            let observation: Option<FileObservation> = if cd_find_file(files, path) is .Some(blob) {
+                .Some(FileObservation { exists: true, is_file: true, size: blob.bytes.len(), bytes: blob.bytes.clone(), error_code: .None })
+            } else {
+                .Some(FileObservation { exists: false, is_file: false, size: 0, bytes: [], error_code: .Some("ENOENT") })
+            }
+            let ok = verified_source_observation(observation, item) ?? false
+            if !ok { missing.push(item.clone()) }
+        }
+        if !missing.is_empty() {
+            events.push(SourceProgress {
+                bytes: done,
+                message: .Some("Downloading ${missing[0].name}"),
+            })
+            let selected_response: Option<PackResponse> = .None
+            for candidate in responses {
+                if candidate.pack == first.pack { selected_response = .Some(candidate.clone()) }
+            }
+            let .Some(reply) = selected_response else {
+                return FetchSimResult { sources: [], events, files: files.clone(), error: .Some(.Setup { text: "Missing pack response." }) }
+            }
+            let received = receive_chunks(first, reply.status, reply.content_length, reply.chunks)
+            if received.error is .Some(error) {
+                return FetchSimResult { sources: [], events, files: files.clone(), error: .Some(error) }
+            }
+            let .Some(archive) = received.bytes else {
+                return FetchSimResult { sources: [], events, files: files.clone(), error: .Some(.UnexpectedArchive) }
+            }
+            let next_report: u64 = 0
+            for n in received.progress {
+                if n >= next_report {
+                    events.push(SourceProgress { bytes: done + n, message: .None })
+                    next_report = n + 262144
+                }
+            }
+            if reply.abort_after_receive {
+                return FetchSimResult { sources: [], events, files: files.clone(), error: .Some(.Aborted) }
+            }
+            let parts = unpack_sources(missing, archive) catch { error => return FetchSimResult {
+                sources: [], events, files: files.clone(), error: .Some(error),
+            } }
+            let part_index: u64 = 0
+            for item in missing {
+                let part = parts[part_index].clone()
+                let path = cd_join(root, item.sha256)
+                files = cs_write_virtual(files, path, part)
+                part_index += 1
+            }
+        }
+        done += first.compressed
+        let word = if !missing.is_empty() { "Verified" } else { "Reused" }
+        events.push(SourceProgress { bytes: done, message: .Some("$word ${first.name}") })
+        group_index += 1
+    }
+    let sources: Vec<SourcePath> = []
+    for item in items {
+        let path = cd_join(root, item.sha256)
+        sources.push(SourcePath { name: item.name.clone(), path })
+    }
+    FetchSimResult { sources, events, files, error: .None }
+}

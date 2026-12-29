@@ -1,0 +1,250 @@
+// Port of src/automation/wizard.js
+// Bounded upload assembly, base64 preview files and publish routing. The
+// wizard command transport and editor capture remain typed host operations.
+namespace humanoit.autofiles
+
+@derive(Eq, Show)
+pub struct WizardError {
+    pub message: str
+}
+
+pub fn wizard_fail(message: str) fails { WizardError } {
+    fail WizardError { message: message.clone() }
+}
+
+@derive(Eq, Show)
+pub struct UploadPending {
+    pub key: str
+    pub data: str
+}
+
+@derive(Eq, Show)
+pub struct ChunkInput {
+    pub mime_type: str
+    pub offset: u64
+    pub data: str
+    pub final: bool
+}
+
+@derive(Eq, Show)
+pub enum CollectResult {
+    Pending { pub pending: UploadPending, pub next_offset: u64 }
+    Complete { pub mime_type: str, pub data: str }
+    Failed { pub message: str }
+}
+
+pub fn upload_key(wizard_id: str, revision: u64, node_id: str, slot: str, mime_type: str) -> str {
+    let out: str = "["
+    out.push(std.json.encode(wizard_id))
+    out.push(",${revision},")
+    out.push(std.json.encode(node_id))
+    out.push(",")
+    out.push(std.json.encode(slot))
+    out.push(",")
+    out.push(std.json.encode(mime_type))
+    out.push("]")
+    out
+}
+
+pub fn upload_interrupted_message() -> str {
+    "Preview upload changed or interrupted. Start again at offset 0."
+}
+
+pub fn upload_size_message() -> str {
+    "Preview exceeds 12 MiB."
+}
+
+pub fn collect_chunk(stored: Option<UploadPending>, wizard_id: str, revision: u64,
+    node_id: str, slot: str, chunk: ChunkInput) -> CollectResult {
+    let key = upload_key(wizard_id, revision, node_id, slot, chunk.mime_type)
+    let pending = if chunk.offset == 0 {
+        UploadPending { key: key.clone(), data: "" }
+    } else {
+        match stored {
+            .Some(existing) => existing.clone(),
+            .None => return .Failed { message: upload_interrupted_message() },
+        }
+    }
+    if pending.key != key || chunk.offset != af_utf16_len(pending.data) {
+        return .Failed { message: upload_interrupted_message() }
+    }
+    let data_len = af_utf16_len(chunk.data)
+    let total = if chunk.offset > std.u64.MAX - data_len { std.u64.MAX } else { chunk.offset + data_len }
+    if total > WIZARD_MAX_ENCODED {
+        return .Failed { message: upload_size_message() }
+    }
+    let combined = pending.data.clone()
+    combined.push(chunk.data)
+    if chunk.final {
+        return .Complete { mime_type: chunk.mime_type.clone(), data: combined }
+    }
+    let next_len = af_utf16_len(combined)
+    .Pending { pending: UploadPending { key, data: combined }, next_offset: next_len }
+}
+
+pub struct PreviewFile {
+    pub ok: bool
+    pub error: str
+    pub mime_type: str
+    pub name: str
+    pub bytes: Vec<u8>
+}
+
+pub fn preview_mime_suffix(mime_type: str) -> str {
+    if mime_type == "image/png" { "png" }
+    else if mime_type == "image/jpeg" { "jpg" }
+    else if mime_type == "image/webp" { "webp" }
+    else { "undefined" }
+}
+
+pub fn preview_file(mime_type: str, data: str, slot: str) -> PreviewFile {
+    if af_utf16_len(data) > WIZARD_MAX_ENCODED {
+        return PreviewFile {
+            ok: false, error: "Preview exceeds 12 MiB. Try a smaller image.",
+            mime_type: mime_type.clone(), name: "", bytes: Vec.new<u8>(),
+        }
+    }
+    let decoded = try {
+        std.enc.base64_decode_vec(std.bytes.of_str(data), std.enc.Base64.Standard)?
+    }
+    let bytes = match decoded {
+        .Ok(value) => value,
+        .Err(_) => return PreviewFile {
+            ok: false, error: "Invalid image encoding. Start again at offset 0.",
+            mime_type: mime_type.clone(), name: "", bytes: Vec.new<u8>(),
+        },
+    }
+    let suffix = preview_mime_suffix(mime_type)
+    PreviewFile {
+        ok: true, error: "", mime_type: mime_type.clone(),
+        name: "${slot}.${suffix}", bytes,
+    }
+}
+
+pub fn wizard_is_fitting_branch(node_id: str) -> bool {
+    node_id == "body" || node_id == "head" || node_id == "hair" ||
+        node_id == "clothing" || wizard_is_piece_id(node_id)
+}
+
+pub fn wizard_capture_branch_id(node_id: str) -> str {
+    if wizard_is_piece_id(node_id) { "clothing" } else { node_id.clone() }
+}
+
+pub fn publish_revision_matches(current_revision: u64, revision: u64) -> bool {
+    current_revision == revision
+}
+
+pub fn publish_fit_preview_check(node_id: str, slot: str, has_capture: bool,
+    has_chunk: bool) -> bool fails { WizardError } {
+    if slot != "fit-preview" { return false }
+    if !wizard_is_fitting_branch(node_id) || !has_capture || has_chunk {
+        fail WizardError { message: "Use fit-preview with capture:{} on Body, Head, Hair, Clothing or an apparel item." }
+    }
+    true
+}
+
+pub fn publish_legacy_triptych(node_id: str, slot: str, capture_angle: Option<str>,
+    capture_focus: Option<str>) -> bool {
+    slot == "comparison" && node_id == "head" &&
+        capture_angle is .Some(a) && a == "triptych" &&
+        capture_focus is .Some(f) && f == "head"
+}
+
+pub fn publish_comparison_check(node_id: str, slot: str, legacy_triptych: bool) fails { WizardError } {
+    if slot == "comparison" && wizard_is_fitting_branch(node_id) && !legacy_triptych {
+        fail WizardError { message: "Use slot \"fit-preview\" and capture:{} for the approved front and left comparison. Use \"triptych\" for a three-angle Head render." }
+    }
+}
+
+pub fn publish_output_slot(slot: str, legacy_triptych: bool) -> str {
+    if legacy_triptych { "triptych" } else { slot.clone() }
+}
+
+pub fn publish_fit_preview_event(node_id: str, head_frame: Option<std.json.Value>) -> std.json.Value {
+    let out = Vec.new<(str, std.json.Value)>()
+    out.push(("type", std.json.Value.Str("fitPreview")))
+    out.push(("nodeId", std.json.Value.Str(node_id.clone())))
+    if head_frame is .Some(frame) {
+        out.push(("headFrame", frame.clone()))
+    }
+    af_json_object_from(out)
+}
+
+pub struct PublishFileEvent {
+    pub node_id: str
+    pub slot: str
+    pub mime_type: str
+    pub file_name: str
+    pub bytes: Vec<u8>
+}
+
+pub fn publish_file_event(node_id: str, output_slot: str, file: PreviewFile) -> PublishFileEvent {
+    PublishFileEvent {
+        node_id: node_id.clone(), slot: output_slot.clone(),
+        mime_type: file.mime_type.clone(), file_name: file.name.clone(), bytes: file.bytes.clone(),
+    }
+}
+
+pub enum PublishChunkStep {
+    Pending { pub pending: UploadPending, pub next_offset: u64 }
+    File { pub preview: PreviewFile, pub output_slot: str }
+    Failed { pub message: str }
+}
+
+pub fn publish_chunk_step(stored: Option<UploadPending>, wizard_id: str, revision: u64,
+    node_id: str, slot: str, chunk: ChunkInput, legacy_triptych: bool) -> PublishChunkStep {
+    match collect_chunk(stored, wizard_id, revision, node_id, slot, chunk) {
+        .Failed { message } => .Failed { message },
+        .Pending { pending, next_offset } => .Pending { pending, next_offset },
+        .Complete { mime_type, data } => {
+            let output = publish_output_slot(slot, legacy_triptych)
+            let file = preview_file(mime_type, data, output)
+            if !file.ok { return .Failed { message: file.error.clone() } }
+            .File { preview: file, output_slot: output }
+        },
+    }
+}
+
+pub fn publish_capture_preview(mime_type: str, data: str, slot: str,
+    legacy_triptych: bool) -> PublishChunkStep {
+    let output = publish_output_slot(slot, legacy_triptych)
+    let file = preview_file(mime_type, data, output)
+    if !file.ok { return .Failed { message: file.error.clone() } }
+    .File { preview: file, output_slot: output }
+}
+
+pub fn publish_chunk_result_json(step: PublishChunkStep, wizard_id: str,
+    revision: u64, node_id: str) -> std.json.Value {
+    match step {
+        .Failed { message } => {
+            let out = Vec.new<(str, std.json.Value)>()
+            out.push(("ok", std.json.Value.Bool(false)))
+            out.push(("error", std.json.Value.Str(message.clone())))
+            af_json_object_from(out)
+        },
+        .Pending { next_offset, .. } => {
+            let out = Vec.new<(str, std.json.Value)>()
+            out.push(("id", std.json.Value.Str(wizard_id.clone())))
+            out.push(("revision", std.json.Value.from_u64(revision)))
+            out.push(("nextOffset", std.json.Value.from_u64(next_offset)))
+            af_json_object_from(out)
+        },
+        .File { preview, output_slot } => {
+            let file = Vec.new<(str, std.json.Value)>()
+            file.push(("name", std.json.Value.Str(preview.name.clone())))
+            file.push(("mimeType", std.json.Value.Str(preview.mime_type.clone())))
+            file.push(("bytes", std.json.Value.from_u64(preview.bytes.len())))
+            let files = std.buf.new<std.json.Value>()
+            files.push(af_json_object_from(file))
+            let event = Vec.new<(str, std.json.Value)>()
+            event.push(("type", std.json.Value.Str("output")))
+            event.push(("nodeId", std.json.Value.Str(node_id.clone())))
+            event.push(("slot", std.json.Value.Str(output_slot.clone())))
+            event.push(("files", std.json.Value.List(files)))
+            let out = Vec.new<(str, std.json.Value)>()
+            out.push(("ok", std.json.Value.Bool(true)))
+            out.push(("event", af_json_object_from(event)))
+            af_json_object_from(out)
+        },
+    }
+}

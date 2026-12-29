@@ -1,0 +1,119 @@
+// Port of src/posing/ik.js
+namespace humanoit.ik
+
+priv fn ik_names() -> Vec<str> {
+    [
+        "root", "pelvis", "thigh_l", "calf_l", "foot_l", "thigh_r", "calf_r", "foot_r",
+        "upperarm_l", "lowerarm_l", "hand_l", "upperarm_r", "lowerarm_r", "hand_r",
+    ]
+}
+
+priv fn ik_body() -> Body {
+    let parents: Vec<i64> = [-1, 0, 1, 2, 3, 1, 5, 6, 1, 8, 9, 1, 11, 12]
+    Body.new(ik_names(), parents, Vec.new())
+}
+
+priv fn ik_model() -> Model {
+    let points: Vec<f64> = [
+        0.0, 0.0, 0.0, 0.0, 1.0, 0.0,
+        0.1, 0.95, 0.0, 0.1, 0.5, 0.0, 0.1, 0.08, 0.0,
+        -0.1, 0.95, 0.0, -0.1, 0.5, 0.0, -0.1, 0.08, 0.0,
+        0.2, 1.4, 0.0, 0.45, 1.2, 0.0, 0.65, 1.0, 0.0,
+        -0.2, 1.4, 0.0, -0.45, 1.2, 0.0, -0.65, 1.0, 0.0,
+    ]
+    let rotations: Vec<f64> = Vec.filled<f64>(56, 0.0)
+    let i: u64 = 0
+    while i < 14 {
+        rotations[4 * i + 3] = 1.0
+        i += 1
+    }
+    let euler: Vec<f64> = Vec.filled<f64>(42, 0.0)
+    Model.new(points.clone(), rotations, euler, points)
+}
+
+priv fn ik_near(a: f64, b: f64) -> bool {
+    (a - b).abs() < 1e-7
+}
+
+priv fn ik_near3(values: [f64; 3], a: f64, b: f64, c: f64) -> bool {
+    ik_near(values[0], a) && ik_near(values[1], b) && ik_near(values[2], c)
+}
+
+test "ik: paired joints and free move names mirror both naming schemes" {
+    assert paired_joint("thigh_l") == "thigh_r"
+    assert paired_joint("thigh_r") == "thigh_l"
+    assert paired_joint("l_uparm") == "r_uparm"
+    assert paired_joint("r_wrist") == "l_wrist"
+    assert paired_joint("l_foo_r") == "r_foo_l"
+    assert paired_joint("root") == "root"
+    assert prepared_free()
+}
+
+priv fn prepared_free() -> bool {
+    free_move("root") && free_move("pelvis") && free_move("c_root") && !free_move("head")
+}
+
+test "ik: knee drag bends both segments and sets ground height" {
+    let body = ik_body()
+    let model = ik_model()
+    let state = PoseState.new()
+    let .Some(drag) = make_pose_drag(body, model, state, "calf_l", .Some(Vec3.new(1.0, 0.0, 0.0)), .None) else {
+        assert false
+        return
+    }
+    drag.apply(mut state, Vec3.new(0.0, 0.0, 0.05))
+    let thigh = state.angle("thigh_l")
+    assert ik_near3(thigh, -6.340191746, 0.0, 0.0)
+    let foot = state.angle("foot_l")
+    assert ik_near3(foot, 6.340191746, 0.0, 0.0)
+    assert state.pose_ground == .Some(0.0)
+    assert state.translations.len() == 0
+}
+
+test "ik: hand reach, mirror rotation and bone twist use posed frames" {
+    let body = ik_body()
+    let model = ik_model()
+    let state = PoseState.new()
+    let .Some(hand) = make_pose_drag(body, model, state, "hand_l", .Some(Vec3.new(1.0, 0.0, 0.0)), .None) else {
+        assert false
+        return
+    }
+    hand.apply(mut state, Vec3.new(0.0, 0.02, 0.02))
+    assert ik_near3(state.angle("upperarm_l"), -1.317213449, -1.380781629, 9.980711526)
+    assert ik_near3(state.angle("lowerarm_l"), -0.426610206, 0.282540362, -18.161866533)
+    assert ik_near3(state.angle("hand_l"), 1.440376649, 1.24726781, 8.220093524)
+    assert state.pose_ground.is_none()
+    hand.apply(mut state, Vec3.new(0.0, 0.0, 0.0))
+    assert state.angles.len() == 0
+
+    let mirrored = PoseState.new()
+    mirrored.angles.insert("thigh_r", [0.0, 0.0, 0.0])
+    mirror_rotation(body, model, mut mirrored, "thigh_l", Vec3.new(8.0, 13.0, 15.0))
+    assert ik_near3(mirrored.angle("thigh_r"), 8.0, -13.0, -15.0)
+    assert mirrored.angles.len() == 1
+
+    let twisted = PoseState.new()
+    twisted.angles.insert("lowerarm_l", [6.0, -3.0, 9.0])
+    let .Some(twist) = bone_twist(body, model, twisted, "lowerarm_l", "hand_l", false) else {
+        assert false
+        return
+    }
+    twist.apply(mut twisted, 21.0)
+    assert ik_near3(twisted.angle("lowerarm_l"), 21.186066237, -17.67905934, 7.032631361)
+    assert twisted.translations.len() == 0
+    twist.apply(mut twisted, 0.0)
+    assert ik_near3(twisted.angle("lowerarm_l"), 6.0, -3.0, 9.0)
+    assert twisted.angles.len() == 1
+}
+
+test "ik: rejects unknown joints, empty twist bones and free root drags" {
+    let body = ik_body()
+    let model = ik_model()
+    let state = PoseState.new()
+    assert make_pose_drag(body, model, state, "root", .None, .None).is_none()
+    assert make_pose_drag(body, model, state, "missing", .None, .None).is_none()
+    assert bone_twist(body, model, state, "missing", "hand_l", false).is_none()
+    assert bone_twist(body, model, state, "lowerarm_l", "lowerarm_l", false).is_none()
+    let op = make_pose_drag(body, model, state, "calf_l", .None, .None)
+    assert op.is_some()
+}

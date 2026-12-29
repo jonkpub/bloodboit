@@ -1,0 +1,470 @@
+// Port of src/survey/index.js
+
+namespace humanoit.survey
+
+@derive(std.Json, Copy)
+pub struct TargetReading {
+    pub id: u64
+    pub value: Option<f64>
+}
+
+@derive(std.Json)
+pub struct SurveyValues {
+    pub entries: Vec<TargetReading>
+}
+
+pub fn SurveyValues.lookup(v: SurveyValues, id: u64) -> Option<Option<f64>> {
+    for entry in v.entries {
+        if entry.id == id { return .Some(entry.value) }
+    }
+    .None
+}
+
+pub fn SurveyValues.value(v: SurveyValues, id: u64) -> Option<f64> {
+    for entry in v.entries {
+        if entry.id == id { return entry.value }
+    }
+    .None
+}
+
+pub struct SurveyOptions {
+    pub space: str = "posed"
+    pub diagnostics: bool = false
+}
+
+@derive(std.Json, Copy)
+pub struct ProfileProperties {
+    pub level: f64
+    pub left: f64
+    pub right: f64
+    pub lo: f64
+    pub hi: f64
+    pub width: f64
+    pub depth: f64
+    pub girth: f64
+}
+
+@derive(std.Json)
+pub struct SurveyLandmarks {
+    pub left_acromion: Vec3
+    pub right_acromion: Vec3
+    pub radial_head: Vec3
+    pub stylion: Vec3
+    pub middle_tip: Vec3
+    pub suprasternal: Vec3
+    pub left_crest: Vec3
+    pub right_crest: Vec3
+    pub iliac_spine: Vec3
+    pub symphysis: Vec3
+    pub trochanter: Vec3
+    pub knee_lateral: Vec3
+    pub knee_joint: Vec3
+    pub ankle_joint: Vec3
+    pub glabella: Vec3
+    pub first_toe_root: Vec3
+    pub fifth_toe_root: Vec3
+}
+
+@derive(std.Json)
+pub struct HorizontalDiagnostics {
+    pub chest: ProfileProperties
+    pub waist: ProfileProperties
+    pub minimum_waist: ProfileProperties
+    pub hip: ProfileProperties
+    pub thigh: ProfileProperties
+    pub calf: ProfileProperties
+    pub knee: ProfileProperties
+}
+
+@derive(std.Json)
+pub struct ArmDiagnostics {
+    pub origin: Vec3
+    pub normal: Vec3
+    pub level: f64
+    pub left: f64
+    pub right: f64
+    pub lo: f64
+    pub hi: f64
+    pub width: f64
+    pub depth: f64
+    pub girth: f64
+}
+
+@derive(std.Json)
+pub struct SurveyDiagnostics {
+    pub space: str
+    pub floor: f64
+    pub crown: f64
+    pub chin: f64
+    pub landmarks: SurveyLandmarks
+    pub horizontal: HorizontalDiagnostics
+    pub upper_arm: ArmDiagnostics
+    pub forearm: ArmDiagnostics
+}
+
+@derive(std.Json)
+pub struct SurveyResult {
+    pub values: SurveyValues
+    pub diagnostics: Option<SurveyDiagnostics>
+}
+
+@derive(std.Json)
+pub struct SurveyReportRow {
+    pub id: u64
+    pub key: str
+    pub label: str
+    pub status: str
+    pub method: str
+    pub unit: str
+    pub n: u64
+    pub mean: f64
+    pub sd: f64
+    pub min: f64
+    pub max: f64
+    pub p5: f64
+    pub median: f64
+    pub p95: f64
+    pub target: Option<f64>
+    pub value: Option<f64>
+    pub delta: Option<f64>
+    pub percent: Option<f64>
+}
+
+pub struct ReportOptions {
+    pub space: str = "posed"
+    pub diagnostics: bool = false
+    pub height: f64 = 1540.0
+    pub percentile: Option<f64> = .None
+    pub angles: str = "median"
+}
+
+priv fn idx_point(p: [f32], id: u64) -> Vec3 {
+    if 3 * id + 2 < p.len() { return point(p, id) }
+    Vec3 { x: 0.0 / 0.0, y: 0.0 / 0.0, z: 0.0 / 0.0 }
+}
+
+priv fn slot_set(mut slots: [Option<f64>], id: u64, value: f64) {
+    slots[id] = .Some(value)
+}
+
+priv fn profile_properties(p: Profile) -> ProfileProperties {
+    ProfileProperties {
+        level: p.level
+        left: p.left
+        right: p.right
+        lo: p.lo
+        hi: p.hi
+        width: p.width
+        depth: p.depth
+        girth: p.girth
+    }
+}
+
+priv fn arm_diagnostics(origin: Vec3, normal: Vec3, p: Profile) -> ArmDiagnostics {
+    ArmDiagnostics {
+        origin
+        normal
+        level: p.level
+        left: p.left
+        right: p.right
+        lo: p.lo
+        hi: p.hi
+        width: p.width
+        depth: p.depth
+        girth: p.girth
+    }
+}
+
+priv fn require_section(section: Option<Profile>) -> Profile fails { SurveyError } {
+    let .Some(value) = section else { fail SurveyError.MissingSurveySection }
+    value.clone()
+}
+
+pub fn measure_survey_detailed(
+    b: SurveyData,
+    m: RestState,
+    options: SurveyOptions
+) -> SurveyResult fails { SurveyError } {
+    if options.space != "posed" && options.space != "bind" {
+        fail SurveyError.InvalidSurveySpace
+    }
+    let positions: Vec<f32> = if options.space == "bind" {
+        if m.rest_positions is .Some(rp) { rp.clone() } else { m.positions.clone() }
+    } else {
+        m.positions.clone()
+    }
+    let joints: Vec<f32> = if options.space == "bind" {
+        if m.rest_joints is .Some(rj) { rj.clone() } else { m.joints.clone() }
+    } else {
+        m.joints.clone()
+    }
+    if b.engine != "epic" || positions.len() != b.anchor.len() ||
+        joints.len() != 3 * b.joint_names.len() || !survey_mesh_shape(b, true) ||
+        !survey_coords(positions) || !survey_coords(joints) {
+        fail SurveyError.InvalidSurveyMesh
+    }
+    let group = sections(b)
+    let p = positions.view_of()
+    let j = joints.view_of()
+    let slots = Vec.filled<Option<f64>>(107, .None)
+    let floor_init: f64 = 1.0 / 0.0
+    let crown_init: f64 = -1.0 / 0.0
+    let floor = floor_init
+    let crown = crown_init
+    let idx: u64 = 1
+    while idx < p.len() {
+        let py = p[idx].to_f64()
+        if py < floor { floor = py }
+        if py > crown && idx < b.anchor.len() && b.anchor[idx].to_f64() > 1.44 {
+            crown = py
+        }
+        idx += 3
+    }
+    let floor_mm = floor * 1000.0
+    let crown_mm = crown * 1000.0
+    let torso = frame_default(group.torso, p)
+    let acro = idx_point(p, 46780)
+    let radial = joint_point_named(j, b.joint_names, "lowerarm_l")
+    let styloid = idx_point(p, 25553)
+    let tip = idx_point(p, 24306)
+    let crest = idx_point(p, 41128)
+    let crest_other = idx_point(p, 33555)
+    let crest_y = mid(crest, crest_other).y
+    let rib_y = mid(idx_point(p, 40880), idx_point(p, 33315)).y
+    let waist_y = (crest_y + rib_y) * 0.5
+    let knee = joint_point_named(j, b.joint_names, "calf_l")
+    let ankle = joint_point_named(j, b.joint_names, "foot_l")
+    let thigh_top = idx_point(p, 24096).y
+    let hip_rings = Frame.run(torso, thigh_top + 2.0, crest_y, 36)
+    let buttock = require_section(extremum(hip_rings, .Lo, -1.0))?
+    let waist = require_section(extremum(Frame.run(torso, crest_y, rib_y, 24), .Girth, -1.0))?
+    let leg = frame_default(group.leg, p)
+    let calf = require_section(extremum(
+        Frame.run(leg, ankle.y + 25.0, knee.y - 0.11 * (knee.y - ankle.y), 28),
+        .Girth, 1.0
+    ))?
+    // Contact can create a flat medial shelf. A single minimum in that shelf
+    // switches triangles under sub-millimetre edits. Average the levels of
+    // locally tied sections, then take a real cut at the resulting level.
+    let thigh_span = thigh_top - knee.y
+    let shelves = Frame.run(leg, knee.y + 0.48 * thigh_span, knee.y + 0.913 * thigh_span, 68)
+    let inner = require_section(extremum(shelves, .Left, -1.0))?
+    let weight: f64 = 0.0
+    let level_sum: f64 = 0.0
+    for section in shelves {
+        let a = (section.left - inner.left) / 0.045
+        let b = (section.level - inner.level) / 27.0
+        let w = (-(a * a) - b * b * b * b).exp()
+        weight += w
+        level_sum += w * section.level
+    }
+    let thigh = require_section(Frame.cut(leg, level_sum / weight))?
+    let knee_section = require_section(Frame.cut(leg, knee.y))?
+    let upper = frame(group.arm, p, acro, sub(radial, acro), axis_x())
+    let hand_joint = joint_point_named(j, b.joint_names, "hand_l")
+    let fore = frame(group.arm, p, radial, sub(hand_joint, radial), axis_x())
+    let midarm = dot(sub(mid(acro, idx_point(p, 26964)), acro), upper.normal)
+    let fore_len = dist(hand_joint, radial)
+    let fore_max = require_section(extremum(
+        Frame.run(fore, 0.12 * fore_len, 0.8 * fore_len, 24), .Girth, 1.0
+    ))?
+    let palm = joint_point_named(j, b.joint_names, "middle_01_l")
+    let index_joint = joint_point_named(j, b.joint_names, "index_01_l")
+    let pinky_joint = joint_point_named(j, b.joint_names, "pinky_01_l")
+    let across = sub(index_joint, pinky_joint)
+    let hand = frame(group.hand, p, palm, sub(palm, hand_joint), across)
+    let metacarpal = require_section(Frame.cut(hand, 0.0))?
+    let x_axis = unit(across)
+    let direction = sub(hand.normal, mul(x_axis, dot(hand.normal, x_axis)))
+    let knuckles = require_section(Frame.cut(
+        frame(group.hand, p, mid(index_joint, pinky_joint), direction, x_axis), 0.0
+    ))?
+    let depths = Vec.new<f64>()
+    for i in 1..metacarpal.hull.len() {
+        let x0 = metacarpal.hull[i - 1].0
+        let y0 = metacarpal.hull[i - 1].1
+        let x1 = metacarpal.hull[i].0
+        let y1 = metacarpal.hull[i].1
+        if (x0 <= 0.0) != (x1 <= 0.0) {
+            depths.push(y0 - (x0 * (y1 - y0)) / (x1 - x0))
+        }
+    }
+    let glabella = idx_point(p, 2945)
+    let head_joint = joint_point_named(j, b.joint_names, "head")
+    let throat = idx_point(p, 2982)
+    let thigh_l = joint_point_named(j, b.joint_names, "thigh_l")
+    let thigh_r = joint_point_named(j, b.joint_names, "thigh_r")
+    let midline = mid(thigh_l, thigh_r).x
+    let skull: f64 = 0.0
+    let occiput: f64 = 0.0
+    let chin: f64 = 1.0 / 0.0
+    for vertex_id in group.head.vertices {
+        let q = idx_point(p, vertex_id.to_u64())
+        let offset = (q.x - midline).abs()
+        if q.y > glabella.y + 6.0 {
+            if offset > skull { skull = offset }
+        }
+        if offset < 3.0 && q.y > head_joint.y && q.z < head_joint.z {
+            let d = dist(glabella, q)
+            if d > occiput { occiput = d }
+        }
+        if offset < 4.0 && q.z > throat.z && q.y < glabella.y {
+            if q.y < chin { chin = q.y }
+        }
+    }
+    let chest = require_section(Frame.cut(torso, mid(idx_point(p, 46826), idx_point(p, 50629)).y))?
+    let trunk = require_section(Frame.cut(torso, waist_y))?
+    let upper_tape = require_section(Frame.cut(upper, midarm))?
+    let diagnostics: Option<SurveyDiagnostics> = if options.diagnostics {
+        let landmarks = SurveyLandmarks {
+            left_acromion: acro
+            right_acromion: idx_point(p, 39161)
+            radial_head: radial
+            stylion: styloid
+            middle_tip: tip
+            suprasternal: idx_point(p, 2990)
+            left_crest: crest
+            right_crest: crest_other
+            iliac_spine: idx_point(p, 48089)
+            symphysis: idx_point(p, 45500)
+            trochanter: idx_point(p, 49417)
+            knee_lateral: idx_point(p, 47818)
+            knee_joint: knee
+            ankle_joint: ankle
+            glabella
+            first_toe_root: joint_point_named(j, b.joint_names, "bigtoe_01_l")
+            fifth_toe_root: joint_point_named(j, b.joint_names, "littletoe_01_l")
+        }
+        let horizontal = HorizontalDiagnostics {
+            chest: profile_properties(chest)
+            waist: profile_properties(trunk)
+            minimum_waist: profile_properties(waist)
+            hip: profile_properties(buttock)
+            thigh: profile_properties(thigh)
+            calf: profile_properties(calf)
+            knee: profile_properties(knee_section)
+        }
+        let upper_arm = arm_diagnostics(acro, upper.normal, upper_tape)
+        let forearm = arm_diagnostics(radial, fore.normal, fore_max)
+        .Some(SurveyDiagnostics {
+            space: options.space.clone()
+            floor: floor_mm
+            crown: crown_mm
+            chin
+            landmarks
+            horizontal
+            upper_arm
+            forearm
+        })
+    } else {
+        .None
+    }
+    slot_set(mut slots, 12, crown_mm - floor_mm)
+    slot_set(mut slots, 93, idx_point(p, 2990).y - floor_mm)
+    slot_set(mut slots, 73, crest_y - floor_mm)
+    slot_set(mut slots, 106, waist_y - floor_mm)
+    slot_set(mut slots, 16, mid(idx_point(p, 48089), idx_point(p, 51892)).y - floor_mm)
+    slot_set(mut slots, 94, idx_point(p, 45500).y - floor_mm)
+    slot_set(mut slots, 100, idx_point(p, 49417).y - floor_mm)
+    slot_set(mut slots, 87, idx_point(p, 47818).y - floor_mm)
+    slot_set(mut slots, 104, dist(acro, tip))
+    slot_set(mut slots, 103, dist(acro, radial))
+    slot_set(mut slots, 79, dist(radial, styloid))
+    slot_set(mut slots, 30, dist(acro, idx_point(p, 39161)))
+    slot_set(mut slots, 105, waist.width)
+    slot_set(mut slots, 71, dist(crest, crest_other))
+    slot_set(mut slots, 70, require_section(Frame.cut(fore, 0.0))?.width)
+    slot_set(mut slots, 69, knee_section.width)
+    slot_set(mut slots, 62, chest.girth)
+    slot_set(mut slots, 63, trunk.girth)
+    slot_set(mut slots, 85, buttock.girth)
+    slot_set(mut slots, 95, thigh.girth)
+    slot_set(mut slots, 66, calf.girth)
+    slot_set(mut slots, 101, upper_tape.girth)
+    slot_set(mut slots, 78, fore_max.girth)
+    slot_set(mut slots, 48, occiput)
+    slot_set(mut slots, 49, skull * 2.0)
+    slot_set(mut slots, 98, crown_mm - chin)
+    slot_set(mut slots, 81, dist(hand_joint, tip))
+    slot_set(mut slots, 82, dist(styloid, tip))
+    slot_set(mut slots, 80, knuckles.width)
+    let max_depth: f64 = -1.0 / 0.0
+    let min_depth: f64 = 1.0 / 0.0
+    for d in depths {
+        max_depth = js_max(max_depth, d)
+        min_depth = js_min(min_depth, d)
+    }
+    slot_set(mut slots, 83, max_depth - min_depth)
+    slot_set(mut slots, 90, idx_point(p, 42178).y - floor_mm)
+    slot_set(mut slots, 88, idx_point(p, 26581).y - floor_mm)
+    let model = RestState { positions: positions.clone(), joints: joints.clone(), raw: m.raw.clone() }
+    let foot = measure_foot(group.foot, model, b)?
+    for entry in foot.entries() {
+        slot_set(mut slots, entry.0, entry.1)
+    }
+    let rows = raw_rows()
+    let entries = Vec.with_capacity<TargetReading>(rows.len())
+    for row in rows {
+        let id = row.id
+        entries.push(TargetReading { id, value: slots[id] })
+    }
+    SurveyResult {
+        values: SurveyValues { entries }
+        diagnostics
+    }
+}
+
+pub fn measure_survey(b: SurveyData, m: RestState, options: SurveyOptions) -> SurveyValues fails { SurveyError } {
+    let result = measure_survey_detailed(b, m, options)?
+    result.values
+}
+
+pub fn survey_report(b: SurveyData, m: RestState, options: ReportOptions) -> Vec<SurveyReportRow> fails { SurveyError } {
+    let values = measure_survey(b, m, SurveyOptions {
+        space: options.space.clone()
+        diagnostics: options.diagnostics
+    })?
+    let targets = survey_targets(TargetOptions {
+        height: options.height
+        percentile: options.percentile
+        angles: options.angles.clone()
+    })?
+    let rows = raw_rows()
+    let out = Vec.with_capacity<SurveyReportRow>(rows.len())
+    for r in rows {
+        let value = values.lookup(r.id) ?? .None
+        let target = targets.lookup(r.id) ?? .None
+        let delta: Option<f64> = if value is .Some(v) {
+            .Some(v - (target ?? 0.0))
+        } else {
+            .None
+        }
+        let percent: Option<f64> = if delta is .Some(d) {
+            let t = target ?? 0.0
+            if t.abs() < 1e-9 { .None } else { .Some((100.0 * d) / t.abs()) }
+        } else {
+            .None
+        }
+        out.push(SurveyReportRow {
+            id: r.id
+            key: r.key.clone()
+            label: r.label.clone()
+            status: r.status.clone()
+            method: r.method.clone()
+            unit: r.unit.clone()
+            n: r.n
+            mean: r.mean
+            sd: r.sd
+            min: r.min
+            max: r.max
+            p5: r.p5
+            median: r.median
+            p95: r.p95
+            target
+            value
+            delta
+            percent
+        })
+    }
+    out
+}

@@ -41,3 +41,31 @@ test('voice metadata binds the waveform and recording to its project slot',()=>{
     assert.throws(()=>checkVoice(slot,{...item,...change}))
   assert.throws(()=>waveform([0,0]),/silent/)
 })
+
+test('recording names use UTF-16 units and waveform buckets round to nearest',()=>{
+  const id='a'.repeat(64),slot='voice_'+id
+  const peaks=waveform([.5,1])
+  assert.equal(peaks[0],71)
+  assert.equal(peaks[48],100)
+  const item={id,name:'𐐀'.repeat(72),peaks,duration:.5,mime:'audio/wav'}
+  checkVoice(slot,item)
+  for(const name of [item.name+'a','  \uFEFF','　 ',null])
+    assert.throws(()=>checkVoice(slot,{...item,name}),/Invalid voice recording/)
+  for(const samples of [[],[NaN],[0,Infinity],[-1,NaN]])assert.throws(()=>waveform(samples),/silent/)
+})
+
+test('the sampler respects typed array offsets and holds the last pose',()=>{
+  const padded=Buffer.concat([Buffer.alloc(17,1),pack(),Buffer.alloc(3,2)])
+  const clip=readVoice(padded.subarray(17,-3),controls)
+  const first=clip.sampler(),second=clip.sampler()
+  const kept=first(.005).raw
+  assert.deepEqual([...kept.slice(0,3)],[.75,0,.25])
+  assert.deepEqual([...second(10).raw.slice(0,3)],[0,0,1])
+  assert.equal(kept[0],.75)
+  assert.equal(first(.01).raw,kept)
+  assert.equal(kept[2],.5)
+  assert.throws(()=>readVoice(pack(),controls,{duration:NaN}),/incomplete/)
+  const malformed=pack()
+  malformed.writeUInt32LE(0xffffffff,8)
+  assert.throws(()=>readVoice(malformed,controls),/incomplete/)
+})

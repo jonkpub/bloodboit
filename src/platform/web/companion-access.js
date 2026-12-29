@@ -1,15 +1,20 @@
-// Chrome calls access to 127.0.0.1 “Apps on device”. The separate
-// local-network permission covers other devices and cannot tell us this.
+import {request} from '../../blood.js'
+
+// The browser prompts only in response to a click. A failed network probe
+// says nothing about the user's decision in the permissions UI.
 export function companionAccess(probe){
   const events=new EventTarget()
-  let status,state,checking
-  // Loopback previews do not cross an address space boundary. Chrome
-  // can still report "prompt" there even though no prompt is possible.
-  const local=typeof location==='undefined'||/^(?:127(?:\.\d+){3}|\[::1\]|(?:.*\.)?localhost)$/i.test(location.hostname)
+  const {local}=request('webcompanion.access.location',{
+    has_location:typeof location!=='undefined',hostname:globalThis.location?.hostname??'',
+  })
+  let status,checking
+  let state={local,has_status:false,unknown:!local,needed:false,denied:false}
+  const apply=(operation,extra)=>request('webcompanion.access.'+operation,{
+    local,has_status:state.has_status,state:state.state,checking:!!checking,...extra,
+  })
   function update(){
-    if(state===status.state)return
-    state=status.state
-    events.dispatchEvent(new Event('change'))
+    state=apply('apply_status',{next:status.state})
+    if(state.changed)events.dispatchEvent(new Event('change'))
   }
   async function query(){
     if(local||!navigator.permissions?.query)return
@@ -18,8 +23,8 @@ export function companionAccess(probe){
       status?.removeEventListener?.('change',update)
       status=next
       status.addEventListener?.('change',update)
-      update()
-    }catch{} // Unsupported browsers still use ordinary Companion detection.
+    }catch{return} // Unsupported browsers still use ordinary Companion detection.
+    update()
   }
   function refresh(){
     return checking??=query().finally(()=>{checking=null})
@@ -31,17 +36,16 @@ export function companionAccess(probe){
   }
   return {
     ready,
-    get needed(){return state==='prompt'||state==='denied'},
-    get denied(){return state==='denied'},
-    get unknown(){return !local&&!status},
+    get needed(){return state.needed},
+    get denied(){return state.denied},
+    get unknown(){return state.unknown},
     watch(fn,signal){events.addEventListener('change',fn,{signal})},
     async request(signal){
-      // Only an explicit click can ask. Never send a grant, open the
-      // pairing popup, or infer permission denial from a network error.
-      if(state==='prompt'){
-        try{await probe(AbortSignal.any([signal,AbortSignal.timeout(60000)]))}catch{}
+      const plan=apply('request_plan')
+      if(plan.probe){
+        try{await probe(AbortSignal.any([signal,AbortSignal.timeout(plan.timeout_ms)]))}catch{}
       }
-      await refresh()
+      if(plan.refresh_after)await refresh()
     }
   }
 }

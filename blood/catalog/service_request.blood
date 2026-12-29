@@ -1,0 +1,550 @@
+// Port of services/package-service.mjs (JSON operation dispatcher)
+namespace humanoit.catalog
+
+priv fn sr_str(doc: std.json.Cursor, key: str) -> Option<str> {
+    let field = doc.field(key) ?? return .None
+    let value = field.as_str() ?? return .None
+    .Some(value.clone())
+}
+
+priv fn sr_opt_str(doc: std.json.Cursor, key: str) -> Option<Option<str>> {
+    let field = doc.get_field(key) ?? return .None
+    if field is .None { return .Some(Option.None) }
+    let .Some(node) = field else { return .Some(Option.None) }
+    let kind = node.kind() ?? return .None
+    if kind is .Null { return .Some(Option.None) }
+    let value = node.as_str() ?? return .None
+    .Some(.Some(value.clone()))
+}
+
+priv fn sr_u64(doc: std.json.Cursor, key: str) -> Option<u64> {
+    let field = doc.field(key) ?? return .None
+    let value = field.as_u64() ?? return .None
+    .Some(value)
+}
+
+priv fn sr_f64(doc: std.json.Cursor, key: str) -> Option<f64> {
+    let field = doc.field(key) ?? return .None
+    let value = field.as_f64() ?? return .None
+    .Some(value)
+}
+
+priv fn sr_bool(doc: std.json.Cursor, key: str) -> Option<bool> {
+    let field = doc.field(key) ?? return .None
+    let value = field.as_bool() ?? return .None
+    .Some(value)
+}
+
+priv fn sr_bool_or(doc: std.json.Cursor, key: str, fallback: bool) -> Option<bool> {
+    let field = doc.get_field(key) ?? return .None
+    if field is .None { return .Some(fallback) }
+    let .Some(node) = field else { return .Some(fallback) }
+    let kind = node.kind() ?? return .None
+    if kind is .Null { return .Some(fallback) }
+    let value = node.as_bool() ?? return .None
+    .Some(value)
+}
+
+priv fn sr_string_array(doc: std.json.Cursor, key: str) -> Option<Vec<str>> {
+    let field = doc.field(key) ?? return .None
+    let kind = field.kind() ?? return .None
+    if !(kind is .Array) { return .None }
+    let result: Vec<str> = []
+    let cursor = field
+    while (cursor.next_elem() ?? return .None) is .Some(elem) {
+        let value = elem.as_str() ?? return .None
+        result.push(value.clone())
+    }
+    .Some(result)
+}
+
+priv fn sr_optional_string_array(doc: std.json.Cursor, key: str) -> Option<Vec<str>> {
+    let field = doc.get_field(key) ?? return .None
+    if field is .None { return .Some([]) }
+    let .Some(node) = field else { return .Some([]) }
+    let kind = node.kind() ?? return .None
+    if kind is .Null { return .Some([]) }
+    sr_string_array(doc, key)
+}
+
+priv fn sr_try_parse_manifest(text: str) -> Option<ContentManifest> {
+    let value = parse_manifest(std.bytes.of_str(text)) ?? return .None
+    .Some(value)
+}
+
+priv fn sr_try_parse_table(key: str, text: str) -> Option<TableValue> {
+    let value = parse_table(key, text) ?? return .None
+    .Some(value)
+}
+
+priv fn sr_try_source_url(item: CharacterSource) -> Option<str> {
+    let value = character_source_url(item) ?? return .None
+    .Some(value)
+}
+
+priv fn sr_b64(text: str) -> Option<Vec<u8>> {
+    let raw = std.bytes.of_str(text)
+    let decoded = std.enc.base64_decode_vec(raw, .Standard) ?? return .None
+    .Some(decoded)
+}
+
+priv fn sr_b64_encode(bytes: Vec<u8>) -> str {
+    std.enc.base64_str(bytes, .Standard)
+}
+
+priv fn sr_strings_json(values: Vec<str>) -> str {
+    let parts: Vec<str> = []
+    for value in values { parts.push(std.json.encode(value.clone())) }
+    "[${std.text.join(parts, ",")}]"
+}
+
+priv fn sr_pins_json(pins: Vec<PinRecord>) -> str {
+    let parts: Vec<str> = []
+    for pin in pins {
+        parts.push("{\"bytes\":${pin.bytes},\"sha256\":${std.json.encode(pin.sha256.clone())}}")
+    }
+    "[${std.text.join(parts, ",")}]"
+}
+
+priv fn sr_blobs_from_json(doc: std.json.Cursor, key: str) -> Option<Vec<VirtualBlob>> {
+    let field = doc.field(key) ?? return .None
+    let kind = field.kind() ?? return .None
+    if !(kind is .Array) { return .None }
+    let result: Vec<VirtualBlob> = []
+    let cursor = field
+    while (cursor.next_elem() ?? return .None) is .Some(elem) {
+        let elem_kind = elem.kind() ?? return .None
+        if !(elem_kind is .Object) { return .None }
+        let name = sr_str(elem, "name")?
+        let encoded = sr_str(elem, "base64")?
+        let bytes = sr_b64(encoded)?
+        result.push(VirtualBlob { name, bytes })
+    }
+    .Some(result)
+}
+
+priv fn sr_downloads_from_json(doc: std.json.Cursor, key: str) -> Option<Vec<OfferedDownload>> {
+    let field = doc.get_field(key) ?? return .None
+    if field is .None { return .Some([]) }
+    let .Some(array) = field else { return .Some([]) }
+    let kind = array.kind() ?? return .None
+    if kind is .Null { return .Some([]) }
+    if !(kind is .Array) { return .None }
+    let result: Vec<OfferedDownload> = []
+    let cursor = array
+    while (cursor.next_elem() ?? return .None) is .Some(elem) {
+        let sha = sr_str(elem, "sha256")?
+        let encoded = sr_opt_str(elem, "base64")?
+        let bytes: Option<Vec<u8>> = if encoded is .Some(text) { .Some(sr_b64(text)?) } else { Option.None }
+        let progress: Vec<u64> = []
+        let progress_field = elem.get_field("progress") ?? return .None
+        if progress_field is .Some(progress_node) {
+            let pkind = progress_node.kind() ?? return .None
+            if pkind is .Array {
+                let pcursor = progress_node
+                while (pcursor.next_elem() ?? return .None) is .Some(entry) {
+                    let value = entry.as_u64() ?? return .None
+                    progress.push(value)
+                }
+            }
+        }
+        result.push(OfferedDownload { sha256: sha, bytes, progress })
+    }
+    .Some(result)
+}
+
+priv fn sr_surface_from_json(elem: std.json.Cursor) -> Option<ObjSurface> {
+    let name = sr_str(elem, "name")?
+    let vertices_field = elem.field("vertices") ?? return .None
+    let vkind = vertices_field.kind() ?? return .None
+    if !(vkind is .Array) { return .None }
+    let vertices: Vec<Vertex> = []
+    let vcursor = vertices_field
+    while (vcursor.next_elem() ?? return .None) is .Some(entry) {
+        let ekind = entry.kind() ?? return .None
+        if !(ekind is .Array) { return .None }
+        let first = entry.index(0) ?? return .None
+        let second = entry.index(1) ?? return .None
+        let third = entry.index(2) ?? return .None
+        vertices.push(Vertex {
+            x: first.as_f64() ?? return .None,
+            y: second.as_f64() ?? return .None,
+            z: third.as_f64() ?? return .None,
+        })
+    }
+    let indices_field = elem.field("indices") ?? return .None
+    let ikind = indices_field.kind() ?? return .None
+    if !(ikind is .Array) { return .None }
+    let indices: Vec<u64> = []
+    let icursor = indices_field
+    while (icursor.next_elem() ?? return .None) is .Some(entry) {
+        let value = entry.as_u64() ?? return .None
+        indices.push(value)
+    }
+    .Some(ObjSurface { name, vertices, indices })
+}
+
+priv fn sr_surfaces_from_json(doc: std.json.Cursor, key: str) -> Option<Vec<ObjSurface>> {
+    let field = doc.field(key) ?? return .None
+    let kind = field.kind() ?? return .None
+    if !(kind is .Array) { return .None }
+    let result: Vec<ObjSurface> = []
+    let cursor = field
+    while (cursor.next_elem() ?? return .None) is .Some(elem) {
+        result.push(sr_surface_from_json(elem)?)
+    }
+    .Some(result)
+}
+
+priv fn sr_managed_json(item: ManagedItem) -> str {
+    let sha = if item.sha256 is .Some(value) { std.json.encode(value.clone()) } else { "null" }
+    let key = if item.key is .Some(value) { std.json.encode(value.clone()) } else { "null" }
+    "{\"id\":${std.json.encode(item.id.clone())},\"title\":${std.json.encode(item.title.clone())},\"publisher\":${std.json.encode(item.publisher.clone())},\"license\":${std.json.encode(item.license.clone())},\"terms\":${std.json.encode(item.terms.clone())},\"bytes\":${item.bytes},\"url\":${std.json.encode(item.url.clone())},\"sha256\":$sha,\"revision\":${std.json.encode(item.revision.clone())},\"path\":${std.json.encode(item.path.clone())},\"key\":$key,\"use\":${std.json.encode(item.use_text.clone())}}"
+}
+
+priv fn sr_character_catalog_json() -> Option<str> {
+    let packages = character_packages() ?? return .None
+    let keys = generated_keys() ?? return .None
+    let package_parts: Vec<str> = []
+    for item in packages {
+        let source_parts: Vec<str> = []
+        for source in item.sources.clone() {
+            source_parts.push("{\"name\":${std.json.encode(source.name.clone())},\"pack\":${std.json.encode(source.pack.clone())},\"compressed\":${source.compressed},\"expanded\":${source.expanded},\"bytes\":${source.bytes},\"offset\":${source.offset},\"sha256\":${std.json.encode(source.sha256.clone())},\"remote\":${std.json.encode(source.remote.clone())}}")
+        }
+        package_parts.push("{\"id\":${std.json.encode(item.id.clone())},\"title\":${std.json.encode(item.title.clone())},\"use\":${std.json.encode(item.use_text.clone())},\"publisher\":${std.json.encode(item.publisher.clone())},\"license\":${std.json.encode(item.license.clone())},\"terms\":${std.json.encode(item.terms.clone())},\"url\":${std.json.encode(item.url.clone())},\"route\":${std.json.encode(item.route.clone())},\"bytes\":${item.bytes},\"revision\":${std.json.encode(item.revision.clone())},\"outputs\":${sr_strings_json(item.outputs)},\"sources\":[${std.text.join(source_parts, ",")}]}")
+    }
+    let key_parts: Vec<str> = []
+    for entry in keys {
+        key_parts.push("{\"key\":${std.json.encode(entry.key.clone())},\"group\":${std.json.encode(entry.group.clone())}}")
+    }
+    let route_parts: Vec<str> = []
+    for route in character_routes() {
+        route_parts.push("{\"path\":${std.json.encode(route.path.clone())},\"methods\":${sr_strings_json(route.methods)}}")
+    }
+    let route_json = "[${std.text.join(route_parts, ",")}]"
+    let required = required_keys()
+    let size = character_install_size(packages)
+    .Some("{\"base\":${std.json.encode(CHARACTER_BASE.clone())},\"revision\":${std.json.encode(CHARACTER_PIN_REVISION.clone())},\"manifest\":${std.json.encode(source_manifest())},\"managed_folder\":${std.json.encode(MANAGED_FOLDER.clone())},\"install_size\":${size},\"packages\":[${std.text.join(package_parts, ",")}],\"generated\":[${std.text.join(key_parts, ",")}],\"routes\":$route_json,\"required\":${sr_strings_json(required)}}")
+}
+
+priv fn sr_content_item_json(item: ContentItem) -> Option<str> {
+    let depends = sr_strings_json(item.dependencies)
+    let keys = sr_strings_json(item.keys)
+    let manifest = content_manifest(item) ?? return .None
+    let preview = if item.preview is .Some(pin) {
+        "{\"bytes\":${pin.bytes},\"sha256\":${std.json.encode(pin.sha256.clone())}}"
+    } else { "null" }
+    let rec_fill = if item.recommended_fill is .Some(value) { std.json.encode(value.clone()) } else { "null" }
+    let strand = if item.strand_sha256 is .Some(value) { std.json.encode(value.clone()) } else { "null" }
+    .Some("{\"id\":${std.json.encode(item.id.clone())},\"version\":${item.version},\"kind\":${std.json.encode(item.kind.clone())},\"title\":${std.json.encode(item.title.clone())},\"publisher\":${std.json.encode(item.publisher.clone())},\"revision\":${std.json.encode(item.revision.clone())},\"dependencies\":$depends,\"starter\":${item.starter},\"distributable\":${item.distributable},\"source\":${std.json.encode(item.source.clone())},\"license\":${std.json.encode(item.license.clone())},\"terms\":${std.json.encode(item.terms.clone())},\"use\":${std.json.encode(item.use_text.clone())},\"keys\":$keys,\"route\":${std.json.encode(item.route.clone())},\"bytes\":${item.bytes},\"recommendedFill\":$rec_fill,\"preview\":$preview,\"strandSha256\":$strand,\"manifest\":${std.json.encode(manifest)}}")
+}
+
+priv fn sr_content_catalog_json() -> Option<str> {
+    let feet_parts: Vec<str> = []
+    for item in local_feet() {
+        feet_parts.push(sr_content_item_json(item)?)
+    }
+    let item_parts: Vec<str> = []
+    for item in content_items() {
+        item_parts.push(sr_content_item_json(item)?)
+    }
+    let object_names: Vec<str> = []
+    for item in library_objects() { object_names.push(item.name.clone()) }
+    .Some("{\"protocol\":${LIBRARY_PROTOCOL},\"route\":${std.json.encode(LIBRARY_ROUTE.clone())},\"statusRoute\":${std.json.encode(LIBRARY_STATUS_ROUTE.clone())},\"origin\":${std.json.encode(CONTENT_ORIGIN.clone())},\"bindingKey\":${std.json.encode(BINDING_KEY.clone())},\"localFeet\":[${std.text.join(feet_parts, ",")}],\"items\":[${std.text.join(item_parts, ",")}],\"libraryObjects\":${sr_strings_json(object_names)}}")
+}
+
+priv fn sr_groups_json() -> Option<str> {
+    let parts: Vec<str> = []
+    for group in package_groups() {
+        let keys = if group.keys is .Some(list) { sr_strings_json(list) } else { "null" }
+        parts.push("{\"id\":${std.json.encode(group.id.clone())},\"title\":${std.json.encode(group.title.clone())},\"publisher\":${std.json.encode(group.publisher.clone())},\"license\":${std.json.encode(group.license.clone())},\"terms\":${std.json.encode(group.terms.clone())},\"use\":${std.json.encode(group.use_text.clone())},\"keys\":$keys}")
+    }
+    .Some("[${std.text.join(parts, ",")}]")
+}
+
+priv fn sr_inventory_json(present: Vec<str>) -> Option<str> {
+    let parts: Vec<str> = []
+    for group in inventory(present) {
+        parts.push("{\"id\":${std.json.encode(group.id.clone())},\"count\":${group.count},\"bytes\":${group.bytes},\"missing\":${sr_strings_json(group.missing)}}")
+    }
+    .Some("{\"groups\":[${std.text.join(parts, ",")}]}")
+}
+
+priv fn sr_parse_table_value_json(table: TableValue) -> str {
+    table_value_json(table)
+}
+
+priv fn sr_editor_preload_json(doc: std.json.Cursor) -> Option<str> {
+    let html = sr_str(doc, "html")?
+    let has_bundle = sr_bool(doc, "has_bundle")?
+    let bundle_field = doc.get_field("bundle") ?? return .None
+    let bundle: Vec<BundleChunk> = []
+    if bundle_field is .Some(array) {
+        let kind = array.kind() ?? return .None
+        if kind is .Array {
+            let cursor = array
+            while (cursor.next_elem() ?? return .None) is .Some(elem) {
+                let file_name = sr_str(elem, "fileName")?
+                let is_chunk = sr_bool(elem, "isChunk")?
+                let is_entry = sr_bool_or(elem, "isEntry", false)?
+                let modules = sr_optional_string_array(elem, "modules")?
+                let imports = sr_optional_string_array(elem, "imports")?
+                bundle.push(BundleChunk { file_name, is_chunk, is_entry, modules, imports })
+            }
+        }
+    }
+    let output = editor_preload_transform(html, bundle, has_bundle)
+    if output is .None { return .Some("null") }
+    let .Some(preload) = output else { return .Some("null") }
+    let children: Vec<str> = []
+    for child in preload.children {
+        children.push("{\"tag\":\"link\",\"attrs\":{\"rel\":${std.json.encode(child.rel.clone())},\"crossorigin\":${child.crossorigin},\"fetchpriority\":${std.json.encode(child.fetchpriority.clone())},\"href\":${std.json.encode(child.href.clone())}}}")
+    }
+    .Some("{\"name\":${std.json.encode(preload.name.clone())},\"apply\":${std.json.encode(preload.apply.clone())},\"template\":{\"tag\":${std.json.encode(preload.tag.clone())},\"attrs\":{\"id\":${std.json.encode(preload.attrs_id.clone())},\"injectTo\":${std.json.encode(preload.inject_to.clone())}},\"children\":[${std.text.join(children, ",")}]}}")
+}
+
+priv fn sr_dispatch(operation: str, doc: std.json.Cursor) -> Option<str> fails { std.json.Bad } {
+    if operation == "character_catalog" { return sr_character_catalog_json() }
+    if operation == "character_missing" {
+        let present = sr_string_array(doc, "present")?
+        let missing = missing_character(present)
+        return .Some("{\"missing\":${sr_strings_json(missing)}}")
+    }
+    if operation == "content_catalog" { return sr_content_catalog_json() }
+    if operation == "manifest_record" {
+        let revision = sr_str(doc, "revision")?
+        let record = ps_manifest_record(revision)?
+        return .Some(std.json.encode(record))
+    }
+    if operation == "manifest_parse" {
+        let text = sr_str(doc, "text")?
+        let parsed = sr_try_parse_manifest(text)
+        if parsed is .None { return .None }
+        let .Some(doc_manifest) = parsed else { return .None }
+        return .Some("{\"id\":${std.json.encode(doc_manifest.id.clone())},\"version\":${doc_manifest.version},\"total\":${doc_manifest.total},\"files\":${sr_pins_json(doc_manifest.files)}}")
+    }
+    if operation == "library_check" {
+        let revision = sr_str(doc, "revision")?
+        let objects = sr_blobs_from_json(doc, "objects")?
+        let mounted = sr_blobs_from_json(doc, "mounted")?
+        let checked = ps_library_check(revision, library_revisions(), objects, mounted)?
+        return .Some("{\"bytes\":$checked}")
+    }
+    if operation == "library_get" {
+        let revision = sr_str(doc, "revision")?
+        let index = sr_u64(doc, "index")?
+        let objects = sr_blobs_from_json(doc, "objects")?
+        let mounted = sr_blobs_from_json(doc, "mounted")?
+        let data = ps_library_get(revision, index, library_revisions(), objects, mounted)?
+        return .Some("{\"base64\":${std.json.encode(sr_b64_encode(data))},\"bytes\":${data.len()}}")
+    }
+    if operation == "library_install" {
+        let revision = sr_str(doc, "revision")?
+        let objects = sr_blobs_from_json(doc, "objects")?
+        let mounted = sr_blobs_from_json(doc, "mounted")?
+        let downloads = sr_downloads_from_json(doc, "downloads")?
+        let abort_after: Option<u64> = .None
+        let abort_field = doc.get_field("abort_after") ?? return .None
+        if abort_field is .Some(node) {
+            let kind = node.kind() ?? return .None
+            if kind is .Number {
+                let value = node.as_u64() ?? return .None
+                abort_after = .Some(value)
+            }
+        }
+        let outcome = library_install(revision, library_revisions(), objects, mounted, downloads, abort_after)
+        let report_parts: Vec<str> = []
+        for value in outcome.reports { report_parts.push("${value}") }
+        let download_parts: Vec<str> = []
+        for item in outcome.downloaded { download_parts.push(std.json.encode(item.clone())) }
+        let total = if outcome.total is .Some(value) { "${value}" } else { "null" }
+        let error = if outcome.error is .Some(value) { std.json.encode(error_text(value)) } else { "null" }
+        let blobs: Vec<str> = []
+        for blob in outcome.objects {
+            blobs.push("{\"name\":${std.json.encode(blob.name.clone())},\"base64\":${std.json.encode(sr_b64_encode(blob.bytes))}}")
+        }
+        return .Some("{\"reports\":[${std.text.join(report_parts, ",")}],\"downloaded\":[${std.text.join(download_parts, ",")}],\"total\":$total,\"error\":$error,\"objects\":[${std.text.join(blobs, ",")}]}")
+    }
+    if operation == "package_groups" { return sr_groups_json() }
+    if operation == "package_inventory" {
+        let present = sr_string_array(doc, "present")?
+        return sr_inventory_json(present)
+    }
+    if operation == "package_managed" {
+        let items = managed_items() ?? return .None
+        let parts: Vec<str> = []
+        for item in items { parts.push(sr_managed_json(item)) }
+        return .Some("{\"items\":[${std.text.join(parts, ",")}]}")
+    }
+    if operation == "package_routes" {
+        let parts: Vec<str> = []
+        for route in package_routes() {
+            parts.push("{\"path\":${std.json.encode(route.path.clone())},\"methods\":${sr_strings_json(route.methods)}}")
+        }
+        return .Some("{\"routes\":[${std.text.join(parts, ",")}]}")
+    }
+    if operation == "supports_route" {
+        let path = sr_str(doc, "path")?
+        let lower = sr_bool_or(doc, "lower_leg", false)?
+        let library_value: Option<u64> = .None
+        let library_field = doc.get_field("library") ?? return .None
+        if library_field is .Some(node) {
+            let kind = node.kind() ?? return .None
+            if kind is .Number {
+                let value = node.as_u64() ?? return .None
+                library_value = .Some(value)
+            }
+        }
+        let supported = supports_package_route(path, ServiceSupport { lower_leg: lower, library: library_value })
+        return .Some(if supported { "{\"supported\":true}" } else { "{\"supported\":false}" })
+    }
+    if operation == "expected_hash" {
+        let key = sr_str(doc, "key")?
+        let size = sr_u64(doc, "size")?
+        let record = pack_record(key)?
+        let found = expected_hash(record, size)
+        let hash = if found is .Some(value) { std.json.encode(value.clone()) } else { "null" }
+        let matches = matches_hash(record, size, found ?? "")
+        return .Some("{\"sha256\":$hash,\"matchesFound\":${matches}}")
+    }
+    if operation == "editor_preload" { return sr_editor_preload_json(doc) }
+    if operation == "parse_table" {
+        let key = sr_str(doc, "key")?
+        let text = sr_str(doc, "text")?
+        let value = sr_try_parse_table(key, text)
+        if value is .None { return .None }
+        let .Some(parsed) = value else { return .None }
+        return .Some("{\"value\":${table_value_json(parsed)}}")
+    }
+    if operation == "sphere_center" {
+        let field = doc.field("vertices") ?? return .None
+        let kind = field.kind() ?? return .None
+        if !(kind is .Array) { return .None }
+        let vertices: Vec<Vertex> = []
+        let cursor = field
+        while (cursor.next_elem() ?? return .None) is .Some(elem) {
+            let first = elem.index(0) ?? return .None
+            let second = elem.index(1) ?? return .None
+            let third = elem.index(2) ?? return .None
+            vertices.push(Vertex {
+                x: first.as_f64() ?? return .None,
+                y: second.as_f64() ?? return .None,
+                z: third.as_f64() ?? return .None,
+            })
+        }
+        let side = sr_f64(doc, "side")?
+        let center = sphere_center(vertices, side)
+        return .Some("{\"center\":[${center[0]},${center[1]},${center[2]}]}")
+    }
+    if operation == "convert_leg" {
+        let surfaces = sr_surfaces_from_json(doc, "surfaces")?
+        let outcome = convert_leg_from_surfaces(surfaces)
+        if outcome.error is .Some(error) {
+            return .Some("{\"error\":${std.json.encode(error_text(error))}}")
+        }
+        let .Some(bytes) = outcome.bytes else { return .None }
+        return .Some("{\"base64\":${std.json.encode(sr_b64_encode(bytes))},\"bytes\":${bytes.len()}}")
+    }
+    if operation == "convert_atlas" {
+        let surfaces = sr_surfaces_from_json(doc, "surfaces")?
+        let meshes: Vec<SimplifiedMesh> = []
+        let mesh_field = doc.get_field("simplified") ?? return .None
+        if mesh_field is .Some(array) {
+            let kind = array.kind() ?? return .None
+            if kind is .Array {
+                let cursor = array
+                while (cursor.next_elem() ?? return .None) is .Some(elem) {
+                    let name = sr_str(elem, "name")?
+                    let indices: Vec<u64> = []
+                    let index_field = elem.field("indices") ?? return .None
+                    let index_cursor = index_field
+                    while (index_cursor.next_elem() ?? return .None) is .Some(entry) {
+                        indices.push(entry.as_u64() ?? return .None)
+                    }
+                    meshes.push(SimplifiedMesh { name, indices })
+                }
+            }
+        }
+        let outcome = convert_atlas_from_surfaces(surfaces, meshes)
+        if outcome.error is .Some(error) {
+            return .Some("{\"error\":${std.json.encode(error_text(error))}}")
+        }
+        let .Some(bytes) = outcome.bytes else { return .None }
+        return .Some("{\"base64\":${std.json.encode(sr_b64_encode(bytes))},\"bytes\":${bytes.len()},\"data\":${outcome.data_json ?? "null"}}")
+    }
+    if operation == "allowed_redirect" {
+        let original_text = sr_str(doc, "original")?
+        let target_text = sr_str(doc, "url")?
+        let original = pd_parse_url(original_text)?
+        let target = pd_parse_url(target_text)?
+        let allowed = allowed_redirect(original, target)
+        return .Some(if allowed { "{\"allowed\":true}" } else { "{\"allowed\":false}" })
+    }
+    if operation == "preview_lookup" {
+        let path = sr_str(doc, "path")?
+        let method = sr_str(doc, "method")?
+        let encoded = sr_opt_str(doc, "base64")?
+        let read: Option<Vec<u8>> = if encoded is .Some(text) { .Some(sr_b64(text)?) } else { Option.None }
+        let lookup = local_objects_lookup(path, method, read)
+        if lookup is .None { return .Some("null") }
+        let .Some(found) = lookup else { return .Some("null") }
+        let body = if found.response.body is .Some(data) { std.json.encode(sr_b64_encode(data)) } else { "null" }
+        let err = if found.response.error is .Some(error) { std.json.encode(error_text(error)) } else { "null" }
+        return .Some("{\"bytes\":${found.bytes},\"fulfilled\":${found.response.fulfilled},\"contentLength\":${std.json.encode(found.response.content_length.clone())},\"body\":$body,\"error\":$err}")
+    }
+    if operation == "epic_lookup" {
+        let path = sr_str(doc, "path")?
+        let texture = epic_texture_index(path)
+        let tex_json = if texture is .Some(value) { "${value}" } else { "null" }
+        let addon: Option<str> = Option.None
+        if path.starts_with("/") { addon = addon_path_key(path[1..path.len()]) }
+        let addon_json = if addon is .Some(value) { std.json.encode(value.clone()) } else { "null" }
+        return .Some("{\"allowed\":${epic_allowed_path(path)},\"textureIndex\":$tex_json,\"mime\":${std.json.encode(epic_mime(path))},\"addonKey\":$addon_json}")
+    }
+    if operation == "character_inspect" {
+        let profile = sr_optional_string_array(doc, "profile")?
+        let files = sr_optional_string_array(doc, "files")?
+        let models = sr_optional_string_array(doc, "models")?
+        let outcome = inspect_character(profile, files, models, Option.None)
+        if outcome.state is .Some(current) {
+            return .Some("{\"present\":${sr_strings_json(current.present)},\"installed\":${sr_strings_json(current.installed)}}")
+        }
+        return .Some("{\"error\":\"Could not verify character files.\"}")
+    }
+    if operation == "character_prepare" {
+        let id = sr_str(doc, "id")?
+        let body = sr_bool_or(doc, "body_available", false)?
+        let check = sr_bool_or(doc, "check_available", true)?
+        let reason = sr_opt_str(doc, "reason")?
+        let outcome = prepare_character(id, body, check, reason)
+        if outcome.error is .Some(error) {
+            return .Some("{\"error\":${std.json.encode(error_text(error))},\"plan\":null}")
+        }
+        let .Some(plan) = outcome.plan else { return .Some("{\"plan\":null}") }
+        return .Some("{\"plan\":{\"id\":${std.json.encode(plan.id.clone())},\"convert\":${std.json.encode(plan.convert_tool.clone())},\"needsBodyBytes\":${plan.needs_body_bytes}},\"error\":null}")
+    }
+    if operation == "character_source_url" {
+        let remote = sr_str(doc, "remote")?
+        let pack = sr_str(doc, "pack")?
+        let item = CharacterSource {
+            name: "fixture", pack, compressed: 0, expanded: 0, bytes: 0, offset: 0,
+            sha256: "", remote, path: "", blob: "",
+        }
+        let url = sr_try_source_url(item)
+        if url is .None { return .Some("{\"error\":\"Invalid dependency pack.\"}") }
+        let .Some(value) = url else { return .Some("{\"error\":\"Invalid dependency pack.\"}") }
+        return .Some("{\"url\":${std.json.encode(value.clone())}}")
+    }
+    Option.None
+}
+
+pub fn request(operation: str, input: [u8]) -> Option<str> {
+    let cursor = std.json.Cursor.new(input)
+    let first = cursor.next_doc() ?? return .None
+    let .Some(doc) = first else { return .None }
+    let trailing = cursor.next_doc() ?? return .None
+    if trailing is .Some(_) { return .None }
+    let kind = doc.kind() ?? return .None
+    if !(kind is .Object) { return .None }
+    sr_dispatch(operation, doc) ?? .None
+}

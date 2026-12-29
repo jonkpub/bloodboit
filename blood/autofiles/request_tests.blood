@@ -1,0 +1,127 @@
+// Port of src/automation/protocol.js
+namespace humanoit.autofiles
+
+test "request dispatches permission, sign and validation operations" {
+    let reply = request("permission", r#"{"name":"humanoit_vary"}"#) ?? ""
+    assert std.json.Cursor.new(reply).field("grant")?.as_str()? == "capture"
+    let denied = request("permission", r#"{"name":"humanoit_list_projects"}"#) ?? ""
+    assert std.json.Cursor.new(denied).field("grant")?.as_str()? == "files"
+    let signed = request("sign", r#"{"code":"6f1c5a8e-2d6f-4a0c-9e4b-0d0f3a2e1b7c","nonce":"11111111-2222-4333-8444-555555555555","role":"editor"}"#) ?? ""
+    assert std.json.Cursor.new(signed).field("signature")?.as_str()? == "cfb17b3351a0826f49627ee8f69bd02243ff5e9022f7af1656f962520eadf732"
+    let valid = request("control_input", r#"{"tool":"humanoit_capture","input":{}}"#) ?? ""
+    let vc = std.json.Cursor.new(valid)
+    assert vc.field("valid")?.as_bool()? == true
+    assert vc.field("value")?.field("width")?.as_u64()? == 1024
+    let invalid = request("control_input", r#"{"tool":"humanoit_capture","input":{"width":1}}"#) ?? ""
+    assert std.json.Cursor.new(invalid).field("valid")?.as_bool()? == false
+    let event = request("validate_event", r#"{"event":{"type":"output","nodeId":"head","slot":"triptych","images":["6f1c5a8e-2d6f-4a0c-9e4b-0d0f3a2e1b7c"]}}"#) ?? ""
+    assert std.json.Cursor.new(event).field("valid")?.as_bool()? == true
+    let bad_event = request("validate_event", r#"{"event":{"type":"output","nodeId":"head","slot":"fit-preview","images":["6f1c5a8e-2d6f-4a0c-9e4b-0d0f3a2e1b7c"]}}"#) ?? ""
+    assert std.json.Cursor.new(bad_event).field("valid")?.as_bool()? == false
+}
+
+test "request collects upload chunks across two calls" {
+    let first = request("collect_chunk", r#"{"stored":null,"wizardId":"wiz","revision":2,"nodeId":"body","slot":"front","chunk":{"mimeType":"image/png","offset":0,"data":"iVBO","final":false}}"#) ?? ""
+    let fc = std.json.Cursor.new(first)
+    assert fc.field("status")?.as_str()? == "pending"
+    assert fc.field("nextOffset")?.as_u64()? == 4
+    let pending = fc.field("pending")?
+    let stored = std.text.from_utf8_slice(pending.raw()?) ?? "{}"
+    let second_input = "{\"stored\":${stored},\"wizardId\":\"wiz\",\"revision\":2,\"nodeId\":\"body\",\"slot\":\"front\",\"chunk\":{\"mimeType\":\"image/png\",\"offset\":4,\"data\":\"Rw==\",\"final\":true}}"
+    let second = request("collect_chunk", second_input) ?? ""
+    let sc = std.json.Cursor.new(second)
+    assert sc.field("status")?.as_str()? == "complete"
+    assert sc.field("data")?.as_str()? == "iVBORw=="
+    let wrong = request("collect_chunk", r#"{"stored":null,"wizardId":"wiz","revision":2,"nodeId":"body","slot":"front","chunk":{"mimeType":"image/png","offset":4,"data":"Rw==","final":true}}"#) ?? ""
+    assert std.json.Cursor.new(wrong).field("status")?.as_str()? == "failed"
+}
+
+test "request preview file encodes decoded bytes and reports invalid encoding" {
+    let ok = request("preview_file", r#"{"mimeType":"image/png","data":"iVBORw==","slot":"front"}"#) ?? ""
+    let c = std.json.Cursor.new(ok)
+    assert c.field("ok")?.as_bool()? == true
+    assert c.field("name")?.as_str()? == "front.png"
+    assert c.field("bytes")?.index(0)?.as_u64()? == 137
+    let bad = request("preview_file", r#"{"mimeType":"image/png","data":"!!!","slot":"front"}"#) ?? ""
+    assert std.json.Cursor.new(bad).field("ok")?.as_bool()? == false
+}
+
+test "request editor authorization, projection and catalog operations" {
+    let allowed = request("editor_authorize", r#"{"flags":{},"access":"control","name":"humanoit_list_projects","input":{},"options":{"files":true}}"#) ?? ""
+    let ac = std.json.Cursor.new(allowed)
+    assert ac.field("ok")?.as_bool()? == true
+    assert ac.field("grant")?.as_str()? == "files"
+    assert ac.field("handler")?.as_str()? == "files"
+    let denied = request("editor_authorize", r#"{"flags":{},"access":"inspect","name":"humanoit_set_preview","input":{"renderStyle":"anime"},"options":{}}"#) ?? ""
+    let dc = std.json.Cursor.new(denied)
+    assert dc.field("ok")?.as_bool()? == false
+    assert dc.field("error")?.as_str()?.starts_with("Inspect only.")
+    let projected = request("projection_key", r#"{"world":[1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1],"projection":[1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1],"width":64,"height":64}"#) ?? ""
+    assert std.json.Cursor.new(projected).field("key")?.as_str()?.starts_with("64,64,1,0,0,0,0,1,")
+    let cap = request("capture_plan", r#"{"args":{"angle":"triptych","width":1024,"height":512},"referencesActive":false,"spin":true,"motionActive":false}"#) ?? ""
+    let capc = std.json.Cursor.new(cap)
+    assert capc.field("ok")?.as_bool()? == true
+    assert capc.field("tileWidth")?.as_u64()? == 341
+    let cap_value = af_json_parse(cap) ?? std.json.Value.Null
+    assert (af_json_field(cap_value, "tiles") ?? std.json.Value.Null).len() == 3
+    let refused = request("capture_plan", r#"{"args":{"angle":"current"},"referencesActive":false,"spin":true,"motionActive":false}"#) ?? ""
+    assert std.json.Cursor.new(refused).field("ok")?.as_bool()? == false
+}
+
+test "request project pages, save planning and variation transitions" {
+    let page = request("project_page", r#"{"rows":["B.humanoit","A.humanoit"],"offset":0,"current":null}"#) ?? ""
+    let pc = std.json.Cursor.new(page)
+    assert pc.field("files")?.index(0)?.as_str()? == "A.humanoit"
+    assert pc.field("nextOffset")?.kind()? is .Null
+    let plan = request("save_plan", r#"{"name":"Copy","expectedFile":"Working.humanoit","mode":"checkpoint","current":"Working.humanoit","versioned":true}"#) ?? ""
+    let plc = std.json.Cursor.new(plan)
+    assert plc.field("ok")?.as_bool()? == true
+    assert plc.field("action")?.as_str()? == "checkpoint"
+    let refused = request("save_plan", r#"{"name":null,"expectedFile":null,"mode":null,"current":null,"versioned":true}"#) ?? ""
+    assert std.json.Cursor.new(refused).field("ok")?.as_bool()? == false
+    let start = request("variation_transition", r#"{"start":true,"filePresent":false,"layers":0,"faceAttachment":false}"#) ?? ""
+    assert std.json.Cursor.new(start).field("step")?.as_str()? == "loadBody"
+    let layered = request("variation_transition", r#"{"start":true,"layers":1}"#) ?? ""
+    assert std.json.Cursor.new(layered).field("status")?.as_str()? == "failed"
+    assert request("variation_transition", r#"{"layers":null}"#) is .None
+    assert request("variation_transition", r#"{"layers":-1}"#) is .None
+    assert request("variation_transition", r#"{"layers":1000001}"#) is .None
+    let blocked = request("variation_transition", r#"{"start":true,"filePresent":true}"#) ?? ""
+    assert std.json.Cursor.new(blocked).field("status")?.as_str()? == "failed"
+    let step = request("variation_transition", r#"{"start":false,"step":"calculate","positionsFinite":true}"#) ?? ""
+    assert std.json.Cursor.new(step).field("step")?.as_str()? == "captureBranch"
+}
+
+test "request builds catalogs from supplied definitions and pages" {
+    let defs = r#"[{"name":"humanoit_inspect","description":"Inspect","inputSchema":{"type":"object"},"outputSchema":{"type":"object","properties":{"image":{"type":"object"},"ok":{"type":"boolean"}},"required":["ok","image"]},"hasOutputImage":true,"readOnly":true}]"#
+    let state = r#"{"type":"object","properties":{"panel":{"type":"string"}}}"#
+    let catalog_input = "{\"defs\":${defs},\"stateSchema\":${state}}"
+    let cat = request("tool_catalog", catalog_input) ?? ""
+    assert std.json.Cursor.new(cat).index(0)?.field("annotations")?.field("readOnlyHint")?.as_bool()? == true
+    assert std.json.Cursor.new(cat).index(0)?.field("outputSchema")?.field("properties")?.get_field("image")? is .None
+    let pages = r#"[{"path":"/mcp/SKILL.md","text":"Guide"},{"path":"/skills/humanoit-wizard/SKILL.md","text":"Wizard"}]"#
+    let live_input = "{\"pages\":${pages},\"defs\":${defs},\"stateSchema\":${state}}"
+    let live = request("live_catalog", live_input) ?? ""
+    let lc = std.json.Cursor.new(live)
+    assert lc.field("version")?.as_u64()? == 1
+    assert lc.field("guides")?.field("guide")?.as_str()? == "Guide"
+    assert lc.field("guides")?.field("wizard")?.as_str()? == "Wizard"
+    assert lc.field("guides")?.get_field("body")? is .None
+    let paths = request("guide_paths", "{}") ?? ""
+    let paths_value = af_json_parse(paths) ?? std.json.Value.Null
+    assert paths_value.len() == 17
+}
+
+test "request poll transform masks scan fields and rejects unknown or malformed input" {
+    let token = "6f1c5a8e-2d6f-4a0c-9e4b-0d0f3a2e1b7c"
+    let poll = "{\"result\":{\"id\":\"${token}\",\"revision\":1,\"state\":{\"id\":\"${token}\",\"revision\":1,\"started\":true,\"paused\":false,\"tripo\":false,\"allowGeneration\":false,\"allowHair\":false,\"nodes\":{\"body\":{\"id\":\"body\",\"title\":\"Body\",\"status\":\"ready\",\"summary\":\"\",\"agents\":[],\"outputs\":{},\"messages\":[],\"scanFile\":\"x.glb\",\"scanId\":\"${token}\"}},\"images\":{}}},\"files\":false,\"now\":100,\"hints\":{}}"
+    let out = request("wizard_poll_transform", poll) ?? ""
+    let c = std.json.Cursor.new(out)
+    assert c.field("state")?.field("nodes")?.field("body")?.get_field("scanFile")? is .None
+    assert c.field("state")?.field("nodes")?.field("body")?.field("schedule")?.field("group")?.as_str()? == "ready"
+    assert request("unknown", "{}") is .None
+    assert request("permission", "{") is .None
+    assert request("permission", "{}") is .None
+    assert request("control_input", r#"{"tool":"humanoit_nope","input":{}}"#) is .None
+    assert request("editor_authorize", r#"{"flags":{"dialog":"weird"},"access":"control","name":"humanoit_inspect","input":{},"options":{}}"#) is .None
+}

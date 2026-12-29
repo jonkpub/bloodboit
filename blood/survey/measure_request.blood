@@ -1,0 +1,233 @@
+// Port of src/survey/index.js
+
+namespace humanoit.survey
+
+@derive(std.Json)
+priv struct ContourInput {
+    pub kind: str = "Semantic"
+    pub vertices: Vec<u32> = []
+    pub normal: Option<Vec<f32>> = .None
+    pub anchors: Option<Vec<TapeSample>> = .None
+    pub weights: Vec<f64> = []
+}
+
+@derive(std.Json)
+priv struct MeshInput {
+    pub engine: str = "epic"
+    pub anchor: Vec<f32> = []
+    pub triangles: Vec<u32> = []
+    pub joint_ids: Vec<u32> = []
+    pub offsets: Vec<u32> = []
+    pub joint_names: Vec<str> = []
+    pub contours: Vec<ContourInput> = []
+}
+
+@derive(std.Json)
+priv struct ModelInput {
+    pub positions: Vec<f32> = []
+    pub joints: Vec<f32> = []
+    pub rest_positions: Option<Vec<f32>> = .None
+    pub rest_joints: Option<Vec<f32>> = .None
+    pub raw: Vec<f64> = []
+}
+
+@derive(std.Json)
+priv struct MeasureRequest {
+    pub mesh: MeshInput
+    pub model: ModelInput
+    pub space: str = "posed"
+    pub diagnostics: bool = false
+}
+
+@derive(std.Json)
+priv struct ReportRequest {
+    pub mesh: MeshInput
+    pub model: ModelInput
+    pub space: str = "posed"
+    pub diagnostics: bool = false
+    pub height: f64 = 1540.0
+    pub percentile: Option<f64> = .None
+    pub angles: str = "median"
+}
+
+@derive(std.Json)
+priv struct CorrectionRequest {
+    pub mesh: MeshInput
+    pub model: ModelInput
+    pub survey: Option<CorrectionConfig> = .None
+    pub neck_fit: Option<NeckFit> = .None
+    pub remeasure: bool = true
+}
+
+@derive(std.Json)
+priv struct CorrectionResponse {
+    pub positions: Vec<f32>
+    pub joints: Vec<f32>
+    pub normals: Vec<f32>
+    pub samples: Vec<Vec<TapeSample>>
+    pub values: Vec<f64>
+    pub rest_positions: Option<Vec<f32>>
+    pub rest_joints: Option<Vec<f32>>
+    pub stature: f64
+    pub survey_correction: bool
+}
+
+@derive(std.Json)
+priv struct PetiteCardRequest {
+    pub state: PetiteState = PetiteState {}
+    pub source_raw: Vec<f64> = []
+    pub whiteness: f64 = 0.70
+    pub skin_body_definition: f64 = 10.0
+}
+
+priv fn contour_kind_from_name(name: str) -> Option<ContourKind> {
+    match name {
+        "Semantic" => .Some(.Semantic)
+        "IndexedLine" => .Some(.IndexedLine)
+        "Axis" => .Some(.Axis)
+        "Circumference" => .Some(.Circumference)
+        "Other" => .Some(.Other)
+        _ => .None
+    }
+}
+
+priv fn mesh_input_data(input: MeshInput) -> Option<SurveyData> {
+    let contours = Vec.with_capacity<ContourDef>(input.contours.len())
+    for c in input.contours {
+        let kind = contour_kind_from_name(c.kind) ?? return .None
+        contours.push(ContourDef {
+            kind
+            vertices: c.vertices.clone()
+            normal: c.normal.clone()
+            anchors: c.anchors.clone()
+            weights: c.weights.clone()
+        })
+    }
+    let count = input.anchor.len() / 3
+    .Some(SurveyData {
+        engine: input.engine.clone()
+        anchor: input.anchor.clone()
+        triangles: input.triangles.clone()
+        vertex_count: count
+        joint_ids: input.joint_ids.clone()
+        offsets: input.offsets.clone()
+        joint_names: input.joint_names.clone()
+        contours
+        raw: []
+    })
+}
+
+priv fn model_input_state(input: ModelInput) -> RestState {
+    RestState {
+        positions: input.positions.clone()
+        joints: input.joints.clone()
+        raw: input.raw.clone()
+        rest_positions: input.rest_positions.clone()
+        rest_joints: input.rest_joints.clone()
+    }
+}
+
+priv fn correction_response(rest: RestState) -> CorrectionResponse {
+    CorrectionResponse {
+        positions: rest.positions.clone()
+        joints: rest.joints.clone()
+        normals: rest.normals.clone()
+        samples: rest.samples.clone()
+        values: rest.values.clone()
+        rest_positions: rest.rest_positions.clone()
+        rest_joints: rest.rest_joints.clone()
+        stature: rest.stature
+        survey_correction: rest.survey_correction
+    }
+}
+
+priv fn request_targets(doc: std.json.Cursor) -> Option<str> fails { std.json.Bad } {
+    let height = if doc.opt_field("height")? is .Some(c) { c.as_f64()? } else { 1540.0 }
+    let percentile: Option<f64> = if doc.opt_field("percentile")? is .Some(c) {
+        .Some(c.as_f64()?)
+    } else {
+        .None
+    }
+    let angles = doc.str_or("angles", "median")?
+    let options = TargetOptions { height, percentile, angles }
+    let targets = survey_targets(options) ?? return .None
+    .Some(std.json.encode(targets))
+}
+
+priv fn request_survey_rows() -> Option<str> {
+    let rows = survey() ?? return .None
+    .Some(std.json.encode(rows))
+}
+
+priv fn request_petite_card(doc: std.json.Cursor) -> Option<str> fails { std.json.Bad } {
+    let input = doc.decode<PetiteCardRequest>()?
+    let recipe = petite_recipe(input.source_raw)
+    recipe.whiteness = input.whiteness
+    recipe.skin_body_definition = input.skin_body_definition
+    let state = petite_card(input.state, recipe) ?? return .None
+    .Some(std.json.encode(state))
+}
+
+priv fn request_measure(doc: std.json.Cursor) -> Option<str> fails { std.json.Bad } {
+    let input = doc.decode<MeasureRequest>()?
+    let data = mesh_input_data(input.mesh) ?? return .None
+    let model = model_input_state(input.model)
+    let options = SurveyOptions { space: input.space, diagnostics: input.diagnostics }
+    let result = measure_survey_detailed(data, model, options) ?? return .None
+    .Some(std.json.encode(result))
+}
+
+priv fn request_report(doc: std.json.Cursor) -> Option<str> fails { std.json.Bad } {
+    let input = doc.decode<ReportRequest>()?
+    let data = mesh_input_data(input.mesh) ?? return .None
+    let model = model_input_state(input.model)
+    let options = ReportOptions {
+        space: input.space
+        diagnostics: input.diagnostics
+        height: input.height
+        percentile: input.percentile
+        angles: input.angles
+    }
+    let rows = survey_report(data, model, options) ?? return .None
+    .Some(std.json.encode(rows))
+}
+
+priv fn request_correction(doc: std.json.Cursor) -> Option<str> fails { std.json.Bad } {
+    let input = doc.decode<CorrectionRequest>()?
+    let data = mesh_input_data(input.mesh) ?? return .None
+    let model = model_input_state(input.model)
+    if !survey_correction_valid(data, model, input.remeasure) { return .None }
+    check_neck_fit(input.neck_fit) ?? return .None
+    let detail: Option<CorrectionDetail> = if input.survey is .Some(survey) {
+        .Some(CorrectionDetail { survey })
+    } else {
+        .None
+    }
+    let corrected = apply_survey_correction(data, model, detail, input.remeasure, input.neck_fit)
+    .Some(std.json.encode(correction_response(corrected)))
+}
+
+priv fn request_dispatch(operation: str, doc: std.json.Cursor) -> Option<str> fails { std.json.Bad } {
+    let .Object = doc.kind()? else { return .None }
+    match operation {
+        "sources" => .Some(std.json.encode(sources())),
+        "targets" => request_targets(doc)?,
+        "survey_rows" => request_survey_rows(),
+        "asian_preset" => .Some(std.json.encode(asian_preset())),
+        "legacy_detail" => .Some(std.json.encode(legacy_detail())),
+        "apply_petite_fit" => {
+            let state = doc.decode<PetiteState>()?
+            .Some(std.json.encode(apply_petite_fit(state)))
+        },
+        "petite_card" => request_petite_card(doc)?,
+        "measure_survey" => request_measure(doc)?,
+        "survey_report" => request_report(doc)?,
+        "apply_correction" => request_correction(doc)?,
+        _ => .None,
+    }
+}
+
+pub fn measurement_request(operation: str, input: [u8]) -> Option<str> {
+    let doc = std.json.Cursor.new(input)
+    request_dispatch(operation, doc) ?? .None
+}

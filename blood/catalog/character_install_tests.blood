@@ -1,0 +1,117 @@
+// Port of services/character-install.mjs
+namespace humanoit.catalog
+
+test "inspect character reads profile shortcuts, files and installed models" {
+    let profile: Vec<str> = ["Runtime/epic/form-v1.bin"]
+    let files: Vec<str> = ["Runtime/head/model-v1.bin", "Runtime/posing/skin-v1.bin"]
+    let models: Vec<str> = ["face", "pose"]
+    let outcome = inspect_character(profile, files, models, Option.None)
+    let .Some(state) = outcome.state else { fail NotFound {} }
+    assert state.present.len() == 3
+    assert state.present[0] == "Runtime/epic/form-v1.bin"
+    assert state.present[1] == "Runtime/head/model-v1.bin"
+    assert state.installed == ["face", "pose"]
+    let aborted = inspect_character([], [], [], .Some(2))
+    assert aborted.state.is_none() && aborted.error is .Some(e) && error_text(e) == "The operation was aborted."
+    let empty = inspect_character([], [], [], Option.None)
+    let .Some(none_state) = empty.state else { fail NotFound {} }
+    assert none_state.present.is_empty() && none_state.installed.is_empty()
+}
+
+test "prepare plans per package and blocks missing body or tools" {
+    let body = prepare_character("body", false, false, Option.None)
+    let .Some(body_plan) = body.plan else { fail NotFound {} }
+    assert body_plan.convert_tool == "character-body" && body_plan.output_override is .Some(k) && k == BODY_KEY
+    let unknown = prepare_character("constructor", false, true, Option.None)
+    assert unknown.plan.is_none() && unknown.error is .Some(e) && error_text(e) == "Unsupported package. Update Companion."
+    let maps = prepare_character("maps", false, true, Option.None)
+    assert maps.plan.is_none() && maps.error is .Some(e) && error_text(e) == "Set up the body model before installing skin shading."
+    let maps_ok = prepare_character("maps", true, true, Option.None)
+    let .Some(map_plan) = maps_ok.plan else { fail NotFound {} }
+    assert map_plan.needs_body_bytes && map_plan.check_tool is .Some(t) && t == "maps"
+    let head_blocked = prepare_character("head", false, false, Option.None)
+    assert head_blocked.error is .Some(e) && error_text(e) == "Install the required conversion tools first."
+    let head_reason = prepare_character("head", false, false, .Some("Install Python with NumPy."))
+    assert head_reason.error is .Some(e) && error_text(e) == "Install Python with NumPy."
+    let rig = prepare_character("rig", false, true, Option.None)
+    assert rig.plan is .Some(p) && p.convert_tool == "character-rig"
+    let dna = prepare_character("dna", false, true, Option.None)
+    assert dna.plan is .Some(p) && p.convert_tool == "character-dna"
+    let existing = existing_character(["a", "b"], ["a", "b"], Option.None)
+    assert existing.yes && existing.error.is_none()
+    let missing = existing_character(["a", "b"], ["a"], Option.None)
+    assert !missing.yes && missing.error.is_none()
+    let stopped = existing_character(["a", "b"], ["a", "b"], .Some(1))
+    assert stopped.error is .Some(e) && error_text(e) == "The operation was aborted."
+}
+
+test "install simulation preserves failures, progress truncation and rollback" {
+    let unknown = install_character_sim(InstallSimInput { id: "constructor" })
+    assert !unknown.ok && unknown.error is .Some(e) && error_text(e) == "Unknown character package."
+    assert unknown.actions.is_empty() && unknown.events.len() == 1
+    let maps = install_character_sim(InstallSimInput { id: "maps", body_available: false })
+    assert !maps.ok && maps.error is .Some(e) && error_text(e) == "Set up the body model before installing skin shading."
+    assert maps.actions.is_empty() && maps.events.len() == 1 && maps.events[0].message is .Some(m) && m == "Checking local files…"
+    let existing = install_character_sim(InstallSimInput {
+        id: "body", existing_readable: ["Runtime/epic/form-v1.bin"],
+    })
+    assert existing.ok && existing.error.is_none() && existing.actions.is_empty()
+    assert existing.events.len() == 1
+    let success = install_character_sim(InstallSimInput {
+        id: "body", sources_ok: true, conversion_progress: ["step one"],
+    })
+    assert success.ok && success.error.is_none() && success.temp_removed
+    assert success.actions.len() == 10
+    assert success.outputs.len() == 1 && success.outputs[0].name.ends_with("Runtime/epic/form-v1.bin")
+    assert success.events.len() == 4
+    assert success.events[2].message is .Some(m) && m == "step one"
+    let converted = install_character_sim(InstallSimInput {
+        id: "body", conversion_fails: true, conversion_progress: ["explode"], conversion_code: .Some("EPERM"),
+    })
+    let .Some(failure) = converted.error else { fail NotFound {} }
+    assert error_text(failure) == "Conversion failed for Body model during “explode” (EPERM). Verified sources were kept."
+    assert converted.temp_removed && !converted.ok
+    let long_phase = "x".repeat(200)
+    let truncated = install_character_sim(InstallSimInput {
+        id: "body", conversion_fails: true, conversion_progress: [long_phase.clone()],
+    })
+    let .Some(long_error) = truncated.error else { fail NotFound {} }
+    assert error_text(long_error).contains(long_phase)
+    assert truncated.events[2].message is .Some(m) && m.len() == 120
+    let setup_fail = install_character_sim(InstallSimInput {
+        id: "body", conversion_fails: true, conversion_setup_message: .Some("custom setup failure"),
+    })
+    assert setup_fail.error is .Some(e) && error_text(e) == "custom setup failure"
+    let invalid = install_character_sim(InstallSimInput {
+        id: "body", invalid_output: .Some("Runtime/epic/form-v1.bin"),
+    })
+    assert invalid.error is .Some(e) && error_text(e) == "Incompatible output for Runtime/epic/form-v1.bin. Your existing files were preserved."
+    let source_link = install_character_sim(InstallSimInput { id: "body", source_link_bad: true })
+    assert source_link.error is .Some(e) && error_text(e) == "Unexpected link in the local package directory."
+    let sources_fail = install_character_sim(InstallSimInput {
+        id: "body", sources_ok: false, sources_error: .Some("Incomplete source download. Retry the package."),
+    })
+    assert sources_fail.error is .Some(e) && error_text(e) == "Incomplete source download. Retry the package."
+    assert sources_fail.temp_removed == false
+    let bad_dest = install_character_sim(InstallSimInput {
+        id: "body", target_exists: true, target_is_dir: false,
+    })
+    assert bad_dest.error is .Some(e) && error_text(e) == "Unexpected character package destination." && bad_dest.temp_removed
+    let aborted = install_character_sim(InstallSimInput {
+        id: "body", abort_before_swap: true, target_exists: true,
+    })
+    assert aborted.error is .Some(e) && error_text(e) == "The operation was aborted." && aborted.temp_removed
+    let rollback = install_character_sim(InstallSimInput {
+        id: "body", target_exists: true, temp_rename_fails: true,
+    })
+    assert !rollback.ok && rollback.error is .Some(e) && error_text(e) == "I/O failure."
+    assert rollback.preserved_previous && rollback.temp_removed
+    let rename_fail = install_character_sim(InstallSimInput {
+        id: "body", target_exists: true, target_rename_fails: true,
+    })
+    assert rename_fail.error is .Some(e) && error_text(e) == "I/O failure." && !rename_fail.preserved_previous
+    let converted_maps = install_character_sim(InstallSimInput {
+        id: "maps", body_available: true, conversion_fails: true, conversion_setup_message: .Some("body model missing"),
+    })
+    assert converted_maps.error is .Some(e) && error_text(e) == "body model missing"
+}

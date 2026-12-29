@@ -1,0 +1,222 @@
+// Port of src/presets/epic.js
+namespace humanoit.presets
+
+priv fn lt_put_u32_be(mut out: Vec<u8>, at: u64, value: u32) {
+    out[at] = ((value >> 24) & 255).to_u8()
+    out[at + 1] = ((value >> 16) & 255).to_u8()
+    out[at + 2] = ((value >> 8) & 255).to_u8()
+    out[at + 3] = (value & 255).to_u8()
+}
+
+priv fn lt_put_f32_le(mut out: Vec<u8>, at: u64, value: f32) {
+    let bits = std.f32.to_bits(value).to_u64()
+    out[at] = (bits & 255).to_u8()
+    out[at + 1] = ((bits >> 8) & 255).to_u8()
+    out[at + 2] = ((bits >> 16) & 255).to_u8()
+    out[at + 3] = ((bits >> 24) & 255).to_u8()
+}
+
+priv fn lt_body() -> Body {
+    Body {
+        engine: "epic",
+        vertex_count: 54412,
+        joint_names: Vec.filled<str>(342, ""),
+        raw_names: Vec.filled<str>(429, ""),
+        shape_count: 429,
+        base: Vec.filled<f32>(54412 * 3, 0.0),
+        basis_offsets: Vec.filled<u64>(54413, 0),
+        joint_base: Vec.filled<f32>(342 * 3, 0.0),
+        contours: [Contour { name: "Height", kind: "Length", vertex: [0] }],
+        joint_rotation: Vec.filled<f32>(342 * 4, 0.0),
+    }
+}
+
+priv fn lt_snapshot_bytes() -> Vec<u8> {
+    let out = Vec.filled<u8>(SNAPSHOT_BYTES, 0)
+    lt_put_u32_be(mut out, 0, SNAPSHOT_MAGIC)
+    lt_put_f32_le(mut out, 4, 100.0)
+    lt_put_f32_le(mut out, 8, 200.0)
+    lt_put_f32_le(mut out, 12, 300.0)
+    lt_put_f32_le(mut out, 4 + 4 * 163236, 50.0)
+    lt_put_f32_le(mut out, 4 + 4 * 164262, 0.25)
+    lt_put_f32_le(mut out, 4 + 4 * 165630, 0.5)
+    lt_put_f32_le(mut out, 4 + 4 * 166210, 2.0)
+    out
+}
+
+test "loader: preset snapshot loads with metadata, scale and blend state" {
+    let body = lt_body()
+    let bytes = lt_snapshot_bytes()
+    let compressed = std.compress.gzip.compress(bytes)
+    let digest = std.enc.hex_32(std.crypto.sha256(compressed))
+    let entry = PresetEntry {
+        name: "preset_1",
+        kind: "preset",
+        size: compressed.len(),
+        sha256: digest.clone(),
+        scale: 1.5,
+        floor: false,
+        source: "local",
+        version: 3,
+        model: "test-model",
+    }
+    let host = LoadHost {
+        snapshot_gzip: Option.Some(compressed.clone()),
+        check_hash: true,
+        source_skin: Option.Some(Skin {}),
+        prior: [0.25],
+    }
+    let loaded = load_epic_preset_file(body, entry, host)?
+    assert loaded.id == "ue:preset_1"
+    assert loaded.name == "preset_1"
+    assert loaded.kind == "preset"
+    assert loaded.face_id is .Some(_)
+    let face = loaded.face_id ?? ""
+    assert face == "ue:preset_1"
+    assert loaded.raw.len() == 429
+    assert loaded.raw[0] == 2.0
+    assert loaded.rest_positions.len() == 54412 * 3
+    assert loaded.rest_positions[0] == 1.0
+    assert loaded.rest_positions[1] == 2.0
+    assert loaded.rest_positions[2] == 3.0
+    assert loaded.rest_joints.len() == 342 * 3
+    assert loaded.rest_joints[0] == 0.5
+    assert loaded.rest_rotations[0] == 0.25
+    assert loaded.gui[0] == 0.5
+    assert loaded.skin is .Some(_)
+    assert loaded.scale == 1.5
+    assert loaded.floor is .Some(false)
+    assert loaded.blend_state is .None
+    assert loaded.source is .Some(_)
+    assert loaded.stature == 200.0
+    assert loaded.info is .Some(_)
+    let info = loaded.info ?? FrameInfo {}
+    assert info.version == 3
+    assert info.model == "test-model"
+    assert info.counts.len() == 1 && info.counts[0] == 54412
+    assert info.has_state
+    assert info.fixed is .None
+    assert loaded.prior[0] == 0.25
+
+    let bad_name = PresetEntry { name: "bad name", kind: "preset", size: 1, sha256: digest.clone() }
+    let bad_entry = try load_epic_preset_file(body, bad_name, host)
+    assert bad_entry.is_err()
+    let bad_hash_entry = PresetEntry {
+        name: "preset_1", kind: "preset", size: compressed.len(), sha256: "00"
+    }
+    let bad_hash = try load_epic_preset_file(body, bad_hash_entry, host)
+    assert bad_hash.is_err()
+    let no_skin = LoadHost {
+        snapshot_gzip: host.snapshot_gzip.clone(),
+        check_hash: true,
+        source_skin: Option.None,
+    }
+    let missing_skin = try load_epic_preset_file(body, entry, no_skin)
+    assert missing_skin.is_err()
+    let with_delta_error = LoadHost {
+        snapshot_gzip: host.snapshot_gzip.clone(),
+        check_hash: false,
+        source_skin: Option.Some(Skin {}),
+        deltas_error: Option.Some("deltas offline"),
+    }
+    let delta_entry = PresetEntry {
+        name: "preset_1", kind: "preset", size: compressed.len(), sha256: digest,
+        delta_size: 4, delta_sha256: "",
+    }
+    let delta_failed = try load_epic_preset_file(body, delta_entry, with_delta_error)
+    assert delta_failed.is_err()
+    let incompatible = try load_epic_preset_file(Body {}, entry, host)
+    assert incompatible.is_err()
+}
+
+test "loader: fixed compatibility body loads raw prior without a snapshot" {
+    let body = lt_body()
+    let mut_raw = Vec.filled<f32>(429, 0.0)
+    mut_raw[0] = 1.5
+    let fixed = FixedIdentityHost {
+        fixed: Option.Some("fixed_1"),
+        raw: mut_raw,
+        rest_positions: [1.0],
+        rest_joints: [2.0],
+        rest_rotations: [3.0],
+        skin: Option.Some(Skin {}),
+        values: [5.0],
+        stature: 180.0,
+        face_id: Option.None,
+        baseline_head: Option.Some(HeadSettings { preset: Option.Some("fixed") }),
+    }
+    let entry = PresetEntry {
+        name: "fixed_1",
+        kind: "fixed",
+        scale: 1.0,
+        floor: false,
+        source: "",
+    }
+    let host = LoadHost {
+        check_hash: false,
+        fixed: Option.Some(fixed.clone()),
+    }
+    let loaded = load_epic_preset_file(body, entry, host)?
+    assert loaded.id == "ue:fixed_1"
+    assert loaded.kind == "fixed"
+    assert loaded.face_id is .None
+    assert loaded.raw[0] == 1.5
+    assert loaded.rest_positions[0] == 1.0
+    assert loaded.rest_joints[0] == 2.0
+    assert loaded.rest_rotations[0] == 3.0
+    assert loaded.values[0] == 5.0
+    assert loaded.stature == 180.0
+    assert loaded.baseline_head is .Some(_)
+    assert loaded.source is .None
+    assert loaded.info is .Some(_)
+    let info = loaded.info ?? FrameInfo {}
+    assert info.fixed is .Some(_)
+    assert !info.has_state
+
+    let wrong_name = PresetEntry { name: "fixed_2", kind: "fixed" }
+    let mismatch = try load_epic_preset_file(body, wrong_name, host)
+    assert mismatch.is_err()
+    let missing = try load_epic_preset_file(body, entry, LoadHost {})
+    assert missing.is_err()
+}
+
+test "loader: library reads compressed masks or profile regions" {
+    let body = lt_body()
+    let mask_bytes = bt_region_bytes()
+    let gz = std.compress.gzip.compress(mask_bytes)
+    let library = load_epic_presets(body, LibraryHost {
+        mask_gzip: Option.Some(gz),
+    })?
+    assert library.regions.len() == 27
+    assert library.landmarks.len() == 27
+    assert library.groups.len() == 5
+    assert library.groups[0] == "Whole"
+    assert library.masks is .Some(_)
+    let masks = library.masks ?? RegionMasks {}
+    assert masks.keys[0] == "back"
+    assert masks.weights[1] == 1.0
+
+    let profile = load_epic_presets(body, LibraryHost {
+        profile_only: true,
+        profile_regions: Option.Some(RegionMasks {
+            keys: ["head", "bicep_l"],
+            table: [
+                RegionRow { name: "head", landmark: 1 },
+                RegionRow { name: "bicep_l", landmark: 2 },
+            ],
+        }),
+    })?
+    assert profile.regions.len() == 2
+    assert profile.regions[0] == "head"
+    assert profile.landmarks.len() == 2
+    let offline = try load_epic_presets(body, LibraryHost {
+        mask_error: Option.Some("offline"),
+    })
+    assert offline.is_err()
+    let missing_mask = try load_epic_presets(body, LibraryHost {})
+    assert missing_mask.is_err()
+    let invalid_body = try load_epic_presets(Body {}, LibraryHost { profile_only: true })
+    assert invalid_body.is_err()
+    let retired = try retired_preset()
+    assert retired.is_err()
+}

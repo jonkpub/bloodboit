@@ -1,0 +1,142 @@
+// Port of services/package-download.mjs
+namespace humanoit.catalog
+
+priv fn pdt_asset(compressed: Option<u64>, start: u64, archive: Option<u64>) -> TransferAsset {
+    TransferAsset {
+        url: "https://example.org/test", bytes: 3,
+        sha256: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+        compressed, start, archive_bytes: archive,
+    }
+}
+
+priv fn pdt_decision_error(decision: RequestDecision) -> Option<Error> {
+    match decision {
+        .Fail { error } => .Some(error.clone()),
+        _ => Option.None,
+    }
+}
+
+test "URL parsing and redirect allowlist preserve publisher boundaries" {
+    let .Some(base) = pd_parse_url("https://example.com/path/file.zip?x=1") else { fail NotFound {} }
+    assert base.protocol == "https:" && base.host == "example.com" && base.pathname == "/path/file.zip"
+    let .Some(default_port) = pd_parse_url("https://example.com:443/a") else { fail NotFound {} }
+    assert default_port.port == "" && default_port.pathname == "/a"
+    let user_info = "example:fixture"
+    let .Some(creds) = pd_parse_url("https://${user_info}@example.com:8443/a") else { fail NotFound {} }
+    assert creds.username == "example" && creds.password == "fixture" && creds.port == "8443"
+    let .Some(other) = pd_parse_url("https://example.com/other") else { fail NotFound {} }
+    assert allowed_redirect(base, other)
+    let .Some(other_host) = pd_parse_url("https://cdn.example.com/x") else { fail NotFound {} }
+    assert !allowed_redirect(base, other_host)
+    let .Some(http) = pd_parse_url("http://example.com/x") else { fail NotFound {} }
+    assert !allowed_redirect(base, http)
+    let .Some(other_port) = pd_parse_url("https://example.com:444/x") else { fail NotFound {} }
+    assert !allowed_redirect(base, other_port)
+    let .Some(with_user) = pd_parse_url("https://u@example.com/x") else { fail NotFound {} }
+    assert !allowed_redirect(base, with_user)
+    let .Some(companion) = pd_parse_url("https://humanoit.dev/companion/humanoit-companion-cli-0123456789abcdef.zip") else { fail NotFound {} }
+    let .Some(storage) = pd_parse_url("https://t3.storageapi.dev/bucket/file") else { fail NotFound {} }
+    let .Some(substorage) = pd_parse_url("https://a.t3.storageapi.dev/file") else { fail NotFound {} }
+    let .Some(evil) = pd_parse_url("https://example.org/file") else { fail NotFound {} }
+    assert allowed_redirect(companion, storage)
+    assert allowed_redirect(companion, substorage)
+    assert !allowed_redirect(companion, evil)
+    let .Some(bad_companion) = pd_parse_url("https://humanoit.dev/companion/other.zip") else { fail NotFound {} }
+    assert !allowed_redirect(bad_companion, storage)
+    let .Some(dropbox) = pd_parse_url("https://www.dropbox.com/s/file") else { fail NotFound {} }
+    let .Some(dl) = pd_parse_url("https://dl.dropboxusercontent.com/s/file") else { fail NotFound {} }
+    let .Some(dl_sub) = pd_parse_url("https://x.dl.dropboxusercontent.com/file") else { fail NotFound {} }
+    assert allowed_redirect(dropbox, dl) && allowed_redirect(dropbox, dl_sub)
+    assert !allowed_redirect(dropbox, evil)
+    let .Some(hf) = pd_parse_url("https://huggingface.co/repo/file") else { fail NotFound {} }
+    let .Some(hf_cdn) = pd_parse_url("https://cdn.hf.co/file") else { fail NotFound {} }
+    assert allowed_redirect(hf, hf_cdn) && !allowed_redirect(hf, evil)
+    let .Some(resolved) = pd_resolve_url(base, "/next?a=1") else { fail NotFound {} }
+    assert resolved.host == "example.com" && resolved.pathname == "/next"
+    let .Some(relative) = pd_resolve_url(base, "sibling.zip") else { fail NotFound {} }
+    assert relative.pathname == "/path/sibling.zip"
+}
+
+test "response classification enforces redirects, ranges and sizes" {
+    let .Some(origin) = pd_parse_url("https://example.org/test") else { fail NotFound {} }
+    let asset = pdt_asset(Option.None, 0, Option.None)
+    assert transfer_size(asset) == 3 && download_range(asset).is_none()
+    let deliver = classify_download_response(origin, origin, asset, 200, Option.None, Option.None, Option.None, 7)
+    assert if deliver is .Deliver { true } else { false }
+    let redirected = classify_download_response(origin, origin, asset, 302, .Some("/next"), Option.None, Option.None, 7)
+    let is_redirect = match redirected { .Redirect { url, remaining } => url.pathname == "/next" && remaining == 6, _ => false }
+    assert is_redirect
+    let too_many = classify_download_response(origin, origin, asset, 301, .Some("/loop"), Option.None, Option.None, 1)
+    let .Some(too_many_error) = pdt_decision_error(too_many) else { fail NotFound {} }
+    assert error_text(too_many_error) == "Too many publisher redirects."
+    let bad = classify_download_response(origin, origin, asset, 302, .Some("https://evil.test/x"), Option.None, Option.None, 7)
+    let .Some(bad_error) = pdt_decision_error(bad) else { fail NotFound {} }
+    assert error_text(bad_error) == "Unexpected publisher redirect."
+    let unavailable = classify_download_response(origin, origin, asset, 503, Option.None, Option.None, Option.None, 7)
+    let .Some(unavailable_error) = pdt_decision_error(unavailable) else { fail NotFound {} }
+    assert error_text(unavailable_error) == "Publisher unavailable."
+    let bad_status = classify_download_response(origin, origin, asset, 404, Option.None, Option.None, Option.None, 7)
+    let .Some(status_error) = pdt_decision_error(bad_status) else { fail NotFound {} }
+    assert error_text(status_error) == "Unexpected download response (HTTP 404)."
+    let wrong_length = classify_download_response(origin, origin, asset, 200, Option.None, .Some("4"), Option.None, 7)
+    assert pdt_decision_error(wrong_length).is_some()
+    let good_length = classify_download_response(origin, origin, asset, 200, Option.None, .Some("3"), Option.None, 7)
+    assert if good_length is .Deliver { true } else { false }
+    let ranged = pdt_asset(.Some(2), 4, .Some(10))
+    assert download_range(ranged) is .Some(r) && r == "4-5"
+    let ok_range = classify_download_response(origin, origin, ranged, 206, Option.None, .Some("2"), .Some("bytes 4-5/10"), 7)
+    assert if ok_range is .Deliver { true } else { false }
+    let wrong_range = classify_download_response(origin, origin, ranged, 206, Option.None, .Some("2"), .Some("bytes 0-1/10"), 7)
+    assert pdt_decision_error(wrong_range).is_some()
+    let no_range_status = classify_download_response(origin, origin, ranged, 200, Option.None, Option.None, Option.None, 7)
+    assert pdt_decision_error(no_range_status).is_some()
+}
+
+test "verified downloads clean staging files and preserve existing data on failure" {
+    let asset = pdt_asset(Option.None, 0, Option.None)
+    let existing: Vec<VirtualBlob> = [VirtualBlob { name: "/pkg/test", bytes: std.bytes.of_str("abc") }]
+    let ok = download_verified_sim("/pkg/test", asset, [std.bytes.of_str("abc")].to_vec(), existing, "u1", false, false)
+    assert ok.error.is_none() && ok.renamed && ok.temp_removed && ok.progress == [3]
+    assert std.text.from_utf8(ok.files[0].bytes.clone())? == "abc"
+    let changed = download_verified_sim("/pkg/test", asset, [std.bytes.of_str("abd")].to_vec(), existing, "u2", false, false)
+    let .Some(changed_error) = changed.error else { fail NotFound {} }
+    assert error_text(changed_error) == "Size or SHA-256 verification failed."
+    assert !changed.renamed && changed.temp_removed && std.text.from_utf8(changed.files[0].bytes.clone())? == "abc"
+    let short = download_verified_sim("/pkg/test", asset, [std.bytes.of_str("a")].to_vec(), existing, "u3", false, false)
+    let .Some(short_error) = short.error else { fail NotFound {} }
+    assert error_text(short_error) == "Size or SHA-256 verification failed."
+    let oversized = download_verified_sim("/pkg/test", asset, [std.bytes.of_str("abcd")].to_vec(), existing, "u4", false, false)
+    let .Some(over_error) = oversized.error else { fail NotFound {} }
+    assert error_text(over_error) == "Download exceeded expected size." && oversized.progress.is_empty()
+    let aborted_before = download_verified_sim("/pkg/test", asset, [std.bytes.of_str("abc")].to_vec(), existing, "u5", true, false)
+    assert aborted_before.error is .Some(e) && error_text(e) == "The operation was aborted." && !aborted_before.temp_removed
+    let aborted_after = download_verified_sim("/pkg/test", asset, [std.bytes.of_str("abc")].to_vec(), existing, "u6", false, true)
+    assert aborted_after.error is .Some(e) && error_text(e) == "The operation was aborted." && aborted_after.temp_removed
+    assert std.text.from_utf8(aborted_after.files[0].bytes.clone())? == "abc"
+    let plain = std.bytes.of_str("abc")
+    let deflated = std.compress.deflate.deflate_level(plain.clone(), 6)
+    let compressed_asset = TransferAsset {
+        url: "https://example.org/compressed", bytes: 3, sha256: sha256_hex(plain.clone()),
+        compressed: .Some(deflated.len()), start: 0, archive_bytes: .Some(deflated.len() + 10),
+    }
+    let compressed_ok = download_verified_sim("/pkg/gz", compressed_asset, [deflated.clone()].to_vec(), [], "u7", false, false)
+    assert compressed_ok.error.is_none() && compressed_ok.renamed
+    assert std.text.from_utf8(compressed_ok.files[0].bytes.clone())? == "abc"
+    let too_big = TransferAsset {
+        url: "https://example.org/compressed", bytes: 2, sha256: sha256_hex(plain.clone()),
+        compressed: .Some(deflated.len()), start: 0, archive_bytes: .Some(deflated.len() + 10),
+    }
+    let overflow = download_verified_sim("/pkg/gz", too_big, [deflated].to_vec(), [], "u8", false, false)
+    let .Some(overflow_error) = overflow.error else { fail NotFound {} }
+    assert error_text(overflow_error) == "File exceeded expected size."
+}
+
+test "invalid archive ranges cannot fall back to whole-file responses" {
+    let .Some(url) = pd_parse_url("https://example.org/test") else { fail NotFound {} }
+    let bad = pdt_asset(.Some(4), std.u64.MAX - 1, .Some(std.u64.MAX))
+    assert download_range(bad).is_none()
+    let whole = classify_download_response(url, url, bad, 200, .None, .None, .None, 7)
+    assert pdt_decision_error(whole).is_some()
+    let outside = pdt_asset(.Some(5), 6, .Some(10))
+    assert download_range(outside).is_none()
+}

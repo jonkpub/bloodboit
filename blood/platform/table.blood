@@ -1,0 +1,611 @@
+// Port of src/platform/table.js
+namespace humanoit.platform
+
+// Private pack tables are data. Never import or evaluate JavaScript from a picked folder.
+pub enum TableValue {
+    Null,
+    Bool(bool),
+    Num(f64),
+    Str(str),
+    Array(Vec<TableValue>),
+    Object(Vec<TableEntry>),
+}
+
+pub struct TableEntry {
+    pub key: str
+    pub value: TableValue,
+}
+
+@derive(Eq)
+pub enum TableError {
+    Message { text: str }
+}
+
+pub fn TableError.message(e: TableError) -> str {
+    match e {
+        .Message { text } => text.clone()
+    }
+}
+
+priv fn tb_fail(move text: str) -> TableError {
+    TableError.Message { text }
+}
+
+priv fn tb_literal_error() -> TableError {
+    tb_fail("Expected literal table data")
+}
+
+priv fn tb_property_error() -> TableError {
+    tb_fail("Invalid table property")
+}
+
+priv fn tb_generated_error(key: str) -> TableError {
+    let text = ""
+    text.push("Invalid generated table ")
+    text.push(key)
+    tb_fail(move text)
+}
+
+priv fn tb_object_put(mut entries: Vec<TableEntry>, key: str, value: TableValue) {
+    let i: u64 = 0
+    while i < entries.len() {
+        if entries[i].key == key {
+            entries[i].value = value.clone()
+            return
+        }
+        i += 1
+    }
+    entries.push(TableEntry { key: key.clone(), value: value.clone() })
+}
+
+pub struct TableParser {
+    pub src: str,
+    pub pos: u64,
+    pub json: bool,
+}
+
+priv fn tb_peek(p: TableParser) -> Option<u8> {
+    if p.pos < p.src.len() {
+        .Some(p.src.byte(p.pos))
+    } else {
+        .None
+    }
+}
+
+priv fn tb_skip_ws(mut p: TableParser) {
+    let running = true
+    while running && p.pos < p.src.len() {
+        let b = p.src.byte(p.pos)
+        if b == 32 || b == 9 || b == 10 || b == 13 || b == 11 || b == 12 {
+            p.pos += 1
+        } else if b == 47 && p.pos + 1 < p.src.len() && p.src.byte(p.pos + 1) == 47 {
+            p.pos += 2
+            while p.pos < p.src.len() && p.src.byte(p.pos) != 10 {
+                p.pos += 1
+            }
+        } else if b == 47 && p.pos + 1 < p.src.len() && p.src.byte(p.pos + 1) == 42 {
+            p.pos += 2
+            let closed = false
+            while p.pos + 1 < p.src.len() {
+                if p.src.byte(p.pos) == 42 && p.src.byte(p.pos + 1) == 47 {
+                    p.pos += 2
+                    closed = true
+                    break
+                }
+                p.pos += 1
+            }
+            if !closed {
+                p.pos = p.src.len()
+            }
+        } else {
+            running = false
+        }
+    }
+}
+
+priv fn tb_ident_start(b: u8) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95 || b == 36 || b >= 128
+}
+
+priv fn tb_ident_part(b: u8) -> bool {
+    tb_ident_start(b) || (b >= 48 && b <= 57)
+}
+
+priv fn tb_read_ident(mut p: TableParser) -> Option<str> {
+    tb_skip_ws(mut p)
+    if p.pos >= p.src.len() || !tb_ident_start(p.src.byte(p.pos)) {
+        return .None
+    }
+    let start = p.pos
+    p.pos += 1
+    while p.pos < p.src.len() && tb_ident_part(p.src.byte(p.pos)) {
+        p.pos += 1
+    }
+    .Some(p.src[start..p.pos].clone())
+}
+
+priv fn tb_read_keyword(mut p: TableParser, word: str) -> bool {
+    let saved = p.pos
+    let ident = tb_read_ident(mut p)
+    if ident is .Some(text) && text == word {
+        true
+    } else {
+        p.pos = saved
+        false
+    }
+}
+
+priv fn tb_hex_val(b: u8) -> Option<u64> {
+    if b >= 48 && b <= 57 {
+        .Some((b - 48).to_u64())
+    } else if b >= 65 && b <= 70 {
+        .Some((b - 55).to_u64())
+    } else if b >= 97 && b <= 102 {
+        .Some((b - 87).to_u64())
+    } else {
+        .None
+    }
+}
+
+priv fn tb_push_scalar(mut out: std.bytes.Bytes, code: u64) -> () fails { TableError } {
+    if code > 0x10ffff || (code >= 0xd800 && code <= 0xdfff) {
+        fail tb_literal_error()
+    }
+    let s = std.text.from_scalar(code.to_u32())
+    out.push_str(s)
+}
+
+priv fn tb_read_hex_digits(mut p: TableParser, n: u64) -> u64 fails { TableError } {
+    let value: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        if p.pos >= p.src.len() {
+            fail tb_literal_error()
+        }
+        let digit = tb_hex_val(p.src.byte(p.pos))
+        let .Some(d) = digit else { fail tb_literal_error() }
+        value = value * 16 + d
+        p.pos += 1
+        i += 1
+    }
+    value
+}
+
+priv fn tb_read_string(mut p: TableParser) -> str fails { TableError } {
+    tb_skip_ws(mut p)
+    let quote = p.src.byte(p.pos)
+    if p.json && quote != 34 {
+        fail tb_literal_error()
+    }
+    if quote != 34 && quote != 39 {
+        fail tb_literal_error()
+    }
+    p.pos += 1
+    let out = std.bytes.Bytes.new()
+    let closed = false
+    while p.pos < p.src.len() {
+        let b = p.src.byte(p.pos)
+        if b == quote {
+            p.pos += 1
+            closed = true
+            break
+        }
+        if b == 10 || b == 13 {
+            fail tb_literal_error()
+        }
+        if b == 92 {
+            p.pos += 1
+            if p.pos >= p.src.len() {
+                fail tb_literal_error()
+            }
+            let esc = p.src.byte(p.pos)
+            p.pos += 1
+            if esc == 110 {
+                out.push_byte(10)
+            } else if esc == 114 {
+                out.push_byte(13)
+            } else if esc == 116 {
+                out.push_byte(9)
+            } else if esc == 98 {
+                out.push_byte(8)
+            } else if esc == 102 {
+                out.push_byte(12)
+            } else if esc == 118 {
+                out.push_byte(11)
+            } else if esc == 48 {
+                out.push_byte(0)
+            } else if esc == 92 || esc == 34 || esc == 39 || esc == 47 {
+                out.push_byte(esc)
+            } else if esc == 10 {
+                // line continuation
+            } else if esc == 120 {
+                let code = tb_read_hex_digits(mut p, 2)?
+                tb_push_scalar(mut out, code)?
+            } else if esc == 117 {
+                let code: u64 = 0
+                if p.pos < p.src.len() && p.src.byte(p.pos) == 123 {
+                    p.pos += 1
+                    let start = p.pos
+                    while p.pos < p.src.len() && p.src.byte(p.pos) != 125 {
+                        p.pos += 1
+                    }
+                    if p.pos >= p.src.len() || p.pos == start || p.pos - start > 6 {
+                        fail tb_literal_error()
+                    }
+                    let clean = p.src[start..p.pos]
+                    code = try { std.num.parse_u64(clean)? } catch { _ => fail tb_literal_error() }
+                    p.pos += 1
+                } else {
+                    let first = tb_read_hex_digits(mut p, 4)?
+                    if first >= 0xd800 && first <= 0xdbff {
+                        if p.pos + 1 < p.src.len() && p.src.byte(p.pos) == 92 && p.src.byte(p.pos + 1) == 117 {
+                            p.pos += 2
+                            let second = tb_read_hex_digits(mut p, 4)?
+                            if second < 0xdc00 || second > 0xdfff {
+                                fail tb_literal_error()
+                            }
+                            code = 0x10000 + ((first - 0xd800) << 10) + (second - 0xdc00)
+                        } else {
+                            fail tb_literal_error()
+                        }
+                    } else if first >= 0xdc00 && first <= 0xdfff {
+                        fail tb_literal_error()
+                    } else {
+                        code = first
+                    }
+                }
+                tb_push_scalar(mut out, code)?
+            } else {
+                out.push_byte(esc)
+            }
+        } else {
+            out.push_byte(b)
+            p.pos += 1
+        }
+    }
+    if !closed {
+        fail tb_literal_error()
+    }
+    out.to_str() catch { _ => fail tb_literal_error() }
+}
+
+priv fn tb_read_number(mut p: TableParser) -> TableValue fails { TableError } {
+    tb_skip_ws(mut p)
+    let start = p.pos
+    if p.src.byte(p.pos) == 48 && p.pos + 1 < p.src.len() {
+        let next = p.src.byte(p.pos + 1)
+        if next == 120 || next == 88 || next == 98 || next == 66 || next == 111 || next == 79 {
+            let base: u64 = if next == 120 || next == 88 { 16 } else if next == 98 || next == 66 { 2 } else { 8 }
+            p.pos += 2
+            let digits = p.pos
+            let value: f64 = 0.0
+            while p.pos < p.src.len() {
+                let b = p.src.byte(p.pos)
+                if b == 95 {
+                    p.pos += 1
+                    continue
+                }
+                let .Some(d) = tb_hex_val(b) else { break }
+                if d >= base {
+                    break
+                }
+                value = value * base.to_f64() + d.to_f64()
+                p.pos += 1
+            }
+            if p.pos == digits {
+                fail tb_literal_error()
+            }
+            return .Num(value)
+        }
+    }
+    while p.pos < p.src.len() {
+        let b = p.src.byte(p.pos)
+        if (b >= 48 && b <= 57) || b == 95 || b == 46 {
+            p.pos += 1
+        } else if b == 101 || b == 69 {
+            p.pos += 1
+            if p.pos < p.src.len() && (p.src.byte(p.pos) == 43 || p.src.byte(p.pos) == 45) {
+                p.pos += 1
+            }
+        } else {
+            break
+        }
+    }
+    if p.pos == start {
+        fail tb_literal_error()
+    }
+    let raw = p.src[start..p.pos]
+    let clean = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < raw.len() {
+        if raw.byte(i) != 95 {
+            clean.push_byte(raw.byte(i))
+        }
+        i += 1
+    }
+    let text = clean.to_str() catch { _ => fail tb_literal_error() }
+    let number = try { std.num.parse_f64(text)? } catch { _ => fail tb_literal_error() }
+    .Num(number)
+}
+
+priv fn tb_read_object(mut p: TableParser) -> TableValue fails { TableError } {
+    p.pos += 1
+    let entries: Vec<TableEntry> = []
+    tb_skip_ws(mut p)
+    if tb_peek(p) is .Some(125) {
+        p.pos += 1
+        return .Object(entries)
+    }
+    let running = true
+    while running {
+        tb_skip_ws(mut p)
+        if p.pos >= p.src.len() {
+            fail tb_property_error()
+        }
+        let b = p.src.byte(p.pos)
+        if b == 91 || (b == 46 && p.pos + 2 < p.src.len() && p.src.byte(p.pos + 1) == 46) {
+            fail tb_property_error()
+        }
+        let key: str = ""
+        if b == 34 || (b == 39 && !p.json) {
+            key = tb_read_string(mut p)?
+        } else if tb_ident_start(b) {
+            let .Some(ident) = tb_read_ident(mut p) else { fail tb_property_error() }
+            key = ident
+        } else if (b >= 48 && b <= 57) || (b == 46 && p.pos + 1 < p.src.len() && p.src.byte(p.pos + 1) >= 48 && p.src.byte(p.pos + 1) <= 57) {
+            let num = tb_read_number(mut p)?
+            match num {
+                .Num(n) => {
+                    let rounded = n.trunc()
+                    let is_int = n == rounded
+                    if is_int {
+                        let text = std.text.show(rounded.to_i64())
+                        key = text
+                    } else {
+                        key = std.text.show(n)
+                    }
+                },
+                _ => fail tb_property_error(),
+            }
+        } else {
+            fail tb_property_error()
+        }
+        tb_skip_ws(mut p)
+        if tb_peek(p) != .Some(58) {
+            fail tb_property_error()
+        }
+        p.pos += 1
+        let value = tb_parse_value(mut p)?
+        tb_object_put(mut entries, key, value)
+        tb_skip_ws(mut p)
+        if tb_peek(p) is .Some(44) {
+            p.pos += 1
+            tb_skip_ws(mut p)
+            if tb_peek(p) is .Some(125) {
+                if p.json {
+                    fail tb_property_error()
+                }
+                p.pos += 1
+                running = false
+            }
+        } else if tb_peek(p) is .Some(125) {
+            p.pos += 1
+            running = false
+        } else {
+            fail tb_property_error()
+        }
+    }
+    .Object(entries)
+}
+
+priv fn tb_read_array(mut p: TableParser) -> TableValue fails { TableError } {
+    p.pos += 1
+    let items: Vec<TableValue> = []
+    tb_skip_ws(mut p)
+    if tb_peek(p) is .Some(93) {
+        p.pos += 1
+        return .Array(items)
+    }
+    let running = true
+    while running {
+        tb_skip_ws(mut p)
+        if p.pos >= p.src.len() {
+            fail tb_literal_error()
+        }
+        let value = tb_parse_value(mut p)?
+        items.push(value)
+        tb_skip_ws(mut p)
+        if tb_peek(p) is .Some(44) {
+            p.pos += 1
+            tb_skip_ws(mut p)
+            if tb_peek(p) is .Some(93) {
+                if p.json {
+                    fail tb_literal_error()
+                }
+                p.pos += 1
+                running = false
+            }
+        } else if tb_peek(p) is .Some(93) {
+            p.pos += 1
+            running = false
+        } else {
+            fail tb_literal_error()
+        }
+    }
+    .Array(items)
+}
+
+priv fn tb_read_identifier_value(mut p: TableParser) -> TableValue fails { TableError } {
+    let saved = p.pos
+    let .Some(name) = tb_read_ident(mut p) else { fail tb_literal_error() }
+    if name == "true" {
+        return .Bool(true)
+    }
+    if name == "false" {
+        return .Bool(false)
+    }
+    if name == "null" {
+        if p.json {
+            return .Null
+        }
+        return .Null
+    }
+    if !p.json && name == "Object" {
+        tb_skip_ws(mut p)
+        if tb_peek(p) != .Some(46) {
+            fail tb_literal_error()
+        }
+        p.pos += 1
+        let .Some(prop) = tb_read_ident(mut p) else { fail tb_literal_error() }
+        if prop != "freeze" {
+            fail tb_literal_error()
+        }
+        tb_skip_ws(mut p)
+        if tb_peek(p) != .Some(40) {
+            fail tb_literal_error()
+        }
+        p.pos += 1
+        tb_skip_ws(mut p)
+        if tb_peek(p) is .Some(41) {
+            fail tb_literal_error()
+        }
+        let arg = tb_parse_value(mut p)?
+        tb_skip_ws(mut p)
+        if tb_peek(p) != .Some(41) {
+            fail tb_literal_error()
+        }
+        p.pos += 1
+        return arg
+    }
+    p.pos = saved
+    fail tb_literal_error()
+}
+
+pub fn tb_parse_value(mut p: TableParser) -> TableValue fails { TableError } {
+    tb_skip_ws(mut p)
+    if p.pos >= p.src.len() {
+        fail tb_literal_error()
+    }
+    let b = p.src.byte(p.pos)
+    if b == 123 {
+        return tb_read_object(mut p)?
+    }
+    if b == 91 {
+        return tb_read_array(mut p)?
+    }
+    if b == 34 || (b == 39 && !p.json) {
+        return .Str(tb_read_string(mut p)?)
+    }
+    if (b >= 48 && b <= 57) || (b == 46 && p.pos + 1 < p.src.len() && p.src.byte(p.pos + 1) >= 48 && p.src.byte(p.pos + 1) <= 57) {
+        return tb_read_number(mut p)?
+    }
+    if b == 45 && !p.json {
+        p.pos += 1
+        tb_skip_ws(mut p)
+        if p.pos >= p.src.len() {
+            fail tb_literal_error()
+        }
+        let next = p.src.byte(p.pos)
+        if next >= 48 && next <= 57 || next == 46 {
+            let num = tb_read_number(mut p)?
+            match num {
+                .Num(n) => return .Num(-n),
+                _ => fail tb_literal_error(),
+            }
+        }
+        fail tb_literal_error()
+    }
+    if tb_ident_start(b) {
+        return tb_read_identifier_value(mut p)?
+    }
+    fail tb_literal_error()
+}
+
+pub fn parse_table(key: str, input: str) -> TableValue fails { TableError } {
+    if key.ends_with(".json") {
+        let parser = TableParser { src: input.clone(), pos: 0, json: true }
+        let value = tb_parse_value(mut parser)?
+        tb_skip_ws(mut parser)
+        if parser.pos != parser.src.len() {
+            fail tb_literal_error()
+        }
+        return value
+    }
+    let parser = TableParser { src: input.clone(), pos: 0, json: false }
+    let entries: Vec<TableEntry> = []
+    tb_skip_ws(mut parser)
+    while parser.pos < parser.src.len() {
+        if !tb_read_keyword(mut parser, "export") {
+            fail tb_generated_error(key)
+        }
+        tb_skip_ws(mut parser)
+        if !tb_read_keyword(mut parser, "const") {
+            fail tb_generated_error(key)
+        }
+        tb_skip_ws(mut parser)
+        let .Some(name) = tb_read_ident(mut parser) else {
+            fail tb_generated_error(key)
+        }
+        tb_skip_ws(mut parser)
+        if tb_peek(parser) != .Some(61) {
+            fail tb_generated_error(key)
+        }
+        parser.pos += 1
+        let value = tb_parse_value(mut parser)?
+        tb_object_put(mut entries, name, value)
+        tb_skip_ws(mut parser)
+        if tb_peek(parser) is .Some(59) {
+            parser.pos += 1
+            tb_skip_ws(mut parser)
+        } else if parser.pos < parser.src.len() {
+            let saved = parser.pos
+            if !tb_read_keyword(mut parser, "export") {
+                parser.pos = saved
+                fail tb_generated_error(key)
+            }
+            parser.pos = saved
+        }
+    }
+    .Object(entries)
+}
+
+pub fn table_value_json(value: TableValue) -> str {
+    match value {
+        .Null => "null",
+        .Bool(b) => if b { "true" } else { "false" },
+        .Num(n) => if n == n.floor() && n >= -9_007_199_254_740_991.0 && n <= 9_007_199_254_740_991.0 {
+            std.text.show(n.to_i64())
+        } else {
+            std.json.encode(n)
+        },
+        .Str(s) => std.json.encode(s),
+        .Array(items) => {
+            let out = "["
+            let i: u64 = 0
+            for item in items {
+                if i > 0 {
+                    out.push(",")
+                }
+                out.push(table_value_json(item))
+                i += 1
+            }
+            out.push("]")
+            out
+        },
+        .Object(entries) => {
+            let out = "{"
+            let i: u64 = 0
+            for entry in entries {
+                if i > 0 {
+                    out.push(",")
+                }
+                out.push(std.json.encode(entry.key))
+                out.push(":")
+                out.push(table_value_json(entry.value))
+                i += 1
+            }
+            out.push("}")
+            out
+        },
+    }
+}

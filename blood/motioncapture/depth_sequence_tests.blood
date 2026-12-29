@@ -1,0 +1,135 @@
+// Port of src/motion/depth-sequence.js
+namespace humanoit.motioncapture
+
+priv fn ds_header() -> DepthSequenceMeta {
+    DepthSequenceMeta {
+        width: 160, height: 176, fps: 30.0,
+        intrinsics: DepthIntrinsics { fx: 500.0, fy: 500.0, cx: 80.0, cy: 88.0 },
+        mm_per_unit: 0.1,
+        frames: .None,
+        anchors: .Some([
+            DepthAnchor { u: 50.0, v: 60.0 },
+            DepthAnchor { u: 110.0, v: 60.0 },
+            DepthAnchor { u: 80.0, v: 120.0 },
+        ]),
+        calibration: .Some(DepthCalibration {
+            neutral: .Some(0.0), blink: .Some(1.0), jaw_open: .Some(2.0),
+            mouth_close: .None, smile: .Some(3.0), brow_raise: .Some(4.0),
+        }),
+    }
+}
+
+priv fn ds_frames(count: u64) -> Vec<Option<Vec<u16>>> {
+    let out: Vec<Option<Vec<u16>>> = []
+    for i in 0..count {
+        out.push(.Some(Vec.filled<u16>(160 * 176, (i * 10).to_u16())))
+    }
+    out
+}
+
+test "depth sequence validates dimensions, intrinsics, frames and packed bytes" {
+    let frames_meta = ds_header()
+    frames_meta.frames = .Some(ds_frames(2))
+    let camera = depth_sequence(frames_meta, .None)?
+    assert camera.width == 160 && camera.height == 176 && camera.count == 2
+    let frame = match camera.frame(0) { .Some(v) => v, .None => { assert false; Vec.filled<u16>(0, 0) } }
+    assert frame.len() == 160 * 176 && frame[0] == 0
+    let frame1 = match camera.frame(1) { .Some(v) => v, .None => { assert false; Vec.filled<u16>(0, 0) } }
+    assert frame1[0] == 10
+    let packed = Vec.filled<u8>(2 * 160 * 176 * 2, 0)
+    let packed_cam = depth_sequence(frames_meta, .Some(packed))?
+    assert packed_cam.count == 2
+    assert packed_cam.frame(0) is .Some(f0) && f0[0] == 0
+    let bad_dims = ds_header()
+    bad_dims.width = 31
+    let r1 = try { let _ = depth_sequence(bad_dims, .None)?; false } catch { err => { let _ = err; true } }
+    assert r1
+    let bad_intr = ds_header()
+    bad_intr.intrinsics = DepthIntrinsics { fx: 0.0, fy: 500.0, cx: 80.0, cy: 88.0 }
+    let r2 = try { let _ = depth_sequence(bad_intr, .None)?; false } catch { err => { let _ = err; true } }
+    assert r2
+    let bad_mm = ds_header()
+    bad_mm.mm_per_unit = 0.0
+    let r3 = try { let _ = depth_sequence(bad_mm, .None)?; false } catch { err => { let _ = err; true } }
+    assert r3
+    let bad_fps = ds_header()
+    bad_fps.frames = .Some(ds_frames(2))
+    bad_fps.fps = 0.0
+    let r4 = try { let _ = depth_sequence(bad_fps, .None)?; false } catch { err => { let _ = err; true } }
+    assert r4
+    let short = ds_header()
+    short.frames = .Some([.Some(Vec.filled<u16>(1, 0)), .Some(Vec.filled<u16>(1, 0))])
+    let r5 = try { let _ = depth_sequence(short, .None)?; false } catch { err => { let _ = err; true } }
+    assert r5
+    let header = ds_header()
+    let r6 = try { let _ = depth_sequence(header, .Some(Vec.filled<u8>(41, 0)))?; false } catch { err => { let _ = err; true } }
+    assert r6
+    let missing_frames = ds_header()
+    let r7 = try { let _ = depth_sequence(missing_frames, .None)?; false } catch { err => { let _ = err; true } }
+    assert r7
+}
+
+test "open depth parses JSON and validates ZIP entries and cancellation" {
+    let json = "{\"width\":160,\"height\":176,\"fps\":30,\"mmPerUnit\":0.1,\"intrinsics\":{\"fx\":500,\"fy\":500,\"cx\":80,\"cy\":88},\"anchors\":[[50,60],[110,60],[80,120]],\"calibration\":{\"neutral\":0,\"blink\":1},\"frames\":[[1,2],[3,4]]}"
+    let json_bytes = std.bytes.of_str(json)
+    let meta = depth_meta_from_json(json_bytes)?
+    assert meta.width == 160 && meta.fps == 30.0
+    assert meta.calibration is .Some(cal) && cal.blink == .Some(1.0) && cal.smile == .None
+    let source = DepthSource {
+        name: "demo.json", size: json_bytes.len(),
+        cancelled_before: false, cancelled_during_read: false, cancelled_during_unzip: false,
+        text: .Some(json_bytes.clone()), zip_entries: .None,
+    }
+    let rejected_samples = try { let _ = open_depth(source)?; false } catch { err => { let _ = err; true } }
+    assert rejected_samples
+    let cancelled = DepthSource {
+        name: "demo.json", size: json_bytes.len(),
+        cancelled_before: true, cancelled_during_read: false, cancelled_during_unzip: false,
+        text: .None, zip_entries: .None,
+    }
+    let was_cancelled = try { let _ = open_depth(cancelled)?; false } catch { err => { let _ = err; true } }
+    assert was_cancelled
+    let raw_bytes = Vec.filled<u8>(160 * 176 * 2 * 2, 0)
+    let header_json = "{\"width\":160,\"height\":176,\"fps\":30,\"mmPerUnit\":0.1,\"intrinsics\":{\"fx\":500,\"fy\":500,\"cx\":80,\"cy\":88},\"anchors\":[[50,60],[110,60],[80,120]]}"
+    let header_bytes = std.bytes.of_str(header_json)
+    let entries: Vec<DepthZipEntry> = [
+        DepthZipEntry { name: "depth.json", original_size: header_bytes.len(), bytes: header_bytes.clone() },
+        DepthZipEntry { name: "depth.raw", original_size: raw_bytes.len(), bytes: raw_bytes.clone() },
+    ]
+    let zip_source = DepthSource {
+        name: "demo.ZIP", size: 1000,
+        cancelled_before: false, cancelled_during_read: false, cancelled_during_unzip: false,
+        text: .None, zip_entries: .Some(entries),
+    }
+    let camera = open_depth(zip_source)?
+    assert camera.count == 2 && camera.frame(1) is .Some(f1) && f1[0] == 0
+    let incomplete_entries: Vec<DepthZipEntry> = [
+        DepthZipEntry { name: "depth.json", original_size: header_bytes.len(), bytes: header_bytes.clone() },
+    ]
+    let incomplete = DepthSource {
+        name: "demo.zip", size: 1000,
+        cancelled_before: false, cancelled_during_read: false, cancelled_during_unzip: false,
+        text: .None, zip_entries: .Some(incomplete_entries),
+    }
+    let rejected = try { let _ = open_depth(incomplete)?; false } catch { err => { let _ = err; true } }
+    assert rejected
+    let dup_entries: Vec<DepthZipEntry> = [
+        DepthZipEntry { name: "depth.json", original_size: header_bytes.len(), bytes: header_bytes.clone() },
+        DepthZipEntry { name: "depth.json", original_size: header_bytes.len(), bytes: header_bytes.clone() },
+        DepthZipEntry { name: "depth.raw", original_size: raw_bytes.len(), bytes: raw_bytes.clone() },
+    ]
+    let dup = DepthSource {
+        name: "demo.zip", size: 1000,
+        cancelled_before: false, cancelled_during_read: false, cancelled_during_unzip: false,
+        text: .None, zip_entries: .Some(dup_entries),
+    }
+    let rejected2 = try { let _ = open_depth(dup)?; false } catch { err => { let _ = err; true } }
+    assert rejected2
+    let abort_zip = DepthSource {
+        name: "demo.zip", size: 1000,
+        cancelled_before: false, cancelled_during_read: false, cancelled_during_unzip: true,
+        text: .None, zip_entries: .None,
+    }
+    let rejected3 = try { let _ = open_depth(abort_zip)?; false } catch { err => { let _ = err; true } }
+    assert rejected3
+}

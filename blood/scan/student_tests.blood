@@ -1,0 +1,244 @@
+// Port of src/character/student.js tests (synthetic fixtures)
+namespace humanoit.scan
+
+priv fn stu_test_f64(xs: [f64]) -> Vec<f64> {
+    let v = Vec.with_capacity<f64>(xs.len())
+    for x in xs { v.push(x) }
+    v
+}
+
+priv fn stu_test_f32(xs: [f64]) -> Vec<f32> {
+    let v = Vec.with_capacity<f32>(xs.len())
+    for x in xs { v.push(x.to_f32()) }
+    v
+}
+
+priv fn stu_test_u64(xs: [f64]) -> Vec<u64> {
+    let v = Vec.with_capacity<u64>(xs.len())
+    for x in xs { v.push(x.to_u64()) }
+    v
+}
+
+priv fn stu_test_block(group: str, cols: f64, rows: f64, rank: f64, offset: f64,
+                       float: bool, position: bool) -> StudentBlock {
+    StudentBlock {
+        group: group.clone(), cols: cols, rows: rows, rank: rank, offset: offset,
+        float: float, wide: false, position: position,
+        vertices: Vec.new<f64>(), channels: Vec.new<f64>(),
+    }
+}
+
+test "student: linear prediction composes shared features and rejects dimensions" {
+    let layer = StudentLayer {
+        cols: 3, rank: 2, rows: 3,
+        encoder: stu_test_f64([2.0, 1.0, 1.0, -1.0, 1.0, 0.0]),
+        decoder: stu_test_f64([2.0, 3.0, -1.0, 1.0, -2.0, 4.0]),
+    }
+    let out = Vec.filled<f64>(3, 4.0)
+    let result = predict(layer, [1.0, 2.0, -1.0], out, false)?
+    assert result[0] == 5.0 && result[1] == 11.0 && result[2] == -7.0
+    match try predict(layer, [1.0], Vec.filled<f64>(3, 0.0), false) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.message == "Student input dimensions changed",
+    }
+}
+
+test "student: face and fitting patches defer their exact Jacobian" {
+    let bytes = f64_to_f32_le_bytes([2.0, -1.0, 3.0, -1.0, 4.0])
+    let blocks = Vec.with_capacity<StudentBlock>(1)
+    blocks.push(stu_test_block("face0", 2.0, 3.0, 1.0, 0.0, true, false))
+    for id in ["face", "fitting"] {
+        let patch = StudentPatch { id: "p", modes: 2.0, ids: stu_test_f64([0.0]) }
+        let model = StudentModel { patches: Vec.with_capacity<StudentPatch>(1) }
+        model.patches.push(patch)
+        bind_student(id, mut model, bytes.view_of(), blocks.view_of())?
+        assert model.patches[0].student.is_some()
+        assert model.patches[0].pca.is_none()
+        assert model.patches[0].pca_deferred
+        let layer = model.patches[0].student ?? StudentLayer {}
+        let row = jacobian_row(layer, 1, Vec.filled<f32>(2, 0.0))?
+        assert row[0] == -2.0 && row[1] == 1.0
+        let predicted = predict(layer, [1.0, 2.0], Vec.filled<f64>(3, 0.0), false)?
+        assert predicted[0] == 0.0 && predicted[1] == 0.0 && predicted[2] == 0.0
+        let local = model.patches[0].clone()
+        let assigned = stu_test_f32([6.0, -2.0, 8.0, -3.0, 1.0, -4.0])
+        set_patch_pca(mut local, assigned)
+        let pca = patch_pca(mut local)
+        assert pca.len() == 6
+        assert pca[0] == 6.0 && pca[1] == -2.0 && pca[2] == 8.0
+        assert pca[3] == -3.0 && pca[4] == 1.0 && pca[5] == -4.0
+        if id == "face" {
+            let scale = model.patches[0].pca_scale ?? Vec.new<f32>()
+            assert scale.len() == 2 && scale[0] == 1.0 && scale[1] == 1.0
+        } else {
+            assert model.patches[0].pca_scale.is_none()
+        }
+    }
+}
+
+priv fn stu_test_pose_spec() -> Vec<StudentBlock> {
+    let spec = Vec.with_capacity<StudentBlock>(1)
+    spec.push(stu_test_block("pose", 16.0, 1.0, 1.0, 0.0, true, false))
+    spec
+}
+
+priv fn stu_test_pose_error(bytes: Vec<u8>, spec: Vec<StudentBlock>) -> str {
+    let model = StudentModel { count: 1.0 }
+    match try bind_student("pose", mut model, bytes.view_of(), spec.view_of()) {
+        .Ok(_) => "ok",
+        .Err(e) => e.message,
+    }
+}
+
+test "student: invalid or truncated student files cannot fall back" {
+    let spec = stu_test_pose_spec()
+    let one = Vec.filled<f64>(1, 0.0)
+    assert stu_test_pose_error(f64_to_f32_le_bytes(one.view_of()), spec) == "Truncated numeric data"
+    let nan17 = Vec.filled<f64>(17, 0.0 / 0.0)
+    assert stu_test_pose_error(f64_to_f32_le_bytes(nan17.view_of()), spec) == "Invalid student weights"
+    let ones18 = Vec.filled<f64>(18, 1.0)
+    assert stu_test_pose_error(f64_to_f32_le_bytes(ones18.view_of()), spec) == "Student file size mismatch"
+    let shifted = stu_test_pose_spec()
+    shifted[0].offset = 4.0
+    assert stu_test_pose_error(f64_to_f32_le_bytes(ones18.view_of()), shifted) == "Invalid student layer pose"
+}
+
+test "student: surface prediction reuses base and adds learned deltas at sparse vertices" {
+    let layer = StudentLayer {
+        cols: 2, rank: 1, rows: 3,
+        encoder: stu_test_f64([1.0, 2.0]),
+        decoder: stu_test_f64([1.0, 2.0, -2.0]),
+        vertices: stu_test_u64([1.0]),
+        x: Vec.filled<f64>(2, 0.0),
+        y: Vec.filled<f64>(3, 0.0),
+    }
+    let body = StudentModel {
+        student: Vec.with_capacity<StudentLayer>(1),
+        base: .Some(stu_test_f32([1.0, 2.0, 3.0, 4.0, 5.0, 6.0])),
+        basis_offsets: .Some(Vec.with_capacity<u32>(3)),
+        basis_ids: .Some(vec_u16([2, 0])),
+    }
+    body.basis_offsets = .Some(vec_u32([0, 0, 2]))
+    body.student.push(layer)
+    let out = predict_surface(mut body, [3.0, 0.0, 2.0], Vec.filled<f32>(6, 0.0))?
+    let expected = stu_test_f32([1.0, 2.0, 3.0, 12.0, 21.0, -10.0])
+    assert out == expected
+    let out2 = predict_surface(mut body, [0.0, 0.0, 0.0], Vec.filled<f32>(6, 0.0))?
+    let base = stu_test_f32([1.0, 2.0, 3.0, 4.0, 5.0, 6.0])
+    assert out2 == base
+}
+
+priv fn vec_u16(xs: [u16]) -> Vec<u16> {
+    let v = Vec.with_capacity<u16>(xs.len())
+    for x in xs { v.push(x) }
+    v
+}
+
+priv fn vec_u32(xs: [u32]) -> Vec<u32> {
+    let v = Vec.with_capacity<u32>(xs.len())
+    for x in xs { v.push(x) }
+    v
+}
+
+test "student: absolute intercepts bind once and stay excluded from derivatives" {
+    let spec = Vec.with_capacity<StudentBlock>(3)
+    spec.push(stu_test_block("surface0", 1.0, 3.0, 1.0, 0.0, true, true))
+    spec.push(stu_test_block("joints", 1.0, 3.0, 1.0, 28.0, true, true))
+    spec.push(stu_test_block("globals", 1.0, 1.0, 1.0, 56.0, true, false))
+    let bytes = f64_to_f32_le_bytes([
+        10.0, 20.0, 30.0, 1.0, 2.0, 3.0, 4.0,
+        5.0, 6.0, 7.0, 1.0, 1.0, 0.0, 0.0,
+        1.0, 1.0,
+    ])
+    let model = StudentModel {
+        vertex_count: 1.0,
+        raw_names: ["x"].to_vec(),
+        joint_names: ["root"].to_vec(),
+        shape_count: 0.0,
+        global_count: 1.0,
+        basis_offsets: .Some(vec_u32([0, 1])),
+        basis_ids: .Some(vec_u16([0])),
+    }
+    bind_student("body", mut model, bytes.view_of(), spec.view_of())?
+    assert (model.base ?? Vec.new<f32>()) == stu_test_f32([10.0, 20.0, 30.0])
+    assert model.basis == stu_test_f32([2.0, 3.0, 4.0])
+    assert model.joint_basis == stu_test_f32([1.0, 0.0, 0.0])
+    let out = predict_surface(mut model, [2.0], Vec.filled<f32>(3, 0.0))?
+    assert out == stu_test_f32([14.0, 26.0, 38.0])
+    let out0 = predict_surface(mut model, [0.0], Vec.filled<f32>(3, 0.0))?
+    assert out0 == stu_test_f32([10.0, 20.0, 30.0])
+    let joint = model.joint_predictor ?? StudentLayer {}
+    let jp = predict(joint, [2.0], Vec.filled<f64>(3, 0.0), false)?
+    assert jp[0] == 7.0 && jp[1] == 6.0 && jp[2] == 7.0
+}
+
+priv fn stu_test_centered_blocks() -> Vec<StudentBlock> {
+    let blocks = Vec.with_capacity<StudentBlock>(3)
+    let surface = StudentBlock {
+        group: "surface0", cols: 1.0, rows: 3.0, rank: 1.0, offset: 0.0,
+        float: true, wide: false, position: false,
+        vertices: stu_test_f64([0.0]), channels: stu_test_f64([0.0]),
+    }
+    blocks.push(surface)
+    blocks.push(stu_test_block("joints", 1.0, 3.0, 1.0, 16.0, true, false))
+    blocks.push(stu_test_block("globals", 1.0, 1.0, 1.0, 32.0, true, false))
+    blocks
+}
+
+priv fn stu_test_centered_weights() -> Vec<u8> {
+    f64_to_f32_le_bytes([1.0, 2.0, 3.0, 4.0, 1.0, 1.0, 0.0, 0.0, 1.0, 1.0])
+}
+
+priv fn stu_test_centered_model() -> StudentModel {
+    StudentModel {
+        vertex_count: 1.0,
+        raw_names: ["size"].to_vec(),
+        joint_names: ["root"].to_vec(),
+        shape_count: 0.0,
+        global_count: 1.0,
+        origin_raw: .Some(stu_test_f32([2.0])),
+        origin_mesh: .Some(stu_test_f32([1.0, 2.0, 3.0])),
+        origin_joints: .Some(stu_test_f32([0.0, 1.0, 0.0])),
+        unfit_mesh: .Some(stu_test_f64([2.0, 3.0, 4.0])),
+        unfit_joints: .Some(stu_test_f64([3.0, 2.0, 1.0])),
+    }
+}
+
+test "student: one fitted origin drives control space and zero pose" {
+    let blocks = stu_test_centered_blocks()
+    let weights = stu_test_centered_weights()
+    let model = stu_test_centered_model()
+    bind_student("body", mut model, weights.view_of(), blocks.view_of())?
+    assert (model.base ?? Vec.new<f32>()) == stu_test_f32([98.0, 197.0, 296.0])
+    assert (model.joint_base ?? Vec.new<f32>()) == stu_test_f32([1.0, 102.0, 1.0])
+    assert model.basis == stu_test_f32([2.0, 3.0, 4.0])
+    assert model.joint_basis == stu_test_f32([1.0, 0.0, 0.0])
+    let out = predict_surface(mut model, [2.0], Vec.filled<f32>(3, 0.0))?
+    assert out == stu_test_f32([102.0, 203.0, 304.0])
+    let out3 = predict_surface(mut model, [3.0], Vec.filled<f32>(3, 0.0))?
+    assert out3 == stu_test_f32([104.0, 206.0, 308.0])
+    let out0 = predict_surface(mut model, [0.0], Vec.filled<f32>(3, 0.0))?
+    assert out0 == stu_test_f32([98.0, 197.0, 296.0])
+    let joint = model.joint_predictor ?? StudentLayer {}
+    let jp = predict(joint, [3.0], Vec.filled<f64>(3, 0.0), false)?
+    assert jp[0] == 4.0 && jp[1] == 102.0 && jp[2] == 1.0
+}
+
+priv fn stu_test_centered_error(mutate: str) -> str {
+    let model = stu_test_centered_model()
+    if mutate == "starter" { model.starter_mesh = .Some(Vec.new<f32>()) }
+    if mutate == "mesh" { model.origin_mesh = .Some(stu_test_f32([1.0, 2.0, 0.0 / 0.0])) }
+    if mutate == "short" { model.unfit_mesh = .Some(stu_test_f64([2.0])) }
+    let blocks = stu_test_centered_blocks()
+    let weights = stu_test_centered_weights()
+    match try bind_student("body", mut model, weights.view_of(), blocks.view_of()) {
+        .Ok(_) => "ok",
+        .Err(e) => e.message,
+    }
+}
+
+test "student: conflicting geometry and invalid origins are rejected" {
+    assert stu_test_centered_error("starter") == "Conflicting body origins"
+    assert stu_test_centered_error("mesh") == "Invalid body origin"
+    assert stu_test_centered_error("short") == "Invalid body origin"
+}

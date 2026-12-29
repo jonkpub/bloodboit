@@ -1,0 +1,688 @@
+// Port of src/dynamics/arch-load.js
+namespace humanoit.footloads
+
+// A fitted foot in a material basis: x out, y up, z forward, origin at
+// the talocrural joint. Reflect the whole basis, not the rotation signs,
+// on the contralateral side. Lengths are metres and angles are radians.
+pub const LINK_COUNT: u64 = 18
+
+@derive(Copy, std.Json)
+pub struct Turn {
+    pub j: u64
+    pub axis: Vec3
+    pub ratio: f64
+}
+
+@derive(std.Json)
+pub struct Bone {
+    pub id: str
+    pub parent: Option<str>
+    pub origin: Vec3
+    pub turns: Vec<Turn>
+}
+
+@derive(std.Json)
+pub struct Tie {
+    pub name: str
+    pub a: str
+    pub from: Vec3
+    pub b: str
+    pub to: Vec3
+    pub length: f64
+    pub free: f64
+    pub k: f64
+}
+
+@derive(std.Json)
+pub struct ArchModel {
+    pub bones: Vec<Bone>
+    pub ties: Vec<Tie>
+    pub pads: Vec<Vec3>
+    pub head: Vec<Vec3>
+    pub heel: Vec3
+    pub span: f64
+    pub width: f64
+    pub height: f64
+    pub scale: f64
+}
+
+@derive(Copy, std.Json)
+pub struct PathEntry {
+    pub j: u64
+    pub axis: Vec3
+    pub centre: Vec3
+}
+
+@derive(std.Json)
+pub struct ArticulatedLink {
+    pub rotation: Quat
+    pub shift: Vec3
+    pub path: Vec<PathEntry>
+}
+
+@derive(Copy, std.Json)
+pub struct FootAxes {
+    pub out: Vec3
+    pub forward: Vec3
+    pub up: Vec3
+    pub width: f64
+    pub length: f64
+}
+
+@derive(std.Json)
+pub struct ArchEnergy {
+    pub links: Vec<ArticulatedLink>
+    pub torque: Vec<f64>
+    pub tangent: Vec<f64>
+    pub lift: Vec<f64>
+    pub moment: Vec3
+    pub stored: f64
+    pub potential: f64
+}
+
+@derive(std.Json)
+pub struct ArchSolution {
+    pub links: Vec<ArticulatedLink>
+    pub torque: Vec<f64>
+    pub tangent: Vec<f64>
+    pub lift: Vec<f64>
+    pub moment: Vec3
+    pub stored: f64
+    pub potential: f64
+    pub q: Vec<f64>
+    pub residual: f64
+    pub stops: u64
+    pub reaction: f64
+}
+
+@derive(Copy, std.Json)
+pub struct LawRow {
+    pub k: f64
+    pub lo: f64
+    pub hi: f64
+}
+
+pub enum ArchError {
+    InvalidInput
+}
+
+priv fn arch_p(x: f64, y: f64, z: f64, width: f64, height: f64, span: f64) -> Vec3 {
+    vec3(x * width, y * height, z * span)
+}
+
+priv fn ray_id(i: u64) -> str { "metatarsal${i + 1}" }
+
+priv fn cuneiform_id(i: u64) -> str {
+    if i == 0 { "medialCuneiform" } else if i == 1 { "intermediateCuneiform" } else { "lateralCuneiform" }
+}
+
+priv fn push_bone(
+    mut bones: Vec<Bone>,
+    id: str,
+    parent: Option<str>,
+    origin: Vec3,
+    turns: Vec<Turn>
+) {
+    bones.push(Bone { id: id.clone(), parent: parent.clone(), origin, turns: turns.clone() })
+}
+
+priv fn push_tie(
+    mut ties: Vec<Tie>,
+    name: str,
+    a: str,
+    from: Vec3,
+    b: str,
+    to: Vec3,
+    k: f64,
+    slack: f64,
+    scale: f64
+) {
+    let length = from.distance_to(to)
+    if length < 0.001 {
+        return
+    }
+    ties.push(Tie {
+        name: name.clone()
+        a: a.clone()
+        from
+        b: b.clone()
+        to
+        length
+        free: length * (1.0 + slack)
+        k: k * scale * scale
+    })
+}
+
+// One medial and one lateral column with a common arch mode. Other
+// coordinates: subtalar rotation, differential midtarsal bend, torsion,
+// abduction, three cuneiform hinges and two axes at each TMT joint.
+pub fn foot_links(
+    span: f64,
+    width: f64,
+    height: f64,
+    heads: Option<Vec<Vec3>>
+) -> ArchModel {
+    let scale = span / 0.14
+    let heel = arch_p(0.0, -0.73, -0.31, width, height, span)
+    let hind = arch_p(0.015, -0.235, -0.03, width, height, span)
+    let inside = arch_p(-0.095, -0.36, 0.263, width, height, span)
+    let outside = arch_p(0.186, -0.54, 0.267, width, height, span)
+    let head = if heads is .Some(hs) {
+        hs.clone()
+    } else {
+        let out: Vec<Vec3> = Vec.new()
+        let xs: [f64] = [-0.32, -0.115, 0.075, 0.246, 0.41]
+        let zs: [f64] = [1.075, 1.06, 1.0, 0.946, 0.847]
+        let i: u64 = 0
+        while i < 5 {
+            out.push(arch_p(xs[i], -0.72, zs[i], width, height, span))
+            i += 1
+        }
+        out
+    }
+    let bases: Vec<Vec3> = Vec.new()
+    let zs2: [f64] = [0.54, 0.55, 0.53, 0.473, 0.427]
+    let bi: u64 = 0
+    while bi < 5 {
+        let h = head[bi]
+        bases.push(arch_p(h.x / width * 0.74, -0.48 - 0.055 * bi.to_f64(), zs2[bi], width, height, span))
+        bi += 1
+    }
+    let necks: Vec<Vec3> = Vec.new()
+    let ni: u64 = 0
+    while ni < 3 {
+        necks.push(bases[ni].lerp(inside, 0.44 + 0.05 * ni.to_f64()))
+        ni += 1
+    }
+    let bones: Vec<Bone> = Vec.new()
+    let transverse = vec3(1.0, 0.0, 0.0)
+    let long = vec3(0.0, 0.0, 1.0)
+    let up = vec3(0.0, 1.0, 0.0)
+    // A fixed heel, not a rolling contact or a prescribed ankle pose.
+    push_bone(mut bones, "calcaneus", .None, heel, Vec.new())
+    let talus_turns: Vec<Turn> = Vec.new()
+    talus_turns.push(Turn { j: 1, axis: vec3(-0.22, 0.61, 0.76).normalize(), ratio: -1.0 })
+    push_bone(mut bones, "talus", .Some("calcaneus"), hind, talus_turns)
+    let nav_turns: Vec<Turn> = Vec.new()
+    nav_turns.push(Turn { j: 0, axis: transverse, ratio: -1.0 })
+    nav_turns.push(Turn { j: 2, axis: transverse, ratio: -1.0 })
+    nav_turns.push(Turn { j: 3, axis: long, ratio: 1.0 })
+    nav_turns.push(Turn { j: 4, axis: up, ratio: -1.0 })
+    push_bone(mut bones, "navicular", .Some("talus"), inside, nav_turns)
+    let cub_turns: Vec<Turn> = Vec.new()
+    cub_turns.push(Turn { j: 0, axis: transverse, ratio: -1.0 })
+    cub_turns.push(Turn { j: 2, axis: transverse, ratio: 1.0 })
+    cub_turns.push(Turn { j: 3, axis: long, ratio: -0.72 })
+    cub_turns.push(Turn { j: 4, axis: up, ratio: 1.0 })
+    push_bone(mut bones, "cuboid", .Some("calcaneus"), outside, cub_turns)
+    let ci: u64 = 0
+    while ci < 3 {
+        let turns: Vec<Turn> = Vec.new()
+        let off = ci.to_f64() - 1.0
+        turns.push(Turn { j: 5 + ci, axis: vec3(-1.0, 0.15 * off, 0.23 * off).normalize(), ratio: 1.0 })
+        push_bone(mut bones, cuneiform_id(ci), .Some("navicular"), necks[ci], turns)
+        ci += 1
+    }
+    let mi: u64 = 0
+    while mi < 5 {
+        let turns: Vec<Turn> = Vec.new()
+        turns.push(Turn { j: 8 + 2 * mi, axis: transverse, ratio: -1.0 })
+        turns.push(Turn { j: 9 + 2 * mi, axis: up, ratio: 1.0 })
+        let parent = if mi < 3 { cuneiform_id(mi) } else { "cuboid" }
+        push_bone(mut bones, ray_id(mi), .Some(parent), bases[mi], turns)
+        mi += 1
+    }
+
+    // Axial bundles between LOCAL attachment sites, not springs between
+    // mesh centres. Rest geometry owns the zero lengths; coefficients and
+    // slack are model parameters, not fitted in-vivo ligament properties.
+    let ties: Vec<Tie> = Vec.new()
+    let medial = arch_p(-0.126, -0.744, -0.055, width, height, span)
+    let lateral = arch_p(0.135, -0.82, -0.12, width, height, span)
+    push_tie(mut ties, "spring", "calcaneus", medial, "navicular",
+        arch_p(-0.20, -0.61, 0.37, width, height, span), 1250.0, 0.004, scale)
+    push_tie(mut ties, "shortPlantar", "calcaneus", lateral, "cuboid",
+        arch_p(0.24, -0.80, 0.36, width, height, span), 970.0, 0.004, scale)
+    push_tie(mut ties, "longPlantar", "calcaneus", lateral, ray_id(4),
+        bases[4].add(arch_p(0.0, -0.12, 0.11, width, height, span)), 1080.0, 0.004, scale)
+    push_tie(mut ties, "bifurcate", "calcaneus",
+        arch_p(0.04, -0.29, 0.1, width, height, span), "navicular",
+        arch_p(-0.06, -0.18, 0.37, width, height, span), 500.0, 0.004, scale)
+    push_tie(mut ties, "dorsalCuboid", "calcaneus",
+        arch_p(0.17, -0.4, 0.07, width, height, span), "cuboid",
+        arch_p(0.22, -0.39, 0.4, width, height, span), 485.0, 0.004, scale)
+    push_tie(mut ties, "interosseous", "talus",
+        arch_p(-0.08, -0.12, -0.006, width, height, span), "calcaneus",
+        arch_p(0.12, -0.42, 0.046, width, height, span), 1140.0, 0.004, scale)
+    push_tie(mut ties, "cuneocuboid", cuneiform_id(2),
+        arch_p(0.073, -0.54, 0.42, width, height, span), "cuboid",
+        arch_p(0.25, -0.65, 0.41, width, height, span), 780.0, 0.004, scale)
+    push_tie(mut ties, "Lisfranc", cuneiform_id(0),
+        arch_p(-0.22, -0.52, 0.451, width, height, span), ray_id(1),
+        bases[1].add(arch_p(0.0, 0.0, 0.043, width, height, span)), 1230.0, 0.004, scale)
+    let ks: [f64] = [1290.0, 945.0, 800.0, 630.0, 490.0]
+    let pi: u64 = 0
+    while pi < 5 {
+        let from = heel.add(arch_p((pi.to_f64() - 2.0) * 0.036, -0.103, 0.0, width, height, span))
+        let to = head[pi].add(arch_p(0.0, -0.135, 0.0, width, height, span))
+        push_tie(mut ties, "plantar${pi + 1}", "calcaneus", from, ray_id(pi), to, ks[pi], 0.005, scale)
+        if pi > 0 {
+            push_tie(mut ties, "transverse${pi}", ray_id(pi - 1), head[pi - 1], ray_id(pi), head[pi], 580.0, 0.004, scale)
+        }
+        pi += 1
+    }
+    // Material points below each head. The vertical test forces stay
+    // attached to these points even when the foot leaves the rest plane.
+    let pads: Vec<Vec3> = Vec.new()
+    let hi: u64 = 0
+    while hi < 5 {
+        let h = head[hi]
+        pads.push(vec3(h.x, -height, h.z))
+        hi += 1
+    }
+    ArchModel {
+        bones
+        ties
+        pads
+        head
+        heel
+        span
+        width
+        height
+        scale
+    }
+}
+
+priv fn q_val(q: [f64], j: u64) -> f64 {
+    if j < q.len() { q[j] } else { 0.0 }
+}
+
+priv fn link_index(model: ArchModel, id: str) -> u64 {
+    let i: u64 = 0
+    while i < model.bones.len() {
+        if model.bones[i].id == id {
+            return i
+        }
+        i += 1
+    }
+    0
+}
+
+// The derivative of a point on a descendant body is the sum of the
+// screws on its path. Storing axes at the actual joint centres lets
+// forces applied to two attachments cancel in any common parent.
+pub fn articulate(model: ArchModel, q: [f64]) -> Vec<ArticulatedLink> {
+    let links: Vec<ArticulatedLink> = Vec.new()
+    let bi: u64 = 0
+    while bi < model.bones.len() {
+        let bone = model.bones[bi]
+        let has_base = bone.parent is .Some(parent_id) && parent_id != ""
+        let parent_text = bone.parent ?? ""
+        let base_idx = if has_base { link_index(model, parent_text) } else { 0 }
+        let rotation0 = if has_base { links[base_idx].rotation } else { Quat.identity() }
+        let centre0 = bone.origin.rotate(rotation0)
+        let centre = if has_base { centre0.add(links[base_idx].shift) } else { centre0 }
+        let path0: Vec<PathEntry> = Vec.new()
+        if has_base {
+            let bp = links[base_idx].path
+            let pi: u64 = 0
+            while pi < bp.len() {
+                path0.push(bp[pi])
+                pi += 1
+            }
+        }
+        let rotation = rotation0
+        let ti: u64 = 0
+        while ti < bone.turns.len() {
+            let turn = bone.turns[ti]
+            let axis = turn.axis.rotate(rotation).scale(turn.ratio)
+            path0.push(PathEntry { j: turn.j, axis, centre })
+            let delta = Quat.from_axis_angle(turn.axis, turn.ratio * q_val(q, turn.j))
+            rotation = rotation.mul(delta)
+            ti += 1
+        }
+        let shift = centre.sub(bone.origin.rotate(rotation))
+        links.push(ArticulatedLink { rotation, shift, path: path0 })
+        bi += 1
+    }
+    links
+}
+
+pub fn attach(link: ArticulatedLink, p: Vec3) -> Vec3 {
+    p.rotate(link.rotation).add(link.shift)
+}
+
+// r = J^T * f, the exact moment associated with every coordinate.
+priv fn add_moments(mut r: [f64], link: ArticulatedLink, p: Vec3, f: Vec3, w: f64) {
+    let i: u64 = 0
+    while i < link.path.len() {
+        let entry = link.path[i]
+        let c = p.sub(entry.centre)
+        let val = c.cross(f).dot(entry.axis)
+        if entry.j < r.len() {
+            r[entry.j] += w * val
+        }
+        i += 1
+    }
+}
+
+// Tension-only attachments. Return the stored energy and its negative
+// derivative together, using the same deformed length and moment arms.
+priv fn restraints(model: ArchModel, links: [ArticulatedLink]) -> ArchEnergy {
+    let torque = Vec.filled<f64>(LINK_COUNT, 0.0)
+    let row = Vec.filled<f64>(LINK_COUNT, 0.0)
+    let tangent = Vec.filled<f64>(LINK_COUNT * LINK_COUNT, 0.0)
+    let energy: f64 = 0.0
+    let ti: u64 = 0
+    while ti < model.ties.len() {
+        let t = model.ties[ti]
+        let a = links[link_index(model, t.a)]
+        let b = links[link_index(model, t.b)]
+        let p = attach(a, t.from)
+        let q = attach(b, t.to)
+        let d0 = q.sub(p)
+        let length = d0.length()
+        let stretch0 = length - t.free
+        let stretch = if stretch0 > 0.0 { stretch0 } else { 0.0 }
+        let e = stretch / t.length
+        let force = t.k * e * (1.0 + 8.0 * e)
+        let work = stretch * t.k * e * (0.5 + 8.0 * e / 3.0)
+        if stretch != 0.0 {
+            energy += work
+            let d = d0.scale(1.0 / (if length > 1e-9 { length } else { 1e-9 }))
+            let ri: u64 = 0
+            while ri < LINK_COUNT {
+                row[ri] = 0.0
+                ri += 1
+            }
+            add_moments(mut row, a, p, d, -1.0)
+            add_moments(mut row, b, q, d, 1.0)
+            let k = t.k * (1.0 + 16.0 * e) / t.length
+            let i: u64 = 0
+            while i < LINK_COUNT {
+                if row[i] != 0.0 {
+                    torque[i] -= row[i] * force
+                    let j: u64 = 0
+                    while j < LINK_COUNT {
+                        tangent[i * LINK_COUNT + j] += k * row[i] * row[j]
+                        j += 1
+                    }
+                }
+                i += 1
+            }
+        }
+        ti += 1
+    }
+    ArchEnergy {
+        links: Vec.new()
+        torque
+        tangent
+        lift: Vec.new()
+        moment: vec3_zero()
+        stored: energy
+        potential: 0.0
+    }
+}
+
+pub fn arch_law() -> Vec<LawRow> {
+    let rows: Vec<LawRow> = Vec.new()
+    rows.push(LawRow { k: 63.0, lo: -0.034, hi: 0.19 })
+    rows.push(LawRow { k: 192.0, lo: -0.083, hi: 0.083 })
+    rows.push(LawRow { k: 232.0, lo: -0.068, hi: 0.068 })
+    rows.push(LawRow { k: 136.0, lo: -0.055, hi: 0.055 })
+    rows.push(LawRow { k: 188.0, lo: -0.042, hi: 0.042 })
+    let ci: u64 = 0
+    while ci < 3 {
+        rows.push(LawRow { k: if ci == 1 { 337.0 } else { 263.0 }, lo: -0.042, hi: 0.052 })
+        ci += 1
+    }
+    let ri: u64 = 0
+    while ri < 5 {
+        rows.push(LawRow { k: if ri == 1 { 298.0 } else { 230.0 }, lo: -0.053, hi: 0.063 })
+        rows.push(LawRow { k: 108.0, lo: -0.03, hi: 0.03 })
+        ri += 1
+    }
+    rows
+}
+
+pub fn arch_energy(
+    model: ArchModel,
+    loads: [f64],
+    firmness: f64,
+    q: [f64]
+) -> ArchEnergy {
+    let links = articulate(model, q)
+    let rest = restraints(model, links)
+    let torque = rest.torque
+    let tangent = rest.tangent
+    let energy = rest.stored
+    let li: u64 = 0
+    while li < tangent.len() {
+        tangent[li] *= firmness
+        li += 1
+    }
+    let moment = vec3_zero()
+    let lift: Vec<f64> = Vec.new()
+    let factor = firmness * model.scale * model.scale * model.scale
+    let stored = energy * firmness
+    let work: f64 = 0.0
+    let law = arch_law()
+    let j: u64 = 0
+    while j < LINK_COUNT {
+        let qj = q_val(q, j)
+        let k = law[j].k * factor
+        tangent[j * LINK_COUNT + j] += k
+        torque[j] = firmness * torque[j] - k * qj
+        stored += 0.5 * k * qj * qj
+        j += 1
+    }
+    let up = vec3(0.0, 1.0, 0.0)
+    let i: u64 = 0
+    while i < model.pads.len() && i < 5 {
+        let point = model.pads[i]
+        let link = links[link_index(model, ray_id(i))]
+        let p = attach(link, point)
+        let lv = p.y - point.y
+        lift.push(lv)
+        let force = if i < loads.len() { loads[i] } else { 0.0 }
+        work += force * lv
+        add_moments(mut torque, link, p, up, force)
+        moment.x += (p.z - model.heel.z) * force
+        moment.z -= (p.x - model.heel.x) * force
+        i += 1
+    }
+    ArchEnergy {
+        links
+        torque
+        tangent
+        lift
+        moment
+        stored
+        potential: stored - work
+    }
+}
+
+// Minimise potential, starting from rest for every slider position.
+// At a stop only a moment pointing back into the range is a residual.
+pub fn solve_arch(
+    model: ArchModel,
+    loads: [f64],
+    firmness: f64
+) -> ArchSolution fails { ArchError } {
+    let finite_loads = loads.len() == 5
+    if finite_loads {
+        let fi: u64 = 0
+        while fi < loads.len() {
+            if !loads[fi].is_finite() || loads[fi] < 0.0 {
+                finite_loads = false
+            }
+            fi += 1
+        }
+    }
+    if !(firmness > 0.0 && firmness.is_finite()) || !finite_loads {
+        fail ArchError.InvalidInput
+    }
+    let q = Vec.filled<f64>(LINK_COUNT, 0.0)
+    let step = Vec.filled<f64>(LINK_COUNT, 0.0)
+    let state = arch_energy(model, loads, firmness, q)
+    let reaction0: f64 = 0.0
+    let li: u64 = 0
+    while li < loads.len() {
+        reaction0 += loads[li]
+        li += 1
+    }
+    let reaction = -reaction0
+    let law = arch_law()
+    let iter: u64 = 0
+    while iter <= 64 {
+        let torque = state.torque
+        let tangent = state.tangent
+        let residual: f64 = 0.0
+        let stops: u64 = 0
+        let i: u64 = 0
+        while i < LINK_COUNT {
+            let at_stop = q[i] == law[i].lo || q[i] == law[i].hi
+            if at_stop {
+                stops += 1
+                let blocked = if q[i] == law[i].lo { torque[i] < 0.0 } else { torque[i] > 0.0 }
+                if blocked {
+                    i += 1
+                    continue
+                }
+            }
+            let mag = torque[i].abs()
+            if mag > residual { residual = mag }
+            i += 1
+        }
+        if residual < 1e-6 || iter == 64 {
+            return ArchSolution {
+                links: state.links
+                torque: state.torque
+                tangent: state.tangent
+                lift: state.lift
+                moment: state.moment
+                stored: state.stored
+                potential: state.potential
+                q
+                residual
+                stops
+                reaction
+            }
+        }
+        let fi2: u64 = 0
+        while fi2 < LINK_COUNT {
+            step[fi2] = 0.0
+            fi2 += 1
+        }
+        let sweep: u64 = 0
+        while sweep < 16 {
+            let si: u64 = 0
+            while si < LINK_COUNT {
+                let rhs0 = torque[si]
+                let row = si * LINK_COUNT
+                let sj: u64 = 0
+                while sj < LINK_COUNT {
+                    if si != sj {
+                        rhs0 -= tangent[row + sj] * step[sj]
+                    }
+                    sj += 1
+                }
+                step[si] = clamp(rhs0 / tangent[row + si], law[si].lo - q[si], law[si].hi - q[si])
+                si += 1
+            }
+            sweep += 1
+        }
+        let slope: f64 = 0.0
+        let k: u64 = 0
+        while k < LINK_COUNT {
+            slope += step[k] * torque[k]
+            k += 1
+        }
+        let a: f64 = 1.0
+        let accepted = false
+        while a >= 1e-8 && !accepted {
+            let pose = Vec.filled<f64>(LINK_COUNT, 0.0)
+            let pi: u64 = 0
+            while pi < LINK_COUNT {
+                pose[pi] = clamp(q[pi] + a * step[pi], law[pi].lo, law[pi].hi)
+                pi += 1
+            }
+            let trial = arch_energy(model, loads, firmness, pose)
+            if trial.potential <= state.potential - 0.15 * a * slope + 1e-14 {
+                q = pose
+                state = trial
+                accepted = true
+            } else {
+                a *= 0.5
+            }
+        }
+        if !accepted {
+            return ArchSolution {
+                links: state.links
+                torque: state.torque
+                tangent: state.tangent
+                lift: state.lift
+                moment: state.moment
+                stored: state.stored
+                potential: state.potential
+                q
+                residual
+                stops
+                reaction
+            }
+        }
+        iter += 1
+    }
+    ArchSolution {
+        links: state.links
+        torque: state.torque
+        tangent: state.tangent
+        lift: state.lift
+        moment: state.moment
+        stored: state.stored
+        potential: state.potential
+        q
+        residual: 0.0
+        stops: 0
+        reaction
+    }
+}
+
+// Coordinates of the digit joints can be missing on a reduced rig.
+// Use centres only if all five are ordered and clear of the tarsus.
+pub fn fitted_heads(heads: [Option<Vec3>], span: f64) -> Option<Vec<Vec3>> {
+    if heads.len() != 5 {
+        return .None
+    }
+    let out: Vec<Vec3> = Vec.new()
+    let i: u64 = 0
+    while i < 5 {
+        if heads[i] is .Some(p) {
+            let ordered = i == 0 || p.x - out[i - 1].x > 0.025 * span
+            if !(p.x.abs() < span && p.y.abs() < 1.1 * span &&
+                p.z > 0.64 * span && p.z < 1.45 * span && ordered) {
+                return .None
+            }
+            out.push(p)
+        } else {
+            return .None
+        }
+        i += 1
+    }
+    .Some(out)
+}
+
+pub fn foot_axes(ankle: Vec3, ball: Vec3, index: bool) -> FootAxes {
+    let dx = ball.x - ankle.x
+    let dz = ball.z - ankle.z
+    let length = 0.035f64.max(hypot2(dx, dz))
+    let forward0 = ball.sub(ankle)
+    let forward = if forward0.x * forward0.x + forward0.z * forward0.z < 1e-8 {
+        vec3(0.0, 0.0, 1.0)
+    } else {
+        vec3(forward0.x, 0.0, forward0.z).normalize()
+    }
+    let out = vec3(forward.z, 0.0, -forward.x).scale(if index { -1.0 } else { 1.0 })
+    let width = clamp(length * 0.73, 0.045, 0.19)
+    FootAxes { out, forward, up: vec3(0.0, 1.0, 0.0), width, length }
+}

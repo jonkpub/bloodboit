@@ -1,0 +1,351 @@
+// Port of src/epic/stance.js
+namespace humanoit.epicshape
+
+@derive(Copy, std.Json)
+pub struct Vec3 {
+    pub x: f64
+    pub y: f64
+    pub z: f64
+}
+
+@derive(std.Json)
+pub struct AngleEntry {
+    pub key: str
+    pub value: Vec3
+}
+
+@derive(std.Json)
+pub struct TranslationEntry {
+    pub joint: str
+    pub value: Vec3
+}
+
+@derive(std.Json)
+pub struct StanceOptions {
+    pub amount: Option<f64> = .None
+    pub angles: Vec<AngleEntry> = []
+    pub translations: Vec<TranslationEntry> = []
+    pub detail_forearm_profile: f64 = 0.0
+    pub clearance: bool = true
+    pub surface_relief: Option<bool> = .None
+    pub reference: bool = false
+    pub correctives: bool = true
+}
+
+@derive(std.Json)
+pub struct StancePoseRequest {
+    pub id: str
+    pub angles: Vec<AngleEntry>
+    pub manual_angles: Vec<AngleEntry>
+    pub translations: Vec<TranslationEntry>
+    pub translate: bool
+    pub skipped: bool
+}
+
+@derive(std.Json)
+pub struct StanceStart {
+    pub done: bool
+    pub delta: f64
+    pub request: Option<StancePoseRequest>
+}
+
+@derive(std.Json)
+pub struct StanceClearanceStep {
+    pub done: bool
+    pub delta: f64
+    pub extra: f64
+    pub pass: u64
+    pub next: Option<StancePoseRequest>
+}
+
+@derive(std.Json)
+pub struct StanceData {
+    pub joint_names: Vec<str>
+    pub anchor: Vec<f64>
+}
+
+@derive(std.Json)
+pub struct StanceRest {
+    pub positions: Vec<f64>
+    pub joints: Vec<f64>
+    pub values: Vec<f64>
+}
+
+priv fn stance_zero() -> Vec3 {
+    Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+}
+
+priv fn stance_truthy(v: f64) -> bool {
+    v != 0.0 && !std.f64.is_nan(v)
+}
+
+pub fn reference_angles() -> Vec<AngleEntry> {
+    [
+        AngleEntry { key: "upperarm_l", value: Vec3 { x: 0.0, y: -4.0, z: 0.0 } },
+        AngleEntry { key: "thigh_l", value: Vec3 { x: 0.0, y: 7.22, z: 0.0 } },
+        AngleEntry { key: "calf_l", value: Vec3 { x: 0.0, y: -10.0, z: 0.0 } },
+        AngleEntry { key: "foot_l", value: Vec3 { x: -10.0, y: 0.0, z: 0.0 } },
+        AngleEntry { key: "upperarm_r", value: Vec3 { x: 0.0, y: -4.0, z: 0.0 } },
+        AngleEntry { key: "thigh_r", value: Vec3 { x: 0.0, y: 7.22, z: 0.0 } },
+        AngleEntry { key: "calf_r", value: Vec3 { x: 0.0, y: -10.0, z: 0.0 } },
+        AngleEntry { key: "foot_r", value: Vec3 { x: -10.0, y: 0.0, z: 0.0 } },
+    ]
+}
+
+priv fn stance_lookup(entries: [AngleEntry], key: str) -> Option<Vec3> {
+    for entry in entries {
+        if entry.key == key { return .Some(entry.value) }
+    }
+    .None
+}
+
+priv fn stance_set(mut entries: Vec<AngleEntry>, key: str, value: Vec3) {
+    for i in 0..entries.len() {
+        if entries[i].key == key {
+            entries[i].value = value
+            return
+        }
+    }
+    entries.push(AngleEntry { key: key.clone(), value })
+}
+
+priv fn stance_angle(angles: [AngleEntry], key: str) -> Vec3 {
+    stance_lookup(angles, key) ?? stance_zero()
+}
+
+priv fn stance_add_y(mut angles: Vec<AngleEntry>, key: str, delta: f64) {
+    let from = stance_angle(angles, key)
+    stance_set(mut angles, key, Vec3 { x: from.x, y: from.y + delta, z: from.z })
+}
+
+priv fn stance_add_x(mut angles: Vec<AngleEntry>, key: str, delta: f64) {
+    let from = stance_angle(angles, key)
+    stance_set(mut angles, key, Vec3 { x: from.x + delta, y: from.y, z: from.z })
+}
+
+priv fn stance_set_component(mut angles: Vec<AngleEntry>, key: str, which: u8, value: f64) {
+    let from = stance_angle(angles, key)
+    if which == 0 {
+        stance_set(mut angles, key, Vec3 { x: value, y: from.y, z: from.z })
+    } else if which == 1 {
+        stance_set(mut angles, key, Vec3 { x: from.x, y: value, z: from.z })
+    } else {
+        stance_set(mut angles, key, Vec3 { x: from.x, y: from.y, z: value })
+    }
+}
+
+pub fn stance_amount(options: StanceOptions) -> f64 {
+    options.amount ?? 1.0
+}
+
+pub fn stance_room(value7: f64) -> f64 {
+    let raw = (value7 - 103.0) * 0.46
+    let clamped = if raw < 0.0 { 0.0 } else { raw }
+    epicshape_clamp(clamped, 0.0, 5.0)
+}
+
+pub fn stance_narrow(anchor: [f64]) -> Vec<u64> {
+    let ids = Vec.new<u64>()
+    let i: u64 = 0
+    while i + 1 < anchor.len() {
+        let h = anchor[i + 1]
+        if h > 0.23 && h < 0.754 && anchor[i].abs() < 0.135 { ids.push(i) }
+        i += 3
+    }
+    ids
+}
+
+pub fn stance_manual_leg(options: StanceOptions) -> bool {
+    for entry in options.angles {
+        let key = entry.key
+        if key.starts_with("thigh") || key.starts_with("calf") ||
+            key.starts_with("foot") || key.starts_with("pelvis") {
+            return true
+        }
+    }
+    false
+}
+
+priv fn stance_skipped_request(id: str, options: StanceOptions) -> StancePoseRequest {
+    StancePoseRequest {
+        id: id.clone(),
+        angles: options.angles.clone(),
+        manual_angles: [],
+        translations: options.translations.clone(),
+        translate: options.translations.len() > 0,
+        skipped: true,
+    }
+}
+
+priv fn stance_angle_request(value7: f64, id: str, options: StanceOptions,
+                            delta: f64, with_edits: bool) -> StancePoseRequest {
+    let study = id == "study"
+    let amount = stance_amount(options)
+    let room = stance_room(value7)
+    let angles = Vec.new<AngleEntry>()
+    if study {
+        for item in reference_angles() {
+            let value = Vec3 { x: item.value.x * amount, y: item.value.y * amount, z: item.value.z * amount }
+            stance_set(mut angles, item.key, value)
+        }
+    }
+    for side in ["_l", "_r"] {
+        let key = "upperarm$side"
+        if !study { stance_set(mut angles, key, stance_zero()) }
+        let factor = if study { 0.8 } else { 1.55 }
+        stance_add_y(mut angles, key, -room * amount * factor)
+    }
+    if study && stance_truthy(options.detail_forearm_profile) {
+        for side in ["_l", "_r"] {
+            stance_set_component(mut angles, "thigh$side", 2, 2.2 * amount)
+            stance_set_component(mut angles, "calf$side", 2, -4.4 * amount)
+            stance_set_component(mut angles, "foot$side", 2, 2.2 * amount)
+            let up = "upperarm$side"
+            stance_add_x(mut angles, up, -5.0 * amount)
+            stance_add_y(mut angles, up, -0.4 * amount)
+            stance_set_component(mut angles, up, 2, -1.7 * amount)
+            stance_set(mut angles, "lowerarm$side", Vec3 { x: 0.0, y: 0.0, z: -4.0 * amount })
+        }
+    }
+    if study {
+        for side in ["_l", "_r"] {
+            stance_set_component(mut angles, "thigh$side", 1, 7.22 * amount - delta)
+            stance_set_component(mut angles, "calf$side", 1, -10.0 * amount + 1.58 * delta)
+            stance_set_component(mut angles, "foot$side", 1, -0.58 * delta)
+        }
+    }
+    let combined = Vec.new<AngleEntry>()
+    for entry in angles {
+        stance_set(mut combined, entry.key, entry.value)
+    }
+    if with_edits {
+        for entry in options.angles {
+            let from = stance_angle(angles, entry.key)
+            let value = Vec3 {
+                x: entry.value.x + from.x,
+                y: entry.value.y + from.y,
+                z: entry.value.z + from.z,
+            }
+            stance_set(mut combined, entry.key, value)
+        }
+    }
+    let manual_angles = if with_edits { options.angles.clone() } else { Vec.new<AngleEntry>() }
+    StancePoseRequest {
+        id: if study { "relaxed" } else { id.clone() },
+        angles: combined,
+        manual_angles,
+        translations: options.translations.clone(),
+        translate: options.translations.len() > 0,
+        skipped: false,
+    }
+}
+
+pub fn stance_start(rest: StanceRest, id: str, options: StanceOptions) -> StanceStart {
+    let study = id == "study"
+    let value7 = if rest.values.len() > 7 { rest.values[7] } else { std.f64.NAN }
+    let room = stance_room(value7)
+    if !study {
+        let allowed = id == "relaxed" || id == "stride" || id == "contrapposto"
+        if room == 0.0 || room.is_nan() || !allowed {
+            return StanceStart { done: true, delta: 0.0, request: .Some(stance_skipped_request(id, options)) }
+        }
+        return StanceStart {
+            done: true,
+            delta: 0.0,
+            request: .Some(stance_angle_request(value7, id, options, 0.0, true)),
+        }
+    }
+    if !options.clearance {
+        return StanceStart {
+            done: true,
+            delta: 0.0,
+            request: .Some(stance_angle_request(value7, id, options, 0.0, true)),
+        }
+    }
+    let manual_leg = stance_manual_leg(options)
+    StanceStart {
+        done: false,
+        delta: 0.0,
+        request: .Some(stance_angle_request(value7, id, options, 0.0, !manual_leg)),
+    }
+}
+
+priv fn stance_js_max3(a: f64, b: f64, c: f64) -> f64 {
+    if a.is_nan() || b.is_nan() || c.is_nan() { return std.f64.NAN }
+    let ab = if a > b { a } else { b }
+    if ab > c { ab } else { c }
+}
+
+priv fn stance_js_min(a: f64, b: f64) -> f64 {
+    if a.is_nan() || b.is_nan() { return std.f64.NAN }
+    if a < b { a } else { b }
+}
+
+priv fn stance_hip(data: StanceData, rest: StanceRest) -> f64 {
+    for i in 0..data.joint_names.len() {
+        if data.joint_names[i] == "thigh_l" {
+            let idx = 3 * i + 1
+            if idx < rest.joints.len() { return rest.joints[idx] }
+        }
+    }
+    std.f64.NAN
+}
+
+pub fn stance_clearance_step(data: StanceData, rest: StanceRest, id: str, options: StanceOptions,
+                             pass: u64, delta: f64, result_positions: [f64]) -> StanceClearanceStep {
+    let amount = stance_amount(options)
+    let manual_leg = stance_manual_leg(options)
+    let narrow = stance_narrow(data.anchor)
+    let hip = stance_hip(data, rest)
+    let extra = 0.0
+    for i in narrow {
+        let ii = i
+        if ii >= result_positions.len() || ii >= data.anchor.len() ||
+            ii >= rest.positions.len() || ii + 1 >= rest.positions.len() { continue }
+        let sign = if data.anchor[ii] > 0.0 { 1.0 } else if data.anchor[ii] < 0.0 { -1.0 } else { data.anchor[ii] }
+        let gap = result_positions[ii] * sign
+        if gap < 0.00042 {
+            let margin = rest.positions[ii].abs()
+            let lever_raw = hip - rest.positions[ii + 1]
+            let lever_lo = if lever_raw > 0.08 { lever_raw } else if lever_raw.is_nan() { lever_raw } else { 0.08 }
+            let lever = if lever_lo < 0.38 { lever_lo } else if lever_lo.is_nan() { lever_lo } else { 0.38 }
+            let step = (0.00063 - gap) / lever
+            let remainder = 0.0174533 * (7.22 * amount - delta)
+            let gap_margin = margin - gap
+            let denom = if gap_margin > 0.0001 { gap_margin } else if gap_margin.is_nan() { gap_margin } else { 0.0001 }
+            let secant = (0.00063 - gap) * remainder / denom
+            extra = stance_js_max3(extra, step, secant)
+        }
+    }
+    if extra < 0.0001 {
+        let next: Option<StancePoseRequest> = if manual_leg {
+            Option.Some(stance_angle_request(rest_value7(rest), id, options, delta, true))
+        } else {
+            Option.None
+        }
+        return StanceClearanceStep { done: true, delta, extra, pass, next }
+    }
+    let increment = extra * (if pass == 0 { 73.0 } else { 109.0 })
+    let new_delta = stance_js_min(7.22 * amount, delta + increment)
+    let value7 = rest_value7(rest)
+    if pass >= 3 {
+        return StanceClearanceStep {
+            done: true,
+            delta: new_delta,
+            extra,
+            pass,
+            next: .Some(stance_angle_request(value7, id, options, new_delta, true)),
+        }
+    }
+    StanceClearanceStep {
+        done: false,
+        delta: new_delta,
+        extra,
+        pass,
+        next: .Some(stance_angle_request(value7, id, options, new_delta, !manual_leg)),
+    }
+}
+
+priv fn rest_value7(rest: StanceRest) -> f64 {
+    if rest.values.len() > 7 { rest.values[7] } else { std.f64.NAN }
+}

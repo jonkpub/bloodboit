@@ -1,0 +1,716 @@
+// Port of src/character/spatial.js
+namespace humanoit.facemesh
+
+priv struct SpPair {
+    i: u64
+    j: u64
+    score: f64
+}
+
+priv struct SpEdge {
+    i: u64
+    j: u64
+    m: u64
+    score: f64
+    uses: Vec<u64>
+}
+
+priv struct SpLoop {
+    center: u64
+    corners: Vec<u64>
+    mids: Vec<u64>
+    edges: Vec<u64>
+    cost: f64
+    rejected: bool
+}
+
+priv struct SpChoices {
+    vertices: Vec<u64>,
+    adj: Vec<Vec<u64>>,
+    mids: Vec<u64>,
+    lists: Vec<Vec<u64>>,
+    edges: Vec<SpEdge>,
+    vertex_pos: Map<u64, u64>,
+    mid_pos: Map<u64, u64>,
+}
+
+pub struct SpatialRegion {
+    pub vertices: Vec<u64>
+    pub mids: Vec<u64>
+    pub centers: Vec<u64>
+}
+
+priv fn sp_make_sorted(p: [f64], ids: [u64]) -> Vec<u64> {
+    let pairs = Vec.with_capacity<(u64, u64)>(ids.len())
+    for k in 0..ids.len() { pairs.push((ids[k], k)) }
+    pairs.sort_by { a, b =>
+        let ax = p[3 * a.0]
+        let bx = p[3 * b.0]
+        if ax < bx { .Less } else if ax > bx { .Greater } else if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal }
+    }
+    let out = Vec.with_capacity<u64>(ids.len())
+    for pair in pairs { out.push(pair.0) }
+    out
+}
+
+priv fn sp_neighbors(p: [f64], sorted: [u64], x: f64, y: f64, z: f64, n: u64) -> Vec<u64> {
+    let mut_lo: u64 = 0
+    let mut_hi: u64 = sorted.len()
+    while mut_lo < mut_hi {
+        let mid = (mut_lo + mut_hi) >> 1
+        let id = sorted[mid]
+        if p[3 * id] < x { mut_lo = mid + 1 } else { mut_hi = mid }
+    }
+    let lo = mut_lo
+    let found = Vec.new<u64>()
+    let distances = Vec.new<f64>()
+    let mut_limit = std.f64.INFINITY
+    for step in [-1i64, 1i64] {
+        let mut_i: i64 = lo.to_i64() + (if step < 0 { -1 } else { 0 })
+        let len_i = sorted.len().to_i64()
+        while mut_i >= 0 && mut_i < len_i {
+            let id = sorted[mut_i.to_u64()]
+            let k = 3 * id
+            let dx = (p[k] - x) * (p[k] - x)
+            if dx > mut_limit { break }
+            let d = dx + (p[k + 1] - y) * (p[k + 1] - y) + (p[k + 2] - z) * (p[k + 2] - z)
+            if !(d > mut_limit) {
+                found.push(id)
+                distances.push(d)
+                let mut_at = found.len() - 1
+                while mut_at > 0 && distances[mut_at - 1] > d {
+                    distances[mut_at] = distances[mut_at - 1]
+                    found[mut_at] = found[mut_at - 1]
+                    mut_at -= 1
+                }
+                distances[mut_at] = d
+                found[mut_at] = id
+                if found.len() > n {
+                    let _ = found.try_pop()
+                    let _ = distances.try_pop()
+                }
+                if found.len() == n {
+                    mut_limit = distances[n - 1]
+                }
+            }
+            mut_i += step
+        }
+    }
+    found
+}
+
+priv fn sp_distance(p: [f64], i: u64, j: u64) -> f64 {
+    let dx = p[3 * i] - p[3 * j]
+    let dy = p[3 * i + 1] - p[3 * j + 1]
+    let dz = p[3 * i + 2] - p[3 * j + 2]
+    dx * dx + dy * dy + dz * dz
+}
+
+priv fn sp_edge_choices(p: [f64], vertices: [u64], mids: [u64], body_start: u64) -> SpChoices {
+    let sorted = sp_make_sorted(p, vertices)
+    let adj = Vec.with_capacity<Vec<u64>>(vertices.len())
+    let vertex_pos = Map.new<u64, u64>()
+    for k in 0..vertices.len() {
+        vertex_pos.insert(vertices[k], k)
+        adj.push(Vec.new<u64>())
+    }
+    let edges = Vec.new<SpEdge>()
+    let lists = Vec.new<Vec<u64>>()
+    let mid_pos = Map.new<u64, u64>()
+    for mi in 0..mids.len() {
+        let m = mids[mi]
+        let local = sp_neighbors(p, sorted.view_of(), p[3 * m], p[3 * m + 1], p[3 * m + 2], 14)
+        let pairs = Vec.new<SpPair>()
+        let mut_best = std.f64.INFINITY
+        for ai in 0..local.len() {
+            let i = local[ai]
+            for bi in 0..local.len() {
+                let j = local[bi]
+                if i < j {
+                    let mut_score = 0.036 * sp_distance(p, i, j)
+                    for h in 0..3 {
+                        let s = p[3 * i + h] + p[3 * j + h] - 2.0 * p[3 * m + h]
+                        mut_score += s * s
+                    }
+                    if mut_score < mut_best { mut_best = mut_score }
+                    pairs.push(SpPair { i: i, j: j, score: mut_score })
+                }
+            }
+        }
+        let tolerance: f64 = if m >= body_start { 2.2 } else { 1.9 }
+        let allowed = Vec.new<u64>()
+        for pair in pairs.view_of() {
+            if pair.score <= tolerance * mut_best {
+                let edge_id = edges.len()
+                edges.push(SpEdge { i: pair.i, j: pair.j, m: m, score: pair.score, uses: Vec.new<u64>() })
+                allowed.push(edge_id)
+                let pi = vertex_pos.lookup(pair.i) ?? 0
+                let pj = vertex_pos.lookup(pair.j) ?? 0
+                adj[pi].push(edge_id)
+                adj[pj].push(edge_id)
+            }
+        }
+        mid_pos.insert(m, mi)
+        lists.push(allowed)
+    }
+    SpChoices {
+        vertices: vertices.to_vec(),
+        adj: adj,
+        mids: mids.to_vec(),
+        lists: lists,
+        edges: edges,
+        vertex_pos: vertex_pos,
+        mid_pos: mid_pos,
+    }
+}
+
+priv fn sp_center_for(p: [f64], sorted_centers: [u64], xyz: [f64]) -> Option<u64> {
+    let near = sp_neighbors(p, sorted_centers, xyz[0], xyz[1], xyz[2], 1)
+    if near.len() == 0 { .None } else { .Some(near[0]) }
+}
+
+priv fn sp_polygons(p: [f64], centers: [u64], choices: SpChoices,
+                    mut edges: Vec<SpEdge>) -> (Vec<SpLoop>, Vec<u64>, Vec<Vec<u64>>, Map<u64, u64>) {
+    let sorted = sp_make_sorted(p, centers)
+    let center_pos = Map.new<u64, u64>()
+    let faces = Vec.with_capacity<Vec<u64>>(centers.len())
+    for k in 0..centers.len() {
+        center_pos.insert(centers[k], k)
+        faces.push(Vec.new<u64>())
+    }
+    let loops = Vec.new<SpLoop>()
+    let mut_a: u64 = 0
+    while mut_a < choices.vertices.len() {
+        let a = choices.vertices[mut_a]
+        let ai = match choices.vertex_pos.lookup(a) { .Some(v) => v, .None => 0 }
+        let adjacent_ab = choices.adj[ai].clone()
+        for ab in adjacent_ab.view_of() {
+            let edge_ab = choices.edges[ab]
+            let b = edge_ab.i + edge_ab.j - a
+            if b <= a { continue }
+            let bi = match choices.vertex_pos.lookup(b) { .Some(v) => v, .None => continue }
+            let adj_b = choices.adj[bi].clone()
+            for bc in adj_b.view_of() {
+                let edge_bc = choices.edges[bc]
+                let c = edge_bc.i + edge_bc.j - b
+                if c <= a { continue }
+                let ci = match choices.vertex_pos.lookup(c) { .Some(v) => v, .None => continue }
+                let adj_c = choices.adj[ci].clone()
+                for cd in adj_c.view_of() {
+                    let edge_cd = choices.edges[cd]
+                    let d = edge_cd.i + edge_cd.j - c
+                    if d == a && c > b {
+                        let corners: [u64; 3] = [a, b, c]
+                        let ring: [u64; 3] = [ab, bc, cd]
+                        let mids = Vec.new<u64>()
+                        for eid in ring { mids.push(edges[eid].m) }
+                        let unique = Set.new<u64>()
+                        let distinct = true
+                        for m in mids.view_of() {
+                            if unique.contains(m) { distinct = false } else { unique.insert(m) }
+                        }
+                        if distinct {
+                            let xyz = Vec.filled<f64>(3, 0.0)
+                            for id in mids.view_of() {
+                                for h in 0..3 { xyz[h] += p[3 * id + h] }
+                            }
+                            let count_f = mids.len().to_f64()
+                            for h in 0..3 { xyz[h] /= count_f }
+                            match sp_center_for(p, sorted.view_of(), xyz.view_of()) {
+                                .Some(center) => {
+                                    let mut_error = 0.0
+                                    for h in 0..3 {
+                                        let diff = xyz[h] - p[3 * center + h]
+                                        mut_error += diff * diff
+                                    }
+                                    let mut_radius = 0.0
+                                    for id in mids.view_of() { mut_radius += sp_distance(p, id, center) }
+                                    if mut_radius != 0.0 && !(mut_error * count_f > 0.14 * mut_radius) {
+                                        let mut_cost = 16.0 * mut_error * count_f
+                                        for eid in ring { mut_cost += edges[eid].score }
+                                        mut_cost /= mut_radius
+                                        let loop_id = loops.len()
+                                        loops.push(SpLoop {
+                                            center: center, corners: corners.to_vec(),
+                                            mids: mids.clone(), edges: ring.to_vec(),
+                                            cost: mut_cost, rejected: false,
+                                        })
+                                        let cpos = center_pos.lookup(center) ?? 0
+                                        faces[cpos].push(loop_id)
+                                        for eid in ring { edges[eid].uses.push(loop_id) }
+                                    }
+                                }
+                                .None => {}
+                            }
+                        }
+                    }
+                    if d > b {
+                        let di = match choices.vertex_pos.lookup(d) { .Some(v) => v, .None => continue }
+                        let adj_d = choices.adj[di].clone()
+                        for da in adj_d.view_of() {
+                            let edge_da = choices.edges[da]
+                            if edge_da.i + edge_da.j - d == a {
+                                let corners: [u64; 4] = [a, b, c, d]
+                                let ring: [u64; 4] = [ab, bc, cd, da]
+                                let mids = Vec.new<u64>()
+                                for eid in ring { mids.push(edges[eid].m) }
+                                let unique = Set.new<u64>()
+                                let distinct = true
+                                for m in mids.view_of() {
+                                    if unique.contains(m) { distinct = false } else { unique.insert(m) }
+                                }
+                                if distinct {
+                                    let xyz = Vec.filled<f64>(3, 0.0)
+                                    for id in mids.view_of() {
+                                        for h in 0..3 { xyz[h] += p[3 * id + h] }
+                                    }
+                                    let count_f = mids.len().to_f64()
+                                    for h in 0..3 { xyz[h] /= count_f }
+                                    match sp_center_for(p, sorted.view_of(), xyz.view_of()) {
+                                        .Some(center) => {
+                                            let mut_error = 0.0
+                                            for h in 0..3 {
+                                                let diff = xyz[h] - p[3 * center + h]
+                                                mut_error += diff * diff
+                                            }
+                                            let mut_radius = 0.0
+                                            for id in mids.view_of() { mut_radius += sp_distance(p, id, center) }
+                                            if mut_radius != 0.0 && !(mut_error * count_f > 0.14 * mut_radius) {
+                                                let mut_cost = 16.0 * mut_error * count_f
+                                                for eid in ring { mut_cost += edges[eid].score }
+                                                mut_cost /= mut_radius
+                                                let loop_id = loops.len()
+                                                loops.push(SpLoop {
+                                                    center: center, corners: corners.to_vec(),
+                                                    mids: mids.clone(), edges: ring.to_vec(),
+                                                    cost: mut_cost, rejected: false,
+                                                })
+                                                let cpos = center_pos.lookup(center) ?? 0
+                                                faces[cpos].push(loop_id)
+                                                for eid in ring { edges[eid].uses.push(loop_id) }
+                                            }
+                                        }
+                                        .None => {}
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        mut_a += 1
+    }
+    (loops, centers.to_vec(), faces, center_pos)
+}
+
+priv fn sp_live(loops: [SpLoop], id: u64) -> bool {
+    if id < loops.len() { !loops[id].rejected } else { false }
+}
+
+priv fn sp_options(loops: [SpLoop], faces: [Vec<u64>], center_pos: Map<u64, u64>, center: u64) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    match center_pos.lookup(center) {
+        .Some(pos) => {
+            for id in faces[pos].view_of() {
+                if sp_live(loops, id) { out.push(id) }
+            }
+        }
+        .None => {}
+    }
+    out
+}
+
+priv fn sp_uses(choices: SpChoices, edges: [SpEdge], loops: [SpLoop], m: u64) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    match choices.mid_pos.lookup(m) {
+        .Some(mi) => {
+            for eid in choices.lists[mi].view_of() {
+                for loop_id in edges[eid].uses.view_of() {
+                    if sp_live(loops, loop_id) { out.push(loop_id) }
+                }
+            }
+        }
+        .None => {}
+    }
+    out
+}
+
+priv fn sp_count_loop(loops: [SpLoop]) -> u64 {
+    let c: u64 = 0
+    for lp in loops {
+        if !lp.rejected { c += 1 }
+    }
+    c
+}
+
+priv fn sp_reverse(mut parent: humanoit.character.Parent) {
+    let corners = parent.corners.clone()
+    let len = corners.len()
+    let rev = Vec.with_capacity<u32>(len)
+    rev.push(corners[0])
+    let mut_i = len - 1
+    while mut_i >= 1 {
+        rev.push(corners[mut_i])
+        mut_i -= 1
+    }
+    parent.corners = rev
+    let mids = parent.mids.clone()
+    let out_mids = Vec.with_capacity<u32>(mids.len())
+    let mut_j = mids.len()
+    while mut_j > 0 {
+        mut_j -= 1
+        out_mids.push(mids[mut_j])
+    }
+    parent.mids = out_mids
+}
+
+pub fn spatial_orient(p: [f64], mut loops: [humanoit.character.Parent]) -> () fails { Error } {
+    if loops.len() == 0 { fail Error { message: "Disconnected or empty subdivision" } }
+    let incident = Map.new<u32, Vec<u64>>()
+    let mut_li: u64 = 0
+    while mut_li < loops.len() {
+        for m in loops[mut_li].mids.view_of() {
+            let key = m
+            match incident.lookup(key) {
+                .Some(list) => {
+                    let copy = list.clone()
+                    copy.push(mut_li)
+                    incident.insert(key, copy)
+                }
+                .None => {
+                    let list = Vec.with_capacity<u64>(2)
+                    list.push(mut_li)
+                    incident.insert(key, list)
+                }
+            }
+        }
+        mut_li += 1
+    }
+    let queue = Vec.new<u64>()
+    let seen = Vec.filled<u8>(loops.len(), 0)
+    queue.push(0)
+    seen[0] = 1
+    let mut_volume: f64 = 0.0
+    let mut_qi: u64 = 0
+    while mut_qi < queue.len() {
+        let face_id = queue[mut_qi]
+        let corners = loops[face_id].corners.clone()
+        let mids = loops[face_id].mids.clone()
+        let mut_k: u64 = 0
+        while mut_k < mids.len() {
+            let m = mids[mut_k]
+            let pair = match incident.lookup(m) {
+                .Some(v) => v,
+                .None => fail Error { message: "Unpaired midpoint $m" },
+            }
+            if pair.len() != 2 { fail Error { message: "Unpaired midpoint $m" } }
+            let other_id = if pair[0] == face_id { pair[1] } else { pair[0] }
+            if seen[other_id] == 0 {
+                let other_mids = loops[other_id].mids.clone()
+                let other_corners = loops[other_id].corners.clone()
+                let mut_idx: Option<u64> = .None
+                for idx in 0..other_mids.len() {
+                    if other_mids[idx] == m { mut_idx = .Some(idx) }
+                }
+                let oi = match mut_idx { .Some(v) => v, .None => 0 }
+                if other_corners[oi] == corners[mut_k] {
+                    sp_reverse(mut loops[other_id])
+                }
+                queue.push(other_id)
+                seen[other_id] = 1
+            }
+            let other_mids = loops[other_id].mids.clone()
+            let other_corners = loops[other_id].corners.clone()
+            let mut_j: Option<u64> = .None
+            for idx in 0..other_mids.len() {
+                if other_mids[idx] == m { mut_j = .Some(idx) }
+            }
+            let j = match mut_j { .Some(v) => v, .None => 0 }
+            let next_k = (mut_k + 1) % mids.len()
+            if other_corners[j] != corners[next_k] ||
+                other_corners[(j + 1) % other_corners.len()] != corners[mut_k] {
+                fail Error { message: "Conflicting edge $m" }
+            }
+            mut_k += 1
+        }
+        let a = 3 * corners[0]
+        let mut_c: u64 = 2
+        while mut_c < corners.len() {
+            let b = 3 * corners[mut_c - 1]
+            let c = 3 * corners[mut_c]
+            mut_volume += p[a] * (p[b + 1] * p[c + 2] - p[b + 2] * p[c + 1]) +
+                p[a + 1] * (p[b + 2] * p[c] - p[b] * p[c + 2]) +
+                p[a + 2] * (p[b] * p[c + 1] - p[b + 1] * p[c])
+            mut_c += 1
+        }
+        mut_qi += 1
+    }
+    let mut_seen_count: u64 = 0
+    for s in seen.view_of() { if s != 0 { mut_seen_count += 1 } }
+    if mut_seen_count != loops.len() || mut_volume == 0.0 {
+        fail Error { message: "Disconnected or empty subdivision" }
+    }
+    if mut_volume < 0.0 {
+        let mut_r: u64 = 0
+        while mut_r < loops.len() {
+            sp_reverse(mut loops[mut_r])
+            mut_r += 1
+        }
+    }
+}
+
+priv fn sp_constrain(p: [f64], mut loops: Vec<SpLoop>, mut edges: Vec<SpEdge>,
+                     choices: SpChoices, centers: [u64], faces: Vec<Vec<u64>>,
+                     center_pos: Map<u64, u64>, regions: [SpatialRegion]) -> Vec<humanoit.character.Parent> fails { Error } {
+    let ordered = Vec.new<u64>()
+    for rg in regions {
+        let seed = sp_options(loops.view_of(), faces.view_of(), center_pos, rg.centers[0])
+        if seed.len() != 1 { fail Error { message: "Ambiguous first region polygon" } }
+        let seed_mids = loops[seed[0]].mids.clone()
+        let lo = rg.mids[0]
+        let hi = rg.mids[rg.mids.len() - 1]
+        let mut_first: Option<u64> = .None
+        for m in seed_mids.view_of() {
+            if m >= lo && m <= hi {
+                match mut_first {
+                    .Some(v) => if m < v { mut_first = .Some(m) },
+                    .None => mut_first = .Some(m),
+                }
+            }
+        }
+        let first = match mut_first {
+            .Some(v) => v,
+            .None => fail Error { message: "Missing first region edge" },
+        }
+        let mut_pos: Option<u64> = .None
+        for idx in 0..rg.mids.len() {
+            if rg.mids[idx] == first { mut_pos = .Some(idx) }
+        }
+        let pos = match mut_pos {
+            .Some(v) => v,
+            .None => fail Error { message: "Missing first region edge" },
+        }
+        for k in 0..rg.mids.len() {
+            ordered.push(rg.mids[(pos + k) % rg.mids.len()])
+        }
+    }
+    loop {
+        let size_before = sp_count_loop(loops.view_of())
+        let ci: u64 = 0
+        while ci < choices.lists.len() {
+            let pairs = choices.lists[ci].clone()
+            let mut_ei: u64 = 0
+            while mut_ei < pairs.len() {
+                let edge = pairs[mut_ei]
+                let live_loops = Vec.new<u64>()
+                for id in edges[edge].uses.view_of() {
+                    if sp_live(loops.view_of(), id) { live_loops.push(id) }
+                }
+                for a_id in live_loops.view_of() {
+                    let aid = a_id
+                    let a_loop = loops[aid].clone()
+                    let has_pair = false
+                    for b_id in live_loops.view_of() {
+                        let bid = b_id
+                        if aid != bid && loops[bid].center != a_loop.center {
+                            let b_corners = loops[bid].corners.clone()
+                            let shared: u64 = 0
+                            for x in a_loop.corners.view_of() {
+                                for y in b_corners.view_of() {
+                                    if x == y { shared += 1 }
+                                }
+                            }
+                            if shared == 2 { has_pair = true }
+                        }
+                    }
+                    if !has_pair {
+                        loops[aid].rejected = true
+                    }
+                }
+                let fixed = Vec.new<u64>()
+                for id in live_loops.view_of() {
+                    let lid = id
+                    let center = loops[lid].center
+                    let opts = sp_options(loops.view_of(), faces.view_of(), center_pos, center)
+                    let all = true
+                    for o in opts.view_of() {
+                        if !loops[o].edges.contains(edge) { all = false }
+                    }
+                    if all { fixed.push(lid) }
+                }
+                if fixed.len() > 0 {
+                    for alt in pairs.view_of() {
+                        if alt != edge {
+                            for l in edges[alt].uses.view_of() {
+                                loops[l].rejected = true
+                            }
+                        }
+                    }
+                }
+                let fixed_centers = Set.new<u64>()
+                for id in fixed.view_of() {
+                    fixed_centers.insert(loops[id].center)
+                }
+                if fixed_centers.len() == 2 {
+                    for lid in live_loops.view_of() {
+                        if !fixed.contains(lid) {
+                            loops[lid].rejected = true
+                        }
+                    }
+                }
+                mut_ei += 1
+            }
+            if pairs.len() > 0 {
+                let first_m = choices.edges[pairs[0]].m
+                let uses = sp_uses(choices, edges.view_of(), loops.view_of(), first_m)
+                let adjacent = Set.new<u64>()
+                for lid in uses.view_of() {
+                    adjacent.insert(loops[lid].center)
+                }
+                if adjacent.len() == 2 {
+                    for c in adjacent.items_view() {
+                        let opts = sp_options(loops.view_of(), faces.view_of(), center_pos, c)
+                        for lid in opts.view_of() {
+                            if !loops[lid].mids.contains(first_m) {
+                                loops[lid].rejected = true
+                            }
+                        }
+                    }
+                }
+            }
+            ci += 1
+        }
+        let earliest = Map.new<u64, u64>()
+        let latest = Map.new<u64, u64>()
+        for c in centers {
+            let opts = sp_options(loops.view_of(), faces.view_of(), center_pos, c)
+            if opts.len() == 0 { fail Error { message: "No compatible polygon at $c" } }
+            for lid in opts.view_of() {
+                for m in loops[lid].mids.view_of() {
+                    let mu = m
+                    if !earliest.contains(mu) { earliest.insert(mu, c) }
+                    if !latest.contains(mu) {
+                        let every = true
+                        for o in opts.view_of() {
+                            if !loops[o].mids.contains(mu) { every = false }
+                        }
+                        if every { latest.insert(mu, c) }
+                    }
+                }
+            }
+        }
+        let mut_low: u64 = 0
+        let mut_high = std.f64.INFINITY
+        for m in ordered.view_of() {
+            let mu = m
+            if !earliest.contains(mu) { fail Error { message: "No compatible edge at $mu" } }
+            let e = earliest.lookup(mu) ?? 0
+            if e > mut_low { mut_low = e }
+            let uses = sp_uses(choices, edges.view_of(), loops.view_of(), mu)
+            for lid in uses.view_of() {
+                if loops[lid].center < mut_low { loops[lid].rejected = true }
+            }
+        }
+        let mut_idx = ordered.len()
+        while mut_idx > 0 {
+            mut_idx -= 1
+            let m = ordered[mut_idx]
+            match latest.lookup(m) {
+                .Some(v) => {
+                    if v.to_f64() < mut_high { mut_high = v.to_f64() }
+                }
+                .None => {}
+            }
+            let uses = sp_uses(choices, edges.view_of(), loops.view_of(), m)
+            let early = Set.new<u64>()
+            for lid in uses.view_of() {
+                let center = loops[lid].center
+                if center.to_f64() <= mut_high { early.insert(center) }
+            }
+            if early.len() == 1 {
+                let c = early.items_view()[0]
+                let opts = sp_options(loops.view_of(), faces.view_of(), center_pos, c)
+                for lid in opts.view_of() {
+                    if !loops[lid].mids.contains(m) {
+                        loops[lid].rejected = true
+                    }
+                }
+            }
+        }
+        if sp_count_loop(loops.view_of()) >= size_before { break }
+    }
+    let out = Vec.new<humanoit.character.Parent>()
+    for c in centers {
+        let opts = sp_options(loops.view_of(), faces.view_of(), center_pos, c)
+        if opts.len() == 0 { fail Error { message: "Ambiguous solution at $c" } }
+        let mut_best = opts[0]
+        for id in opts.view_of() {
+            let lid = id
+            if loops[lid].cost < loops[mut_best].cost { mut_best = lid }
+        }
+        for id in opts.view_of() {
+            let lid = id
+            if lid != mut_best && loops[lid].cost == loops[mut_best].cost {
+                fail Error { message: "Ambiguous solution at $c" }
+            }
+        }
+        let corners = Vec.with_capacity<u32>(loops[mut_best].corners.len())
+        for v in loops[mut_best].corners.view_of() {
+            if v > 4294967295 { fail Error { message: "Invalid subdivision blocks" } }
+            corners.push(v.to_u32())
+        }
+        let mids = Vec.with_capacity<u32>(loops[mut_best].mids.len())
+        for v in loops[mut_best].mids.view_of() {
+            if v > 4294967295 { fail Error { message: "Invalid subdivision blocks" } }
+            mids.push(v.to_u32())
+        }
+        out.push(humanoit.character.Parent { center: c.to_u32(), corners: corners, mids: mids })
+    }
+    out
+}
+
+pub fn spatial_parents(p: [f64], counts: [u64]) -> Vec<humanoit.character.Parent> fails { Error } {
+    if counts.len() != 6 { fail Error { message: "Invalid subdivision blocks" } }
+    let mut_sum: u64 = 0
+    for x in counts {
+        if x == 0 { fail Error { message: "Invalid subdivision blocks" } }
+        mut_sum += x
+    }
+    if mut_sum * 3 != p.len() { fail Error { message: "Invalid subdivision blocks" } }
+    for x in p {
+        if !x.is_finite() { fail Error { message: "Invalid subdivision blocks" } }
+    }
+    let n = mut_sum
+    let mut_cursor: u64 = 0
+    let groups = Vec.with_capacity<Vec<u64>>(6)
+    for k in 0..6 {
+        let g = Vec.with_capacity<u64>(counts[k])
+        for _ in 0..counts[k] {
+            g.push(mut_cursor)
+            mut_cursor += 1
+        }
+        groups.push(g)
+    }
+    let v = Vec.with_capacity<u64>(groups[0].len() + groups[3].len())
+    for x in groups[0].view_of() { v.push(x) }
+    for x in groups[3].view_of() { v.push(x) }
+    let e = Vec.with_capacity<u64>(groups[1].len() + groups[4].len())
+    for x in groups[1].view_of() { e.push(x) }
+    for x in groups[4].view_of() { e.push(x) }
+    let c = Vec.with_capacity<u64>(groups[2].len() + groups[5].len())
+    for x in groups[2].view_of() { c.push(x) }
+    for x in groups[5].view_of() { c.push(x) }
+    let body_start = groups[4][0]
+    let choices = sp_edge_choices(p, v.view_of(), e.view_of(), body_start)
+    let edges = choices.edges.clone()
+    let (loops, centers, faces, center_pos) = sp_polygons(p, c.view_of(), choices.clone(), mut edges)
+    let regions = Vec.with_capacity<SpatialRegion>(2)
+    regions.push(SpatialRegion { vertices: groups[0].clone(), mids: groups[1].clone(), centers: groups[2].clone() })
+    regions.push(SpatialRegion { vertices: groups[3].clone(), mids: groups[4].clone(), centers: groups[5].clone() })
+    let parents = sp_constrain(p, mut loops, mut edges, choices, centers.view_of(),
+        faces, center_pos, regions.view_of())?
+    spatial_orient(p, mut parents)?
+    let _ = n
+    parents
+}

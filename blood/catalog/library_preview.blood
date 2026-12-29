@@ -1,0 +1,135 @@
+// Port of services/library-preview.mjs
+namespace humanoit.catalog
+
+pub struct HeaderPair {
+    pub name: str
+    pub value: str
+}
+
+pub struct LocalObjectResponse {
+    pub bytes: u64
+    pub fulfilled: bool
+    pub body: Option<Vec<u8>>
+    pub content_length: str
+    pub error: Option<Error>
+}
+
+pub struct LocalObjectLookup {
+    pub bytes: u64
+    pub response: LocalObjectResponse
+}
+
+pub enum MiddlewareResult {
+    Pass
+    Response { status: u64, headers: Vec<HeaderPair>, body: Option<Vec<u8>> }
+}
+
+pub fn web_objects() -> Vec<LibraryObject> {
+    let result = library_objects()
+    let records = pack_entries()
+    for id in ["face", "pose", "anatomy", "lowerLeg"] {
+        let item = managed_item(id)
+        if item is .Some(entry) {
+            let pin: Option<PinRecord> = .None
+            if entry.sha256 is .Some(sha) {
+                pin = .Some(PinRecord { bytes: entry.bytes, sha256: sha.clone() })
+            } else if entry.key is .Some(key) {
+                let record = pack_record_or(key, records) ?? PackRecord {
+                    key: "", group: "", bytes: 0, sha256: "", legacy: .None, original: .None, previous: [],
+                }
+                pin = .Some(PinRecord { bytes: record.bytes, sha256: record.sha256.clone() })
+            }
+            if pin is .Some(value) {
+                let record = PinRecord { bytes: value.bytes, sha256: value.sha256.clone() }
+                let name = object_name(record)
+                let found: u64 = result.len()
+                for i in 0..result.len() {
+                    if result[i].name == name { found = i }
+                }
+                if found < result.len() {
+                    result[found].record = record
+                } else {
+                    result.push(LibraryObject { name, record })
+                }
+            }
+        }
+    }
+    result
+}
+
+pub fn web_object(path: str) -> Option<LibraryObject> {
+    for item in web_objects() {
+        if item.name == path {
+            return .Some(LibraryObject { name: item.name.clone(), record: PinRecord { bytes: item.record.bytes, sha256: item.record.sha256.clone() } })
+        }
+    }
+    .None
+}
+
+pub fn library_preview_root(home: str) -> str {
+    let base = if home.ends_with("/") { home[0..home.len() - 1].clone() } else { home.clone() }
+    "$base/PrivateAssets/Library"
+}
+
+priv fn lp_verify(record: PinRecord, read: Option<Vec<u8>>) -> Option<Vec<u8>> {
+    if read is .Some(data) {
+        if verified_pin(data.clone(), record) {
+            return .Some(data.clone())
+        }
+    }
+    .None
+}
+
+pub fn local_objects_lookup(path: str, method: str, read: Option<Vec<u8>>) -> Option<LocalObjectLookup> {
+    let .Some(item) = web_object(path) else { return .None }
+    let record = item.record
+    let verified = lp_verify(record, read)
+    if verified is .Some(data) {
+        let body: Option<Vec<u8>> = if method == "HEAD" { .None } else { .Some(data.clone()) }
+        let response = LocalObjectResponse {
+            bytes: record.bytes,
+            fulfilled: true,
+            body,
+            content_length: "${data.len()}",
+            error: .None,
+        }
+        return .Some(LocalObjectLookup { bytes: record.bytes, response })
+    }
+    .Some(LocalObjectLookup {
+        bytes: record.bytes,
+        response: LocalObjectResponse {
+            bytes: record.bytes, fulfilled: false, body: .None, content_length: "",
+            error: .Some(.ChecksumMismatch),
+        },
+    })
+}
+
+pub fn library_preview_request(url: str, method: str, read: Option<Vec<u8>>) -> MiddlewareResult {
+    let mut_end = url.len()
+    let query = url.find("?") catch { NotFound { .. } => url.len() }
+    if query < mut_end { mut_end = query }
+    let full_path = url[0..mut_end]
+    if full_path.is_empty() || full_path.byte(0) != '/' {
+        return .Pass
+    }
+    let path = full_path[1..full_path.len()]
+    if !path.starts_with("library/") { return .Pass }
+    let .Some(item) = web_object(path) else {
+        return .Response { status: 404, headers: [], body: .None }
+    }
+    if method != "GET" && method != "HEAD" {
+        return .Response { status: 404, headers: [], body: .None }
+    }
+    let record = item.record
+    let .Some(data) = lp_verify(record, read) else {
+        return .Response { status: 404, headers: [], body: .None }
+    }
+    let headers: Vec<HeaderPair> = [
+        HeaderPair { name: "Content-Length", value: "${record.bytes}" },
+        HeaderPair { name: "Cache-Control", value: "no-store" },
+        HeaderPair { name: "Content-Type", value: "application/octet-stream" },
+        HeaderPair { name: "Cross-Origin-Resource-Policy", value: "same-origin" },
+    ]
+    let body: Option<Vec<u8>> = if method == "HEAD" { .None } else { .Some(data) }
+    .Response { status: 200, headers, body }
+}

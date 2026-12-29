@@ -1,0 +1,316 @@
+// Port of services/package-service.mjs
+namespace humanoit.catalog
+
+priv fn pst_pin(bytes: [u8]) -> PinRecord {
+    PinRecord { bytes: bytes.len(), sha256: sha256_hex(bytes) }
+}
+
+priv fn pst_request(url: str, method: str) -> ServiceRequest {
+    ServiceRequest {
+        url: url.clone(), method: method.clone(), host: .Some("127.0.0.1:5848"),
+        origin: .Some("http://127.0.0.1:5848"), remote_address: .Some("127.0.0.1"),
+    }
+}
+
+priv fn pst_header(headers: Vec<HeaderPair>, name: str) -> Option<str> {
+    for header in headers {
+        if header.name == name { return .Some(header.value.clone()) }
+    }
+    Option.None
+}
+
+priv fn pst_body_text(result: ServiceResult) -> str {
+    if result.body is .Some(data) { std.text.from_utf8(data) ?? "" } else { "" }
+}
+
+test "package service routes, security headers and request validation" {
+    let ctx = default_service_context()
+    let (state, pass) = handle_package_request(ServiceState {}, ServiceRequest { url: "/unknown", method: "GET" }, ctx)
+    assert pass.pass && pass.headers.is_empty() && state.busy.is_empty()
+    let (state, inventory) = handle_package_request(ServiceState {}, pst_request(PACKAGE_BASE, "GET"), ctx)
+    assert !inventory.pass && inventory.status == 200
+    assert pst_header(inventory.headers, "Cache-Control") is .Some(v) && v == "private, no-store"
+    assert pst_header(inventory.headers, "X-Content-Type-Options") is .Some(v) && v == "nosniff"
+    assert pst_body_text(inventory) == "{\"present\":[],\"installed\":[]}"
+    let bad_origin = ServiceRequest {
+        url: PACKAGE_BASE.clone(), method: "GET", host: .Some("127.0.0.1:5848"),
+        origin: .Some("https://example.org"), remote_address: .Some("127.0.0.1"),
+        encrypted: false, x_humanoit: Option.None, transfer_encoding: Option.None,
+        content_length: Option.None, sec_fetch_site: Option.None, client_closed: false,
+    }
+    let (state, forbidden) = handle_package_request(ServiceState {}, bad_origin, ctx)
+    assert forbidden.status == 403 && pst_body_text(forbidden) == "{\"error\":\"Local requests only.\"}"
+    let mut_remote = pst_request(PACKAGE_BASE, "GET")
+    mut_remote.remote_address = .Some("192.0.2.1")
+    let (state, forbidden_ip) = handle_package_request(ServiceState {}, mut_remote, ctx)
+    assert forbidden_ip.status == 403
+    let (state, method_bad) = handle_package_request(ServiceState {}, pst_request(PACKAGE_BASE, "POST"), ctx)
+    assert method_bad.status == 405 && pst_body_text(method_bad) == "{\"error\":\"Unsupported method.\"}"
+    assert state.busy.is_empty()
+}
+
+test "library routes validate headers, report status and serve verified files" {
+    let payload = std.bytes.of_str("synthetic content")
+    let pin = pst_pin(payload.clone())
+    let manifest = "{\"format\":\"humanoit-content-1\",\"id\":\"fixture\",\"version\":1,\"files\":[{\"bytes\":${pin.bytes},\"sha256\":\"${pin.sha256}\"}]}"
+    let manifest_bytes = std.bytes.of_str(manifest)
+    let manifest_pin = pst_pin(manifest_bytes.clone())
+    let revision = "${manifest_pin.bytes}-${manifest_pin.sha256}"
+    let lib_objects: Vec<VirtualBlob> = [
+        VirtualBlob { name: manifest_pin.sha256.clone(), bytes: manifest_bytes.clone() },
+        VirtualBlob { name: pin.sha256.clone(), bytes: payload.clone() },
+    ]
+    let ctx = PackageServiceContext { library_objects: lib_objects }
+    let bad_rev = ServiceRequest {
+        url: LIBRARY_STATUS_ROUTE.clone(), method: "GET", host: .Some("127.0.0.1:5848"),
+        origin: .Some("http://127.0.0.1:5848"), remote_address: .Some("127.0.0.1"),
+        encrypted: false, x_humanoit: .Some("../bad"), transfer_encoding: Option.None,
+        content_length: Option.None, sec_fetch_site: Option.None, client_closed: false,
+    }
+    let (state, response) = handle_package_request(ServiceState {}, bad_rev, ctx)
+    assert response.status == 400 && pst_body_text(response) == "{\"error\":\"Invalid library revision.\"}"
+    let mut_index = pst_request(LIBRARY_STATUS_ROUTE, "GET")
+    mut_index.x_humanoit = .Some("${revision}:0")
+    let (state, bad_index) = handle_package_request(ServiceState {}, mut_index, ctx)
+    assert bad_index.status == 400 && pst_body_text(bad_index) == "{\"error\":\"Invalid library request.\"}"
+    let mut_missing = pst_request(LIBRARY_ROUTE, "GET")
+    mut_missing.x_humanoit = .Some(revision.clone())
+    let (state, missing_index) = handle_package_request(ServiceState {}, mut_missing, ctx)
+    assert missing_index.status == 400
+    let mut_status = pst_request(LIBRARY_STATUS_ROUTE, "GET")
+    mut_status.x_humanoit = .Some(revision.clone())
+    let (state, status_ok) = handle_package_request(ServiceState {}, mut_status, ctx)
+    assert status_ok.status == 200 && pst_body_text(status_ok) == "{\"installed\":true,\"bytes\":${pin.bytes}}"
+    let mut_file = pst_request(LIBRARY_ROUTE, "GET")
+    mut_file.x_humanoit = .Some("${revision}:0")
+    let (state, file_ok) = handle_package_request(ServiceState {}, mut_file, ctx)
+    assert file_ok.status == 200 && file_ok.body is .Some(data) && std.text.from_utf8(data)? == "synthetic content"
+    assert pst_header(file_ok.headers, "Content-Type") is .Some(v) && v == "application/octet-stream"
+    let mut_out = pst_request(LIBRARY_ROUTE, "GET")
+    mut_out.x_humanoit = .Some("${revision}:1")
+    let (state, out_range) = handle_package_request(ServiceState {}, mut_out, ctx)
+    assert out_range.status == 404 && pst_body_text(out_range) == "{\"error\":\"Missing or incompatible package file.\"}"
+    let empty_status = pst_request(LIBRARY_STATUS_ROUTE, "GET")
+    empty_status.x_humanoit = .Some(revision.clone())
+    let (state, not_installed) = handle_package_request(ServiceState {}, empty_status, default_service_context())
+    assert not_installed.status == 200 && pst_body_text(not_installed) == "{\"installed\":false}"
+    let post_index = pst_request(LIBRARY_ROUTE, "POST")
+    post_index.x_humanoit = .Some("${revision}:0")
+    let (state, rejected) = handle_package_request(ServiceState {}, post_index, ctx)
+    assert rejected.status == 400
+}
+
+test "inventory merges profile data and rechecks present textiles" {
+    let profile_keys: Vec<str> = ["Runtime/head/model-v1.bin"]
+    let addon_keys: Vec<str> = ["Runtime/presets/regions-v1.bin"]
+    let available: Vec<str> = ["Runtime/epic/form-v1.bin", "Skin/surface-0-2048.bin", "Addons/anatomy/lower-leg.bin"]
+    let mounted: Vec<VirtualBlob> = [VirtualBlob { name: "Runtime/epic/form-v1.bin", bytes: std.bytes.of_str("body") }]
+    let model_ok: Vec<str> = ["face", "anatomy"]
+    let ctx = PackageServiceContext {
+        profile_present: true, profile_keys, profile_addon_keys: addon_keys,
+        available_files: available, mounted_files: mounted, model_ok,
+    }
+    let (state, response) = handle_package_request(ServiceState {}, pst_request(PACKAGE_BASE, "GET"), ctx.clone())
+    assert response.status == 200
+    let expected = "{\"present\":[\"Runtime/epic/form-v1.bin\",\"Skin/surface-0-2048.bin\",\"Runtime/head/model-v1.bin\",\"Runtime/presets/regions-v1.bin\",\"Addons/anatomy/atlas.json\"],\"installed\":[\"face\",\"anatomy\"]}"
+    assert pst_body_text(response) == expected
+    let inspect_ctx = PackageServiceContext {
+        inspect_mounted_files: ["Runtime/head/model-v1.bin"],
+        inspect_mounted_models: ["face"],
+    }
+    let (state, inspect) = handle_package_request(ServiceState {}, pst_request(CHARACTER_BASE, "GET"), inspect_ctx)
+    assert inspect.status == 200
+    assert pst_body_text(inspect) == "{\"present\":[\"Runtime/head/model-v1.bin\"],\"installed\":[\"face\"]}"
+    let failed_ctx = PackageServiceContext { inspect_fails: true }
+    let (state, failed) = handle_package_request(ServiceState {}, pst_request(CHARACTER_BASE, "GET"), failed_ctx)
+    assert failed.status == 500 && pst_body_text(failed) == "{\"error\":\"Could not verify character files.\"}"
+}
+
+test "file and model GET routes enforce profile replacements" {
+    let key = "Runtime/epic/form-v1.bin"
+    let ctx = PackageServiceContext {
+        mounted_files: [VirtualBlob { name: key.clone(), bytes: std.bytes.of_str("body") }],
+        model_files: [VirtualBlob { name: "anatomy", bytes: std.bytes.of_str("atlas") }],
+    }
+    let (state, file) = handle_package_request(ServiceState {}, pst_request(file_route(key), "GET"), ctx)
+    assert file.status == 200 && file.body is .Some(b) && std.text.from_utf8(b)? == "body"
+    assert pst_header(file.headers, "Content-Length") is .Some(v) && v == "4"
+    let model = pst_request(model_route("anatomy"), "GET")
+    let (state, model_ok) = handle_package_request(ServiceState {}, model, ctx)
+    assert model_ok.status == 200 && model_ok.body is .Some(b) && std.text.from_utf8(b)? == "atlas"
+    let mut_profile_ctx = ctx.clone()
+    mut_profile_ctx.profile_present = true
+    mut_profile_ctx.profile_keys = [key.clone()]
+    let (state, blocked) = handle_package_request(ServiceState {}, pst_request(file_route(key), "GET"), mut_profile_ctx)
+    assert blocked.status == 404 && pst_body_text(blocked) == "{\"error\":\"Use the local character runtime.\"}"
+    let (state, missing_model) = handle_package_request(ServiceState {}, pst_request(model_route("face"), "GET"), ctx)
+    assert missing_model.status == 404
+}
+
+test "managed POST installs serialize, stream progress and restore busy state" {
+    let face = managed_item("face") ?? ManagedItem {
+        id: "", title: "", use_text: "", publisher: "", license: "", terms: "", bytes: 0, url: "",
+        sha256: .None, revision: "", path: "", key: .None, archive_bytes: .None,
+    }
+    let url = model_route("face")
+    let mut_no_origin = pst_request(url, "POST")
+    mut_no_origin.origin = Option.None
+    let (state, no_origin) = handle_package_request(ServiceState {}, mut_no_origin, default_service_context())
+    assert no_origin.status == 400 && pst_body_text(no_origin) == "{\"error\":\"Review the current package terms first.\"}"
+    let mut_bad_origin = pst_request(url, "POST")
+    mut_bad_origin.origin = .Some("https://example.org")
+    let (state, bad_origin) = handle_package_request(ServiceState {}, mut_bad_origin, default_service_context())
+    assert bad_origin.status == 403
+    let mut_wrong_rev = pst_request(url, "POST")
+    mut_wrong_rev.x_humanoit = .Some("old")
+    let (state, wrong_rev) = handle_package_request(ServiceState {}, mut_wrong_rev, default_service_context())
+    assert wrong_rev.status == 400
+    let mut_body = pst_request(url, "POST")
+    mut_body.x_humanoit = .Some(face.revision.clone())
+    mut_body.content_length = .Some("1")
+    let (state, body_rejected) = handle_package_request(ServiceState {}, mut_body, default_service_context())
+    assert body_rejected.status == 400
+    let mut_chunked = pst_request(url, "POST")
+    mut_chunked.x_humanoit = .Some(face.revision.clone())
+    mut_chunked.transfer_encoding = .Some("chunked")
+    let (state, chunk_rejected) = handle_package_request(ServiceState {}, mut_chunked, default_service_context())
+    assert chunk_rejected.status == 400
+    let success_ctx = PackageServiceContext {
+        managed_download: .Some(DownloadOutcome {
+            progress: [13], error: Option.None, renamed: true, temp_removed: true,
+            files: [],
+        }),
+    }
+    let mut_ok = pst_request(url, "POST")
+    mut_ok.x_humanoit = .Some(face.revision.clone())
+    mut_ok.content_length = .Some("0")
+    let (state, success) = handle_package_request(ServiceState {}, mut_ok, success_ctx)
+    assert success.status == 200 && success.streaming
+    assert pst_header(success.headers, "Content-Type") is .Some(v) && v == "application/x-ndjson"
+    assert service_stream_text(success.stream) == "{\"bytes\":0}\n{\"bytes\":13}\n{\"bytes\":${face.bytes},\"verified\":true}\n"
+    assert state.busy.is_empty()
+    let mut_busy = ServiceState { busy: ["face"], prepared: false }
+    let (state, conflict) = handle_package_request(mut_busy, mut_ok, default_service_context())
+    assert conflict.status == 409 && pst_body_text(conflict) == "{\"error\":\"Already installing. Check again shortly.\"}"
+    let failure_ctx = PackageServiceContext {
+        managed_download: .Some(DownloadOutcome {
+            progress: [], error: .Some(.DownloadMismatch), renamed: false, temp_removed: true, files: [],
+        }),
+    }
+    let (state, failed) = handle_package_request(ServiceState {}, mut_ok, failure_ctx)
+    assert service_stream_text(failed.stream) == "{\"bytes\":0}\n{\"error\":\"${GENERIC_PACKAGE_ERROR}\"}\n"
+    assert state.busy.is_empty()
+    let repeated_ctx = PackageServiceContext { model_ok: ["face"] }
+    let mut_repeat = pst_request(url, "POST")
+    mut_repeat.x_humanoit = .Some(face.revision.clone())
+    let (state, repeat) = handle_package_request(ServiceState {}, mut_repeat, repeated_ctx)
+    assert service_stream_text(repeat.stream) == "{\"bytes\":0}\n{\"bytes\":${face.bytes},\"verified\":true}\n"
+    let convert_ctx = PackageServiceContext { managed_convert_fails: true }
+    let mut_convert = pst_request(model_route("anatomy"), "POST")
+    let anatomy = managed_item("anatomy") ?? face.clone()
+    mut_convert.x_humanoit = .Some(anatomy.revision.clone())
+    let (state, convert_fail) = handle_package_request(ServiceState {}, mut_convert, convert_ctx)
+    assert service_stream_text(convert_fail.stream).contains(GENERIC_PACKAGE_ERROR)
+}
+
+test "character and library POST handlers stream errors and verification" {
+    let maps_ctx = PackageServiceContext {
+        character_input: .Some(InstallSimInput { id: "maps", body_available: false }),
+    }
+    let maps = character_package("maps") ?? CharacterPackage {
+        id: "", title: "", use_text: "", publisher: "", license: "", terms: "", url: "", route: "",
+        sources: [], outputs: [], bytes: 0, revision: "",
+    }
+    let mut_maps = pst_request(maps.route, "POST")
+    mut_maps.x_humanoit = .Some(maps.revision.clone())
+    let (state, maps_response) = handle_package_request(ServiceState { busy: [], prepared: true }, mut_maps, maps_ctx)
+    assert maps_response.streaming && !state.prepared && state.busy.is_empty()
+    let text = service_stream_text(maps_response.stream)
+    assert text.contains("Checking local files")
+    assert text.contains("body model")
+    let body = character_package("body") ?? maps.clone()
+    let body_input = InstallSimInput { id: "body", existing_readable: ["Runtime/epic/form-v1.bin"].to_vec() }
+    let body_ctx = PackageServiceContext { character_input: .Some(body_input) }
+    let mut_body = pst_request(body.route, "POST")
+    mut_body.x_humanoit = .Some(body.revision.clone())
+    let (state, body_ok) = handle_package_request(ServiceState {}, mut_body, body_ctx)
+    assert service_stream_text(body_ok.stream) == "{\"bytes\":0,\"message\":\"Checking local files…\"}\n{\"bytes\":${body.bytes},\"verified\":true}\n"
+    let file_bytes = std.bytes.of_str("synthetic map")
+    let pin = pst_pin(file_bytes.clone())
+    let manifest = "{\"format\":\"humanoit-content-1\",\"id\":\"fixture\",\"version\":1,\"files\":[{\"bytes\":${pin.bytes},\"sha256\":\"${pin.sha256}\"}]}"
+    let manifest_bytes = std.bytes.of_str(manifest)
+    let manifest_pin = pst_pin(manifest_bytes.clone())
+    let revision = "${manifest_pin.bytes}-${manifest_pin.sha256}"
+    let library_downloads: Vec<OfferedDownload> = [
+        OfferedDownload { sha256: manifest_pin.sha256.clone(), bytes: .Some(manifest_bytes.clone()), progress: [] },
+        OfferedDownload { sha256: pin.sha256.clone(), bytes: .Some(file_bytes.clone()), progress: [] },
+    ]
+    let library_ctx = PackageServiceContext { library_downloads }
+    let mut_lib = pst_request(LIBRARY_ROUTE, "POST")
+    mut_lib.x_humanoit = .Some(revision.clone())
+    let (state, lib_ok) = handle_package_request(ServiceState {}, mut_lib, library_ctx)
+    assert lib_ok.streaming
+    assert service_stream_text(lib_ok.stream) == "{\"bytes\":${pin.bytes}}\n{\"bytes\":${pin.bytes},\"verified\":true}\n"
+    assert state.busy.is_empty()
+    let bad_manifest = "{\"format\":\"humanoit-content-1\",\"id\":\"../bad\",\"version\":1,\"files\":[]}"
+    let bad_bytes = std.bytes.of_str(bad_manifest)
+    let bad_pin = pst_pin(bad_bytes.clone())
+    let bad_rev = "${bad_pin.bytes}-${bad_pin.sha256}"
+    let bad_downloads: Vec<OfferedDownload> = [OfferedDownload { sha256: bad_pin.sha256.clone(), bytes: .Some(bad_bytes.clone()), progress: [] }]
+    let bad_ctx = PackageServiceContext { library_downloads: bad_downloads }
+    let mut_bad_lib = pst_request(LIBRARY_ROUTE, "POST")
+    mut_bad_lib.x_humanoit = .Some(bad_rev)
+    let (state, bad_response) = handle_package_request(ServiceState {}, mut_bad_lib, bad_ctx)
+    assert service_stream_text(bad_response.stream) == "{\"error\":\"${GENERIC_PACKAGE_ERROR}\"}\n"
+}
+
+test "request dispatch exposes typed operations and rejects invalid input" {
+    let revision = "162-278592f2d8e9c534225df37605fc9c1d24a217d70a363bc8a896c4abd51714dd"
+    let input = "{\"revision\":\"${revision}\"}"
+    let result = request("manifest_record", std.bytes.of_str(input)) ?? ""
+    let doc = std.json.Cursor.new(result)
+    assert doc.field("bytes")?.as_u64()? == 162
+    assert doc.field("sha256")?.as_str()? == "278592f2d8e9c534225df37605fc9c1d24a217d70a363bc8a896c4abd51714dd"
+    let catalog = request("character_catalog", std.bytes.of_str("{}")) ?? ""
+    let cat = std.json.Cursor.new(catalog)
+    assert cat.field("install_size")?.as_u64()? == 145746981
+    assert cat.field("packages")?.index(0)?.field("id")?.as_str()? == "body"
+    let content = request("content_catalog", std.bytes.of_str("{}")) ?? ""
+    let ct = std.json.Cursor.new(content)
+    assert ct.field("items")?.index(0)?.field("id")?.as_str()? == "porcelain"
+    assert ct.field("items")?.index(0)?.field("manifest")?.as_str()?.starts_with("{\"format\"")
+    let inv = request("package_inventory", std.bytes.of_str("{\"present\":[]}")) ?? ""
+    assert std.json.Cursor.new(inv).field("groups")?.index(0)?.field("count")?.as_u64()? == 15
+    let routes = request("package_routes", std.bytes.of_str("{}")) ?? ""
+    let route_cursor = std.json.Cursor.new(routes)
+    assert route_cursor.field("routes")?.index(0)?.field("path")?.as_str()? == PACKAGE_BASE
+    let preload_input = "{\"html\":\"<html></html>\",\"has_bundle\":true,\"bundle\":[]}"
+    let preload = request("editor_preload", std.bytes.of_str(preload_input)) ?? ""
+    assert std.json.Cursor.new(preload).field("name")?.as_str()? == "humanoit-editor-preload"
+    let table_input = "{\"key\":\"fixture.js\",\"text\":\"export const a=[1,2];\"}"
+    let table = request("parse_table", std.bytes.of_str(table_input)) ?? ""
+    assert std.json.Cursor.new(table).field("value")?.field("a")?.index(1)?.as_u64()? == 2
+    let sphere_input = "{\"side\":1,\"vertices\":[[11,0,0],[10,1,0],[10,0,1],[10,-1,0],[10,0,-1]]}"
+    let sphere = request("sphere_center", std.bytes.of_str(sphere_input)) ?? ""
+    let center = std.json.Cursor.new(sphere).field("center")?.index(0)?.as_f64()?
+    assert (center - 10.0).abs() < 1.0e-9
+    let leg_input = "{\"surfaces\":[{\"name\":\"test\",\"vertices\":[[0,0,0],[1,0,0],[0,1,0]],\"indices\":[0,1,2]}]}"
+    let leg = request("convert_leg", std.bytes.of_str(leg_input)) ?? ""
+    assert std.json.Cursor.new(leg).field("bytes")?.as_u64()? > 0
+    let redirect_input = "{\"original\":\"https://example.com/a\",\"url\":\"https://example.com/b\"}"
+    let redirect = request("allowed_redirect", std.bytes.of_str(redirect_input)) ?? ""
+    assert std.json.Cursor.new(redirect).field("allowed")?.as_bool()? == true
+    let preview_input = "{\"path\":\"/epic/form-v1.bin\"}"
+    let preview = request("epic_lookup", std.bytes.of_str(preview_input)) ?? ""
+    assert std.json.Cursor.new(preview).field("allowed")?.as_bool()? == true
+    let missing_input = "{\"present\":[]}"
+    let missing = request("character_missing", std.bytes.of_str(missing_input)) ?? ""
+    let missing_cursor = std.json.Cursor.new(missing)
+    assert missing_cursor.field("missing")?.index(0)?.as_str()? == "Runtime/epic/form-v1.bin"
+    assert request("unknown", std.bytes.of_str("{}")).is_none()
+    assert request("manifest_record", std.bytes.of_str("{}")).is_none()
+    assert request("manifest_record", std.bytes.of_str("{\"revision\":\"bad\"}")).is_none()
+    assert request("manifest_record", std.bytes.of_str("[]")).is_none()
+    assert request("manifest_record", std.bytes.of_str("{} {}")).is_none()
+    assert request("parse_table", std.bytes.of_str("{\"key\":\"x.js\",\"text\":\"let x=1\"}")).is_none()
+}

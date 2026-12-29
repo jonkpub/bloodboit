@@ -1,0 +1,455 @@
+// Port of src/epic/sculpt.js
+namespace humanoit.epicshape
+
+@derive(std.Json)
+pub struct SculptRegions {
+    pub head: Vec<f64>
+    pub hand: Vec<f64>
+    pub bicep: Vec<f64>
+    pub elbow: Vec<f64>
+    pub forearm: Vec<f64>
+    pub wrist: Vec<f64>
+}
+
+pub struct SculptData {
+    pub joint_names: Vec<str>
+    pub anchor: Vec<f64>
+    pub triangles: Vec<u32>
+    pub vertex_count: u64
+    pub regions: SculptRegions
+    pub definition_field: Option<Vec<f64>>
+    pub contours: Vec<ContourDef>
+}
+
+@derive(std.Json, Copy)
+pub struct SculptDetail {
+    pub contour: f64 = 0.0
+    pub shin_definition: f64 = 0.0
+    pub ankles: f64 = 0.0
+    pub feet: f64 = 0.0
+    pub length: f64 = 0.0
+    pub instep: f64 = 0.0
+    pub head: f64 = 0.0
+    pub taper: f64 = 0.0
+    pub deltoid: f64 = 0.0
+    pub arm_profile: f64 = 0.0
+    pub forearm_profile: f64 = 0.0
+    pub posture: f64 = 0.0
+    pub abdomen: f64 = 0.0
+    pub hands: f64 = 0.0
+    pub muscle_definition: f64 = 0.0
+    pub arm_cap: f64 = 0.0
+    pub wrist_taper: f64 = 0.0
+    pub forearm_taper: f64 = 0.0
+}
+
+pub enum SculptError {
+    MissingDefinition
+    MissingTapeSamples
+}
+
+@derive(std.Json)
+pub struct SculptResult {
+    pub positions: Vec<f64>
+    pub joints: Vec<f64>
+    pub normals: Vec<f64>
+    pub samples: Vec<Vec<TapeSample>>
+    pub values: Vec<f64>
+    pub definition_normals: Vec<f64>
+    pub measured: bool
+}
+
+pub struct SculptRest {
+    pub positions: Vec<f64>
+    pub joints: Vec<f64>
+    pub samples: Vec<Vec<TapeSample>>
+    pub raw: Vec<f64>
+}
+
+pub struct Sculptor {
+    pub axis: Vec<f64>
+    pub factors: Vec<f64>
+    pub ids: Vec<i64>
+}
+
+priv fn sculpt_truthy(v: f64) -> bool {
+    v != 0.0 && !std.f64.is_nan(v)
+}
+
+priv fn sculpt_or_zero(v: f64) -> f64 {
+    if std.f64.is_nan(v) { 0.0 } else { v }
+}
+
+priv fn sculpt_at(xs: [f64], i: u64) -> f64 {
+    if i < xs.len() { xs[i] } else { std.f64.NAN }
+}
+
+priv fn sculpt_at_i(xs: [f64], i: i64) -> f64 {
+    if i < 0 { std.f64.NAN } else { sculpt_at(xs, i.to_u64()) }
+}
+
+priv fn sculpt_bell(v: f64, c: f64, w: f64) -> f64 {
+    let q = (v - c) / w
+    std.f64.exp(-(q * q))
+}
+
+priv fn cubic_value(values: [f64], x: f64) -> f64 {
+    let fi = x.floor()
+    let u = x - fi
+    let i = fi.to_i64()
+    let a = sculpt_cubic_at(values, i - 1)
+    let b = sculpt_cubic_at(values, i)
+    let c = sculpt_cubic_at(values, i + 1)
+    let d = sculpt_cubic_at(values, i + 2)
+    b + 0.5 * u * ((c - a) + u * ((2.0 * a - 5.0 * b + 4.0 * c - d) +
+        u * (-a + 3.0 * b - 3.0 * c + d)))
+}
+
+priv fn sculpt_cubic_at(values: [f64], i: i64) -> f64 {
+    if i < 0 { return 0.0 }
+    let idx = i.to_u64()
+    if idx >= values.len() { return 0.0 }
+    let v = values[idx]
+    if v == 0.0 || std.f64.is_nan(v) { 0.0 } else { v }
+}
+
+pub fn shin_gain(value: f64) -> f64 {
+    if std.f64.is_finite(value) {
+        if value < 0.0 { 0.0 } else if value > 100.0 { 1.0 } else { value * 0.01 }
+    } else {
+        0.0
+    }
+}
+
+priv fn shin_band(a: f64, y: f64, angle: f64, radius: f64, center: f64, length: f64) -> f64 {
+    let da = (a - angle) / radius
+    let dy = (y - center) / length
+    std.f64.exp(-(da * da)) * std.f64.exp(-(dy * dy))
+}
+
+pub fn shin_displacement(y: f64, u: f64, v: f64, gain: f64) -> f64 {
+    if gain == 0.0 || std.f64.is_nan(gain) || y <= 0.11 || y >= 0.43 || v <= 0.0 { return 0.0 }
+    let a = std.f64.atan2(u, v) * 180.0 / std.f64.PI
+    let outer = 0.93 * shin_band(a, y, 26.0, 18.0, 0.23, 0.082) +
+        0.73 * shin_band(a, y, 61.0, 16.0, 0.23, 0.092) -
+        1.67 * shin_band(a, y, 46.0, 13.0, 0.235, 0.055)
+    let inner = 0.51 * shin_band(a, y, -23.0, 16.0, 0.235, 0.048) -
+        1.17 * shin_band(a, y, -45.0, 16.0, 0.215, 0.084) -
+        1.36 * shin_band(a, y, -32.0, 25.0, 0.164, 0.045) +
+        0.5 * shin_band(a, y, 3.0, 23.0, 0.17, 0.054)
+    0.001 * gain * (outer + inner) * epicshape_smooth(0.11, 0.14, y) *
+        epicshape_smooth(0.43, 0.34, y) * epicshape_smooth(0.0, 0.32, v)
+}
+
+pub fn leg_coordinates(data: SculptData) -> Vec<f64> {
+    let p = epicshape_f32_vec(data.anchor)
+    let n: u64 = 82
+    let x0 = Vec.filled<f64>(n, std.f64.INFINITY)
+    let x1 = Vec.filled<f64>(n, std.f64.NEG_INFINITY)
+    let z0 = Vec.filled<f64>(n, std.f64.INFINITY)
+    let z1 = Vec.filled<f64>(n, std.f64.NEG_INFINITY)
+    let tlen: u64 = data.triangles.len()
+    let ti: u64 = 0
+    while ti + 2 < tlen {
+        let a = 3 * data.triangles[ti].to_u64()
+        if sculpt_at(p, a + 1) > 0.89 || sculpt_at(p, a) < 0.0 { ti += 3; continue }
+        for q in 0..3 {
+            let j = 3 * data.triangles[ti + q].to_u64()
+            let k = 3 * data.triangles[ti + (q + 1) % 3].to_u64()
+            let lo = sculpt_at(p, j + 1) * 100.0
+            let hi = sculpt_at(p, k + 1) * 100.0
+            let start = if lo.ceil() < 0.0 { 0.0 } else { lo.ceil() }
+            let h = start
+            while h < hi && h < n.to_f64() {
+                let hu = h.to_u64()
+                let u = (h - lo) / (hi - lo)
+                let x = sculpt_at(p, j) + (sculpt_at(p, k) - sculpt_at(p, j)) * u
+                let z = sculpt_at(p, j + 2) + (sculpt_at(p, k + 2) - sculpt_at(p, j + 2)) * u
+                if x >= 0.0 {
+                    if x < x0[hu] { x0[hu] = x }
+                    if x > x1[hu] { x1[hu] = x }
+                    if z < z0[hu] { z0[hu] = z }
+                    if z > z1[hu] { z1[hu] = z }
+                }
+                h += 1.0
+            }
+        }
+        ti += 3
+    }
+    let axis = Vec.filled<f64>(data.vertex_count * 2, 0.0)
+    let i: u64 = 0
+    let v: u64 = 0
+    while i + 2 < p.len() && 2 * v + 1 < axis.len() {
+        let h = epicshape_clamp(100.0 * p[i + 1], 2.0, 79.9)
+        let af = h.floor()
+        let bf = h.ceil()
+        let a_idx = af.to_u64()
+        let b_idx = bf.to_u64()
+        let u = h - af
+        let tx0 = x0[a_idx] * (1.0 - u) + x0[b_idx] * u
+        let tx1 = x1[a_idx] * (1.0 - u) + x1[b_idx] * u
+        let tz0 = z0[a_idx] * (1.0 - u) + z0[b_idx] * u
+        let tz1 = z1[a_idx] * (1.0 - u) + z1[b_idx] * u
+        let ax = (2.0 * p[i].abs() - tx0 - tx1) / (tx1 - tx0)
+        let az = (2.0 * p[i + 2] - tz0 - tz1) / (tz1 - tz0)
+        axis[2 * v] = epicshape_f32(epicshape_clamp(ax, -1.0, 1.0))
+        axis[2 * v + 1] = epicshape_f32(epicshape_clamp(az, -1.0, 1.0))
+        i += 3
+        v += 1
+    }
+    axis
+}
+
+priv fn find_joint_offset(names: [str], name: str) -> i64 {
+    for i in 0..names.len() {
+        if names[i] == name { return (3 * i).to_i64() }
+    }
+    -3
+}
+
+pub fn create_sculptor(data: SculptData) -> Sculptor {
+    let axis = leg_coordinates(data)
+    let ids = Vec.new<i64>()
+    ids.push(find_joint_offset(data.joint_names, "foot_l"))
+    ids.push(find_joint_offset(data.joint_names, "foot_r"))
+    ids.push(find_joint_offset(data.joint_names, "hand_l"))
+    ids.push(find_joint_offset(data.joint_names, "hand_r"))
+    ids.push(find_joint_offset(data.joint_names, "head"))
+    let factors = Vec.filled<f64>(data.vertex_count, 0.0)
+    let sil = silhouette()
+    let i: u64 = 0
+    while i < data.vertex_count {
+        let idx = 3 * i + 1
+        factors[i] = epicshape_f32(cubic_value(sil, epicshape_f32(sculpt_at(data.anchor, idx)) * 50.0))
+        i += 1
+    }
+    Sculptor { axis, factors, ids }
+}
+
+priv fn resize_at(origin: [f64], ids: [i64], mut a: [f64], i: u64, side: u64, k: u64, w: f64) {
+    let j = ids[k + side]
+    for c in 0..3 {
+        if i + c < a.len() {
+            let base = sculpt_at_i(origin, j + c.to_i64())
+            a[i + c] = epicshape_f32(a[i + c] + (a[i + c] - base) * w)
+        }
+    }
+}
+
+priv fn sculpt_foot(origin: [f64], ids: [i64], mut a: [f64], i: u64, side: u64, mask: f64,
+                    width: f64, length: f64, instep: f64) {
+    let j = ids[side]
+    let z = sculpt_at(a, i + 2) - sculpt_at_i(origin, j + 2)
+    let lean = if side != 0 { -1.0 } else { 1.0 }
+    let x = (sculpt_at(a, i) - sculpt_at_i(origin, j)) - lean * z * 0.15
+    a[i] = epicshape_f32(sculpt_at(a, i) + x * width * mask)
+    a[i + 2] = epicshape_f32(sculpt_at(a, i + 2) + z * length * mask)
+    a[i + 1] = epicshape_f32(sculpt_at(a, i + 1) + instep * 0.009 * mask *
+        sculpt_bell(z, 0.074, 0.054) * epicshape_smooth(0.005, 0.038, sculpt_at(a, i + 1)))
+}
+
+pub fn sculpt_refine(data: SculptData, sculptor: Sculptor, rest: SculptRest,
+                     detail: SculptDetail, test_profile: Option<Vec<f64>>,
+                     remeasure: bool, supplied_samples: Option<Vec<Vec<TapeSample>>>)
+    -> Result<SculptResult, SculptError> {
+    if test_profile is .None && !sculpt_detail_any(detail) {
+        return .Ok(SculptResult {
+            positions: rest.positions.clone(),
+            joints: rest.joints.clone(),
+            normals: [],
+            samples: rest.samples.clone(),
+            values: [],
+            definition_normals: [],
+            measured: false,
+        })
+    }
+    let positions = Vec.filled<f64>(rest.positions.len(), 0.0)
+    for i in 0..rest.positions.len() { positions[i] = epicshape_f32(rest.positions[i]) }
+    let joints = Vec.filled<f64>(rest.joints.len(), 0.0)
+    for i in 0..rest.joints.len() { joints[i] = epicshape_f32(rest.joints[i]) }
+    let origin = Vec.filled<f64>(rest.joints.len(), 0.0)
+    for i in 0..rest.joints.len() { origin[i] = epicshape_f32(rest.joints[i]) }
+    let shape = sculpt_or_zero(detail.contour) * 0.01
+    let ankles = sculpt_or_zero(detail.ankles) * 0.01
+    let width = sculpt_or_zero(detail.feet) * 0.002
+    let length = sculpt_or_zero(detail.length) * 0.0018
+    let instep = sculpt_or_zero(detail.instep) * 0.01
+    let head = sculpt_or_zero(detail.head) * 0.0012
+    let hands = sculpt_or_zero(detail.hands) * 0.0018
+    let taper = sculpt_or_zero(detail.taper) * 0.01
+    let deltoid = sculpt_or_zero(detail.deltoid) * 0.01
+    let post = sculpt_or_zero(detail.posture) * 0.01
+    let abd = sculpt_or_zero(detail.abdomen) * 0.01
+    let shin = shin_gain(detail.shin_definition)
+    let has_foot_shape = sculpt_truthy(width) || sculpt_truthy(length) || sculpt_truthy(instep)
+    let anchor = epicshape_f32_vec(data.anchor)
+    let axis = sculptor.axis.clone()
+    let ids = sculptor.ids.clone()
+    let p = positions
+    let i: u64 = 0
+    let k: u64 = 0
+    while i + 2 < p.len() && i + 2 < anchor.len() {
+        let y = anchor[i + 1]
+        let x = anchor[i].abs()
+        let z = anchor[i + 2]
+        let side: u64 = if anchor[i] < 0.0 { 1 } else { 0 }
+        if y < 0.8 {
+            let profile = if test_profile is .Some(vals) {
+                cubic_value(vals, y * 50.0)
+            } else {
+                sculpt_at(sculptor.factors, k) * shape
+            }
+            let ankle = ankles * sculpt_bell(y, 0.117, 0.074) * epicshape_smooth(0.025, 0.085, y)
+            let dx = (profile * 0.001 + ankle * 0.0065) * epicshape_smooth(0.796, 0.74, y)
+            let lean = if side != 0 { -1.0 } else { 1.0 }
+            p[i] = epicshape_f32(p[i] + dx * sculpt_at(axis, 2 * k) * lean)
+            p[i + 2] = epicshape_f32(p[i + 2] +
+                (ankle * 0.005 + profile * 0.00022) * sculpt_at(axis, 2 * k + 1))
+            if shin != 0.0 && y > 0.11 && y < 0.43 {
+                let u = sculpt_at(axis, 2 * k)
+                let v = sculpt_at(axis, 2 * k + 1)
+                let hq = std.f64.hypot(u, v)
+                let scale = if hq < 0.8 { 0.8 } else { hq }
+                let shift = shin_displacement(y, u, v, shin) / scale
+                p[i] = epicshape_f32(p[i] + shift * u * lean)
+                p[i + 2] = epicshape_f32(p[i + 2] + shift * v)
+            }
+            if y < 0.14 && has_foot_shape {
+                sculpt_foot(origin, ids, mut p, i, side, epicshape_smooth(0.14, 0.04, y), width, length, instep)
+            }
+        } else if y > 1.39 && sculpt_truthy(head) {
+            let mask = head * sculpt_at(data.regions.head, k)
+            resize_at(origin, ids, mut p, i, 0, 4, mask)
+        } else if x > 0.375 && sculpt_truthy(hands) {
+            let mask = hands * sculpt_at(data.regions.hand, k)
+            resize_at(origin, ids, mut p, i, side, 2, mask)
+        }
+        if sculpt_truthy(post) && x < 0.21 && z < 0.02 && y > 1.03 && y < 1.52 {
+            p[i + 2] = epicshape_f32(p[i + 2] + post * 0.033 * sculpt_bell(y, 1.343, 0.105) *
+                epicshape_smooth(-0.016, -0.081, z) * epicshape_smooth(0.194, 0.085, x))
+        }
+        if sculpt_truthy(abd) && y > 0.805 && y < 1.18 && x < 0.16 && z > 0.04 {
+            p[i + 2] = epicshape_f32(p[i + 2] + abd * 0.027 * sculpt_bell(y, 0.961, 0.092) *
+                epicshape_smooth(0.148, 0.053, x) * epicshape_smooth(0.047, 0.124, z))
+        }
+        if sculpt_truthy(taper) && x < 0.25 && y > 0.83 && y < 1.27 {
+            let w = sculpt_bell(y, 1.072, 0.083) * taper
+            p[i] = epicshape_f32(p[i] * (1.0 - w * 0.095))
+            p[i + 2] = epicshape_f32(p[i + 2] * (1.0 - w * 0.07))
+        }
+        if sculpt_truthy(deltoid) && y > 1.1 && y < 1.48 && x > 0.098 {
+            let w = sculpt_bell(y, 1.352, 0.054) * sculpt_bell(x, 0.203, 0.051) * deltoid
+            let lean = if side != 0 { -1.0 } else { 1.0 }
+            p[i] = epicshape_f32(p[i] + lean * 0.015 * w)
+            p[i + 1] = epicshape_f32(p[i + 1] + 0.004 * w)
+        }
+        i += 3
+        k += 1
+    }
+    let j: u64 = 1
+    while j < data.joint_names.len() {
+        let off = 3 * j
+        if off + 2 < origin.len() && off + 2 < joints.len() {
+            let x = origin[off]
+            let side: u64 = if x < 0.0 { 1 } else { 0 }
+            if x.abs() > 0.34 && sculpt_truthy(hands) {
+                let mask = hands * epicshape_smooth(0.36, 0.445, x.abs())
+                resize_at(origin, ids, mut joints, off, side, 2, mask)
+            }
+            if origin[off + 1] < 0.145 && has_foot_shape {
+                sculpt_foot(origin, ids, mut joints, off, side,
+                    epicshape_smooth(0.14, 0.04, origin[off + 1]), width, length, instep)
+            }
+        }
+        j += 1
+    }
+    let refine_data = RefineData {
+        joint_names: data.joint_names.clone(),
+        anchor: anchor.clone(),
+        vertex_count: data.vertex_count,
+        bicep: data.regions.bicep.clone(),
+        elbow: data.regions.elbow.clone(),
+        forearm: data.regions.forearm.clone(),
+        wrist: data.regions.wrist.clone(),
+    }
+    let arm_detail = ArmDetail {
+        forearm_profile: detail.forearm_profile,
+        arm_profile: detail.arm_profile,
+        arm_cap: detail.arm_cap,
+        wrist_taper: detail.wrist_taper,
+        forearm_taper: detail.forearm_taper,
+    }
+    arm_sections(refine_data, rest.joints, arm_detail, mut p, mut joints)
+    let definition_normals: Option<Vec<f64>> = .None
+    if sculpt_truthy(detail.muscle_definition) {
+        let field = match data.definition_field {
+            .Some(f) => f,
+            .None => return .Err(SculptError.MissingDefinition),
+        }
+        let direction = epicshape_normals(p, data.triangles)
+        let amount = detail.muscle_definition
+        for fi in 0..field.len() {
+            let value = field[fi]
+            if value == 0.0 || std.f64.is_nan(value) { continue }
+            let kk = 3 * fi
+            if kk + 2 >= p.len() || kk + 2 >= direction.len() { continue }
+            let d = value * amount * 0.01
+            p[kk] = epicshape_f32(p[kk] + d * direction[kk])
+            p[kk + 1] = epicshape_f32(p[kk + 1] + d * direction[kk + 1])
+            p[kk + 2] = epicshape_f32(p[kk + 2] + d * direction[kk + 2])
+        }
+        definition_normals = .Some(direction)
+    }
+    if !remeasure {
+        return .Ok(SculptResult {
+            positions: p,
+            joints,
+            normals: [],
+            samples: [],
+            values: [],
+            definition_normals: [],
+            measured: false,
+        })
+    }
+    let n = epicshape_normals(p, data.triangles)
+    let cm = Vec.filled<f64>(p.len(), 0.0)
+    for ci in 0..p.len() { cm[ci] = epicshape_f32(p[ci] * 100.0) }
+    let samples = match supplied_samples {
+        .Some(s) => s.clone(),
+        .None => return .Err(SculptError.MissingTapeSamples),
+    }
+    let measure_data = ProportionData {
+        joint_names: data.joint_names.clone(),
+        anchor: data.anchor.clone(),
+        joint_base: .None,
+        triangles: data.triangles.clone(),
+        contours: data.contours.clone(),
+    }
+    let values = read_measures_contours(measure_data, samples.clone(), cm, rest.raw)
+    let def_normals = match definition_normals {
+        .Some(v) => v,
+        .None => n.clone(),
+    }
+    .Ok(SculptResult {
+        positions: p,
+        joints,
+        normals: n,
+        samples,
+        values,
+        definition_normals: def_normals,
+        measured: true,
+    })
+}
+
+priv fn sculpt_detail_any(d: SculptDetail) -> bool {
+    sculpt_truthy(d.contour) || sculpt_truthy(d.shin_definition) || sculpt_truthy(d.ankles) ||
+        sculpt_truthy(d.feet) || sculpt_truthy(d.length) || sculpt_truthy(d.instep) ||
+        sculpt_truthy(d.head) || sculpt_truthy(d.taper) || sculpt_truthy(d.deltoid) ||
+        sculpt_truthy(d.arm_profile) || sculpt_truthy(d.forearm_profile) || sculpt_truthy(d.posture) ||
+        sculpt_truthy(d.abdomen) || sculpt_truthy(d.hands) || sculpt_truthy(d.muscle_definition) ||
+        sculpt_truthy(d.arm_cap) || sculpt_truthy(d.wrist_taper) || sculpt_truthy(d.forearm_taper)
+}
+
+priv fn read_measures_contours(data: ProportionData, samples: Vec<Vec<TapeSample>>, p: [f64], raw: [f64]) -> Vec<f64> {
+    read_measures(data, samples, p, raw)
+}

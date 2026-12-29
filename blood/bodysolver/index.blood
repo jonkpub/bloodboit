@@ -1,0 +1,621 @@
+// Port of src/body/index.js
+namespace humanoit.bodysolver
+
+@derive(Eq, Show)
+pub enum CoefficientError {
+    Expected { partial: bool, length: u64, name: str }
+    Invalid { name: str, index: u64 }
+}
+
+pub fn CoefficientError.message(e: CoefficientError) -> str {
+    match e {
+        .Expected { partial, length, name } => {
+            let prefix = if partial { "up to " } else { "" }
+            "Expected ${prefix}${length} ${name} coefficients"
+        },
+        .Invalid { name, index } => "Invalid $name coefficient at index $index",
+    }
+}
+
+@derive(Copy)
+pub struct PosePreview {
+    pub roll: Option<f64> = .None
+}
+
+pub struct EvalOptions {
+    pub correctives: bool = true
+    pub expressions: Option<Vec<f64>> = .None
+    pub pose_deltas: Option<Vec<f64>> = .None
+    pub angles: Vec<JointAngles> = []
+    pub translations: Vec<PoseMove> = []
+    pub pose_preview: Option<PosePreview> = .None
+    pub identity_delta: Option<Vec<f64>> = .None
+    pub compute_normals: bool = true
+}
+
+@derive(std.Json)
+pub struct BodyResultBuffers {
+    pub positions: Vec<f32>
+    pub normals: Vec<f32>
+    pub rest_positions: Vec<f32>
+    pub joints: Vec<f32>
+    pub rotations: Vec<f32>
+    pub pose_euler: Vec<f64>
+    pub scales: Vec<f32>
+    pub rest_joints: Vec<f32>
+    pub rest_rotations: Vec<f32>
+    pub rest_scales: Vec<f32>
+    pub identity: Vec<f32>
+    pub parameters: Vec<f32>
+}
+
+pub struct Body {
+    pub vertex_count: u64
+    pub base_index: Vec<u32>
+    pub anchor: Vec<f32>
+    pub indices: Vec<u32>
+    pub uv: Vec<f32>
+    pub skin_indices: Vec<u16>
+    pub skin_weights: Vec<f32>
+    pub joint_names: Vec<str>
+    pub parents: Vec<i16>
+    pub parameter_names: Vec<str>
+    pub limits: Vec<f32>
+    pub rig_controls: Vec<humanoit.body.RigControl>
+    pub regions: BodyRegions
+    pub landmarks: Landmarks
+    pub result: BodyResultBuffers
+    priv base: Vec<f32>
+    priv weights: Vec<f32>
+    priv joint_ids: Vec<u8>
+    priv welded: Vec<u32>
+    priv map: RegionMasks
+    priv forefoot: humanoit.body.Forefoot
+    priv fairing: humanoit.body.Fairing
+    priv rig: Rig
+    priv p: Vec<f32>
+    priv id: Vec<f32>
+    priv shape: Vec<f32>
+    priv rest: Vec<f32>
+    priv v: Vec<f32>
+    priv n: Vec<f32>
+    priv sole: Vec<u64>
+    priv cache_key: Vec<f64>
+    priv scale: f64
+    priv floor: f64
+}
+
+pub fn result_buffers(count: u64) -> BodyResultBuffers {
+    BodyResultBuffers {
+        positions: Vec.filled<f32>(3 * count, 0.0),
+        normals: Vec.filled<f32>(3 * count, 0.0),
+        rest_positions: Vec.filled<f32>(3 * count, 0.0),
+        joints: Vec.filled<f32>(127 * 3, 0.0),
+        rotations: Vec.filled<f32>(127 * 4, 0.0),
+        pose_euler: Vec.filled<f64>(127 * 3, 0.0),
+        scales: Vec.filled<f32>(127, 0.0),
+        rest_joints: Vec.filled<f32>(127 * 3, 0.0),
+        rest_rotations: Vec.filled<f32>(127 * 4, 0.0),
+        rest_scales: Vec.filled<f32>(127, 0.0),
+        identity: Vec.filled<f32>(45, 0.0),
+        parameters: Vec.filled<f32>(204, 0.0),
+    }
+}
+
+pub fn snapshot_result(r: BodyResultBuffers) -> BodyResultBuffers {
+    BodyResultBuffers {
+        positions: r.positions.clone(),
+        normals: r.normals.clone(),
+        rest_positions: r.rest_positions.clone(),
+        joints: r.joints.clone(),
+        rotations: r.rotations.clone(),
+        pose_euler: r.pose_euler.clone(),
+        scales: r.scales.clone(),
+        rest_joints: r.rest_joints.clone(),
+        rest_rotations: r.rest_rotations.clone(),
+        rest_scales: r.rest_scales.clone(),
+        identity: r.identity.clone(),
+        parameters: r.parameters.clone(),
+    }
+}
+
+pub fn expand_into(src: [f32], indices: [u32], mut out: [f32], scale: f64, dy: f64) {
+    for j in 0..indices.len() {
+        let k = 3 * indices[j].to_u64()
+        let i = 3 * j
+        out[i] = (src[k].to_f64() * scale).to_f32()
+        out[i + 1] = (src[k + 1].to_f64() * scale + dy).to_f32()
+        out[i + 2] = (src[k + 2].to_f64() * scale).to_f32()
+    }
+}
+
+pub fn expand_new(src: [f32], indices: [u32], scale: f64, dy: f64) -> Vec<f32> {
+    let out = Vec.filled<f32>(indices.len() * 3, 0.0)
+    expand_into(src, indices, mut out, scale, dy)
+    out
+}
+
+pub fn normals_into(v: [f32], tri: [u32], mut n: [f32]) {
+    for i in 0..n.len() { n[i] = 0.0 }
+    for face in 0..tri.len() / 3 {
+        let a = 3 * tri[3 * face].to_u64()
+        let b = 3 * tri[3 * face + 1].to_u64()
+        let c = 3 * tri[3 * face + 2].to_u64()
+        let x = v[b].to_f64() - v[a].to_f64()
+        let y = v[b + 1].to_f64() - v[a + 1].to_f64()
+        let z = v[b + 2].to_f64() - v[a + 2].to_f64()
+        let X = v[c].to_f64() - v[a].to_f64()
+        let Y = v[c + 1].to_f64() - v[a + 1].to_f64()
+        let Z = v[c + 2].to_f64() - v[a + 2].to_f64()
+        let dx = y * Z - z * Y
+        let dy = z * X - x * Z
+        let dz = x * Y - y * X
+        n[a] = (n[a].to_f64() + dx).to_f32()
+        n[a + 1] = (n[a + 1].to_f64() + dy).to_f32()
+        n[a + 2] = (n[a + 2].to_f64() + dz).to_f32()
+        n[b] = (n[b].to_f64() + dx).to_f32()
+        n[b + 1] = (n[b + 1].to_f64() + dy).to_f32()
+        n[b + 2] = (n[b + 2].to_f64() + dz).to_f32()
+        n[c] = (n[c].to_f64() + dx).to_f32()
+        n[c + 1] = (n[c + 1].to_f64() + dy).to_f32()
+        n[c + 2] = (n[c + 2].to_f64() + dz).to_f32()
+    }
+    let i: u64 = 0
+    while i < n.len() {
+        let x = n[i].to_f64()
+        let y = n[i + 1].to_f64()
+        let z = n[i + 2].to_f64()
+        let length = (x * x + y * y + z * z).sqrt()
+        let divisor = if length == 0.0 || length.is_nan() { 1.0 } else { length }
+        let k = 1.0 / divisor
+        n[i] = (x * k).to_f32()
+        n[i + 1] = (y * k).to_f32()
+        n[i + 2] = (z * k).to_f32()
+        i += 3
+    }
+}
+
+pub fn normals_new(v: [f32], tri: [u32]) -> Vec<f32> {
+    let n = Vec.filled<f32>(v.len(), 0.0)
+    normals_into(v, tri, mut n)
+    n
+}
+
+pub fn bounds_into(v: [f32], crown_only: bool, base: [f32]) -> (f64, f64) {
+    let min = std.f64.INFINITY
+    let max = std.f64.NEG_INFINITY
+    let i: u64 = 1
+    while i < v.len() {
+        let y = v[i].to_f64()
+        if y < min { min = y }
+        if y > max && (!crown_only || base[i].to_f64() > 155.0) { max = y }
+        i += 3
+    }
+    (min, max)
+}
+
+pub fn bounds(v: [f32]) -> (f64, f64) {
+    bounds_into(v, false, v)
+}
+
+pub fn bounds_crown(v: [f32], base: [f32]) -> (f64, f64) {
+    bounds_into(v, true, base)
+}
+
+pub fn store_state(state: RigState, mut joints: [f32], mut rotations: [f32], mut scales: [f32], scale: f64, dy: f64) {
+    for i in 0..127 * 3 {
+        let offset = if i % 3 == 1 { dy } else { 0.0 }
+        joints[i] = (state.joints[i] * scale + offset).to_f32()
+    }
+    for i in 0..127 * 4 { rotations[i] = state.rotations[i].to_f32() }
+    for i in 0..127 { scales[i] = state.scales[i].to_f32() }
+}
+
+pub fn check_coefficients(values: [f64], length: u64, name: str, partial: bool) fails { CoefficientError } {
+    let wrong = if partial { values.len() > length } else { values.len() != length }
+    if wrong {
+        fail CoefficientError.Expected { partial, length, name: name.clone() }
+    }
+    for i in 0..values.len() {
+        let value = values[i]
+        let rounded = value.to_f32()
+        if !value.is_finite() || !rounded.is_finite() {
+            fail CoefficientError.Invalid { name: name.clone(), index: i }
+        }
+    }
+}
+
+priv fn clone_texts(xs: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..xs.len() { out.push(xs[i].clone()) }
+    out
+}
+
+priv fn copy_state(s: RigState) -> RigState {
+    RigState { joints: s.joints.clone(), rotations: s.rotations.clone(), scales: s.scales.clone() }
+}
+
+pub fn create_body(data: humanoit.body.Model) -> Body fails { RigError } {
+    if !valid_archive(data) { fail RigError.InvalidData }
+    let vertex_count = data.base_index.len()
+    let anchor = Vec.filled<f32>(vertex_count * 3, 0.0)
+    expand_into(data.base, data.base_index, mut anchor, 0.01, 0.0)
+    let welded = Vec.filled<u32>(data.indices.len(), 0)
+    for i in 0..data.indices.len() {
+        welded[i] = data.base_index[data.indices[i].to_u64()]
+    }
+    let skin_indices = Vec.filled<u16>(4 * vertex_count, 0)
+    let skin_weights = Vec.filled<f32>(4 * vertex_count, 0.0)
+    for i in 0..vertex_count {
+        let j = 8 * data.base_index[i].to_u64()
+        let sum: f64 = 0.0
+        for q in 0..4 { sum += data.weights[j + q].to_f64() }
+        if !sum.is_finite() || sum <= 0.0 { fail RigError.InvalidData }
+        for q in 0..4 {
+            skin_indices[i * 4 + q] = data.joint_ids[j + q].to_u16()
+            skin_weights[i * 4 + q] = (data.weights[j + q].to_f64() / sum).to_f32()
+        }
+    }
+    let set = make_regions(data.base, data.weights, data.joint_ids, data.base_index)
+    let map = set.map
+    let masks = set.regions
+    let forefoot = humanoit.body.make_forefoot(data.base)
+    let toe_grooves = Vec.filled<f32>(vertex_count, 0.0)
+    let toe_nails = Vec.filled<f32>(vertex_count, 0.0)
+    for i in 0..vertex_count {
+        let idx = data.base_index[i].to_u64()
+        toe_grooves[i] = forefoot.groove[idx]
+        toe_nails[i] = forefoot.nail[idx]
+    }
+    let regions = regions_with_toes(masks, toe_grooves, toe_nails)
+    let landmarks = make_landmarks(anchor)
+    let rig_controls = humanoit.body.describe_rig(
+        data.parameter_names, data.limits, data.joint_names,
+        data.param_row, data.param_col, data.param_data,
+    ) catch { _ => fail RigError.InvalidData }
+    let sole: Vec<u64> = []
+    let bi: u64 = 0
+    while bi < data.base.len() {
+        if data.base[bi + 1].to_f64() < 2.0 { sole.push(bi) }
+        bi += 3
+    }
+    let rig = create_rig(data)?
+    let fairing = humanoit.body.make_fairing(data.base, data.weights, data.joint_ids, welded)
+    let result = result_buffers(vertex_count)
+    let p = Vec.filled<f32>(204, 0.0)
+    let id = Vec.filled<f32>(45, 0.0)
+    let base_len = data.base.len()
+    let shape = Vec.filled<f32>(base_len, 0.0)
+    let rest = Vec.filled<f32>(base_len, 0.0)
+    let v = Vec.filled<f32>(base_len, 0.0)
+    let n = Vec.filled<f32>(base_len, 0.0)
+    Body {
+        vertex_count,
+        base_index: data.base_index.clone(),
+        anchor,
+        indices: data.indices.clone(),
+        uv: data.uv.clone(),
+        skin_indices,
+        skin_weights,
+        joint_names: clone_texts(data.joint_names),
+        parents: data.parents.clone(),
+        parameter_names: clone_texts(data.parameter_names),
+        limits: data.limits.clone(),
+        rig_controls,
+        regions,
+        landmarks,
+        result,
+        base: data.base.clone(),
+        weights: data.weights.clone(),
+        joint_ids: data.joint_ids.clone(),
+        welded,
+        map,
+        forefoot,
+        fairing,
+        rig,
+        p,
+        id,
+        shape,
+        rest,
+        v,
+        n,
+        sole,
+        cache_key: [],
+        scale: 1.0,
+        floor: 0.0,
+    }
+}
+
+priv fn cache_matches(body: Body, key: [f64]) -> bool {
+    if body.cache_key.len() != key.len() { return false }
+    for i in 0..key.len() {
+        if body.cache_key[i] != key[i] { return false }
+    }
+    true
+}
+
+priv fn finish_body(mut body: Body, from_rest: bool, slot: RigSlot, scale: f64, dy: f64, compute_normals: bool) {
+    if from_rest {
+        expand_into(body.rest, body.base_index, mut body.result.positions, scale, dy)
+    } else {
+        expand_into(body.v, body.base_index, mut body.result.positions, scale, dy)
+    }
+    if compute_normals {
+        if from_rest {
+            normals_into(body.rest, body.welded, mut body.n)
+        } else {
+            normals_into(body.v, body.welded, mut body.n)
+        }
+        expand_into(body.n, body.base_index, mut body.result.normals, 1.0, 0.0)
+    }
+    for i in 0..127 * 3 {
+        let jv = if slot is .Rest { body.rig.rest.joints[i] } else { body.rig.posed.joints[i] }
+        let offset = if i % 3 == 1 { dy } else { 0.0 }
+        body.result.joints[i] = (jv * scale + offset).to_f32()
+    }
+    for i in 0..127 * 4 {
+        let rv = if slot is .Rest { body.rig.rest.rotations[i] } else { body.rig.posed.rotations[i] }
+        body.result.rotations[i] = rv.to_f32()
+    }
+    for i in 0..127 {
+        let sv = if slot is .Rest { body.rig.rest.scales[i] } else { body.rig.posed.scales[i] }
+        body.result.scales[i] = sv.to_f32()
+    }
+}
+
+pub fn body_evaluate_raw(
+    mut body: Body,
+    identity: Option<Vec<f64>>,
+    parameters: Option<Vec<f64>>,
+    expressions: Option<Vec<f64>>,
+    correctives: bool,
+) -> BodyResultBuffers fails { CoefficientError } {
+    if identity is .Some(values) { check_coefficients(values, 45, "identity", false)? }
+    if parameters is .Some(values) { check_coefficients(values, 204, "model", false)? }
+    if expressions is .Some(values) { check_coefficients(values, 72, "face", false)? }
+    body.cache_key.clear()
+    for i in 0..45 {
+        body.result.identity[i] = if identity is .Some(values) { values[i].to_f32() } else { 0.0 }
+    }
+    for i in 0..204 {
+        body.result.parameters[i] = if parameters is .Some(values) { values[i].to_f32() } else { 0.0 }
+    }
+    body.rig.blend(body.result.identity, expressions, mut body.shape)
+    for i in 0..204 { body.p[i] = 0.0 }
+    for i in 0..74 { body.p[130 + i] = body.result.parameters[130 + i] }
+    let no_euler = Vec.filled<f64>(0, 0.0)
+    body.rig.state(RigSlot.Rest, body.p, false, 1.0, [], mut no_euler, EulerOutput.Keep)
+    body.rig.skin(RigSlot.Rest, body.shape, mut body.rest, false, .None)
+    expand_into(body.rest, body.base_index, mut body.result.rest_positions, 0.01, 0.0)
+    store_state(copy_state(body.rig.rest), mut body.result.rest_joints, mut body.result.rest_rotations, mut body.result.rest_scales, 0.01, 0.0)
+    body.rig.state(RigSlot.Posed, body.result.parameters, correctives, 1.0, [], mut no_euler, EulerOutput.Keep)
+    body.rig.skin(RigSlot.Posed, body.shape, mut body.v, correctives, .None)
+    finish_body(mut body, false, RigSlot.Posed, 0.01, 0.0, true)
+    snapshot_result(body.result)
+}
+
+pub fn body_evaluate(
+    mut body: Body,
+    values: [NamedValue],
+    pose: str,
+    mut options: EvalOptions,
+) -> BodyResultBuffers fails { CoefficientError } {
+    if options.expressions is .Some(expr) {
+        check_coefficients(expr, 72, "face", false)?
+    }
+    if options.identity_delta is .Some(delta) {
+        check_coefficients(delta, 45, "identity", false)?
+    }
+    let expressions: Option<Vec<f64>> = options.expressions.clone()
+    let identity_delta: Option<Vec<f64>> = options.identity_delta.clone()
+    let mut_pose_deltas: Option<Vec<f64>> = options.pose_deltas.clone()
+    if mut_pose_deltas is .Some(deltas) {
+        check_coefficients(deltas, 130, "pose", true)?
+        let any = for i in 0..deltas.len() {
+            if deltas[i] != 0.0 { break true }
+        } else { false }
+        if !any { mut_pose_deltas = .None }
+    }
+    let u = normalized(values)
+    let head_scale = 1.0 + 0.123 * u.head_size
+    let key: Vec<f64> = []
+    key.push(u.height)
+    key.push(u.frame)
+    key.push(u.fullness)
+    key.push(u.muscle)
+    key.push(u.shoulders)
+    key.push(u.chest)
+    key.push(u.bust)
+    key.push(u.waist)
+    key.push(u.hips)
+    key.push(u.seat)
+    key.push(u.depth)
+    key.push(u.torso_length)
+    key.push(u.leg_length)
+    key.push(u.thigh_length)
+    key.push(u.thighs)
+    key.push(u.knees)
+    key.push(u.calves)
+    key.push(u.ankles)
+    key.push(u.foot_length)
+    key.push(u.foot_width)
+    key.push(u.arch)
+    key.push(u.arm_length)
+    key.push(u.upper_arms)
+    key.push(u.forearms)
+    key.push(u.wrists)
+    key.push(u.hand_size)
+    key.push(u.neck_length)
+    key.push(u.neck_width)
+    key.push(u.head_size)
+    key.push(if options.correctives { 1.0 } else { 0.0 })
+    if expressions is .Some(expr) {
+        key.push(1.0)
+        key.push(expr.len().to_f64())
+        for i in 0..expr.len() { key.push(expr[i]) }
+    } else {
+        key.push(0.0)
+    }
+    if identity_delta is .Some(delta) {
+        key.push(1.0)
+        key.push(delta.len().to_f64())
+        for i in 0..delta.len() { key.push(delta[i]) }
+    } else {
+        key.push(0.0)
+    }
+    if !cache_matches(body, key) {
+        humanoit.body.configure(u, "a", mut body.p, mut body.id)
+        for i in 0..45 { body.result.identity[i] = body.id[i] }
+        if identity_delta is .Some(delta) {
+            for i in 0..45 {
+                body.result.identity[i] = (body.result.identity[i].to_f64() + delta[i]).to_f32()
+            }
+        }
+        let blend_expr: Option<Vec<f64>> = expressions.clone()
+        body.rig.blend(body.result.identity, blend_expr, mut body.shape)
+        let map = body.map
+        humanoit.body.sculpt(mut body.shape, body.base, map.arms, map.legs, map.neck, u)
+        humanoit.body.refine(body.forefoot, mut body.shape)
+        humanoit.body.align_lips(body.fairing, mut body.shape)
+        let no_euler = Vec.filled<f64>(0, 0.0)
+        body.rig.state(RigSlot.Rest, body.p, options.correctives, head_scale, [], mut no_euler, EulerOutput.Keep)
+        body.rig.skin(RigSlot.Rest, body.shape, mut body.rest, options.correctives, .None)
+        humanoit.body.fair_passes(mut body.fairing, mut body.rest, body.p, 18)
+        let box = bounds_crown(body.rest, body.base)
+        body.floor = box.0
+        body.scale = (u.height * 0.01) / (box.1 - body.floor)
+        expand_into(body.rest, body.base_index, mut body.result.rest_positions, body.scale, -body.floor * body.scale)
+        store_state(copy_state(body.rig.rest), mut body.result.rest_joints, mut body.result.rest_rotations, mut body.result.rest_scales, body.scale, -body.floor * body.scale)
+        body.cache_key = key
+    }
+    let manual = options.angles.len() > 0
+    let moved = options.translations.len() > 0
+    if pose == "a" && mut_pose_deltas.is_none() && !manual && !moved {
+        body.rig.state(RigSlot.Rest, body.p, false, head_scale, [], mut body.result.pose_euler, EulerOutput.Write)
+        for i in 0..204 { body.result.parameters[i] = body.p[i] }
+        finish_body(mut body, true, RigSlot.Rest, body.scale, -body.floor * body.scale, options.compute_normals)
+        return snapshot_result(body.result)
+    }
+    humanoit.body.configure(u, pose, mut body.result.parameters, mut body.id)
+    if pose == "contrapposto" || pose == "reach" {
+        let no_euler = Vec.filled<f64>(0, 0.0)
+        body.rig.state(RigSlot.Posed, body.result.parameters, false, head_scale, [], mut no_euler, EulerOutput.Keep)
+        let j = copy_state(body.rig.posed).joints
+        let roll = (j[20 * 3 + 1] - j[4 * 3 + 1]).atan2(j[4 * 3] - j[20 * 3])
+        body.result.parameters[5] = (body.result.parameters[5].to_f64() + roll).to_f32()
+        body.result.parameters[56] = (body.result.parameters[56].to_f64() - roll).to_f32()
+        body.result.parameters[65] = (body.result.parameters[65].to_f64() + roll).to_f32()
+        if pose == "contrapposto" {
+            body.result.parameters[64] = (body.result.parameters[64].to_f64() - 0.016).to_f32()
+        }
+    }
+    if mut_pose_deltas is .Some(deltas) {
+        for i in 0..deltas.len() {
+            body.result.parameters[i] = (body.result.parameters[i].to_f64() + deltas[i]).to_f32()
+        }
+    }
+    let has_deltas = mut_pose_deltas.is_some()
+    let balance = !has_deltas && (pose == "contrapposto" || pose == "reach")
+    let preview_present = options.pose_preview.is_some()
+    let preview_roll: Option<f64> = if options.pose_preview is .Some(p) { p.roll } else { .None }
+    if balance && preview_roll.is_none() {
+        let no_euler = Vec.filled<f64>(0, 0.0)
+        body.rig.state(RigSlot.Posed, body.result.parameters, options.correctives, head_scale, [], mut no_euler, EulerOutput.Keep)
+        body.rig.skin(RigSlot.Posed, body.shape, mut body.v, options.correctives, .None)
+        let left: i64 = -1
+        let right: i64 = -1
+        for s in 0..body.sole.len() {
+            let i = body.sole[s]
+            if body.base[i].to_f64() > 0.0 {
+                if left < 0 || body.v[left.to_u64() + 1].to_f64() > body.v[i + 1].to_f64() {
+                    left = i.to_i64()
+                }
+            } else {
+                if right < 0 || body.v[right.to_u64() + 1].to_f64() > body.v[i + 1].to_f64() {
+                    right = i.to_i64()
+                }
+            }
+        }
+        let roll: f64 = if left < 0 || right < 0 {
+            0.0
+        } else {
+            let li = left.to_u64()
+            let ri = right.to_u64()
+            let angle = (body.v[ri + 1].to_f64() - body.v[li + 1].to_f64()).atan2(
+                body.v[li].to_f64() - body.v[ri].to_f64()
+            )
+            if angle.abs() > 0.00015 { angle } else { 0.0 }
+        }
+        if preview_present {
+            options.pose_preview = .Some(PosePreview { roll: .Some(roll) })
+        }
+        body.result.parameters[5] = (body.result.parameters[5].to_f64() + roll).to_f32()
+    } else if balance {
+        let roll = if preview_roll is .Some(value) { value } else { 0.0 }
+        body.result.parameters[5] = (body.result.parameters[5].to_f64() + roll).to_f32()
+    }
+    let refine = options.correctives && !preview_present
+    body.rig.state(RigSlot.Posed, body.result.parameters, refine, head_scale, options.angles, mut body.result.pose_euler, EulerOutput.Write)
+    body.rig.skin(RigSlot.Posed, body.shape, mut body.v, refine, .None)
+    if !preview_present {
+        humanoit.body.fair_passes(mut body.fairing, mut body.v, body.result.parameters, 18)
+    }
+    let min_y = bounds(body.v).0
+    let dy = (-min_y) * body.scale
+    if moved {
+        let no_drivers = Vec.filled<i16>(0, 0)
+        let no_offsets = Vec.filled<u32>(0, 0)
+        let no_matrices = Vec.filled<f64>(0, 0.0)
+        translate_pose(
+            body.joint_names,
+            body.parents,
+            no_drivers,
+            body.rig.posed.rotations,
+            mut body.rig.posed.joints,
+            mut body.v,
+            body.weights,
+            body.joint_ids,
+            no_offsets,
+            options.translations,
+            body.scale,
+            mut no_matrices,
+        )
+    }
+    finish_body(mut body, false, RigSlot.Posed, body.scale, dy, options.compute_normals)
+    snapshot_result(body.result)
+}
+
+@derive(Eq, Show)
+pub enum LoadError {
+    Archive { error: ArchiveError }
+    Rig { error: RigError }
+}
+
+pub fn LoadError.message(e: LoadError) -> str {
+    match e {
+        .Archive { error } => ArchiveError.message(error),
+        .Rig { error } => RigError.message(error),
+    }
+}
+
+pub fn load_body(bytes: [u8], mut progress: Vec<f64>) -> Body fails { LoadError } {
+    let archive = read_archive_bytes(bytes, mut progress) catch {
+        err => fail LoadError.Archive { error: err },
+    }
+    let body = create_body(archive) catch {
+        err => fail LoadError.Rig { error: err },
+    }
+    progress.push(1.0)
+    body
+}
+
+pub fn load_body_fetch(fetch: ArchiveFetch, mut progress: Vec<f64>) -> Body fails { LoadError } {
+    let archive = read_archive_fetch(fetch, mut progress) catch {
+        err => fail LoadError.Archive { error: err },
+    }
+    let body = create_body(archive) catch {
+        err => fail LoadError.Rig { error: err },
+    }
+    progress.push(1.0)
+    body
+}

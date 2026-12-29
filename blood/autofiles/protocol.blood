@@ -1,0 +1,506 @@
+// Port of src/automation/protocol.js
+// Shared MCP protocol validation, permissions and cryptographic signing.
+// Companion ports come from companion/ports.mjs.
+namespace humanoit.autofiles
+
+pub const PORT: u64 = 5867
+pub const MCP_PORTS: [u64; 3] = [5867, 15867, 25867]
+pub const ENDPOINT: str = "/humanoit/v1"
+pub const EDITOR_SUSPEND: u64 = 4001
+pub const MAX_INPUT: u64 = 64 * 1024
+pub const MAX_OUTPUT: u64 = 24 * 1024 * 1024
+
+@derive(Eq, Copy, Show)
+pub enum Grant {
+    Inspect
+    Control
+    Capture
+    Files
+}
+
+pub fn grant_name(grant: Grant) -> str {
+    match grant {
+        .Inspect => "inspect",
+        .Control => "control",
+        .Capture => "capture",
+        .Files => "files",
+    }
+}
+
+pub fn is_ascii_hex(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+pub fn is_lower_hex_64(s: str) -> bool {
+    if s.len() != 64 { return false }
+    for i in 0..64 {
+        let b = s.byte(i)
+        if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) { return false }
+    }
+    true
+}
+
+pub fn is_uuid_v4(s: str) -> bool {
+    if s.len() != 36 { return false }
+    for i in 0..36 {
+        let b = s.byte(i)
+        if i == 8 || i == 13 || i == 18 || i == 23 {
+            if b != '-' { return false }
+            continue
+        }
+        if i == 14 {
+            if b != '4' { return false }
+            continue
+        }
+        if i == 19 {
+            if !(b == '8' || b == '9' || b == 'a' || b == 'b' || b == 'A' || b == 'B') { return false }
+            continue
+        }
+        if !is_ascii_hex(b) { return false }
+    }
+    true
+}
+
+// z.uuid() accepts RFC 9562 versions 1..8 with variant 8..b.
+pub fn is_uuid(s: str) -> bool {
+    if s.len() != 36 { return false }
+    for i in 0..36 {
+        let b = s.byte(i)
+        if i == 8 || i == 13 || i == 18 || i == 23 {
+            if b != '-' { return false }
+            continue
+        }
+        if i == 14 {
+            if b < '1' || b > '8' { return false }
+            continue
+        }
+        if i == 19 {
+            if !(b == '8' || b == '9' || b == 'a' || b == 'b' || b == 'A' || b == 'B') { return false }
+            continue
+        }
+        if !is_ascii_hex(b) { return false }
+    }
+    true
+}
+
+pub fn is_hex_color(s: str) -> bool {
+    if s.len() != 7 || s.byte(0) != '#' { return false }
+    for i in 1..7 {
+        if !is_ascii_hex(s.byte(i)) { return false }
+    }
+    true
+}
+
+pub fn is_tool_name(s: str) -> bool {
+    envelope_name(s) && s != "humanoit_pair" && s != "humanoit_editor_catalog"
+}
+
+priv fn envelope_name(s: str) -> bool {
+    if !s.starts_with("humanoit_") { return false }
+    let n = s.len()
+    if n < 10 || n > 89 { return false }
+    for i in 9..n {
+        let b = s.byte(i)
+        if !((b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_') { return false }
+    }
+    true
+}
+
+pub fn is_garment_id(s: str) -> bool {
+    let n = s.len()
+    if n < 1 || n > 80 { return false }
+    for i in 0..n {
+        let b = s.byte(i)
+        if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-') { return false }
+    }
+    true
+}
+
+pub fn af_utf16_len(s: str) -> u64 {
+    humanoit.editor.utf16_length(s)
+}
+
+pub fn af_json_parse(text: str) -> Option<std.json.Value> {
+    let parsed = try { std.json.Value.parse(text)? }
+    if parsed is .Ok(value) { .Some(value) } else { .None }
+}
+
+pub fn af_json_field(value: std.json.Value, key: str) -> Option<std.json.Value> {
+    if value.get_view(key) is .Some(found) { .Some(found.to_owned()) } else { .None }
+}
+
+pub fn af_json_entries(value: std.json.Value) -> Option<Vec<(str, std.json.Value)>> {
+    match value {
+        .Object { keys, values } => {
+            let out = Vec.with_capacity<(str, std.json.Value)>(keys.len())
+            for i in 0..keys.len() {
+                out.push((keys[i].clone(), values[i].clone()))
+            }
+            .Some(out)
+        }
+        _ => .None
+    }
+}
+
+pub fn af_json_array_items(value: std.json.Value) -> Option<Vec<std.json.Value>> {
+    if !value.is_array() { return .None }
+    let out = Vec.with_capacity<std.json.Value>(value.len())
+    for i in 0..value.len() {
+        if value.at_view(i) is .Some(item) { out.push(item.to_owned()) }
+    }
+    .Some(out)
+}
+
+pub fn af_json_is_integer(value: std.json.Value) -> bool {
+    if value.as_f64() is .Some(x) {
+        if x < 0.0 || x > 9007199254740991.0 { return false }
+        return x == x.trunc()
+    }
+    false
+}
+
+pub fn af_json_u64(value: std.json.Value) -> Option<u64> {
+    if !af_json_is_integer(value) { return .None }
+    .Some(value.as_f64()?.to_u64())
+}
+
+pub fn af_json_object_exact_keys(value: std.json.Value, allowed: [str]) -> bool {
+    if af_json_entries(value) is .Some(entries) {
+        if entries.len() > allowed.len() { return false }
+        let seen = Set.new<str>()
+        for (key, _) in entries {
+            let ok = for a in 0..allowed.len() {
+                if key == allowed[a] { break true }
+            } else { false }
+            if !ok || !seen.insert(key.clone()) { return false }
+        }
+        return true
+    }
+    false
+}
+
+pub fn af_json_object_from(entries: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let builder = std.json.object()
+    for (key, value) in entries {
+        builder.push(key, value)
+    }
+    builder.finish()
+}
+
+pub fn af_json_array_from(items: Vec<std.json.Value>) -> std.json.Value {
+    let list = std.buf.new<std.json.Value>()
+    for item in items { list.push(item.clone()) }
+    std.json.Value.List(list)
+}
+
+pub fn af_json_string_array(items: Vec<str>) -> std.json.Value {
+    let list = std.buf.new<std.json.Value>()
+    for i in 0..items.len() {
+        list.push(std.json.Value.Str(items[i].clone()))
+    }
+    std.json.Value.List(list)
+}
+
+pub fn af_json_string_field(value: std.json.Value, key: str, min_len: u64, max_len: u64) -> Option<str> {
+    let field = af_json_field(value, key) ?? return .None
+    let s = field.as_str() ?? return .None
+    let n = af_utf16_len(s)
+    if n < min_len || n > max_len { return .None }
+    .Some(s)
+}
+
+pub fn af_json_number_field(value: std.json.Value, key: str) -> Option<f64> {
+    let field = af_json_field(value, key) ?? return .None
+    .Some(field.as_f64() ?? return .None)
+}
+
+pub fn af_json_int_field(value: std.json.Value, key: str, min: u64, max: u64) -> Option<u64> {
+    let field = af_json_field(value, key) ?? return .None
+    if !af_json_is_integer(field) { return .None }
+    let n = af_json_u64(field) ?? return .None
+    if n < min || n > max { return .None }
+    .Some(n)
+}
+
+pub fn af_json_bool_field(value: std.json.Value, key: str) -> Option<bool> {
+    let field = af_json_field(value, key) ?? return .None
+    .Some(field.as_bool() ?? return .None)
+}
+
+pub fn af_json_truthy_field(value: std.json.Value, key: str) -> bool {
+    if af_json_field(value, key) is .Some(field) {
+        if field.is_null() { return false }
+        if field.as_bool() is .Some(b) { return b }
+        if field.as_str() is .Some(s) { return !s.is_empty() }
+        if field.as_f64() is .Some(x) { return x != 0.0 && x == x }
+        return true
+    }
+    false
+}
+
+priv fn af_in(items: [str], name: str) -> bool {
+    for i in 0..items.len() {
+        if name == items[i] { return true }
+    }
+    false
+}
+
+pub fn proto_command_exists(name: str) -> bool {
+    af_in([
+        "humanoit_get_preview", "humanoit_set_preview", "humanoit_list_controls",
+        "humanoit_set_controls", "humanoit_set_pose", "humanoit_smooth_face",
+        "humanoit_measurements", "humanoit_measure_extremity", "humanoit_check_garment_motion",
+        "humanoit_capture", "humanoit_vary", "humanoit_apply_variation",
+        "humanoit_import_beard_fit", "humanoit_list_projects", "humanoit_open_project",
+        "humanoit_save_project", "humanoit_export",
+        "humanoit_fit_mesh", "humanoit_apply_fit",
+        "humanoit_head_overview", "humanoit_fit_head", "humanoit_verify_head", "humanoit_apply_head_fit",
+        "humanoit_inspect_garment_material", "humanoit_set_garment_map", "humanoit_create_garment_maps",
+        "humanoit_garment_fit_map", "humanoit_capture_garment_detail", "humanoit_inspect_sewing",
+        "humanoit_import_garment", "humanoit_bake_garment", "humanoit_garment_bake_status",
+        "humanoit_cancel_garment_bake",
+        "humanoit_wizard_poll", "humanoit_wizard_image", "humanoit_wizard_update", "humanoit_wizard_publish",
+        "humanoit_read_pattern", "humanoit_set_pattern", "humanoit_list_outfit", "humanoit_wear_garment",
+        "humanoit_set_outfit_visibility", "humanoit_adjust_garment", "humanoit_remove_garment",
+        "humanoit_list_hairstyles", "humanoit_apply_hairstyle", "humanoit_curl_hair", "humanoit_groom_hair",
+        "humanoit_measure_hair_guides", "humanoit_design_hair", "humanoit_apply_hair_design",
+        "humanoit_fit_hair_groups",
+        "humanoit_list_face_groom", "humanoit_clear_face_groom", "humanoit_paint_face_hair",
+        "humanoit_inspect", "humanoit_open_panel", "humanoit_set_hair_color", "humanoit_set_garment_color",
+    ], name)
+}
+
+@derive(Eq, Copy, Show)
+pub struct PermissionArgs {
+    pub source: bool
+    pub id: bool
+    pub point: bool
+}
+
+pub fn permission(name: str, args: PermissionArgs) -> Grant {
+    if af_in(["humanoit_measure_hair_guides", "humanoit_design_hair",
+        "humanoit_apply_hair_design", "humanoit_fit_hair_groups"], name) { return .Files }
+    if name == "humanoit_set_pose" && args.source { return .Files }
+    if name == "humanoit_inspect" { return .Inspect }
+    if name == "humanoit_inspect_sewing" { return .Files }
+    if af_in(["humanoit_capture_garment_detail"], name) ||
+        af_in(["humanoit_garment_fit_map"], name) { return .Capture }
+    if af_in(["humanoit_wizard_poll", "humanoit_wizard_image",
+        "humanoit_wizard_update", "humanoit_wizard_publish"], name) { return .Capture }
+    if (name == "humanoit_read_pattern" || name == "humanoit_set_pattern") && args.id { return .Files }
+    if af_in(["humanoit_list_hairstyles", "humanoit_apply_hairstyle",
+        "humanoit_curl_hair", "humanoit_groom_hair"], name) ||
+        af_in(["humanoit_head_overview", "humanoit_fit_head",
+        "humanoit_verify_head", "humanoit_apply_head_fit"], name) { return .Files }
+    if name == "humanoit_vary" { return .Capture }
+    if name == "humanoit_paint_face_hair" { return .Capture }
+    if name == "humanoit_check_garment_motion" || name == "humanoit_capture" ||
+        (name == "humanoit_smooth_face" && args.point) { return .Capture }
+    if name == "humanoit_import_beard_fit" || name == "humanoit_list_projects" ||
+        name == "humanoit_open_project" || name == "humanoit_save_project" ||
+        name == "humanoit_export" || name == "humanoit_fit_mesh" ||
+        name == "humanoit_apply_fit" { return .Files }
+    .Control
+}
+
+pub fn permission_of_json(name: str, args: Option<std.json.Value>) -> Grant {
+    let a = match args {
+        .Some(v) => PermissionArgs {
+            source: af_json_truthy_field(v, "source"),
+            id: af_json_truthy_field(v, "id"),
+            point: af_json_truthy_field(v, "point"),
+        },
+        .None => PermissionArgs { source: false, id: false, point: false },
+    }
+    permission(name, a)
+}
+
+pub fn wizard_needs_files(name: str, args: std.json.Value) -> bool {
+    if name != "humanoit_wizard_update" || !args.is_object() { return false }
+    let event = af_json_field(args, "event") ?? return false
+    if !event.is_object() { return false }
+    let kind = (af_json_field(event, "type") ?? return false).as_str() ?? return false
+    if kind == "scan" { return true }
+    if kind == "fitPhotos" {
+        if af_json_field(event, "refitOnCopy") is .Some(v) {
+            return v.as_bool() ?? false
+        }
+    }
+    false
+}
+
+pub fn signing_key_valid(code: str) -> bool { !code.is_empty() }
+
+// Caller supplies a one-time code; HMAC-SHA256 is provided by std.crypto.
+pub fn sign(code: str, nonce: str, role: str) -> str {
+    let message: str = ENDPOINT.clone()
+    message.push("/")
+    message.push(role)
+    message.push("/")
+    message.push(nonce)
+    let key = std.bytes.of_str(code)
+    let data = std.bytes.of_str(message)
+    let tag = std.crypto.hmac_sha256(key.view_of(), data.view_of())
+    std.enc.hex_32(tag)
+}
+
+pub fn validate_pair_input(value: std.json.Value) -> Option<std.json.Value> {
+    if !value.is_object() || !af_json_object_exact_keys(value, ["code", "port"]) { return .None }
+    let code = af_json_string_field(value, "code", 36, 36) ?? return .None
+    if !is_uuid_v4(code) { return .None }
+    let out = Vec.new<(str, std.json.Value)>()
+    out.push(("code", std.json.Value.Str(code)))
+    if af_json_field(value, "port") is .Some(port) {
+        let n = af_json_u64(port) ?? return .None
+        if n != 5867 && n != 15867 && n != 25867 { return .None }
+        out.push(("port", std.json.Value.from_u64(n)))
+    }
+    .Some(af_json_object_from(out))
+}
+
+pub fn validate_hello(value: std.json.Value) -> Option<std.json.Value> {
+    if !value.is_object() || !af_json_object_exact_keys(value, ["nonce"]) { return .None }
+    let nonce = af_json_string_field(value, "nonce", 36, 36) ?? return .None
+    if !is_uuid_v4(nonce) { return .None }
+    .Some(value.clone())
+}
+
+pub fn validate_proof(value: std.json.Value) -> Option<std.json.Value> {
+    if !value.is_object() || !af_json_object_exact_keys(value, ["signature"]) { return .None }
+    let sig = af_json_string_field(value, "signature", 64, 64) ?? return .None
+    if !is_lower_hex_64(sig) { return .None }
+    .Some(value.clone())
+}
+
+pub fn validate_request_envelope(value: std.json.Value) -> Option<std.json.Value> {
+    if !value.is_object() || !af_json_object_exact_keys(value, ["id", "name", "args", "api"]) { return .None }
+    let id = af_json_string_field(value, "id", 36, 36) ?? return .None
+    if !is_uuid_v4(id) { return .None }
+    let name = af_json_string_field(value, "name", 9, 89) ?? return .None
+    if !envelope_name(name) { return .None }
+    let args = af_json_field(value, "args") ?? return .None
+    let out = Vec.new<(str, std.json.Value)>()
+    out.push(("id", std.json.Value.Str(id)))
+    out.push(("name", std.json.Value.Str(name)))
+    out.push(("args", args))
+    if af_json_field(value, "api") is .Some(api) {
+        if !af_json_is_integer(api) { return .None }
+        let n = af_json_u64(api) ?? return .None
+        if n < 1 { return .None }
+        out.push(("api", std.json.Value.from_u64(n)))
+    }
+    .Some(af_json_object_from(out))
+}
+
+pub fn validate_request(value: std.json.Value) -> Option<std.json.Value> {
+    let envelope = validate_request_envelope(value) ?? return .None
+    let name = (af_json_field(envelope, "name") ?? return .None).as_str() ?? return .None
+    if !proto_command_exists(name) { return .None }
+    if af_json_field(value, "api") is .Some(api) {
+        if api.as_f64() is .Some(v) {
+            if v != 2.0 { return .None }
+        }
+    }
+    .Some(envelope)
+}
+
+pub fn validate_projects_state(value: std.json.Value) -> Option<std.json.Value> {
+    if !value.is_object() || !af_json_object_exact_keys(value, ["source", "writable"]) { return .None }
+    let source = af_json_field(value, "source") ?? return .None
+    let source_out = if source.is_null() {
+        std.json.Value.Null
+    } else {
+        let s = source.as_str() ?? return .None
+        if s != "browser" && s != "companion" && s != "local" { return .None }
+        std.json.Value.Str(s)
+    }
+    let writable = af_json_bool_field(value, "writable") ?? return .None
+    let out = Vec.new<(str, std.json.Value)>()
+    out.push(("source", source_out))
+    out.push(("writable", std.json.Value.Bool(writable)))
+    .Some(af_json_object_from(out))
+}
+
+pub fn validate_state(value: std.json.Value) -> Option<std.json.Value> {
+    if !value.is_object() { return .None }
+    let allowed: [str] = ["access", "panel", "engine", "busy", "busyReason", "projects", "files", "capture", "hairColor", "garments"]
+    if !af_json_object_exact_keys(value, allowed) { return .None }
+    let access = af_json_string_field(value, "access", 1, 16) ?? return .None
+    if access != "inspect" && access != "control" { return .None }
+    let panel = af_json_string_field(value, "panel", 0, 40) ?? return .None
+    let engine = af_json_string_field(value, "engine", 1, 16) ?? return .None
+    if engine != "epic" && engine != "momentum" { return .None }
+    let busy = af_json_bool_field(value, "busy") ?? return .None
+    let out = Vec.new<(str, std.json.Value)>()
+    out.push(("access", std.json.Value.Str(access)))
+    out.push(("panel", std.json.Value.Str(panel)))
+    out.push(("engine", std.json.Value.Str(engine)))
+    out.push(("busy", std.json.Value.Bool(busy)))
+    if af_json_field(value, "busyReason") is .Some(reason) {
+        let s = reason.as_str() ?? return .None
+        if af_utf16_len(s) > 180 { return .None }
+        out.push(("busyReason", std.json.Value.Str(s)))
+    }
+    if af_json_field(value, "projects") is .Some(projects) {
+        out.push(("projects", validate_projects_state(projects) ?? return .None))
+    }
+    if af_json_field(value, "files") is .Some(files) {
+        let b = files.as_bool() ?? return .None
+        out.push(("files", std.json.Value.Bool(b)))
+    }
+    if af_json_field(value, "capture") is .Some(capture) {
+        let b = capture.as_bool() ?? return .None
+        out.push(("capture", std.json.Value.Bool(b)))
+    }
+    let hair_raw = af_json_field(value, "hairColor") ?? return .None
+    if hair_raw.is_null() {
+        out.push(("hairColor", std.json.Value.Null))
+    } else {
+        let h = hair_raw.as_str() ?? return .None
+        if !is_hex_color(h) { return .None }
+        out.push(("hairColor", std.json.Value.Str(h)))
+    }
+    let garments_raw = af_json_field(value, "garments") ?? return .None
+    if !garments_raw.is_array() || garments_raw.len() > 32 { return .None }
+    let garments = std.buf.new<std.json.Value>()
+    for i in 0..garments_raw.len() {
+        let g = garments_raw.at_view(i)?.to_owned()
+        if !g.is_object() || !af_json_object_exact_keys(g, ["id", "color"]) { return .None }
+        let id = af_json_string_field(g, "id", 1, 80) ?? return .None
+        if !is_garment_id(id) { return .None }
+        let color = af_json_string_field(g, "color", 7, 7) ?? return .None
+        if !is_hex_color(color) { return .None }
+        let ge = Vec.new<(str, std.json.Value)>()
+        ge.push(("id", std.json.Value.Str(id)))
+        ge.push(("color", std.json.Value.Str(color)))
+        garments.push(af_json_object_from(ge))
+    }
+    out.push(("garments", std.json.Value.List(garments)))
+    .Some(af_json_object_from(out))
+}
+
+pub fn validate_reply(value: std.json.Value) -> Option<std.json.Value> {
+    if !value.is_object() { return .None }
+    let entries = af_json_entries(value) ?? return .None
+    let id = af_json_string_field(value, "id", 36, 36) ?? return .None
+    if !is_uuid_v4(id) { return .None }
+    let has_result = af_json_field(value, "result") is .Some(_)
+    let has_progress = af_json_field(value, "progress") is .Some(_)
+    let has_error = af_json_field(value, "error") is .Some(_)
+    let count: u64 = (if has_result { 1 } else { 0 }) + (if has_progress { 1 } else { 0 }) + (if has_error { 1 } else { 0 })
+    if count != 1 || entries.len() != 2 { return .None }
+    let out = Vec.new<(str, std.json.Value)>()
+    out.push(("id", std.json.Value.Str(id)))
+    if has_result {
+        out.push(("result", af_json_field(value, "result") ?? std.json.Value.Null))
+    } else if has_progress {
+        let p = af_json_string_field(value, "progress", 1, 180) ?? return .None
+        out.push(("progress", std.json.Value.Str(p)))
+    } else {
+        let e = af_json_field(value, "error") ?? return .None
+        let s = e.as_str() ?? return .None
+        if af_utf16_len(s) > 180 { return .None }
+        out.push(("error", std.json.Value.Str(s)))
+    }
+    .Some(af_json_object_from(out))
+}

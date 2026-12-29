@@ -81,3 +81,18 @@ test('Idle loops exactly and keeps independent blinks, glances and speech-free f
   sample(29.2)
   assert.deepEqual(sample(2.125),reference)
 })
+
+test('face CSV preserves headers, row errors, eased samples and template duration',()=>{
+  const names=['jawOpen','blink']
+  assert.equal(faceCSVTemplate(names),'time,jawOpen,blink\r\n0,0,0\r\n0.4,0.32,0\r\n0.8,0.1,0\r\n1.2000000000000002,0,0\r\n')
+  const clip=faceCSV('\ufeff"TIME", "CTRL_expressions_blink"\r\n0,0\r\n.2,1\r\n.5,0',names,'Blink')
+  assert.deepEqual(clip.face,{asset:'Blink',frames:3,fps:4,length:.5})
+  assert.equal(clip.clip.sampler()(.125).raw[1],.625)
+  for(const [file,message] of [
+    ['timecode,jawOpen\n0,0\n1,1',/First column/],
+    ['time,blink\n0,0\n1,1\n2,',/invalid sample on row 4/],
+    ['time,missing\n0,0\n1,1',/Unknown face channel missing/],
+    ['time,blink,blink\n0,0,0\n1,1,1',/occur once/],
+    ['time,blink\n0,0\n.0001,1',/exceeds 1,000 fps/],
+  ])assert.throws(()=>faceCSV(file,names),message)
+})

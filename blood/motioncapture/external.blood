@@ -1,0 +1,359 @@
+// Port of src/motion/external.js
+namespace humanoit.motioncapture
+
+@derive(Eq, Show)
+pub enum ExternalError {
+    SelfContained
+    NoSkeletalAnimation
+    MissingBone { bone: str }
+    UprightSkeleton
+}
+
+pub struct ExternalTrack {
+    pub name: str
+}
+
+pub struct ExternalClipSource {
+    pub duration: f64
+    pub tracks: Vec<ExternalTrack>
+}
+
+pub struct ExternalNode {
+    pub name: str
+    pub is_bone: bool
+    pub is_skinned_mesh: bool
+    pub is_mesh: bool
+    pub matrix_world: [f64; 16]
+    pub skeleton_bones: Vec<u64>
+    pub skeleton_inverses: Vec<[f64; 16]>
+}
+
+pub struct ExternalAsset {
+    pub file: str
+    pub resource_urls: Vec<str>
+    pub nodes: Vec<ExternalNode>
+    pub clips: Vec<ExternalClipSource>
+}
+
+pub struct ExternalClipInfo {
+    pub id: str
+    pub body: bool
+    pub external: bool
+    pub length: f64
+    pub fps: f64
+    pub frames: u64
+    pub map: Map<str, u64>
+    pub rest_quats: Map<u64, Vec<f64>>
+    pub rest_positions: Map<u64, Vec<f64>>
+    pub source_height: f64
+    pub t_pose: bool
+}
+
+priv fn ex_ascii_alpha_lower(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+}
+
+pub fn external_normalize(input: str) -> str {
+    let start: u64 = 0
+    for i in 0..input.len() {
+        let b = input.byte(i)
+        if b == ':' || b == '|' { start = i + 1 }
+    }
+    let prefix = "mixamorig"
+    if start + prefix.len() <= input.len() {
+        let matched = true
+        for i in 0..prefix.len() {
+            if ex_ascii_alpha_lower(input.byte(start + i)) != prefix.byte(i) {
+                matched = false
+            }
+        }
+        if matched {
+            start += prefix.len()
+            while start < input.len() {
+                let b = input.byte(start)
+                if b >= '0' && b <= '9' { start += 1 } else { break }
+            }
+            if start < input.len() && input.byte(start) == '_' { start += 1 }
+        }
+    }
+    let out = std.bytes.Bytes.new()
+    for i in start..input.len() {
+        let b = input.byte(i)
+        let lower = ex_ascii_alpha_lower(b)
+        if lower >= 'a' && lower <= 'z' || lower >= '0' && lower <= '9' {
+            out.push_byte(lower)
+        }
+    }
+    std.bytes.Bytes.to_str(out) ?? ""
+}
+
+pub fn external_name_table() -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = [
+        ("pelvis", "Hips"), ("spine_01", "Spine1"), ("spine_03", "Spine2"),
+        ("spine_05", "Chest"), ("neck_01", "Neck1"), ("neck_02", "Neck2"), ("head", "Head"),
+    ]
+    let sides = [("Left", "l"), ("Right", "r")]
+    let targets = ["clavicle", "upperarm", "lowerarm", "hand", "thigh", "calf", "foot", "ball"]
+    let sources = ["Shoulder", "Arm", "ForeArm", "Hand", "Leg", "Shin", "Foot", "ToeBase"]
+    for pair in sides {
+        let side = pair.0
+        let suffix = pair.1
+        for i in 0..8 {
+            let key = targets[i].clone()
+            key.push("_")
+            key.push(suffix)
+            let alias = side.clone()
+            alias.push(sources[i])
+            out.push((key, alias))
+        }
+        let digits = ["Thumb", "Index", "Middle", "Ring", "Pinky"]
+        for digit in digits {
+            for j in 1..=3u64 {
+                let lower_digit = std.text.ascii_lower_str(digit)
+                let offset = if digit == "Thumb" { j } else { j + 1 }
+                let key = lower_digit.clone()
+                key.push("_0")
+                key.push_u64(j)
+                key.push("_")
+                key.push(suffix)
+                let alias = side.clone()
+                alias.push("Hand")
+                alias.push(digit)
+                alias.push_u64(offset)
+                out.push((key, alias))
+            }
+            if digit != "Thumb" {
+                let lower_digit = std.text.ascii_lower_str(digit)
+                let key = lower_digit.clone()
+                key.push("_metacarpal_")
+                key.push(suffix)
+                let alias = side.clone()
+                alias.push("Hand")
+                alias.push(digit)
+                alias.push("1")
+                out.push((key, alias))
+            }
+        }
+    }
+    out
+}
+
+priv fn ex_ends_with(text: str, suffix: str) -> bool {
+    if suffix.len() > text.len() { return false }
+    let start = text.len() - suffix.len()
+    for i in 0..suffix.len() {
+        if text.byte(start + i) != suffix.byte(i) { return false }
+    }
+    true
+}
+
+priv fn ex_ends_with_ci(text: str, suffix: str) -> bool {
+    if suffix.len() > text.len() { return false }
+    let start = text.len() - suffix.len()
+    for i in 0..suffix.len() {
+        if ex_ascii_alpha_lower(text.byte(start + i)) != ex_ascii_alpha_lower(suffix.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn ex_replace_trailing(text: str, suffix: str, replacement: str) -> str {
+    let prefix = text[0..text.len() - suffix.len()].clone()
+    prefix.push(replacement)
+    prefix
+}
+
+priv fn ex_decompose(matrix: [f64; 16]) -> (Vec<f64>, Vec<f64>) {
+    let p: Vec<f64> = [matrix[12], matrix[13], matrix[14]]
+    let sx = (matrix[0] * matrix[0] + matrix[1] * matrix[1] + matrix[2] * matrix[2]).sqrt()
+    let sy = (matrix[4] * matrix[4] + matrix[5] * matrix[5] + matrix[6] * matrix[6]).sqrt()
+    let sz = (matrix[8] * matrix[8] + matrix[9] * matrix[9] + matrix[10] * matrix[10]).sqrt()
+    let m11 = matrix[0] / sx
+    let m12 = matrix[4] / sy
+    let m13 = matrix[8] / sz
+    let m21 = matrix[1] / sx
+    let m22 = matrix[5] / sy
+    let m23 = matrix[9] / sz
+    let m31 = matrix[2] / sx
+    let m32 = matrix[6] / sy
+    let m33 = matrix[10] / sz
+    let trace = m11 + m22 + m33
+    let mut_x: f64 = 0.0
+    let mut_y: f64 = 0.0
+    let mut_z: f64 = 0.0
+    let mut_w: f64 = 1.0
+    if trace > 0.0 {
+        let s = 0.5 / (trace + 1.0).sqrt()
+        mut_w = 0.25 / s
+        mut_x = (m32 - m23) * s
+        mut_y = (m13 - m31) * s
+        mut_z = (m21 - m12) * s
+    } else if m11 > m22 && m11 > m33 {
+        let s = 2.0 * (1.0 + m11 - m22 - m33).sqrt()
+        mut_w = (m32 - m23) / s
+        mut_x = 0.25 * s
+        mut_y = (m12 + m21) / s
+        mut_z = (m13 + m31) / s
+    } else if m22 > m33 {
+        let s = 2.0 * (1.0 + m22 - m11 - m33).sqrt()
+        mut_w = (m13 - m31) / s
+        mut_x = (m12 + m21) / s
+        mut_y = 0.25 * s
+        mut_z = (m23 + m32) / s
+    } else {
+        let s = 2.0 * (1.0 + m33 - m11 - m22).sqrt()
+        mut_w = (m21 - m12) / s
+        mut_x = (m13 + m31) / s
+        mut_y = (m23 + m32) / s
+        mut_z = 0.25 * s
+    }
+    let length = (mut_x * mut_x + mut_y * mut_y + mut_z * mut_z + mut_w * mut_w).sqrt()
+    let nx = mut_x / length
+    let ny = mut_y / length
+    let nz = mut_z / length
+    let nw = mut_w / length
+    let q: Vec<f64> = [-nx, -ny, -nz, nw]
+    (p, q)
+}
+
+pub fn read_motion(asset: ExternalAsset) -> ExternalClipInfo fails { ExternalError } {
+    for url in asset.resource_urls {
+        if !(url.starts_with("blob:") || url.starts_with("data:")) {
+            fail .SelfContained
+        }
+    }
+    let chosen: Option<ExternalClipSource> = .None
+    for clip in asset.clips {
+        if clip.duration > 0.0 {
+            for track in clip.tracks {
+                if ex_ends_with(track.name, ".quaternion") {
+                    chosen = .Some(clip.clone())
+                    break
+                }
+            }
+            if chosen is .Some(_) { break }
+        }
+    }
+    let clip = match chosen { .Some(v) => v, .None => fail .NoSkeletalAnimation }
+    if !clip.duration.is_finite() { fail .NoSkeletalAnimation }
+    let nodes_by_name: Map<str, u64> = Map.new()
+    let bind_world: Map<u64, [f64; 16]> = Map.new()
+    let fbx = ex_ends_with_ci(asset.file, ".fbx")
+    for idx in 0..asset.nodes.len() {
+        let node_name = asset.nodes[idx].name.clone()
+        if !node_name.is_empty() {
+            let key = external_normalize(node_name)
+            if !nodes_by_name.contains(key) || asset.nodes[idx].is_bone {
+                nodes_by_name.insert(key, idx)
+            }
+        }
+        if asset.nodes[idx].is_skinned_mesh && fbx {
+            for k in 0..asset.nodes[idx].skeleton_bones.len() {
+                let bone = asset.nodes[idx].skeleton_bones[k]
+                let inverse = pl_mat_invert(asset.nodes[idx].skeleton_inverses[k])
+                bind_world.insert(bone, inverse)
+            }
+        }
+        if asset.nodes[idx].is_mesh {
+            // Host loaders dispose imported geometry and materials immediately.
+        }
+    }
+    let soma = nodes_by_name.contains("leftshin")
+    let joint_map: Map<str, u64> = Map.new()
+    let table = external_name_table()
+    for pair in table {
+        let key = pair.0
+        let alias = pair.1
+        let mut_alt = alias.clone()
+        if !soma {
+            mut_alt = match alias {
+                "Spine1" => "Spine",
+                "Spine2" => "Spine1",
+                "Chest" => "Spine2",
+                "Neck1" => "Neck",
+                "Neck2" => "_",
+                _ => alias.clone(),
+            }
+            if ex_ends_with(mut_alt, "Leg") {
+                mut_alt = ex_replace_trailing(mut_alt, "Leg", "UpLeg")
+            } else if ex_ends_with(mut_alt, "Shin") {
+                mut_alt = ex_replace_trailing(mut_alt, "Shin", "Leg")
+            }
+            let has_meta = key.contains("metacarpal")
+            if has_meta {
+                mut_alt = "_"
+            } else if mut_alt.len() >= 2 {
+                let last = mut_alt.byte(mut_alt.len() - 1)
+                if last >= '0' && last <= '9' {
+                    let head = mut_alt[0..mut_alt.len() - 1].clone()
+                    let words = ["Index", "Pinky", "Middle", "Ring"]
+                    for word in words {
+                        if ex_ends_with(head, word) {
+                            let digit: i64 = last.to_i64() - 49
+                            let mut_new = head.clone()
+                            mut_new.push_i64(digit)
+                            mut_alt = mut_new
+                            break
+                        }
+                    }
+                }
+            }
+        }
+        let key_norm = external_normalize(key)
+        let alt_norm = external_normalize(mut_alt)
+        let found_key = nodes_by_name.lookup(key_norm)
+        let found: Option<u64> = match found_key {
+            .Some(v) => .Some(v),
+            .None => nodes_by_name.lookup(alt_norm),
+        }
+        match found {
+            .Some(v) => joint_map.insert(key.clone(), v),
+            .None => {},
+        }
+    }
+    let required = ["pelvis", "thigh_l", "thigh_r", "calf_l", "calf_r", "foot_l", "foot_r", "head"]
+    for key in required {
+        if !joint_map.contains(key) { fail .MissingBone { bone: key.clone() } }
+    }
+    let rest_positions: Map<u64, Vec<f64>> = Map.new()
+    let rest_quats: Map<u64, Vec<f64>> = Map.new()
+    for key in joint_map.keys_view() {
+        let node_index = joint_map.lookup(key) ?? 0
+        let matrix = match bind_world.lookup(node_index) {
+            .Some(m) => m,
+            .None => asset.nodes[node_index].matrix_world,
+        }
+        let decomposed = ex_decompose(matrix)
+        rest_positions.insert(node_index, decomposed.0.clone())
+        rest_quats.insert(node_index, decomposed.1.clone())
+    }
+    let pelvis_node = joint_map.lookup("pelvis") ?? 0
+    let foot_l_node = joint_map.lookup("foot_l") ?? 0
+    let hip = rest_positions.lookup(pelvis_node) ?? Vec.new()
+    let foot_l = rest_positions.lookup(foot_l_node) ?? Vec.new()
+    let source_height = hip[1] - foot_l[1]
+    if !(source_height > 1e-4) { fail .UprightSkeleton }
+    let t_pose: bool = match joint_map.lookup("hand_l") {
+        .Some(hand) => match joint_map.lookup("upperarm_l") {
+            .Some(upper) => {
+                let hp = rest_positions.lookup(hand) ?? Vec.new()
+                let up = rest_positions.lookup(upper) ?? Vec.new()
+                hp[1] > up[1] - source_height * 0.16
+            },
+            .None => false,
+        },
+        .None => false,
+    }
+    let pos: u64 = 0
+    let found_dot = false
+    for i in 0..asset.file.len() {
+        if asset.file.byte(i) == '.' { pos = i; found_dot = true }
+    }
+    let id = if found_dot { asset.file[0..pos].clone() } else { asset.file.clone() }
+    ExternalClipInfo {
+        id, body: true, external: true, length: clip.duration, fps: 30.0,
+        frames: (clip.duration * 30.0 + 0.5).floor().to_u64() + 1,
+        map: joint_map, rest_quats, rest_positions, source_height, t_pose,
+    }
+}

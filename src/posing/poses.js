@@ -1,8 +1,9 @@
+import {request} from '../blood.js'
 // Joint deltas in degrees about the fitted local axes. X runs down a limb,
 // Y controls abduction and Z bends the elbow and knee in the DNA frames.
 import {templates,templateRotations} from './templates.js'
 const rad=Math.PI/180
-export const poseIds=['a','t','relaxed','stride','squat','contrapposto','reach',...Object.keys(templates)]
+export const poseIds=request('ik.pose_ids')
 import {prepareLegs} from './legs.js'
 export function configure(data){
   const names=data.jointNames,legs=prepareLegs(data)
@@ -100,4 +101,3 @@ export function configure(data){
     }
   }
 }
-

@@ -188,6 +188,9 @@ test('a ZIP contains editable Blood, a Bloodshot film and a portable image timel
   for(const files of [native,web]){
     assert.deepEqual(Object.keys(files).sort(),members.sort())
     const workspace=text(files['native/workspace.blood'])
+    const checkout=readFileSync(new URL('../../workspace.blood',import.meta.url),'utf8')
+    const pinLine=checkout.match(/toolchain: "[0-9.]+"/)?.[0]
+    assert.ok(pinLine&&workspace.includes(pinLine),'exported studio compiler pin matches this checkout')
     const studio=text(files['native/blood/studio/package.blood'])
     const lock=text(files['native/package.lock'])
     const pin=/rev: "([0-9a-f]{40})"/.exec(studio)?.[1]

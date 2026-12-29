@@ -1,0 +1,546 @@
+// Port of services/package-convert.mjs
+namespace humanoit.catalog
+
+pub const ANATOMY_ARCHIVE_URL_STRING: str = "https://dbarchive.biosciencedbc.jp/data/bodyparts3d/20130619/isa_BP3D_4.0_obj_99.zip"
+pub const INFLATE_LIMIT: u64 = 4_000_000
+pub const SURFACE_EXTRA_BYTES: u64 = 180
+
+pub struct SurfaceSpec {
+    pub name: str
+    pub id: str
+    pub offset: u64
+    pub size: u64
+    pub sha256: str
+}
+
+pub struct Vertex {
+    pub x: f64
+    pub y: f64
+    pub z: f64
+}
+
+pub struct ObjSurface {
+    pub name: str
+    pub vertices: Vec<Vertex>
+    pub indices: Vec<u64>
+}
+
+pub struct SurfaceOutcome {
+    pub surface: Option<ObjSurface>
+    pub progress: Vec<u64>
+    pub error: Option<Error>
+}
+
+pub struct RangeResponse {
+    pub status: u64
+    pub content_range: Option<str>
+    pub chunks: Vec<Vec<u8>>
+}
+
+pub struct ReadSurfacesOutcome {
+    pub surfaces: Vec<ObjSurface>
+    pub error: Option<Error>
+}
+
+pub struct SimplifiedMesh {
+    pub name: str
+    pub indices: Vec<u64>
+}
+
+pub struct AtlasConvertOutcome {
+    pub bytes: Option<Vec<u8>>
+    pub data_json: Option<str>
+    pub error: Option<Error>
+}
+
+pub struct LegOutcome {
+    pub bytes: Option<Vec<u8>>,
+    pub error: Option<Error>,
+}
+
+pub struct CompactedMesh {
+    pub remap: Vec<u64>
+    pub count: u64
+    pub indices: Vec<u64>
+}
+
+priv fn pc_parse_f64(text: str) -> f64 {
+    let value = std.num.parse_f64(text) ?? return std.f64.NAN
+    value
+}
+
+priv fn pc_vertex_index(text: str) -> Option<u64> {
+    // OBJ faces use one-based vertex IDs, optionally followed by /uv/normal.
+    let token = text.split("/")[0]
+    let index = std.num.parse_u64(token) ?? return .None
+    if index == 0 { return .None }
+    .Some(index - 1)
+}
+
+priv fn pc_valid_indices(indices: [u64], vertices: u64) -> bool {
+    if indices.len() % 3 != 0 { return false }
+    for index in indices { if index >= vertices { return false } }
+    true
+}
+
+priv fn pc_tokens(line: str) -> Vec<str> {
+    let result: Vec<str> = []
+    let trimmed = line.trim()
+    let start: u64 = 0
+    let at: u64 = 0
+    while at < trimmed.len() {
+        let b = trimmed.byte(at)
+        let space = b == ' ' || b == '\t' || b == '\r' || b == '\n' || b == 11 || b == 12
+        if space {
+            if at > start { result.push(trimmed[start..at].clone()) }
+            at += 1
+            start = at
+        } else {
+            at += 1
+        }
+    }
+    if at > start { result.push(trimmed[start..at].clone()) }
+    result
+}
+
+pub fn parse_obj_surface(name: str, bytes: [u8], expected_sha: str, assert_id: str) -> ObjSurface fails { Error } {
+    if sha256_hex(bytes) != expected_sha { fail .Setup { text: assert_id.clone() } }
+    let text = std.text.from_utf8(bytes.to_vec()) catch { _ => fail .Setup { text: "Invalid OBJ text." } }
+    let vertices: Vec<Vertex> = []
+    let indices: Vec<u64> = []
+    for line in text.split("\n") {
+        if line.starts_with("v ") {
+            let tokens = pc_tokens(line)
+            if tokens.len() < 4 { fail .Setup { text: "Invalid OBJ vertex." } }
+            let x = pc_parse_f64(tokens[1])
+            let y = pc_parse_f64(tokens[2])
+            let z = pc_parse_f64(tokens[3])
+            if !x.is_finite() || !y.is_finite() || !z.is_finite() {
+                fail .Setup { text: "Invalid OBJ vertex." }
+            }
+            vertices.push(Vertex { x, y, z })
+        }
+        if line.starts_with("f ") {
+            let tokens = pc_tokens(line)
+            if tokens.len() != 4 { fail .Setup { text: "Invalid OBJ face." } }
+            for i in 1..4 {
+                indices.push(pc_vertex_index(tokens[i]) ?? fail .Setup { text: "Invalid OBJ index." })
+            }
+        }
+    }
+    if !pc_valid_indices(indices, vertices.len()) { fail .Setup { text: "Invalid OBJ index." } }
+    ObjSurface { name: name.clone(), vertices, indices }
+}
+
+priv fn pc_byte_at(bytes: [u8], at: u64) -> u8 {
+    if at < bytes.len() { bytes[at] } else { 0 }
+}
+
+priv fn pc_read_u16_le(bytes: [u8], at: u64) -> u64 {
+    pc_byte_at(bytes, at).to_u64() + pc_byte_at(bytes, at + 1).to_u64() * 256
+}
+
+priv fn pc_read_u32_le(bytes: [u8], at: u64) -> u64 {
+    let value: u64 = 0
+    for i in 0..4 {
+        value += pc_byte_at(bytes, at + i).to_u64() << (i * 8)
+    }
+    value
+}
+
+pub fn decode_surface_range(spec: SurfaceSpec, response: RangeResponse) -> SurfaceOutcome {
+    let progress: Vec<u64> = []
+    if spec.size > INFLATE_LIMIT || spec.offset >= ANATOMY_ARCHIVE_BYTES ||
+        spec.size + SURFACE_EXTRA_BYTES >= ANATOMY_ARCHIVE_BYTES - spec.offset {
+        return SurfaceOutcome {
+            surface: .None, progress,
+            error: .Some(.Setup { text: "Invalid surface byte range." }),
+        }
+    }
+    let range = "${spec.offset}-${spec.offset + spec.size + SURFACE_EXTRA_BYTES}"
+    if response.status != 206 {
+        return SurfaceOutcome {
+            surface: .None, progress,
+            error: .Some(.Setup { text: "Range download unavailable. Supply verified OBJ files." }),
+        }
+    }
+    let expected_range = "bytes $range/${ANATOMY_ARCHIVE_BYTES}"
+    let range_ok = if response.content_range is .Some(value) {
+        value == expected_range
+    } else { false }
+    if !range_ok {
+        return SurfaceOutcome {
+            surface: .None, progress,
+            error: .Some(.Setup { text: "Range download unavailable. Supply verified OBJ files." }),
+        }
+    }
+    let part_len = spec.size + SURFACE_EXTRA_BYTES + 1
+    let part = Vec.filled<u8>(part_len, 0)
+    let written: u64 = 0
+    let total: u64 = 0
+    for chunk in response.chunks {
+        if written + chunk.len() > part_len {
+            return SurfaceOutcome {
+                surface: .None, progress,
+                error: .Some(.Setup { text: "Range response overflow." }),
+            }
+        }
+        for i in 0..chunk.len() {
+            part[written + i] = chunk[i]
+        }
+        written += chunk.len()
+        total += chunk.len()
+        progress.push(total)
+    }
+    if written != part_len {
+        return SurfaceOutcome {
+            surface: .None, progress,
+            error: .Some(.Setup { text: "Range response incomplete." }),
+        }
+    }
+    if pc_read_u32_le(part, 0) != 0x04034b50 {
+        return SurfaceOutcome {
+            surface: .None, progress,
+            error: .Some(.Setup { text: "Wrong ZIP record, check release" }),
+        }
+    }
+    let name_len = pc_read_u16_le(part, 26)
+    let extra_len = pc_read_u16_le(part, 28)
+    let start = 30 + name_len + extra_len
+    if start + spec.size > part.len() {
+        return SurfaceOutcome {
+            surface: .None, progress,
+            error: .Some(.Setup { text: "Range response incomplete." }),
+        }
+    }
+    let expected_name = "isa_BP3D_4.0_obj_99/${spec.id}.obj"
+    let name_text = std.text.from_utf8(part[30..30 + name_len].to_vec()) ?? ""
+    if name_text != expected_name {
+        return SurfaceOutcome {
+            surface: .None, progress,
+            error: .Some(.Setup { text: "Wrong ZIP member." }),
+        }
+    }
+    let raw = std.compress.deflate.inflate_raw(part[start..start + spec.size], INFLATE_LIMIT) ?? return SurfaceOutcome {
+        surface: .None, progress,
+        error: .Some(.Setup { text: "Invalid compressed OBJ record." }),
+    }
+    let surface = parse_obj_surface(spec.name, raw, spec.sha256, spec.id) catch { error => return SurfaceOutcome {
+        surface: .None, progress, error: .Some(error),
+    } }
+    SurfaceOutcome { surface: .Some(surface), progress, error: .None }
+}
+
+pub fn read_surfaces_local(specs: Vec<SurfaceSpec>, local: Vec<VirtualBlob>) -> ReadSurfacesOutcome {
+    let surfaces: Vec<ObjSurface> = []
+    for spec in specs {
+        let file_name = "${spec.id}.obj"
+        let found: Option<Vec<u8>> = .None
+        for blob in local {
+            if blob.name == file_name { found = .Some(blob.bytes.clone()) }
+        }
+        let .Some(bytes) = found else {
+            return ReadSurfacesOutcome { surfaces: surfaces.clone(), error: .Some(.MissingPrivateFile) }
+        }
+        let parsed = parse_obj_surface(spec.name, bytes, spec.sha256, spec.id) catch { error => return ReadSurfacesOutcome {
+            surfaces: surfaces.clone(), error: .Some(.Setup { text: "OBJ parse failed: ${error_text(error)}" }),
+        } }
+        surfaces.push(parsed)
+    }
+    ReadSurfacesOutcome { surfaces, error: .None }
+}
+
+pub fn read_surfaces_network(specs: Vec<SurfaceSpec>, responses: Vec<RangeResponse>) -> ReadSurfacesOutcome {
+    let surfaces: Vec<ObjSurface> = []
+    let index: u64 = 0
+    for spec in specs {
+        if index >= responses.len() {
+            return ReadSurfacesOutcome { surfaces: surfaces.clone(), error: .Some(.Setup { text: "Missing range response." }) }
+        }
+        let outcome = decode_surface_range(spec, responses[index].clone())
+        if outcome.error is .Some(error) {
+            return ReadSurfacesOutcome { surfaces: surfaces.clone(), error: .Some(error) }
+        }
+        let .Some(surface) = outcome.surface else {
+            return ReadSurfacesOutcome { surfaces: surfaces.clone(), error: .Some(.Setup { text: "Surface decode failed." }) }
+        }
+        surfaces.push(surface)
+        index += 1
+    }
+    ReadSurfacesOutcome { surfaces, error: .None }
+}
+
+pub fn sphere_center(vertices: Vec<Vertex>, side: f64) -> [f64; 3] {
+    let a: Vec<Vec<f64>> = []
+    for i in 0..4 {
+        a.push(Vec.filled<f64>(5, 0.0))
+    }
+    for vertex in vertices {
+        if vertex.x * side > 0.0 {
+            let v = [vertex.x * 2.0, vertex.y * 2.0, vertex.z * 2.0, 1.0,
+                vertex.x * vertex.x + vertex.y * vertex.y + vertex.z * vertex.z]
+            for i in 0..4 {
+                for j in 0..5 {
+                    a[i][j] += v[i] * v[j]
+                }
+            }
+        }
+    }
+    for i in 0..4 {
+        let d = a[i][i]
+        for j in i..5 {
+            a[i][j] = a[i][j] / d
+        }
+        for k in 0..4 {
+            if k != i {
+                let scale = a[k][i]
+                for j in i..5 {
+                    a[k][j] = a[k][j] - scale * a[i][j]
+                }
+            }
+        }
+    }
+    [a[0][4], a[1][4], a[2][4]]
+}
+
+pub fn compact_mesh(indices: Vec<u64>) -> CompactedMesh {
+    let max_index: u64 = 0
+    for index in indices {
+        // Even the shortest OBJ vertex consumes more than one byte.
+        if index >= INFLATE_LIMIT { return CompactedMesh { remap: [], count: 0, indices: [] } }
+        if index > max_index { max_index = index }
+    }
+    let vertices = max_index + 1
+    let remap = Vec.filled<u64>(vertices, 4294967295)
+    let count: u64 = 0
+    for index in indices {
+        if remap[index] == 4294967295 {
+            remap[index] = count
+            count += 1
+        }
+    }
+    let remapped: Vec<u64> = []
+    for index in indices {
+        remapped.push(remap[index])
+    }
+    CompactedMesh { remap, count, indices: remapped }
+}
+
+priv fn pc_js_round(value: f64) -> f64 {
+    (value + 0.5).floor()
+}
+
+priv fn pc_find_simplified(meshes: Vec<SimplifiedMesh>, name: str) -> Option<Vec<u64>> {
+    for mesh in meshes {
+        if mesh.name == name { return .Some(mesh.indices.clone()) }
+    }
+    .None
+}
+
+pub fn convert_atlas_from_surfaces(parts: Vec<ObjSurface>, simplified: Vec<SimplifiedMesh>) -> AtlasConvertOutcome {
+    if parts.len() < 2 {
+        return AtlasConvertOutcome { bytes: .None, data_json: .None, error: .Some(.Setup { text: "Missing sclera surfaces." }) }
+    }
+    let left = sphere_center(parts[0].vertices.clone(), 1.0)
+    let right = sphere_center(parts[1].vertices.clone(), -1.0)
+    let cx = (left[0] + right[0]) / 2.0
+    let cy = (left[1] + right[1]) / 2.0
+    let cz = (left[2] + right[2]) / 2.0
+    let entries: Vec<(str, str)> = []
+    for part_index in 2..parts.len() {
+        let part = parts[part_index].clone()
+        let welded: Vec<Vertex> = []
+        let lookup = Map.new<str, u64>()
+        let ids: Vec<u64> = []
+        for vertex in part.vertices.clone() {
+            let key = "${vertex.x},${vertex.y},${vertex.z}"
+            let found = lookup.lookup(key)
+            if found is .Some(index) {
+                ids.push(index)
+            } else {
+                let index = welded.len()
+                lookup.insert(key, index)
+                welded.push(vertex.clone())
+                ids.push(index)
+            }
+        }
+        let points: Vec<f32> = []
+        for vertex in welded {
+            let mapped_x = vertex.x - cx
+            let mapped_y = vertex.z - cz
+            let mapped_z = cy - vertex.y
+            points.push(mapped_x.to_f32())
+            points.push(mapped_y.to_f32())
+            points.push(mapped_z.to_f32())
+        }
+        let tris: Vec<u64> = []
+        for index in part.indices.clone() {
+            if index >= ids.len() { return AtlasConvertOutcome { bytes: .None, data_json: .None, error: .Some(.Setup { text: "Invalid OBJ index." }) } }
+            tris.push(ids[index])
+        }
+        let source_indices: Vec<u64> = if part.name.ends_with("Maxilla") {
+            tris.clone()
+        } else {
+            match pc_find_simplified(simplified, part.name) {
+                .Some(indices) => indices,
+                .None => return AtlasConvertOutcome {
+                    bytes: .None, data_json: .None,
+                    error: .Some(.Setup { text: "Missing mesh optimizer result for ${part.name}." }),
+                },
+            }
+        }
+        if source_indices.is_empty() || !pc_valid_indices(source_indices, welded.len()) {
+            return AtlasConvertOutcome {
+                bytes: .None, data_json: .None,
+                error: .Some(.Setup { text: "Invalid optimized mesh indices." }),
+            }
+        }
+        let compacted = compact_mesh(source_indices)
+        if compacted.count == 0 || compacted.count >= 65536 {
+            return AtlasConvertOutcome { bytes: .None, data_json: .None, error: .Some(.Setup { text: "Assertion failed." }) }
+        }
+        let mut_points_ok = true
+        for value in points {
+            let wide = value.to_f64().abs()
+            if !(wide < 127.0) { mut_points_ok = false }
+        }
+        if !mut_points_ok {
+            return AtlasConvertOutcome { bytes: .None, data_json: .None, error: .Some(.Setup { text: "Assertion failed." }) }
+        }
+        let count = compacted.count
+        let faces = compacted.indices
+        let buffer_len = 2 * (count * 3 + faces.len())
+        let buffer = Vec.filled<u8>(buffer_len, 0)
+        for i in 0..compacted.remap.len() {
+            let new_index = compacted.remap[i]
+            if new_index < count {
+                for j in 0..3 {
+                    let point = points[3 * i + j].to_f64()
+                    let rounded = pc_js_round(point * 256.0)
+                    let signed = rounded.to_i64()
+                    let encoded = if signed < 0 { (65536 + signed).to_u64() } else { signed.to_u64() }
+                    let at = 6 * new_index + 2 * j
+                    buffer[at] = (encoded & 255).to_u8()
+                    buffer[at + 1] = ((encoded >> 8) & 255).to_u8()
+                }
+            }
+        }
+        for j in 0..faces.len() {
+            let face = faces[j]
+            let at = 6 * count + 2 * j
+            buffer[at] = (face & 255).to_u8()
+            buffer[at + 1] = ((face >> 8) & 255).to_u8()
+        }
+        let deflated = std.compress.deflate.deflate_level(buffer, 9)
+        let b64 = std.enc.base64_str(deflated, .Standard)
+        let value = "[$count,${std.json.encode(b64)}]"
+        entries.push((part.name.clone(), value))
+    }
+    let parts_json: Vec<str> = []
+    for (name, value) in entries {
+        parts_json.push("${std.json.encode(name.clone())}:$value")
+    }
+    let json = "{${std.text.join(parts_json, ",")}}"
+    AtlasConvertOutcome { bytes: .Some(std.bytes.of_str(json)), data_json: .Some(json), error: .None }
+}
+
+pub fn convert_atlas_local(specs: Vec<SurfaceSpec>, local: Vec<VirtualBlob>, simplified: Vec<SimplifiedMesh>) -> AtlasConvertOutcome {
+    let read = read_surfaces_local(specs, local)
+    if read.error is .Some(error) {
+        return AtlasConvertOutcome { bytes: .None, data_json: .None, error: .Some(error) }
+    }
+    convert_atlas_from_surfaces(read.surfaces, simplified)
+}
+
+pub fn convert_leg_from_surfaces(parts: Vec<ObjSurface>) -> LegOutcome {
+    let chunks = std.bytes.Bytes.new()
+    chunks.push_str("LEG1")
+    for part in parts {
+        let ids: Vec<u64> = []
+        let lookup = Map.new<str, u64>()
+        if !pc_valid_indices(part.indices, part.vertices.len()) {
+            return LegOutcome { bytes: .None, error: .Some(.Setup { text: "Invalid OBJ index." }) }
+        }
+        let coords: Vec<i64> = []
+        for vertex in part.vertices.clone() {
+            let px = pc_js_round(vertex.x * 32.0)
+            let py = pc_js_round(vertex.z * 32.0)
+            let pz = pc_js_round(-vertex.y * 32.0)
+            if !px.is_finite() || !py.is_finite() || !pz.is_finite() ||
+                px < -32768.0 || px >= 32768.0 || py < -32768.0 || py >= 32768.0 ||
+                pz < -32768.0 || pz >= 32768.0 {
+                return LegOutcome { bytes: .None, error: .Some(.Setup { text: "Assertion failed." }) }
+            }
+            let ix = px.to_i64()
+            let iy = py.to_i64()
+            let iz = pz.to_i64()
+            let key = "$ix,$iy,$iz"
+            let found = lookup.lookup(key)
+            if found is .Some(index) {
+                ids.push(index)
+            } else {
+                let index = coords.len() / 3
+                lookup.insert(key, index)
+                coords.push(ix)
+                coords.push(iy)
+                coords.push(iz)
+                ids.push(index)
+            }
+        }
+        let faces: Vec<u64> = []
+        let j: u64 = 0
+        while j + 2 < part.indices.len() {
+            let a = ids[part.indices[j]]
+            let b = ids[part.indices[j + 1]]
+            let c = ids[part.indices[j + 2]]
+            if a != b && a != c && b != c {
+                faces.push(a)
+                faces.push(b)
+                faces.push(c)
+            }
+            j += 3
+        }
+        let n = coords.len() / 3
+        if n == 0 || n > 65535 || faces.is_empty() {
+            return LegOutcome { bytes: .None, error: .Some(.Setup { text: "Assertion failed." }) }
+        }
+        let record_len = 8 + 2 * (coords.len() + faces.len())
+        let record = Vec.filled<u8>(record_len, 0)
+        record[0] = (n & 255).to_u8()
+        record[1] = ((n >> 8) & 255).to_u8()
+        record[2] = ((n >> 16) & 255).to_u8()
+        record[3] = ((n >> 24) & 255).to_u8()
+        let face_count = faces.len()
+        record[4] = (face_count & 255).to_u8()
+        record[5] = ((face_count >> 8) & 255).to_u8()
+        record[6] = ((face_count >> 16) & 255).to_u8()
+        record[7] = ((face_count >> 24) & 255).to_u8()
+        for i in 0..coords.len() {
+            let value = coords[i]
+            let encoded = if value < 0 { (65536 + value).to_u64() } else { value.to_u64() }
+            let at = 8 + 2 * i
+            record[at] = (encoded & 255).to_u8()
+            record[at + 1] = ((encoded >> 8) & 255).to_u8()
+        }
+        for i in 0..faces.len() {
+            let value = faces[i]
+            let at = 8 + 2 * (coords.len() + i)
+            record[at] = (value & 255).to_u8()
+            record[at + 1] = ((value >> 8) & 255).to_u8()
+        }
+        chunks.push_str(part.name)
+        chunks.push_byte(0)
+        chunks.push_bytes(record)
+    }
+    let raw = std.bytes.Bytes.into_vec(move chunks)
+    let deflated = std.compress.deflate.deflate_level(raw, 9)
+    LegOutcome { bytes: .Some(deflated), error: .None }
+}
+
+pub fn convert_leg_local(specs: Vec<SurfaceSpec>, local: Vec<VirtualBlob>) -> LegOutcome {
+    let read = read_surfaces_local(specs, local)
+    if read.error is .Some(error) {
+        return LegOutcome { bytes: .None, error: .Some(error) }
+    }
+    convert_leg_from_surfaces(read.surfaces)
+}

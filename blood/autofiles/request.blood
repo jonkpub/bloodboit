@@ -1,0 +1,523 @@
+// Port of src/automation/protocol.js
+// JSON request dispatcher for the autofiles package.
+namespace humanoit.autofiles
+
+pub fn request(operation: str, input: [u8]) -> Option<str> {
+    let text = std.text.from_utf8_slice(input) ?? return .None
+    let payload = af_json_parse(text) ?? return .None
+    if !payload.is_object() { return .None }
+    let result = req_dispatch(operation, payload) ?? return .None
+    .Some(std.json.encode(result))
+}
+
+priv fn req_str(obj: std.json.Value, key: str, max: u64) -> Option<str> {
+    let s = af_json_field(obj, key)?.as_str() ?? return .None
+    if af_utf16_len(s) > max { return .None }
+    .Some(s)
+}
+
+priv fn req_opt_str(obj: std.json.Value, key: str, max: u64) -> Option<Option<str>> {
+    match af_json_field(obj, key) {
+        .Some(v) => {
+            if v.is_null() { return .Some(.None) }
+            let s = v.as_str() ?? return .None
+            if af_utf16_len(s) > max { return .None }
+            .Some(.Some(s))
+        },
+        .None => .Some(.None),
+    }
+}
+
+priv fn req_u64(obj: std.json.Value, key: str, max: u64) -> Option<u64> {
+    let v = af_json_field(obj, key)?
+    let n = af_json_u64(v) ?? return .None
+    if n > max { return .None }
+    .Some(n)
+}
+
+priv fn req_opt_u64(obj: std.json.Value, key: str, max: u64) -> Option<Option<u64>> {
+    match af_json_field(obj, key) {
+        .Some(v) => {
+            if v.is_null() { return .Some(.None) }
+            let n = af_json_u64(v) ?? return .None
+            if n > max { return .None }
+            .Some(.Some(n))
+        },
+        .None => .Some(.None),
+    }
+}
+
+priv fn req_bool(obj: std.json.Value, key: str) -> Option<bool> {
+    .Some(af_json_field(obj, key)?.as_bool() ?? return .None)
+}
+
+priv fn req_bool_or(obj: std.json.Value, key: str, fallback: bool) -> Option<bool> {
+    match af_json_field(obj, key) {
+        .Some(v) => .Some(v.as_bool() ?? return .None),
+        .None => .Some(fallback),
+    }
+}
+
+priv fn req_json_error(message: str) -> std.json.Value {
+    let out = Vec.new<(str, std.json.Value)>()
+    out.push(("ok", std.json.Value.Bool(false)))
+    out.push(("error", std.json.Value.Str(message.clone())))
+    af_json_object_from(out)
+}
+
+priv fn req_valid(value: Option<std.json.Value>) -> std.json.Value {
+    let out = Vec.new<(str, std.json.Value)>()
+    match value {
+        .Some(v) => {
+            out.push(("valid", std.json.Value.Bool(true)))
+            out.push(("value", v.clone()))
+        },
+        .None => out.push(("valid", std.json.Value.Bool(false))),
+    }
+    af_json_object_from(out)
+}
+
+priv fn req_step_name(step: VariationStep) -> str {
+    match step {
+        .LoadBody => "loadBody",
+        .EnableHead => "enableHead",
+        .EnableCreator => "enableCreator",
+        .PrepareDefinition => "prepareDefinition",
+        .Calculate => "calculate",
+        .CaptureBranch => "captureBranch",
+        .Done => "done",
+    }
+}
+
+priv fn req_variation_decision(decision: VariationDecision) -> std.json.Value {
+    let out = Vec.new<(str, std.json.Value)>()
+    match decision {
+        .Step { step } => {
+            out.push(("status", std.json.Value.Str("step")))
+            out.push(("step", std.json.Value.Str(req_step_name(step))))
+        },
+        .Done => {
+            out.push(("status", std.json.Value.Str("done")))
+        },
+        .Failed { message } => {
+            out.push(("status", std.json.Value.Str("failed")))
+            out.push(("message", std.json.Value.Str(message.clone())))
+        },
+    }
+    af_json_object_from(out)
+}
+
+priv fn req_tool_defs(value: std.json.Value) -> Option<Vec<ToolDefinition>> {
+    if !value.is_array() || value.len() > 512 { return .None }
+    let defs = Vec.new<ToolDefinition>()
+    for i in 0..value.len() {
+        let item = value.at_view(i)?.to_owned()
+        if !item.is_object() { return .None }
+        let name = req_str(item, "name", 128) ?? return .None
+        let description = req_str(item, "description", 8192) ?? return .None
+        let input_schema = af_json_field(item, "inputSchema") ?? return .None
+        if !input_schema.is_object() { return .None }
+        let output_schema: Option<std.json.Value> = match af_json_field(item, "outputSchema") {
+            .Some(v) => if v.is_object() { .Some(v) } else { return .None },
+            .None => .None,
+        }
+        let has_image = req_bool_or(item, "hasOutputImage", false) ?? return .None
+        let read_only = req_bool_or(item, "readOnly", false) ?? return .None
+        defs.push(ToolDefinition {
+            name, description, input_schema, output_schema,
+            has_output_image: has_image, read_only,
+        })
+    }
+    .Some(defs)
+}
+
+priv fn req_dispatch(operation: str, payload: std.json.Value) -> Option<std.json.Value> {
+    match operation {
+        "permission" => {
+            let name = req_str(payload, "name", 128) ?? return .None
+            let args = af_json_field(payload, "args")
+            let grant = permission_of_json(name, args)
+            let out = Vec.new<(str, std.json.Value)>()
+            out.push(("grant", std.json.Value.Str(grant_name(grant))))
+            .Some(af_json_object_from(out))
+        },
+        "wizard_needs_files" => {
+            let name = req_str(payload, "name", 128) ?? return .None
+            let args = af_json_field(payload, "args") ?? std.json.Value.Null
+            let needed = wizard_needs_files(name, args)
+            let out = Vec.new<(str, std.json.Value)>()
+            out.push(("needed", std.json.Value.Bool(needed)))
+            .Some(af_json_object_from(out))
+        },
+        "sign" => {
+            let code = req_str(payload, "code", 256) ?? return .None
+            let nonce = req_str(payload, "nonce", 128) ?? return .None
+            let role = req_str(payload, "role", 32) ?? return .None
+            if code.is_empty() || nonce.is_empty() || role.is_empty() { return .None }
+            let out = Vec.new<(str, std.json.Value)>()
+            out.push(("signature", std.json.Value.Str(sign(code, nonce, role))))
+            .Some(af_json_object_from(out))
+        },
+        "preview_file" => {
+            let mime = req_str(payload, "mimeType", 32) ?? return .None
+            if mime != "image/png" && mime != "image/jpeg" && mime != "image/webp" { return .None }
+            let data = req_str(payload, "data", WIZARD_MAX_ENCODED * 2) ?? return .None
+            let slot = req_str(payload, "slot", 80) ?? return .None
+            let file = preview_file(mime, data, slot)
+            let bytes = std.buf.new<std.json.Value>()
+            for i in 0..file.bytes.len() {
+                bytes.push(std.json.Value.from_u64(file.bytes[i].to_u64()))
+            }
+            let out = Vec.new<(str, std.json.Value)>()
+            out.push(("ok", std.json.Value.Bool(file.ok)))
+            out.push(("error", std.json.Value.Str(file.error)))
+            out.push(("mimeType", std.json.Value.Str(file.mime_type)))
+            out.push(("name", std.json.Value.Str(file.name)))
+            out.push(("bytes", std.json.Value.List(bytes)))
+            .Some(af_json_object_from(out))
+        },
+        "collect_chunk" => {
+            let stored: Option<UploadPending> = match af_json_field(payload, "stored") {
+                .None => .None,
+                .Some(v) => {
+                    if v.is_null() { .None } else {
+                        if !v.is_object() { return .None }
+                        let key = req_str(v, "key", 512) ?? return .None
+                        let data = req_str(v, "data", WIZARD_MAX_ENCODED) ?? return .None
+                        .Some(UploadPending { key, data })
+                    }
+                },
+            }
+            let wizard_id = req_str(payload, "wizardId", 64) ?? return .None
+            let revision = req_u64(payload, "revision", 9007199254740991) ?? return .None
+            let node_id = req_str(payload, "nodeId", 80) ?? return .None
+            let slot = req_str(payload, "slot", 80) ?? return .None
+            let chunk_obj = af_json_field(payload, "chunk") ?? return .None
+            if !chunk_obj.is_object() { return .None }
+            let mime = req_str(chunk_obj, "mimeType", 32) ?? return .None
+            let offset = req_u64(chunk_obj, "offset", WIZARD_MAX_ENCODED) ?? return .None
+            let data = req_str(chunk_obj, "data", WIZARD_CHUNK_CHARS) ?? return .None
+            let final = req_bool(chunk_obj, "final") ?? return .None
+            let result = collect_chunk(stored, wizard_id, revision, node_id, slot,
+                ChunkInput { mime_type: mime, offset, data, final })
+            let out = Vec.new<(str, std.json.Value)>()
+            match result {
+                .Pending { pending, next_offset } => {
+                    out.push(("status", std.json.Value.Str("pending")))
+                    let pe = Vec.new<(str, std.json.Value)>()
+                    pe.push(("key", std.json.Value.Str(pending.key)))
+                    pe.push(("data", std.json.Value.Str(pending.data)))
+                    out.push(("pending", af_json_object_from(pe)))
+                    out.push(("nextOffset", std.json.Value.from_u64(next_offset)))
+                },
+                .Complete { mime_type, data } => {
+                    out.push(("status", std.json.Value.Str("complete")))
+                    out.push(("mimeType", std.json.Value.Str(mime_type)))
+                    out.push(("data", std.json.Value.Str(data)))
+                },
+                .Failed { message } => {
+                    out.push(("status", std.json.Value.Str("failed")))
+                    out.push(("error", std.json.Value.Str(message)))
+                },
+            }
+            .Some(af_json_object_from(out))
+        },
+        "control_input" => {
+            let tool = req_str(payload, "tool", 64) ?? return .None
+            if !(controls_operation(tool) is .Some(_)) { return .None }
+            let value = af_json_field(payload, "input") ?? return .None
+            if !value.is_object() { return .None }
+            .Some(req_valid(validate_control_input(tool, value)))
+        },
+        "file_input" => {
+            let tool = req_str(payload, "tool", 64) ?? return .None
+            let known = tool == "humanoit_import_beard_fit" || tool == "humanoit_list_projects" ||
+                tool == "humanoit_open_project" || tool == "humanoit_save_project" ||
+                tool == "humanoit_export"
+            if !known { return .None }
+            let value = af_json_field(payload, "input") ?? return .None
+            if !value.is_object() { return .None }
+            .Some(req_valid(validate_file_input(tool, value)))
+        },
+        "wizard_input" => {
+            let tool = req_str(payload, "tool", 64) ?? return .None
+            let known = tool == "humanoit_wizard_poll" || tool == "humanoit_wizard_image" ||
+                tool == "humanoit_wizard_update" || tool == "humanoit_wizard_publish"
+            if !known { return .None }
+            let value = af_json_field(payload, "input") ?? return .None
+            if !value.is_object() { return .None }
+            .Some(req_valid(wizard_validate_input(tool, value)))
+        },
+        "validate_event" => {
+            let event = af_json_field(payload, "event") ?? return .None
+            if !event.is_object() { return .None }
+            .Some(req_valid(wizard_event(event)))
+        },
+        "editor_authorize" => {
+            let flags_value = af_json_field(payload, "flags") ?? return .None
+            if !flags_value.is_object() { return .None }
+            let dialog_name = match req_opt_str(flags_value, "dialog", 16) ?? return .None {
+                .Some(s) => s,
+                .None => "none",
+            }
+            let dialog: OpenDialog = if dialog_name == "none" { .None }
+                else if dialog_name == "generic" { .Generic }
+                else if dialog_name == "settings" { .Settings }
+                else { return .None }
+            let flags = EditorFlags {
+                dialog,
+                loading: req_bool_or(flags_value, "loading", false) ?? return .None,
+                active_project_name: req_bool_or(flags_value, "activeProjectName", false) ?? return .None,
+                clothing_baking: req_bool_or(flags_value, "clothingBaking", false) ?? return .None,
+                clothing_draft: req_bool_or(flags_value, "clothingDraft", false) ?? return .None,
+                hair_preview: req_bool_or(flags_value, "hairPreview", false) ?? return .None,
+                comparing: req_bool_or(flags_value, "comparing", false) ?? return .None,
+                pending: req_bool_or(flags_value, "pending", false) ?? return .None,
+            }
+            let access_name = req_str(payload, "access", 16) ?? return .None
+            let access = parse_editor_access(access_name) ?? return .None
+            let name = req_str(payload, "name", 128) ?? return .None
+            let input = af_json_field(payload, "input") ?? return .None
+            if !input.is_object() { return .None }
+            let options_value = af_json_field(payload, "options") ?? return .None
+            if !options_value.is_object() { return .None }
+            let options = EditorOptions {
+                capture: req_bool_or(options_value, "capture", false) ?? return .None,
+                files: req_bool_or(options_value, "files", false) ?? return .None,
+            }
+            let outcome = try {
+                let a = authorize_editor_command(flags, access, name, input, options)?
+                let out = Vec.new<(str, std.json.Value)>()
+                out.push(("ok", std.json.Value.Bool(true)))
+                out.push(("grant", std.json.Value.Str(grant_name(a.grant))))
+                match a.handler_group {
+                    .Some(group) => out.push(("handler", std.json.Value.Str(group))),
+                    .None => out.push(("handler", std.json.Value.Null)),
+                }
+                af_json_object_from(out)
+            } catch {
+                EditorError { message } => req_json_error(message),
+            }
+            .Some(outcome)
+        },
+        "project_page" => {
+            let rows_raw = af_json_field(payload, "rows") ?? return .None
+            if !rows_raw.is_array() || rows_raw.len() > 100000 { return .None }
+            let rows = Vec.new<ProjectRow>()
+            for i in 0..rows_raw.len() {
+                let file = rows_raw.at_view(i)?.to_owned().as_str() ?? return .None
+                if !fp_valid(file) { return .None }
+                rows.push(ProjectRow { file })
+            }
+            let offset = req_u64(payload, "offset", 9007199254740991) ?? return .None
+            let current = req_opt_str(payload, "current", 255) ?? return .None
+            let page = list_project_page(rows, offset, current)
+            let files = std.buf.new<std.json.Value>()
+            for i in 0..page.files.len() { files.push(std.json.Value.Str(page.files[i].clone())) }
+            let out = Vec.new<(str, std.json.Value)>()
+            out.push(("files", std.json.Value.List(files)))
+            match page.next_offset {
+                .Some(n) => out.push(("nextOffset", std.json.Value.from_u64(n))),
+                .None => out.push(("nextOffset", std.json.Value.Null)),
+            }
+            match page.current {
+                .Some(c) => out.push(("current", std.json.Value.Str(c))),
+                .None => out.push(("current", std.json.Value.Null)),
+            }
+            .Some(af_json_object_from(out))
+        },
+        "save_plan" => {
+            let name = req_opt_str(payload, "name", 80) ?? return .None
+            let expected = req_opt_str(payload, "expectedFile", 255) ?? return .None
+            let mode_name = req_opt_str(payload, "mode", 16) ?? return .None
+            let mode: Option<SaveMode> = match mode_name {
+                .None => .None,
+                .Some(s) => if s == "autosave" { .Some(.Autosave) }
+                    else if s == "flush" { .Some(.Flush) }
+                    else if s == "checkpoint" { .Some(.Checkpoint) }
+                    else { return .None },
+            }
+            let current = req_opt_str(payload, "current", 255) ?? return .None
+            let versioned = req_bool(payload, "versioned") ?? return .None
+            let outcome = try {
+                let p = plan_save(name, expected, mode, current, versioned)?
+                let action = match p.action {
+                    .QueueAutosave => "autosave",
+                    .Flush => "flush",
+                    .Save => "save",
+                    .Checkpoint => "checkpoint",
+                }
+                let out = Vec.new<(str, std.json.Value)>()
+                out.push(("ok", std.json.Value.Bool(true)))
+                out.push(("action", std.json.Value.Str(action)))
+                match p.name {
+                    .Some(n) => out.push(("name", std.json.Value.Str(n))),
+                    .None => out.push(("name", std.json.Value.Null)),
+                }
+                out.push(("expectedFile", std.json.Value.Str(p.expected_file)))
+                af_json_object_from(out)
+            } catch {
+                FileFailure { message, .. } => req_json_error(message),
+            }
+            .Some(outcome)
+        },
+        "projection_key" => {
+            let world_raw = af_json_field(payload, "world") ?? return .None
+            let proj_raw = af_json_field(payload, "projection") ?? return .None
+            if !world_raw.is_array() || world_raw.len() != 16 ||
+                !proj_raw.is_array() || proj_raw.len() != 16 { return .None }
+            let world = Vec.filled<f64>(16, 0.0)
+            let proj = Vec.filled<f64>(16, 0.0)
+            for i in 0..16 {
+                let w = world_raw.at_view(i)?.to_owned().as_f64() ?? return .None
+                let p = proj_raw.at_view(i)?.to_owned().as_f64() ?? return .None
+                if !w.is_finite() || !p.is_finite() { return .None }
+                world[i] = w
+                proj[i] = p
+            }
+            let width = req_u64(payload, "width", 100000) ?? return .None
+            let height = req_u64(payload, "height", 100000) ?? return .None
+            if width == 0 || height == 0 { return .None }
+            let key = projection_key(world.view_of(), proj.view_of(), width, height)
+            let out = Vec.new<(str, std.json.Value)>()
+            out.push(("key", std.json.Value.Str(key)))
+            .Some(af_json_object_from(out))
+        },
+        "capture_plan" => {
+            let args_raw = af_json_field(payload, "args") ?? return .None
+            if !args_raw.is_object() { return .None }
+            let args_valid = validate_capture_input(args_raw) ?? return .None
+            let capture_args = CaptureArgs {
+                width: req_u64(args_valid, "width", 2048) ?? return .None,
+                height: req_u64(args_valid, "height", 2048) ?? return .None,
+                angle: req_str(args_valid, "angle", 32) ?? return .None,
+                focus: req_str(args_valid, "focus", 32) ?? return .None,
+                side: req_str(args_valid, "side", 16) ?? return .None,
+            }
+            let references = req_bool_or(payload, "referencesActive", false) ?? return .None
+            let spin = req_bool_or(payload, "spin", false) ?? return .None
+            let motion = req_bool_or(payload, "motionActive", false) ?? return .None
+            let outcome = try {
+                capture_views_precheck(capture_args.angle, references, spin, motion)?
+                let plan = capture_plan_with_spin(CaptureArgs {
+                    width: capture_args.width, height: capture_args.height,
+                    angle: capture_args.angle.clone(), focus: capture_args.focus.clone(),
+                    side: capture_args.side.clone(),
+                }, spin)
+                let tiles = std.buf.new<std.json.Value>()
+                for i in 0..plan.tiles.len() {
+                    let t = plan.tiles[i].clone()
+                    let te = Vec.new<(str, std.json.Value)>()
+                    te.push(("direction", std.json.Value.Str(t.direction)))
+                    te.push(("focusDirection", std.json.Value.Str(t.focus_direction)))
+                    te.push(("rotate45", std.json.Value.Bool(t.rotate_45)))
+                    te.push(("x", std.json.Value.from_u64(t.x)))
+                    tiles.push(af_json_object_from(te))
+                }
+                let out = Vec.new<(str, std.json.Value)>()
+                out.push(("ok", std.json.Value.Bool(true)))
+                out.push(("current", std.json.Value.Bool(plan.current)))
+                out.push(("angleCount", std.json.Value.from_u64(plan.angle_count)))
+                out.push(("tileWidth", std.json.Value.from_u64(plan.tile_width)))
+                out.push(("aspect", std.json.Value.from_f64(plan.aspect)))
+                out.push(("tiles", std.json.Value.List(tiles)))
+                out.push(("saveView", std.json.Value.Bool(plan.save_view)))
+                out.push(("restoreView", std.json.Value.Bool(plan.restore_view)))
+                out.push(("turntableAfter", std.json.Value.Bool(plan.turntable_after)))
+                af_json_object_from(out)
+            } catch {
+                ControlsError { message } => req_json_error(message),
+            }
+            .Some(outcome)
+        },
+        "variation_transition" => {
+            let start = req_bool_or(payload, "start", true) ?? return .None
+            // Steps after loadBody may omit the original layer count.
+            let layers = if af_json_field(payload, "layers").is_some() {
+                req_u64(payload, "layers", 1000000) ?? return .None
+            } else { 0 }
+            let ctx = VariationContext {
+                file_present: req_bool_or(payload, "filePresent", false) ?? return .None,
+                layers,
+                face_attachment: req_bool_or(payload, "faceAttachment", false) ?? return .None,
+                body_head_direct: req_bool_or(payload, "bodyHeadDirect", false) ?? return .None,
+                head_identity: req_bool_or(payload, "headIdentity", false) ?? return .None,
+                muscle_definition: req_bool_or(payload, "muscleDefinition", false) ?? return .None,
+                definition_field: req_bool_or(payload, "definitionField", false) ?? return .None,
+                athletic_runtime: req_bool_or(payload, "athleticRuntime", false) ?? return .None,
+                positions_finite: req_bool_or(payload, "positionsFinite", true) ?? return .None,
+                anime_face: req_bool_or(payload, "animeFace", true) ?? return .None,
+            }
+            if start {
+                .Some(req_variation_decision(variation_start(ctx)))
+            } else {
+                let step_name = req_opt_str(payload, "step", 32) ?? return .None
+                let step: VariationStep = match step_name {
+                    .Some(s) => {
+                        if s == "loadBody" { .LoadBody }
+                        else if s == "enableHead" { .EnableHead }
+                        else if s == "enableCreator" { .EnableCreator }
+                        else if s == "prepareDefinition" { .PrepareDefinition }
+                        else if s == "calculate" { .Calculate }
+                        else if s == "captureBranch" { .CaptureBranch }
+                        else { return .None }
+                    },
+                    .None => return .None,
+                }
+                let host_error = req_opt_str(payload, "hostError", 512) ?? return .None
+                let guard_error = req_opt_str(payload, "guardError", 512) ?? return .None
+                .Some(req_variation_decision(variation_on_result(ctx, step, host_error, guard_error)))
+            }
+        },
+        "guide_paths" => {
+            let paths = guide_paths()
+            let items = std.buf.new<std.json.Value>()
+            for i in 0..paths.len() {
+                let entry = paths[i].clone()
+                let e = Vec.new<(str, std.json.Value)>()
+                e.push(("name", std.json.Value.Str(entry.0)))
+                e.push(("path", std.json.Value.Str(entry.1)))
+                items.push(af_json_object_from(e))
+            }
+            .Some(std.json.Value.List(items))
+        },
+        "tool_catalog" => {
+            let defs_raw = af_json_field(payload, "defs") ?? return .None
+            let defs = req_tool_defs(defs_raw) ?? return .None
+            let state_schema = af_json_field(payload, "stateSchema") ?? return .None
+            if !state_schema.is_object() { return .None }
+            .Some(tool_catalog_json(defs, state_schema))
+        },
+        "live_catalog" => {
+            let pages_raw = af_json_field(payload, "pages") ?? return .None
+            if !pages_raw.is_array() || pages_raw.len() > 64 { return .None }
+            let pages = Vec.new<GuidePage>()
+            for i in 0..pages_raw.len() {
+                let item = pages_raw.at_view(i)?.to_owned()
+                if !item.is_object() { return .None }
+                let path = req_str(item, "path", 255) ?? return .None
+                let text = req_str(item, "text", 2 * 1024 * 1024) ?? return .None
+                pages.push(GuidePage { path, text })
+            }
+            let defs_raw = af_json_field(payload, "defs") ?? return .None
+            let defs = req_tool_defs(defs_raw) ?? return .None
+            let state_schema = af_json_field(payload, "stateSchema") ?? return .None
+            if !state_schema.is_object() { return .None }
+            let brief = match req_opt_str(payload, "hairBrief", 8192) ?? return .None {
+                .Some(s) => s,
+                .None => hair_brief(),
+            }
+            .Some(live_catalog_json(pages, defs, state_schema, brief))
+        },
+        "wizard_poll_transform" => {
+            let result = af_json_field(payload, "result") ?? return .None
+            if !result.is_object() { return .None }
+            let files = req_bool_or(payload, "files", false) ?? return .None
+            let now = req_u64(payload, "now", 9007199254740991) ?? return .None
+            let hints = af_json_field(payload, "hints") ?? return .None
+            if !hints.is_object() { return .None }
+            transform_poll_result(result, files, now, hints)
+        },
+        _ => request_file_decision(operation, payload),
+    }
+}

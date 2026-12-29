@@ -1,0 +1,409 @@
+// Port of src/presets/epic.js
+// Pure geometry helpers mirroring src/character/morph.js, src/epic/bind.js,
+// src/epic/regions.js, src/epic/shape.js, src/epic/tapes.js and src/math/mesh.js.
+namespace humanoit.presets
+
+priv fn geo_f32(value: f64) -> f64 {
+    value.to_f32().to_f64()
+}
+
+pub fn surface_coordinate(positions: [f32], anchor: SurfaceAnchor, axis: u64) -> f64 {
+    if !anchor.blended {
+        let at = 3 * anchor.vertex + axis
+        if at >= positions.len() { return std.f64.NAN }
+        return positions[at].to_f64()
+    }
+    let vi = 3 * anchor.vertex + axis
+    let ai = 3 * anchor.a + axis
+    let bi = 3 * anchor.b + axis
+    if vi >= positions.len() || ai >= positions.len() || bi >= positions.len() {
+        return std.f64.NAN
+    }
+    let x = positions[vi].to_f64()
+    let y = positions[ai].to_f64()
+    let z = positions[bi].to_f64()
+    x + anchor.u * (y - x) + anchor.w * (z - x)
+}
+
+pub fn deform(body: Body, raw: [f32]) -> Vec<f32> {
+    let out = Vec.filled<f32>(body.base.len(), 0.0)
+    let count = body.basis_offsets.len()
+    if count < 2 { return out }
+    let mut_i: u64 = 0
+    while mut_i + 1 < count {
+        let base3 = 3 * mut_i
+        let mut_x: f64 = 0.0
+        let mut_y: f64 = 0.0
+        let mut_z: f64 = 0.0
+        let start = body.basis_offsets[mut_i]
+        let end = body.basis_offsets[mut_i + 1]
+        let mut_j = start
+        while mut_j < end {
+            let channel = body.basis_ids[mut_j]
+            let weight = if channel < raw.len() { raw[channel].to_f64() } else { std.f64.NAN }
+            let offset = 3 * mut_j
+            let vx = body.basis[offset].to_f64()
+            let vy = body.basis[offset + 1].to_f64()
+            let vz = body.basis[offset + 2].to_f64()
+            mut_x = geo_f32(mut_x + geo_f32(weight * vx))
+            mut_y = geo_f32(mut_y + geo_f32(weight * vy))
+            mut_z = geo_f32(mut_z + geo_f32(weight * vz))
+            mut_j += 1
+        }
+        if base3 + 2 < body.base.len() {
+            out[base3] = (body.base[base3].to_f64() + mut_x).to_f32()
+            out[base3 + 1] = (body.base[base3 + 1].to_f64() + mut_y).to_f32()
+            out[base3 + 2] = (body.base[base3 + 2].to_f64() + mut_z).to_f32()
+        }
+        mut_i += 1
+    }
+    out
+}
+
+pub fn core_joints(body: Body, raw: [f32]) -> Vec<f32> {
+    let p = body.joint_base.clone()
+    let shape_count = body.shape_count
+    let n = if raw.len() > shape_count { raw.len() - shape_count } else { 0 }
+    for i in 0..p.len() {
+        let mut_q = p[i].to_f64()
+        for k in 0..n {
+            let at = i * n + k
+            if at < body.joint_basis.len() && shape_count + k < raw.len() {
+                mut_q += body.joint_basis[at].to_f64() * raw[shape_count + k].to_f64()
+            }
+        }
+        p[i] = mut_q.to_f32()
+    }
+    return p
+}
+
+pub fn residuals(body: Body, frame: Frame) -> ResidualOffset fails { PresetError } {
+    if frame.blend_state is .Some(state) { return state.clone() }
+    if frame.raw.len() != BODY_RAW ||
+        frame.rest_positions.len() != BODY_VERTICES * 3 ||
+        frame.rest_joints.len() != BODY_JOINTS * 3 {
+        fail .BlendingRequiresIdentity
+    }
+    if body.contours.is_empty() || body.contours[0].vertex.is_empty() {
+        fail .BlendingRequiresIdentity
+    }
+    let scale = frame.scale
+    let mut_p = deform(body, frame.raw)
+    let mut_j = core_joints(body, frame.raw)
+    let heel = body.contours[0].vertex[0] * 3 + 1
+    let floor = if frame.floor is .Some(value) {
+        value
+    } else {
+        frame.rest_positions[heel].to_f64().abs() < 0.00001
+    }
+    let lift = if floor { mut_p[heel].to_f64() } else { 0.0 }
+    let cm = 100.0 / scale
+    for i in 0..mut_p.len() {
+        let y = if i % 3 == 1 { lift } else { 0.0 }
+        mut_p[i] = (frame.rest_positions[i].to_f64() * cm + y - mut_p[i].to_f64()).to_f32()
+    }
+    for i in 0..mut_j.len() {
+        let y = if i % 3 == 1 { lift } else { 0.0 }
+        mut_j[i] = (frame.rest_joints[i].to_f64() * cm + y - mut_j[i].to_f64()).to_f32()
+    }
+    for bind in body.surface {
+        let joint = bind.joint
+        for k in 0..3 {
+            let at = 3 * joint + k
+            if at < mut_j.len() && at < frame.rest_joints.len() {
+                let surface = surface_coordinate(frame.rest_positions, bind.anchor, k)
+                mut_j[at] = (cm * (frame.rest_joints[at].to_f64() - surface)).to_f32()
+            }
+        }
+    }
+    ResidualOffset { v: mut_p, j: mut_j, seam: [], scale, floor }
+}
+
+pub fn reconstruct(
+    body: Body,
+    raw: [f32],
+    offset: ResidualOffset,
+    positions: [f32],
+    strength: f64,
+) -> Reconstituted {
+    let mut_p = Vec.filled<f32>(positions.len(), 0.0)
+    for i in 0..positions.len() { mut_p[i] = positions[i] }
+    let mut_j = core_joints(body, raw)
+    for k in 0..mut_p.len() {
+        if k < offset.v.len() {
+            mut_p[k] = (mut_p[k].to_f64() + strength * offset.v[k].to_f64()).to_f32()
+        }
+    }
+    for k in 0..offset.seam.len() {
+        if k < mut_p.len() {
+            mut_p[k] = (mut_p[k].to_f64() + offset.seam[k].to_f64()).to_f32()
+        }
+    }
+    for k in 0..mut_j.len() {
+        if k < offset.j.len() {
+            mut_j[k] = (mut_j[k].to_f64() + strength * offset.j[k].to_f64()).to_f32()
+        }
+    }
+    let initial = mut_j.clone()
+    for dependent in body.dependent {
+        let j = dependent.joint
+        for k in 0..3 {
+            let mut_q: f64 = 0.0
+            for term in dependent.terms {
+                let at = 3 * term.joint + k
+                if at < initial.len() {
+                    mut_q += initial[at].to_f64() * term.weight.to_f64()
+                }
+            }
+            if 3 * j + k < mut_j.len() {
+                mut_j[3 * j + k] = mut_q.to_f32()
+            }
+        }
+    }
+    for bind in body.surface {
+        let j = bind.joint
+        for k in 0..3 {
+            let at = 3 * j + k
+            if at < mut_j.len() {
+                let surface = surface_coordinate(mut_p, bind.anchor, k)
+                let delta = if at < offset.j.len() { offset.j[at].to_f64() } else { 0.0 }
+                mut_j[at] = (surface + strength * delta).to_f32()
+            }
+        }
+    }
+    let scale = offset.scale
+    let heel = if !body.contours.is_empty() && !body.contours[0].vertex.is_empty() {
+        body.contours[0].vertex[0] * 3 + 1
+    } else { 0 }
+    let mut_y: f64 = 0.0
+    if offset.floor && heel < mut_p.len() {
+        mut_y = geo_f32(mut_p[heel].to_f64() * scale)
+    }
+    for i in 0..mut_p.len() {
+        let y = if i % 3 == 1 { mut_y } else { 0.0 }
+        mut_p[i] = (geo_f32(mut_p[i].to_f64() * scale) - y).to_f32()
+    }
+    for i in 3..mut_j.len() {
+        let y = if i % 3 == 1 { mut_y } else { 0.0 }
+        mut_j[i] = ((geo_f32(mut_j[i].to_f64() * scale) - y) * 0.01).to_f32()
+    }
+    for i in 0..3 {
+        if i < mut_j.len() { mut_j[i] = 0.0 }
+    }
+    Reconstituted { positions: mut_p, rest_joints: mut_j }
+}
+
+pub fn reconstruct_from(body: Body, raw: [f32], offset: ResidualOffset) -> Reconstituted {
+    let positions = deform(body, raw)
+    reconstruct(body, raw, offset, positions, 1.0)
+}
+
+pub fn without_residual(body: Body, raw: [f32], offset: ResidualOffset) -> Reconstituted {
+    let zero_v = Vec.filled<f32>(offset.v.len(), 0.0)
+    let zero_j = Vec.filled<f32>(offset.j.len(), 0.0)
+    let without = ResidualOffset {
+        v: zero_v,
+        j: zero_j,
+        seam: offset.seam.clone(),
+        scale: offset.scale,
+        floor: offset.floor,
+    }
+    let frame = reconstruct_from(body, raw, without)
+    let rest_positions = Vec.filled<f32>(frame.positions.len(), 0.0)
+    for i in 0..frame.positions.len() {
+        rest_positions[i] = (frame.positions[i].to_f64() * 0.01).to_f32()
+    }
+    Reconstituted { positions: rest_positions, rest_joints: frame.rest_joints }
+}
+
+pub fn mesh_normals(positions: [f32], triangles: [u32]) -> Vec<f32> {
+    let p = Vec.filled<f64>(positions.len(), 0.0)
+    for i in 0..positions.len() { p[i] = positions[i].to_f64() }
+    let out = Vec.filled<f32>(positions.len(), 0.0)
+    let faces = triangles.len() / 3
+    for face in 0..faces {
+        let i = 3 * triangles[3 * face].to_u64()
+        let j = 3 * triangles[3 * face + 1].to_u64()
+        let k = 3 * triangles[3 * face + 2].to_u64()
+        if i + 2 >= p.len() || j + 2 >= p.len() || k + 2 >= p.len() { continue }
+        let ax = p[j] - p[i]
+        let ay = p[j + 1] - p[i + 1]
+        let az = p[j + 2] - p[i + 2]
+        let bx = p[k] - p[i]
+        let by = p[k + 1] - p[i + 1]
+        let bz = p[k + 2] - p[i + 2]
+        let x = ay * bz - az * by
+        let y = az * bx - ax * bz
+        let z = ax * by - ay * bx
+        for v in [i, j, k] {
+            if v + 2 >= out.len() { continue }
+            out[v] = (out[v].to_f64() + x).to_f32()
+            out[v + 1] = (out[v + 1].to_f64() + y).to_f32()
+            out[v + 2] = (out[v + 2].to_f64() + z).to_f32()
+        }
+    }
+    let vertices = out.len() / 3
+    for v in 0..vertices {
+        let at = 3 * v
+        let x = out[at].to_f64()
+        let y = out[at + 1].to_f64()
+        let z = out[at + 2].to_f64()
+        let length = (x * x + y * y + z * z).sqrt()
+        let inv = if length > 0.0 { 1.0 / length } else { 1.0 }
+        out[at] = (x * inv).to_f32()
+        out[at + 1] = (y * inv).to_f32()
+        out[at + 2] = (z * inv).to_f32()
+    }
+    return out
+}
+
+pub fn extent_axis(pos: [f32], axis: u64) -> (f64, f64) {
+    let mut_lo = std.f64.INFINITY
+    let mut_hi = std.f64.NEG_INFINITY
+    let mut_i = axis
+    while mut_i < pos.len() {
+        let value = pos[mut_i].to_f64()
+        if value < mut_lo { mut_lo = value }
+        if value > mut_hi { mut_hi = value }
+        mut_i += 3
+    }
+    return (mut_lo, mut_hi)
+}
+
+pub fn sample_points(tape: [TapeSample], p: [f32], scale: f64) -> Vec<f32> {
+    let values = Vec.filled<f32>(3 * tape.len(), 0.0)
+    let mut_shift: u64 = 0
+    for sample in tape {
+        let pi = 3 * sample.i
+        let pj = 3 * sample.j
+        let pk = 3 * sample.k
+        for q in 0..3 {
+            let a = if pi + q < p.len() { p[pi + q].to_f64() } else { std.f64.NAN }
+            let b = if pj + q < p.len() { p[pj + q].to_f64() } else { std.f64.NAN }
+            let c = if pk + q < p.len() { p[pk + q].to_f64() } else { std.f64.NAN }
+            values[mut_shift] = ((a * sample.a + b * sample.b + c * sample.c) * scale).to_f32()
+            mut_shift += 1
+        }
+    }
+    return values
+}
+
+pub fn read_measures(body: Body, samples: [Vec<TapeSample>], p: [f32], raw: [f32]) -> Vec<f64> {
+    let out = Vec.filled<f64>(body.contours.len(), 0.0)
+    for i in 0..body.contours.len() {
+        let def = body.contours[i]
+        if def.kind == "Semantic" {
+            let mut_score: f64 = 0.0
+            for j in 0..raw.len() {
+                if j < def.weights.len() {
+                    mut_score += def.weights[j] * raw[j].to_f64()
+                }
+            }
+            out[i] = mut_score
+            continue
+        }
+        if i >= samples.len() {
+            out[i] = 0.0
+            continue
+        }
+        let pts = sample_points(samples[i], p, 1.0)
+        if def.kind == "Axis" {
+            if pts.len() > 4 {
+                out[i] = pts[4].to_f64() - pts[1].to_f64()
+            } else {
+                out[i] = 0.0
+            }
+            continue
+        }
+        let mut_length: f64 = 0.0
+        let mut_q: u64 = 3
+        while mut_q < pts.len() {
+            let dx = pts[mut_q].to_f64() - pts[mut_q - 3].to_f64()
+            let dy = pts[mut_q + 1].to_f64() - pts[mut_q - 2].to_f64()
+            let dz = pts[mut_q + 2].to_f64() - pts[mut_q - 1].to_f64()
+            mut_length += (dx * dx + dy * dy + dz * dz).sqrt()
+            mut_q += 3
+        }
+        out[i] = mut_length
+    }
+    return out
+}
+
+pub fn tape_samples(body: Body, _p: [f32], _normals: [f32]) -> Vec<Vec<TapeSample>> {
+    let out: Vec<Vec<TapeSample>> = []
+    for contour in body.contours {
+        let tape: Vec<TapeSample> = []
+        if contour.kind == "Semantic" {
+            out.push(tape)
+            continue
+        }
+        if contour.kind == "IndexedLine" || contour.kind == "Axis" {
+            if !contour.anchors.is_empty() {
+                out.push(contour.anchors.clone())
+                continue
+            }
+            for v in contour.vertex {
+                tape.push(TapeSample { i: v, j: v, k: v, a: 1.0, b: 0.0, c: 0.0 })
+            }
+            out.push(tape)
+            continue
+        }
+        if !contour.anchors.is_empty() {
+            out.push(contour.anchors.clone())
+            continue
+        }
+        for v in contour.vertex {
+            tape.push(TapeSample { i: v, j: v, k: v, a: 1.0, b: 0.0, c: 0.0 })
+        }
+        out.push(tape)
+    }
+    return out
+}
+
+pub fn ungrounded_height(body: Body, raw: [f32]) -> f64 {
+    if body.contours.is_empty() || body.contours[0].vertex.is_empty() { return 0.0 }
+    let i = body.contours[0].vertex[0]
+    let mut_y: f64 = 0.0
+    if i + 1 < body.basis_offsets.len() {
+        let start = body.basis_offsets[i]
+        let end = body.basis_offsets[i + 1]
+        for j in start..end {
+            let offset = 3 * j + 1
+            if offset < body.basis.len() && j < body.basis_ids.len() {
+                let channel = body.basis_ids[j]
+                let r = if channel < raw.len() { raw[channel].to_f64() } else { std.f64.NAN }
+                let term = geo_f32(body.basis[offset].to_f64() * r)
+                mut_y = geo_f32(mut_y + term)
+            }
+        }
+    }
+    let base_y = if 3 * i + 1 < body.base.len() { body.base[3 * i + 1].to_f64() } else { 0.0 }
+    0.01 * geo_f32(base_y + mut_y)
+}
+
+pub fn project_rest(
+    body: Body,
+    positions: [f32],
+    joints: [f32],
+    raw: [f32],
+    scale: f64,
+    floor: bool,
+) -> (Vec<f32>, Vec<f32>) fails { PresetError } {
+    if !(scale > 0.0 && scale.is_finite()) { fail .InvalidStoredScale }
+    let y = if floor { 0.0 } else { ungrounded_height(body, raw) }
+    let out_positions = Vec.filled<f32>(positions.len(), 0.0)
+    for k in 0..positions.len() {
+        let shift = if k % 3 == 1 { y } else { 0.0 }
+        out_positions[k] = (scale * (positions[k].to_f64() + shift)).to_f32()
+    }
+    let out_joints = Vec.filled<f32>(joints.len(), 0.0)
+    for k in 0..joints.len() {
+        if k < 3 {
+            out_joints[k] = joints[k]
+        } else {
+            let shift = if k % 3 == 1 { y } else { 0.0 }
+            out_joints[k] = (scale * (joints[k].to_f64() + shift)).to_f32()
+        }
+    }
+    return (out_positions, out_joints)
+}

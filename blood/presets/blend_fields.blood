@@ -1,0 +1,321 @@
+// Port of src/presets/epic.js
+// Regional blend fields and face/head composition from src/epic/regions.js.
+namespace humanoit.presets
+
+priv fn bf_f32(value: f64) -> f64 {
+    value.to_f32().to_f64()
+}
+
+priv fn bf_lerp(value: f64, target: f64, alpha: f64) -> f64 {
+    bf_f32(value + bf_f32(bf_f32(alpha) * bf_f32(bf_f32(target) - value)))
+}
+
+pub fn blend_lerp(value: f64, target: f64, alpha: f64) -> f64 {
+    bf_lerp(value, target, alpha)
+}
+
+priv fn bf_seam_at(values: [f32], at: u64) -> f64 {
+    if at < values.len() { values[at].to_f64() } else { 0.0 }
+}
+
+pub fn blend_fields(
+    masks: RegionMasks,
+    source_raw: [f32],
+    base: ResidualOffset,
+    active: [ActiveSource],
+    selection: Selection,
+    kind: str,
+) -> ResidualOffset {
+    let shape = kind != "Skeleton"
+    let skeleton = kind != "Shape"
+    let raw = source_raw.to_vec()
+    let v = base.v.clone()
+    let j = base.j.clone()
+    let mut_has_seam = base.seam.len() > 0
+    if shape {
+        for entry in active {
+            if entry.offset.seam.len() > 0 { mut_has_seam = true }
+        }
+    }
+    let seam = if mut_has_seam {
+        Vec.filled<f32>(v.len(), 0.0)
+    } else {
+        []
+    }
+    for i in 0..base.seam.len() {
+        if i < seam.len() { seam[i] = base.seam[i] }
+    }
+    let mut_scale = bf_f32(base.scale)
+    for name in selection.regions {
+        let lookup = region_row(masks, name)
+        let .Some(row) = lookup else { continue }
+        for entry in active {
+            let alpha = bf_f32(entry.alpha.to_f64())
+            if skeleton {
+                for channel in row.skeleton {
+                    let i = channel
+                    if i < raw.len() && i < entry.file.raw.len() {
+                        raw[i] = bf_lerp(raw[i].to_f64(), entry.file.raw[i].to_f64(), alpha).to_f32()
+                    }
+                }
+                for joint in row.joints {
+                    let start = 3 * joint
+                    for i in start..start + 3 {
+                        if i < j.len() && i < entry.offset.j.len() && i < base.j.len() {
+                            let delta = bf_f32(alpha * bf_f32(
+                                entry.offset.j[i].to_f64() - base.j[i].to_f64()))
+                            j[i] = (j[i].to_f64() + delta).to_f32()
+                        }
+                    }
+                }
+            }
+            if shape {
+                for channel in row.shape {
+                    let i = channel
+                    if i < raw.len() && i < entry.file.raw.len() {
+                        raw[i] = bf_lerp(raw[i].to_f64(), entry.file.raw[i].to_f64(), alpha).to_f32()
+                    }
+                }
+                let end = row.offset + row.count
+                let mut_k = row.offset
+                while mut_k < end {
+                    if mut_k < masks.weights.len() && mut_k < masks.ids.len() {
+                        let w = bf_f32(alpha * masks.weights[mut_k].to_f64())
+                        let start = 3 * masks.ids[mut_k].to_u64()
+                        for i in start..start + 3 {
+                            if i < v.len() && i < entry.offset.v.len() && i < base.v.len() {
+                                let delta = bf_f32(w * bf_f32(
+                                    entry.offset.v[i].to_f64() - base.v[i].to_f64()))
+                                v[i] = (v[i].to_f64() + delta).to_f32()
+                            }
+                            if mut_has_seam && i < seam.len() {
+                                let delta = bf_f32(w * bf_f32(
+                                    bf_seam_at(entry.offset.seam, i) - bf_seam_at(base.seam, i)))
+                                seam[i] = (seam[i].to_f64() + delta).to_f32()
+                            }
+                        }
+                    }
+                    mut_k += 1
+                }
+            }
+        }
+    }
+    if selection.global && skeleton {
+        for entry in active {
+            mut_scale = bf_lerp(mut_scale, entry.offset.scale, entry.alpha.to_f64())
+        }
+    }
+    ResidualOffset { raw, v, j, seam, scale: mut_scale, floor: base.floor }
+}
+
+pub fn face_mixture(frame: Frame) -> Vec<FaceWeight> {
+    if !frame.face_mixture.is_empty() { return frame.face_mixture.clone() }
+    let name = if frame.face_id is .Some(id) { id.clone() } else { "neutral" }
+    [FaceWeight { name, weight: 1.0 }]
+}
+
+priv fn bf_weight(out: [FaceWeight], name: str) -> Option<u64> {
+    for i in 0..out.len() {
+        if out[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+pub fn mix_faces(source: Frame, active: [ActiveSource], enabled: bool) -> Vec<FaceWeight> {
+    let out = face_mixture(source)
+    if !enabled { return out }
+    for entry in active {
+        let alpha = entry.alpha.to_f64()
+        for i in 0..out.len() {
+            out[i].weight = out[i].weight * (1.0 - alpha)
+        }
+        for item in face_mixture(entry.file) {
+            let existing = bf_weight(out, item.name)
+            if existing is .Some(pos) {
+                out[pos].weight = out[pos].weight + alpha * item.weight
+            } else {
+                out.push(FaceWeight { name: item.name.clone(), weight: alpha * item.weight })
+            }
+        }
+    }
+    let kept: Vec<FaceWeight> = []
+    for item in out {
+        if item.weight != 0.0 { kept.push(item.clone()) }
+    }
+    return kept
+}
+
+pub fn template_for(body: Body, preset: str) -> Option<HeadTemplate> {
+    let .Some(head) = body.head else { return .None }
+    for template in head.templates {
+        if template.preset == preset { return .Some(template.clone()) }
+    }
+    .None
+}
+
+pub fn attachment_blend(
+    body: Body,
+    base_preset: str,
+    composition: [FaceWeight],
+) -> Option<AttachmentBlend> fails { PresetError } {
+    let .Some(_head) = body.head else { return .None }
+    let base_template = match template_for(body, base_preset) {
+        .Some(value) => value,
+        .None => fail .MissingHeadTemplate(base_preset.clone()),
+    }
+    let base = AttachmentSet {
+        anchor: base_template.anchor.clone(),
+        teeth: base_template.teeth.clone(),
+        eye_left: base_template.eye_left.clone(),
+        eye_right: base_template.eye_right.clone(),
+        lashes: base_template.lashes.clone(),
+    }
+    let parts: Vec<(HeadTemplate, f64)> = []
+    for item in composition {
+        match template_for(body, item.name) {
+            .Some(value) => parts.push((value, item.weight)),
+            .None => fail .MissingHeadTemplate(item.name.clone()),
+        }
+    }
+    if parts.len() == 1 {
+        let only = parts[0].0
+        let mixed = AttachmentSet {
+            anchor: only.anchor.clone(),
+            teeth: only.teeth.clone(),
+            eye_left: only.eye_left.clone(),
+            eye_right: only.eye_right.clone(),
+            lashes: only.lashes.clone(),
+        }
+        return .Some(AttachmentBlend { base, mixed })
+    }
+    let anchor = bf_mix_attachment(base.anchor, parts, 0)
+    let teeth = bf_mix_attachment(base.teeth, parts, 1)
+    let eye_left = bf_mix_attachment(base.eye_left, parts, 2)
+    let eye_right = bf_mix_attachment(base.eye_right, parts, 3)
+    let lashes = bf_mix_attachment(base.lashes, parts, 4)
+    .Some(AttachmentBlend { base, mixed: AttachmentSet { anchor, teeth, eye_left, eye_right, lashes } })
+}
+
+priv fn bf_attachment_value(item: HeadTemplate, key: u64, i: u64) -> f64 {
+    match key {
+        0 => if i < item.anchor.len() { item.anchor[i].to_f64() } else { std.f64.NAN },
+        1 => if i < item.teeth.len() { item.teeth[i].to_f64() } else { std.f64.NAN },
+        2 => if i < item.eye_left.len() { item.eye_left[i].to_f64() } else { std.f64.NAN },
+        3 => if i < item.eye_right.len() { item.eye_right[i].to_f64() } else { std.f64.NAN },
+        _ => if i < item.lashes.len() { item.lashes[i].to_f64() } else { std.f64.NAN },
+    }
+}
+
+priv fn bf_mix_attachment(base: [f32], parts: [(HeadTemplate, f64)], key: u64) -> Vec<f32> {
+    let dst = Vec.filled<f32>(base.len(), 0.0)
+    for i in 0..base.len() {
+        let mut_value: f64 = 0.0
+        for (item, weight) in parts {
+            mut_value += weight * bf_attachment_value(item, key, i)
+        }
+        dst[i] = mut_value.to_f32()
+    }
+    return dst
+}
+
+pub fn attach_edit(
+    blend: AttachmentBlend,
+    body_has_head: bool,
+    edited: Option<AttachmentSet>,
+    edited_is_base: bool,
+    mixed_is_base: bool,
+) -> Option<AttachmentSet> {
+    if !body_has_head { return edited.clone() }
+    let .Some(edit) = edited else { return .Some(blend.mixed.clone()) }
+    if edited_is_base { return .Some(blend.mixed.clone()) }
+    if mixed_is_base { return .Some(edit.clone()) }
+    let anchor = bf_adjust(edit.anchor, blend.base.anchor, blend.mixed.anchor)
+    let teeth = bf_adjust(edit.teeth, blend.base.teeth, blend.mixed.teeth)
+    let eye_left = bf_adjust(edit.eye_left, blend.base.eye_left, blend.mixed.eye_left)
+    let eye_right = bf_adjust(edit.eye_right, blend.base.eye_right, blend.mixed.eye_right)
+    let lashes = bf_adjust(edit.lashes, blend.base.lashes, blend.mixed.lashes)
+    .Some(AttachmentSet { anchor, teeth, eye_left, eye_right, lashes })
+}
+
+priv fn bf_adjust(edited: [f32], base: [f32], mixed: [f32]) -> Vec<f32> {
+    let out = Vec.filled<f32>(edited.len(), 0.0)
+    for i in 0..edited.len() {
+        let d = if i < mixed.len() { mixed[i].to_f64() } else { std.f64.NAN }
+        let p = edited[i].to_f64()
+        let r = if i < base.len() { base[i].to_f64() } else { std.f64.NAN }
+        out[i] = (d + (p - r)).to_f32()
+    }
+    return out
+}
+
+priv fn bf_vec_differs(values: [f64]) -> bool {
+    for value in values {
+        if value != 0.0 { return true }
+    }
+    false
+}
+
+pub fn head_differs_field(head: HeadSettings) -> bool {
+    bf_vec_differs(head.values) || bf_vec_differs(head.edits) ||
+        bf_vec_differs(head.pins) || bf_vec_differs(head.transforms) ||
+        bf_vec_differs(head.applied_blends) || bf_vec_differs(head.region_edits) ||
+        bf_vec_differs(head.strokes) || bf_vec_differs(head.blend) ||
+        bf_vec_differs(head.expression) || bf_vec_differs(head.raw_expression) ||
+        bf_vec_differs(head.teeth) || bf_vec_differs(head.precision) ||
+        bf_vec_differs(head.smoothing) || bf_vec_differs(head.local_smoothing) ||
+        bf_vec_differs(head.neck_fit) || bf_vec_differs(head.anatomy) ||
+        bf_vec_differs(head.template_fit) || bf_vec_differs(head.hf_regions) ||
+        bf_vec_differs(head.added) || bf_vec_differs(head.removed)
+}
+
+pub fn head_equal(a: HeadSettings, b: HeadSettings) -> bool {
+    if !a.raw_json.is_empty() || !b.raw_json.is_empty() {
+        return a.raw_json == b.raw_json
+    }
+    if a.preset != b.preset || a.lashes != b.lashes || a.hf_variant != b.hf_variant {
+        return false
+    }
+    if a.global_delta != b.global_delta || a.detail_scale != b.detail_scale ||
+        a.scale != b.scale {
+        return false
+    }
+    return bf_f64_vec_equal(a.values, b.values) && bf_f64_vec_equal(a.edits, b.edits) &&
+        bf_f64_vec_equal(a.pins, b.pins) && bf_f64_vec_equal(a.transforms, b.transforms) &&
+        bf_f64_vec_equal(a.applied_blends, b.applied_blends) &&
+        bf_f64_vec_equal(a.region_edits, b.region_edits) &&
+        bf_f64_vec_equal(a.strokes, b.strokes) && bf_f64_vec_equal(a.blend, b.blend) &&
+        bf_f64_vec_equal(a.expression, b.expression) &&
+        bf_f64_vec_equal(a.raw_expression, b.raw_expression) &&
+        bf_f64_vec_equal(a.teeth, b.teeth) && bf_f64_vec_equal(a.precision, b.precision) &&
+        bf_f64_vec_equal(a.smoothing, b.smoothing) &&
+        bf_f64_vec_equal(a.local_smoothing, b.local_smoothing) &&
+        bf_f64_vec_equal(a.neck_fit, b.neck_fit) && bf_f64_vec_equal(a.anatomy, b.anatomy) &&
+        bf_f64_vec_equal(a.template_fit, b.template_fit) &&
+        bf_f64_vec_equal(a.hf_regions, b.hf_regions) &&
+        bf_f64_vec_equal(a.added, b.added) && bf_f64_vec_equal(a.removed, b.removed)
+}
+
+priv fn bf_f64_vec_equal(a: [f64], b: [f64]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+pub fn is_base_head(head: Option<HeadSettings>, source: FrameDescription) -> bool {
+    let .Some(value) = head else { return true }
+    if source.head is .Some(origin) {
+        return head_equal(value, origin)
+    }
+    let preset = if value.preset is .Some(name) && !name.is_empty() { name } else { "neutral" }
+    let face = if source.face_id is .Some(name) && !name.is_empty() { name } else { "neutral" }
+    if preset != face { return false }
+    let lashes = if value.lashes is .Some(name) && !name.is_empty() { name } else { "default" }
+    if lashes != "default" || !value.hf_variant.is_empty() { return false }
+    if head_differs_field(value) { return false }
+    let gd = if value.global_delta is .Some(x) { x } else { 1.0 }
+    let ds = if value.detail_scale is .Some(x) { x } else { 1.0 }
+    let sc = if value.scale is .Some(x) { x } else { 1.0 }
+    gd == 1.0 && ds == 1.0 && sc == 1.0
+}

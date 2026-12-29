@@ -1,0 +1,197 @@
+// Port of src/platform/leg-atlas.js
+namespace humanoit.platform
+
+pub const LEG_ATLAS_KEY: str = "Addons/anatomy/lower-leg.bin"
+pub const LEG_ATLAS_BYTES: u64 = 435317
+pub const LEG_ATLAS_SHA256: str = "f6e80eade473eca573b5066b4a39dcbb01f386b3795b3b149c96d1076808b471"
+pub const LEG_ATLAS_MODEL_ROUTE: str = "/api/humanoit/packages/model/lowerLeg"
+
+@derive(Eq)
+pub enum LegAtlasError {
+    UnknownFormat
+    BadHeader
+    BadSurface
+    BadIndex
+    Inflate
+    NotMounted
+    UnexpectedPackage
+}
+
+pub fn LegAtlasError.message(e: LegAtlasError) -> str {
+    match e {
+        .UnknownFormat => "Unknown leg atlas format.",
+        .BadHeader => "Bad leg atlas header.",
+        .BadSurface => "Bad leg atlas surface.",
+        .BadIndex => "Bad leg atlas index.",
+        .Inflate => "Bad leg atlas compression.",
+        .NotMounted => "No leg atlas mounted.",
+        .UnexpectedPackage => "Unexpected lower leg package.",
+    }
+}
+
+pub struct LegPart {
+    pub name: str
+    pub points: Vec<f32>
+    pub indices: Vec<u16>,
+}
+
+@derive(Copy, Eq)
+pub enum LegAtlasPlan {
+    Disabled
+    Feature
+    NodeMounted
+    PackFetch
+}
+
+pub enum LegAtlasLookup {
+    Disabled
+    Cached { parts: Vec<LegPart> }
+    Load { plan: LegAtlasPlan }
+}
+
+@derive(Copy, Eq)
+pub enum LegAtlasFallback {
+    Rethrow
+    CompanionModel
+}
+
+priv fn la_u32_be(data: [u8], at: u64) -> u64 {
+    (data[at].to_u64() << 24) | (data[at + 1].to_u64() << 16) |
+        (data[at + 2].to_u64() << 8) | data[at + 3].to_u64()
+}
+
+priv fn la_u32_le(data: [u8], at: u64) -> u64 {
+    data[at].to_u64() | (data[at + 1].to_u64() << 8) |
+        (data[at + 2].to_u64() << 16) | (data[at + 3].to_u64() << 24)
+}
+
+priv fn la_u16_le(data: [u8], at: u64) -> u64 {
+    data[at].to_u64() | (data[at + 1].to_u64() << 8)
+}
+
+priv fn la_i16_le(data: [u8], at: u64) -> i64 {
+    let raw = la_u16_le(data, at).to_i64()
+    if raw >= 32768 { raw - 65536 } else { raw }
+}
+
+priv fn la_has_part(parts: [LegPart], name: str) -> bool {
+    for part in parts {
+        if part.name == name {
+            return true
+        }
+    }
+    false
+}
+
+// Keep unposed geometry shareable. Never hand an atlas buffer to the renderer.
+pub fn decode_leg_atlas(bytes: [u8]) -> Vec<LegPart> fails { LegAtlasError } {
+    let data = std.compress.deflate.inflate_zlib(bytes, std.compress.deflate.Options.default()) catch {
+        _ => fail .Inflate
+    }
+    if data.len() < 4 || la_u32_be(data, 0) != 0x4c454731 {
+        fail .UnknownFormat
+    }
+    let parts: Vec<LegPart> = []
+    let offset: u64 = 4
+    while offset < data.len() {
+        let end_opt: Option<u64> = .None
+        let scan = offset
+        while scan < data.len() {
+            if data[scan] == 0 {
+                end_opt = .Some(scan)
+                break
+            }
+            scan += 1
+        }
+        let .Some(end) = end_opt else { fail .BadHeader }
+        if end <= offset || end + 9 > data.len() {
+            fail .BadHeader
+        }
+        let name = std.text.from_utf8_lossy(data[offset..end])
+        let n = 3 * la_u32_le(data, end + 1)
+        let m = la_u32_le(data, end + 5)
+        offset = end + 9
+        if n == 0 || m == 0 || m % 3 != 0 || offset + 2 * (n + m) > data.len() ||
+            la_has_part(parts, name) {
+            fail .BadSurface
+        }
+        let points = Vec.with_capacity<f32>(n)
+        let indices = Vec.with_capacity<u16>(m)
+        let i: u64 = 0
+        while i < n {
+            points.push((la_i16_le(data, offset).to_f32() / 32.0))
+            offset += 2
+            i += 1
+        }
+        let j: u64 = 0
+        while j < m {
+            let index = la_u16_le(data, offset)
+            if index * 3 >= n {
+                fail .BadIndex
+            }
+            indices.push(index.to_u16())
+            offset += 2
+            j += 1
+        }
+        parts.push(LegPart { name, points, indices })
+    }
+    parts
+}
+
+pub fn leg_atlas_plan(direct_library: bool, node: bool, has_package_file: bool) -> LegAtlasPlan {
+    if !direct_library && !has_package_file {
+        return .Disabled
+    }
+    if direct_library {
+        return .Feature
+    }
+    if node {
+        return .NodeMounted
+    }
+    .PackFetch
+}
+
+pub fn leg_atlas_lookup(cached: Option<Vec<LegPart>>, direct_library: bool, node: bool,
+        has_package_file: bool) -> LegAtlasLookup {
+    if !direct_library && !has_package_file {
+        return .Disabled
+    }
+    if cached is .Some(parts) {
+        return .Cached { parts: parts.clone() }
+    }
+    .Load { plan: leg_atlas_plan(direct_library, node, has_package_file) }
+}
+
+pub fn leg_atlas_feature_failed(connected: bool, ensure_ok: bool, supports_route: bool) -> LegAtlasFallback {
+    if !connected || !ensure_ok || !supports_route {
+        .Rethrow
+    } else {
+        .CompanionModel
+    }
+}
+
+pub fn leg_atlas_matches(bytes: [u8], expected_bytes: u64, expected_sha256: str) -> bool {
+    if bytes.len() != expected_bytes {
+        return false
+    }
+    let hash = std.crypto.sha256(bytes)
+    std.enc.hex_32(hash) == expected_sha256
+}
+
+pub fn leg_atlas_validate(response_ok: bool, move bytes: Vec<u8>) -> Vec<u8> fails { LegAtlasError } {
+    if !response_ok {
+        fail .NotMounted
+    }
+    if !leg_atlas_matches(bytes, LEG_ATLAS_BYTES, LEG_ATLAS_SHA256) {
+        fail .UnexpectedPackage
+    }
+    bytes
+}
+
+
+pub fn leg_atlas_settle(decoded: Result<Vec<LegPart>, LegAtlasError>) -> Option<Vec<LegPart>> {
+    match decoded {
+        .Ok(parts) => .Some(parts.clone()),
+        .Err(_) => .None,
+    }
+}

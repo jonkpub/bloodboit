@@ -1,0 +1,367 @@
+// Port of services/character-install.mjs
+namespace humanoit.catalog
+
+pub const BODY_KEY: str = "Runtime/epic/form-v1.bin"
+
+pub struct CharacterState {
+    pub present: Vec<str>
+    pub installed: Vec<str>
+}
+
+pub struct InspectOutcome {
+    pub state: Option<CharacterState>
+    pub error: Option<Error>
+}
+
+pub struct PreparePlan {
+    pub id: str
+    pub convert_tool: str
+    pub check_tool: Option<str>
+    pub source_override: Option<str>
+    pub output_override: Option<str>
+    pub needs_body_bytes: bool
+}
+
+pub struct PrepareOutcome {
+    pub plan: Option<PreparePlan>
+    pub error: Option<Error>
+}
+
+pub struct ExistingOutcome {
+    pub yes: bool
+    pub error: Option<Error>
+}
+
+pub enum InstallAction {
+    MkdirRoot
+    PrivateDirectory { name: str }
+    FetchSources
+    Mkdtemp
+    CreateOutput { key: str }
+    Convert
+    ValidateOutput { key: str }
+    Rename { from: str, to: str }
+    RemoveTemp
+}
+
+pub struct InstallSimInput {
+    pub id: str
+    pub existing_readable: Vec<str> = []
+    pub prepare_tools_messages: Vec<str> = []
+    pub prepare_tools_fails: bool = false
+    pub body_available: bool = false
+    pub check_available: bool = true
+    pub check_reason: Option<str> = .None
+    pub source_link_bad: bool = false
+    pub cache_link_bad: bool = false
+    pub sources_ok: bool = true
+    pub sources_error: Option<str> = .None
+    pub abort_before_convert: bool = false
+    pub conversion_fails: bool = false
+    pub conversion_setup_message: Option<str> = .None
+    pub conversion_aborted: bool = false
+    pub conversion_code: Option<str> = .None
+    pub conversion_progress: Vec<str> = []
+    pub invalid_output: Option<str> = .None
+    pub target_exists: bool = false
+    pub target_is_dir: bool = true
+    pub target_realpath_ok: bool = true
+    pub abort_before_swap: bool = false
+    pub target_rename_fails: bool = false
+    pub temp_rename_fails: bool = false
+}
+
+pub struct InstallSimResult {
+    pub ok: bool
+    pub events: Vec<SourceProgress>
+    pub actions: Vec<InstallAction>
+    pub outputs: Vec<VirtualBlob>
+    pub error: Option<Error>
+    pub preserved_previous: bool
+    pub temp_removed: bool
+}
+
+pub fn inspect_character(profile_keys: Vec<str>, mounted_files: Vec<str>,
+        mounted_models: Vec<str>, abort_step: Option<u64>) -> InspectOutcome {
+    let present: Vec<str> = []
+    let installed: Vec<str> = []
+    let step: u64 = 0
+    for entry in generated_keys() ?? [] {
+        if abort_step is .Some(limit) && step >= limit {
+            return InspectOutcome { state: .None, error: .Some(.Aborted) }
+        }
+        let key = entry.key.clone()
+        let skip = false
+        for profile_key in profile_keys {
+            if profile_key == key { skip = true }
+        }
+        let mut_read = false
+        for key_name in mounted_files {
+            if key_name == key { mut_read = true }
+        }
+        if skip || mut_read { present.push(key.clone()) }
+        step += 1
+    }
+    for item in managed_items() ?? [] {
+        if abort_step is .Some(limit) && step >= limit {
+            return InspectOutcome { state: .None, error: .Some(.Aborted) }
+        }
+        let found = false
+        for id in mounted_models {
+            if id == item.id { found = true }
+        }
+        if found { installed.push(item.id.clone()) }
+        step += 1
+    }
+    InspectOutcome { state: .Some(CharacterState { present, installed }), error: .None }
+}
+
+pub fn prepare_character(id: str, body_available: bool, check_available: bool,
+        check_reason: Option<str>) -> PrepareOutcome {
+    let plan: Option<PreparePlan> = .None
+    if id == "body" {
+        plan = .Some(PreparePlan {
+            id: "body", convert_tool: "character-body", check_tool: .None,
+            source_override: .Some("body_model.dna"), output_override: .Some(BODY_KEY),
+            needs_body_bytes: false,
+        })
+    } else if id == "head" {
+        plan = .Some(PreparePlan {
+            id: "head", convert_tool: "character-head", check_tool: .Some("head"),
+            source_override: .None, output_override: .Some("Runtime/head/model-v1.bin"),
+            needs_body_bytes: false,
+        })
+    } else if id == "maps" {
+        if !body_available {
+            return PrepareOutcome { plan: .None, error: .Some(.BodyModelRequired) }
+        }
+        plan = .Some(PreparePlan {
+            id: "maps", convert_tool: "character-maps", check_tool: .Some("maps"),
+            source_override: .None, output_override: .None, needs_body_bytes: true,
+        })
+    } else if id == "rig" {
+        plan = .Some(PreparePlan {
+            id: "rig", convert_tool: "character-rig", check_tool: .Some("rig"),
+            source_override: .None, output_override: .None, needs_body_bytes: false,
+        })
+    } else if id == "dna" {
+        plan = .Some(PreparePlan {
+            id: "dna", convert_tool: "character-dna", check_tool: .Some("dna"),
+            source_override: .None, output_override: .None, needs_body_bytes: false,
+        })
+    } else {
+        return PrepareOutcome { plan: .None, error: .Some(.UnsupportedPackage) }
+    }
+    let .Some(found) = plan else {
+        return PrepareOutcome { plan: .None, error: .Some(.UnsupportedPackage) }
+    }
+    if found.check_tool is .Some(_) && !check_available {
+        let reason: str = if check_reason is .Some(value) { value.clone() } else { "" }
+        return PrepareOutcome { plan: .None, error: .Some(.ToolsRequired { reason }) }
+    }
+    PrepareOutcome { plan: .Some(found.clone()), error: .None }
+}
+
+pub fn existing_character(outputs: Vec<str>, readable: Vec<str>, abort_step: Option<u64>) -> ExistingOutcome {
+    let step: u64 = 0
+    for key in outputs {
+        if abort_step is .Some(limit) && step >= limit {
+            return ExistingOutcome { yes: false, error: .Some(.Aborted) }
+        }
+        let found = false
+        for name in readable {
+            if name == key { found = true }
+        }
+        if !found { return ExistingOutcome { yes: false, error: .None } }
+        step += 1
+    }
+    ExistingOutcome { yes: true, error: .None }
+}
+
+priv fn ci_truncate(text: str, limit: u64) -> str {
+    if text.len() <= limit { return text.clone() }
+    let end = text.floor_char_boundary(limit)
+    text[0..end].clone()
+}
+
+priv fn ci_code_suffix(code: Option<str>) -> str {
+    if code is .Some(value) {
+        if value == "EPERM" || value == "EACCES" || value == "ENOSPC" ||
+            value == "ENAMETOOLONG" || value == "EBUSY" || value == "EROFS" ||
+            value == "ENOENT" || value == "EEXIST" {
+            return " ($value)"
+        }
+    }
+    ""
+}
+
+pub fn install_character_sim(input: InstallSimInput) -> InstallSimResult {
+    let events: Vec<SourceProgress> = []
+    let actions: Vec<InstallAction> = []
+    let outputs: Vec<VirtualBlob> = []
+    events.push(SourceProgress { bytes: 0, message: .Some("Checking local files…") })
+    let .Some(item) = character_package(input.id) else {
+        return InstallSimResult {
+            ok: false, events, actions, outputs, error: .Some(.UnknownCharacterPackage),
+            preserved_previous: false, temp_removed: false,
+        }
+    }
+    let existing = existing_character(item.outputs, input.existing_readable, .None)
+    if existing.error is .Some(error) {
+        return InstallSimResult {
+            ok: false, events, actions, outputs, error: .Some(error.clone()),
+            preserved_previous: false, temp_removed: false,
+        }
+    }
+    if existing.yes {
+        return InstallSimResult {
+            ok: true, events, actions, outputs, error: .None,
+            preserved_previous: false, temp_removed: false,
+        }
+    }
+    if input.id != "maps" {
+        for text in input.prepare_tools_messages.clone() {
+            events.push(SourceProgress { bytes: 0, message: .Some(ci_truncate(text, 120)) })
+        }
+        if input.prepare_tools_fails {
+            return InstallSimResult {
+                ok: false, events, actions, outputs, error: .Some(.Setup { text: "Tool setup failed." }),
+                preserved_previous: false, temp_removed: false,
+            }
+        }
+    }
+    let prepare = prepare_character(input.id, input.body_available, input.check_available, input.check_reason)
+    if prepare.error is .Some(error) {
+        return InstallSimResult {
+            ok: false, events, actions, outputs, error: .Some(error.clone()),
+            preserved_previous: false, temp_removed: false,
+        }
+    }
+    actions.push(InstallAction.MkdirRoot)
+    actions.push(InstallAction.PrivateDirectory { name: MANAGED_FOLDER.clone() })
+    if input.source_link_bad {
+        return InstallSimResult {
+            ok: false, events, actions, outputs,
+            error: .Some(.Setup { text: "Unexpected link in the local package directory." }),
+            preserved_previous: false, temp_removed: false,
+        }
+    }
+    actions.push(InstallAction.PrivateDirectory { name: "sources" })
+    if input.cache_link_bad {
+        return InstallSimResult {
+            ok: false, events, actions, outputs,
+            error: .Some(.Setup { text: "Unexpected link in the local package directory." }),
+            preserved_previous: false, temp_removed: false,
+        }
+    }
+    actions.push(InstallAction.FetchSources)
+    if !input.sources_ok {
+        let text = input.sources_error ?? "Source fetch failed."
+        return InstallSimResult {
+            ok: false, events, actions, outputs, error: .Some(.Setup { text: text.clone() }),
+            preserved_previous: false, temp_removed: false,
+        }
+    }
+    actions.push(InstallAction.Mkdtemp)
+    for key in item.outputs.clone() {
+        actions.push(InstallAction.CreateOutput { key: key.clone() })
+    }
+    if input.abort_before_convert {
+        actions.push(InstallAction.RemoveTemp)
+        return InstallSimResult {
+            ok: false, events, actions, outputs, error: .Some(.Aborted),
+            preserved_previous: false, temp_removed: true,
+        }
+    }
+    let base = cd_join(input.id, "")
+    let _ = base
+    events.push(SourceProgress { bytes: item.bytes, message: .Some(ci_truncate("Converting on this computer…", 120)) })
+    actions.push(InstallAction.Convert)
+    let phase: str = "starting conversion"
+    for text in input.conversion_progress.clone() {
+        phase = text.clone()
+        events.push(SourceProgress { bytes: item.bytes, message: .Some(ci_truncate(text, 120)) })
+    }
+    if input.conversion_fails {
+        if input.conversion_aborted {
+            actions.push(InstallAction.RemoveTemp)
+            return InstallSimResult {
+                ok: false, events, actions, outputs, error: .Some(.Aborted),
+                preserved_previous: false, temp_removed: true,
+            }
+        }
+        if input.conversion_setup_message is .Some(message) {
+            actions.push(InstallAction.RemoveTemp)
+            return InstallSimResult {
+                ok: false, events, actions, outputs, error: .Some(.Setup { text: message.clone() }),
+                preserved_previous: false, temp_removed: true,
+            }
+        }
+        let suffix = ci_code_suffix(input.conversion_code)
+        let text = "Conversion failed for ${item.title} during “$phase”$suffix. Verified sources were kept."
+        actions.push(InstallAction.RemoveTemp)
+        return InstallSimResult {
+            ok: false, events, actions, outputs, error: .Some(.Setup { text }),
+            preserved_previous: false, temp_removed: true,
+        }
+    }
+    events.push(SourceProgress { bytes: item.bytes, message: .Some("Checking generated files…") })
+    for key in item.outputs.clone() {
+        actions.push(InstallAction.ValidateOutput { key: key.clone() })
+        if input.invalid_output is .Some(bad) && bad == key {
+            actions.push(InstallAction.RemoveTemp)
+            return InstallSimResult {
+                ok: false, events, actions, outputs,
+                error: .Some(.IncompatibleOutput { key: key.clone() }),
+                preserved_previous: false, temp_removed: true,
+            }
+        }
+    }
+    if input.target_exists && (!input.target_is_dir || !input.target_realpath_ok) {
+        actions.push(InstallAction.RemoveTemp)
+        return InstallSimResult {
+            ok: false, events, actions, outputs, error: .Some(.UnexpectedDestination),
+            preserved_previous: false, temp_removed: true,
+        }
+    }
+    if input.abort_before_swap {
+        actions.push(InstallAction.RemoveTemp)
+        return InstallSimResult {
+            ok: false, events, actions, outputs, error: .Some(.Aborted),
+            preserved_previous: false, temp_removed: true,
+        }
+    }
+    let base_path = cd_join("root", MANAGED_FOLDER.clone())
+    let target = cd_join(base_path, input.id)
+    let previous = "$target.previous"
+    if input.target_exists {
+        actions.push(InstallAction.Rename { from: target.clone(), to: previous.clone() })
+        if input.target_rename_fails {
+            actions.push(InstallAction.RemoveTemp)
+            return InstallSimResult {
+                ok: false, events, actions, outputs, error: .Some(.IoFailure),
+                preserved_previous: false, temp_removed: true,
+            }
+        }
+    }
+    actions.push(InstallAction.Rename { from: "$target.prepare".clone(), to: target.clone() })
+    if input.temp_rename_fails {
+        if input.target_exists {
+            actions.push(InstallAction.Rename { from: previous, to: target.clone() })
+        }
+        actions.push(InstallAction.RemoveTemp)
+        return InstallSimResult {
+            ok: false, events, actions, outputs, error: .Some(.IoFailure),
+            preserved_previous: input.target_exists, temp_removed: true,
+        }
+    }
+    actions.push(InstallAction.RemoveTemp)
+    let final_outputs: Vec<VirtualBlob> = []
+    for key in item.outputs.clone() {
+        final_outputs.push(VirtualBlob { name: cd_join(target, key), bytes: [] })
+    }
+    InstallSimResult {
+        ok: true, events, actions, outputs: final_outputs, error: .None,
+        preserved_previous: false, temp_removed: true,
+    }
+}

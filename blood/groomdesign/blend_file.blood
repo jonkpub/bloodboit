@@ -1,0 +1,280 @@
+// Port of src/hair-studio/blend-file.js and src/hair-studio/import.js (HAI5 strand encode/decode)
+namespace humanoit.groomdesign
+
+@derive(std.Json)
+pub struct ArchiveEntryInfo {
+    pub name: str,
+    pub original_size: u64,
+}
+
+@derive(std.Json)
+pub struct BlendRecipe {
+    pub version: u64,
+    pub groom: Groom,
+    pub color: str,
+}
+
+@derive(std.Json)
+pub struct BlendArchive {
+    pub recipe: BlendRecipe,
+    pub asset: Option<StrandData>,
+    pub clip: bool,
+    pub entries: Vec<ArchiveEntryInfo>,
+    pub terms: Option<Vec<u8>>,
+}
+
+pub struct BlendCheckpoint {
+    pub recipe: BlendRecipe,
+    pub asset_bytes: Vec<u8>,
+    pub files: HairFiles,
+}
+
+pub struct DecodeStrandResult {
+    pub asset: StrandData,
+    pub bytes: Vec<u8>,
+}
+
+priv fn bfFail(message: str) -> GroomError {
+    GroomError { message: message.clone() }
+}
+
+priv fn bfCheck(ok: bool, message: str) -> Result<(), GroomError> {
+    if ok { .Ok(()) } else { .Err(bfFail(message)) }
+}
+
+pub fn encodeStrands(asset: StrandData) -> Result<Vec<u8>, GroomError> {
+    if asset.positions.len() > 0 || asset.indices.len() > 0 {
+        return .Err(bfFail("A strand-only asset cannot contain a wig mesh, flow map or width samples."))
+    }
+    let mut_locked = false
+    if asset.guide_lock_id.len() > 0 || asset.render_lock_id.len() > 0 {
+        if asset.guide_lock_id.len() != hair_guides || asset.render_lock_id.len() != hair_count {
+            return .Err(bfFail("Invalid hair lock IDs."))
+        }
+        mut_locked = true
+    }
+    if asset.src.len() != hair_guides * hair_stride {
+        return .Err(bfFail("Invalid strand-only hair src."))
+    }
+    if asset.fibers.len() != hair_count * hair_stride {
+        return .Err(bfFail("Invalid strand-only hair fibers."))
+    }
+    if asset.follicle_ids.len() != hair_count {
+        return .Err(bfFail("Invalid strand-only hair follicleIds."))
+    }
+    if asset.links.len() != hair_count {
+        return .Err(bfFail("Invalid strand-only hair links."))
+    }
+    for link in asset.links {
+        if link >= hair_guides {
+            return .Err(bfFail("Invalid hair guide reference."))
+        }
+    }
+    for value in asset.src {
+        if !(value.abs() <= 5.0) {
+            return .Err(bfFail("Invalid curve coordinates."))
+        }
+    }
+    for value in asset.fibers {
+        if !(value.abs() <= 5.0) {
+            return .Err(bfFail("Invalid curve coordinates."))
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(20 + asset.src.len() * 4 + asset.fibers.len() * 4 + hair_count * 4 + (if mut_locked { hair_guides * 4 + hair_count * 4 } else { 0 }) + hair_count * 2)
+    out.push_u32_le(0x48414935)
+    out.push_u32_le(hair_n.to_u32())
+    out.push_u32_le(hair_guides.to_u32())
+    out.push_u32_le(hair_count.to_u32())
+    out.push_u32_le(if mut_locked { 1 } else { 0 })
+    for value in asset.src {
+        out.push_u32_le(value.to_f32().to_bits())
+    }
+    for value in asset.fibers {
+        out.push_u32_le(value.to_f32().to_bits())
+    }
+    for id in asset.follicle_ids {
+        out.push_u32_le(id.to_u32())
+    }
+    if mut_locked {
+        for id in asset.guide_lock_id {
+            out.push_u32_le(id.to_u32())
+        }
+        for id in asset.render_lock_id {
+            out.push_u32_le(id.to_u32())
+        }
+    }
+    for link in asset.links {
+        out.push_u16_le(link.to_u16())
+    }
+    .Ok(std.bytes.Bytes.into_vec(move out))
+}
+
+priv fn readU32(bytes: [u8], pos: u64) -> u32 {
+    let b0 = bytes[pos].to_u32()
+    let b1 = bytes[pos + 1].to_u32()
+    let b2 = bytes[pos + 2].to_u32()
+    let b3 = bytes[pos + 3].to_u32()
+    b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+}
+
+priv fn readU16(bytes: [u8], pos: u64) -> u16 {
+    let b0 = bytes[pos].to_u32()
+    let b1 = bytes[pos + 1].to_u32()
+    (b0 | (b1 << 8)).to_u16()
+}
+
+pub fn decodeStrands(bytes: Vec<u8>) -> Result<StrandData, GroomError> {
+    if bytes.len() < 20 {
+        return .Err(bfFail("Invalid strand-only hair file."))
+    }
+    let magic = readU32(bytes, 0)
+    let samples = readU32(bytes, 4)
+    let n = readU32(bytes, 8)
+    let m = readU32(bytes, 12)
+    let flag = readU32(bytes, 16)
+    if magic != 0x48414935 || samples != 24 || n != 480 || m != 20000 || flag > 1 {
+        return .Err(bfFail("Invalid strand-only hair file."))
+    }
+    let locked = flag == 1
+    let expected: u64 = 20 + (hair_guides * hair_stride * 4) + (hair_count * hair_stride * 4) + (hair_count * 4) +
+        (if locked { hair_guides * 4 + hair_count * 4 } else { 0 }) + hair_count * 2
+    if bytes.len() != expected {
+        return .Err(bfFail("Invalid strand-only hair file."))
+    }
+    let asset = emptyStrandData(true)
+    let mut_pos: u64 = 20
+    let src = Vec.with_capacity<f64>(hair_guides * hair_stride)
+    for _ in 0..(hair_guides * hair_stride) {
+        src.push(std.f32.from_bits(readU32(bytes, mut_pos)).to_f64())
+        mut_pos += 4
+    }
+    let fibers = Vec.with_capacity<f64>(hair_count * hair_stride)
+    for _ in 0..(hair_count * hair_stride) {
+        fibers.push(std.f32.from_bits(readU32(bytes, mut_pos)).to_f64())
+        mut_pos += 4
+    }
+    let follicle_ids = Vec.with_capacity<u64>(hair_count)
+    for _ in 0..hair_count {
+        follicle_ids.push(readU32(bytes, mut_pos).to_u64())
+        mut_pos += 4
+    }
+    let guide_lock_id = Vec.new<u64>()
+    let render_lock_id = Vec.new<u64>()
+    if locked {
+        for _ in 0..hair_guides {
+            guide_lock_id.push(readU32(bytes, mut_pos).to_u64())
+            mut_pos += 4
+        }
+        for _ in 0..hair_count {
+            render_lock_id.push(readU32(bytes, mut_pos).to_u64())
+            mut_pos += 4
+        }
+    }
+    let links = Vec.with_capacity<u64>(hair_count)
+    for _ in 0..hair_count {
+        links.push(readU16(bytes, mut_pos).to_u64())
+        mut_pos += 2
+    }
+    for link in links {
+        if link >= hair_guides {
+            return .Err(bfFail("Invalid hair guide reference."))
+        }
+    }
+    for value in src {
+        if !(value.abs() <= 5.0) {
+            return .Err(bfFail("Invalid curve coordinates."))
+        }
+    }
+    for value in fibers {
+        if !(value.abs() <= 5.0) {
+            return .Err(bfFail("Invalid curve coordinates."))
+        }
+    }
+    let mut_asset = asset
+    mut_asset.src = src
+    mut_asset.fibers = fibers
+    mut_asset.follicle_ids = follicle_ids
+    mut_asset.guide_lock_id = guide_lock_id
+    mut_asset.render_lock_id = render_lock_id
+    mut_asset.links = links
+    .Ok(mut_asset)
+}
+
+pub fn checkpointArchive(move archive: BlendArchive) -> Result<BlendCheckpoint, GroomError> {
+    if archive.recipe.version != 1 || !validHexColor(archive.recipe.color) || archive.recipe.groom.pending {
+        return .Err(bfFail("Invalid hairstyle"))
+    }
+    validateGroom(archive.recipe.groom.clone(), archive.asset.is_some(), false)?
+    if archive.recipe.groom.cut == "custom" {
+        validateGroomAsset(archive.recipe.groom.clone(), archive.asset.clone())?
+    }
+    if !archive.recipe.groom.strand_only || archive.asset is .None || archive.clip {
+        return .Err(bfFail("Expected an editable strand-only .hair file."))
+    }
+    let seen = Vec.new<str>()
+    let mut_has_terms = false
+    for entry in archive.entries {
+        if entry.name != "style.json" && entry.name != "wig.bin" && entry.name != "TERMS.txt" {
+            return .Err(bfFail("Unexpected or duplicate archive entry. Export an editable style."))
+        }
+        for existing in seen {
+            if existing == entry.name {
+                return .Err(bfFail("Unexpected or duplicate archive entry. Export an editable style."))
+            }
+        }
+        seen.push(entry.name.clone())
+        if entry.name == "TERMS.txt" {
+            if entry.original_size > 1000000 {
+                return .Err(bfFail("Oversized notice."))
+            }
+            mut_has_terms = true
+        }
+    }
+    let asset = archive.asset ?? emptyStrandData(true)
+    let asset_bytes = encodeStrands(asset.clone())?
+    let mut_files = HairFiles { terms: .None }
+    if mut_has_terms {
+        mut_files.terms = .Some(archive.terms ?? [])
+    }
+    .Ok(BlendCheckpoint { recipe: archive.recipe, asset_bytes, files: mut_files })
+}
+
+priv fn bytesEqual(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn termsEqual(a: Option<Vec<u8>>, b: Option<Vec<u8>>) -> bool {
+    match (a, b) {
+        (.None, .None) => true,
+        (.Some(x), .Some(y)) => bytesEqual(x.view_of(), y.view_of()),
+        _ => false,
+    }
+}
+
+pub fn checkPair(base_asset_bytes: Vec<u8>, base_terms: Option<Vec<u8>>, other: BlendCheckpoint) -> Result<(), GroomError> {
+    if !bytesEqual(base_asset_bytes.view_of(), other.asset_bytes.view_of()) {
+        return .Err(bfFail("Choose two saves of the same strand asset."))
+    }
+    if !termsEqual(base_terms.clone(), other.files.terms.clone()) {
+        return .Err(bfFail("The hairstyle notices differ."))
+    }
+    .Ok(())
+}
+
+pub fn readBlendSource(move archive: BlendArchive, asset: StrandData, asset_id: str, groom: Option<Groom>) -> Result<Groom, GroomError> {
+    let other = checkpointArchive(move archive)?
+    let mut_files = HairFiles { terms: .None }
+    let flags = AssetFlags { strand_only: asset.strand_only, follicle_ids: asset.follicle_ids.len() > 0 }
+    includeHairNotice(mut mut_files, groom, flags, asset_id)
+    let base_bytes = encodeStrands(asset)?
+    checkPair(base_bytes, mut_files.terms, other)?
+    .Ok(other.recipe.groom)
+}

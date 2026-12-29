@@ -1,0 +1,202 @@
+// Port of src/app/digit-thumbnail.js
+namespace humanoit.digitpanel
+
+pub const DIGIT_THUMB_WIDTH: u64 = 224
+pub const DIGIT_THUMB_HEIGHT: u64 = 168
+pub const DIGIT_THUMB_CACHE_LIMIT: u64 = 32
+
+@derive(std.Json)
+pub struct ThumbCacheInsert {
+    pub keys: Vec<str>
+    pub evicted: Option<str>
+}
+
+@derive(std.Json)
+pub struct ThumbEntry {
+    pub canvas_id: str
+    pub key: str
+}
+
+@derive(std.Json)
+pub struct ThumbnailSchedulerState {
+    pub running: bool
+    pub visible: Vec<ThumbEntry>
+    pub cache_keys: Vec<str>
+    pub studio_body: Option<str>
+    pub studio_active: bool
+    pub release_pending: bool
+}
+
+@derive(std.Json)
+pub struct ThumbScheduleStart {
+    pub state: ThumbnailSchedulerState
+    pub start: bool
+}
+
+@derive(std.Json)
+pub struct ThumbSchedulePick {
+    pub state: ThumbnailSchedulerState
+    pub entry: Option<ThumbEntry>
+    pub disconnect_observer: bool
+    pub stop_running: bool
+}
+
+@derive(std.Json)
+pub struct ThumbnailFinish {
+    pub state: ThumbnailSchedulerState
+    pub schedule_next: bool
+    pub release_active: bool
+}
+
+@derive(std.Json)
+pub struct ThumbnailIntersect {
+    pub visible: Vec<ThumbEntry>
+    pub disconnect_observer: bool
+    pub schedule: bool
+}
+
+pub fn digit_thumbnail_fit(camera: OrthoCamera, box: Box3) -> OrthoCamera {
+    fit_thumbnail_camera(camera, box, DIGIT_THUMB_WIDTH.to_f64(), DIGIT_THUMB_HEIGHT.to_f64())
+}
+
+/// JSON.stringify([recipe.part, side, identity[side]]); identity_fragment is
+/// the already serialized identity of the selected side.
+pub fn digit_thumbnail_key(part: str, side: str, identity_fragment: str) -> str {
+    let part_json = std.json.encode(part)
+    let side_json = std.json.encode(side)
+    "[${part_json},${side_json},${identity_fragment}]"
+}
+
+/// FIFO cache eviction of the studio image Map (insertion order, limit 32).
+pub fn digit_thumbnail_cache_insert(keys: Vec<str>, key: str) -> ThumbCacheInsert {
+    let out = keys.clone()
+    let evicted: Option<str> = .None
+    let present = false
+    for item in out.view_of() {
+        if item == key { present = true }
+    }
+    if !present {
+        out.push(key.clone())
+        if out.len() > DIGIT_THUMB_CACHE_LIMIT {
+            let first = out.get_cloned(0) ?? ""
+            let rest = out.slice(1, out.len())
+            out.clear()
+            for item in rest.view_of() { out.push(item.clone()) }
+            evicted = .Some(first)
+        }
+    }
+    ThumbCacheInsert { keys: out, evicted: evicted }
+}
+
+/// capture() copies readback rows from GL bottom-up into ImageData top-down.
+pub fn digit_thumbnail_flip_rows(pixels: [u8], width: u64, height: u64) -> Vec<u8> {
+    if width == 0 || height == 0 || width > pixels.len() / 4 { return [] }
+    let row = 4 * width
+    if pixels.len() % row != 0 || pixels.len() / row != height { return [] }
+    let out = Vec.filled<u8>(pixels.len(), 0)
+    for j in 0..height {
+        let source = j * row
+        let target = (height - 1 - j) * row
+        for i in 0..row {
+            out[target + i] = pixels[source + i]
+        }
+    }
+    out
+}
+
+pub fn digit_thumbnail_schedule_begin(state: ThumbnailSchedulerState) -> ThumbScheduleStart {
+    if state.running {
+        return ThumbScheduleStart { state: state.clone(), start: false }
+    }
+    let next = ThumbnailSchedulerState {
+        running: true, visible: state.visible.clone(), cache_keys: state.cache_keys.clone(),
+        studio_body: state.studio_body.clone(), studio_active: state.studio_active,
+        release_pending: state.release_pending
+    }
+    ThumbScheduleStart { state: next, start: true }
+}
+
+/// Idle callback takes the first visible card, disconnects its observer and
+/// clears the studio release timer. An empty queue stops the scheduler.
+pub fn digit_thumbnail_schedule_pick(state: ThumbnailSchedulerState) -> ThumbSchedulePick {
+    if state.visible.len() == 0 {
+        let next = ThumbnailSchedulerState {
+            running: false, visible: [], cache_keys: state.cache_keys.clone(),
+            studio_body: state.studio_body.clone(), studio_active: state.studio_active,
+            release_pending: state.release_pending
+        }
+        return ThumbSchedulePick { state: next, entry: .None, disconnect_observer: false, stop_running: true }
+    }
+    let first = state.visible.get_cloned(0) ?? ThumbEntry { canvas_id: "", key: "" }
+    let rest = state.visible.slice(1, state.visible.len())
+    let next = ThumbnailSchedulerState {
+        running: state.running, visible: rest, cache_keys: state.cache_keys.clone(),
+        studio_body: state.studio_body.clone(), studio_active: state.studio_active,
+        release_pending: false
+    }
+    ThumbSchedulePick { state: next, entry: .Some(first), disconnect_observer: true, stop_running: false }
+}
+
+/// Host decision before drawing: canvas disconnected skips, missing character
+/// throws "Preset preview requires an active character.", else draw.
+pub fn digit_thumbnail_draw_mode(connected: bool, has_body: bool, has_stage: bool) -> str {
+    if !connected { "skip" }
+    else if !has_body || !has_stage { "error" }
+    else { "draw" }
+}
+
+pub fn digit_thumbnail_character_error() -> str {
+    "Preset preview requires an active character."
+}
+
+pub fn digit_thumbnail_unavailable_text() -> str {
+    "Preview unavailable"
+}
+
+/// Async studio creation result: false means the card moved or the stage/body
+/// changed while makeStudio was awaiting.
+pub fn digit_thumbnail_studio_current(connected: bool, same_stage: bool, same_body: bool) -> bool {
+    connected && same_stage && same_body
+}
+
+/// finally block: stop running, schedule another card when pending, and arm
+/// the 3000 ms studio release timer.
+pub fn digit_thumbnail_schedule_finish(state: ThumbnailSchedulerState) -> ThumbnailFinish {
+    let next = ThumbnailSchedulerState {
+        running: false, visible: state.visible.clone(), cache_keys: state.cache_keys.clone(),
+        studio_body: state.studio_body.clone(), studio_active: state.studio_active,
+        release_pending: true
+    }
+    ThumbnailFinish {
+        state: next,
+        schedule_next: next.visible.len() > 0,
+        release_active: true
+    }
+}
+
+/// The 3000 ms release timer disposes the studio and clears its cached body.
+pub fn digit_thumbnail_release(state: ThumbnailSchedulerState) -> ThumbnailSchedulerState {
+    ThumbnailSchedulerState {
+        running: state.running, visible: state.visible.clone(), cache_keys: state.cache_keys.clone(),
+        studio_body: .None, studio_active: false, release_pending: false
+    }
+}
+
+/// IntersectionObserver branch in digitThumbnail().
+pub fn digit_thumbnail_intersect(visible: Vec<ThumbEntry>, canvas_id: str,
+                                 connected: bool, intersecting: bool) -> ThumbnailIntersect {
+    if !intersecting {
+        let out: Vec<ThumbEntry> = []
+        for entry in visible.view_of() {
+            if entry.canvas_id != canvas_id { out.push(entry.clone()) }
+        }
+        let disconnect = !connected
+        return ThumbnailIntersect { visible: out, disconnect_observer: disconnect, schedule: false }
+    }
+    let out: Vec<ThumbEntry> = []
+    for entry in visible.view_of() {
+        if entry.canvas_id != canvas_id { out.push(entry.clone()) }
+    }
+    out.push(ThumbEntry { canvas_id: canvas_id.clone(), key: "" })
+    ThumbnailIntersect { visible: out, disconnect_observer: false, schedule: true }
+}

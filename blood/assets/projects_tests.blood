@@ -1,0 +1,519 @@
+// Port of services/projects.mjs
+namespace humanoit.assets
+
+priv fn prj_test_put_u32(mut data: [u8], at: u64, value: u32) {
+    data[at] = (value & 255).to_u8()
+    data[at + 1] = ((value >> 8) & 255).to_u8()
+    data[at + 2] = ((value >> 16) & 255).to_u8()
+    data[at + 3] = ((value >> 24) & 255).to_u8()
+}
+
+priv fn prj_test_glb() -> Vec<u8> {
+    let data = Vec.filled<u8>(24, 0)
+    prj_test_put_u32(mut data, 0, 0x46546c67)
+    prj_test_put_u32(mut data, 4, 2)
+    prj_test_put_u32(mut data, 8, 24)
+    prj_test_put_u32(mut data, 12, 4)
+    prj_test_put_u32(mut data, 16, 0x4e4f534a)
+    data
+}
+
+priv fn prj_test_stat(size: u64, mtime_ns: i64, ctime_ns: i64) -> ProjectsStat {
+    ProjectsStat { dev: 1, ino: 2, size, mtime_ns, ctime_ns, mtime_ms: 50 }
+}
+
+priv fn prj_test_request(method: str, url: str) -> ProjectsRequest {
+    ProjectsRequest {
+        headers: ProjectsHeaders {
+            host: "127.0.0.1:5173",
+            origin: .Some("http://127.0.0.1:5173"),
+            method: method.clone(),
+            url: url.clone(),
+            x_humanoit: .Some("projects"),
+            sec_fetch_site: .None,
+            sec_fetch_dest: .None,
+            content_type: if method == "POST" { .Some("application/octet-stream") } else { .None },
+            project_version: .None,
+        },
+        connection: ProjectsConnection { remote_address: "127.0.0.1", encrypted: false },
+    }
+}
+
+priv fn prj_test_expect_error(decision: ProjectsRouteDecision, status: u16, message: str) {
+    match decision {
+        .Error { status: got, message: text } => {
+            assert got == status && text == message
+        }
+        _ => assert false,
+    }
+}
+
+test "projects validators enforce safe project, asset and hairstyle leaf names" {
+    assert projects_valid("Arpi 01 · Երևան.humanoit")
+    assert projects_valid("Sample.forma")
+    assert projects_valid("Sample.ULTRAHUMAN")
+    assert !projects_valid("../test.humanoit")
+    assert !projects_valid("a/b.humanoit")
+    assert !projects_valid("a\\b.humanoit")
+    assert !projects_valid(".hidden.humanoit")
+    assert !projects_valid("test.json")
+    let nul = std.text.from_scalar(0)
+    assert !projects_valid("test.humanoit${nul}")
+    assert projects_valid_asset("Target.OBJ")
+    assert projects_valid_asset("Character.glb")
+    assert projects_valid_asset("Other.obj")
+    assert !projects_valid_asset("../Character.glb")
+    assert !projects_valid_asset("bad/name.glb")
+    assert !projects_valid_asset(".private.glb")
+    assert !projects_valid_asset("https://site/path.glb")
+    assert !projects_valid_asset("data.json")
+    assert projects_valid_hairstyle("Test 01 · Երևան & #1.HAIR")
+    for bad in [
+        "../out.hair", "A\\b.hair", "A/b.hair", "CON.hair", ".private.hair",
+        "stray.jpg", "a.hair${nul}", "COM1.hair", " A.hair",
+    ] { assert !projects_valid_hairstyle(bad) }
+    let long = "x".repeat(251)
+    long.push(".hair")
+    assert !projects_valid_hairstyle(long)
+    assert projects_hairstyle_preview_name("Test.HAIR") == "Test.jpg"
+    assert projects_hairstyle_preview_name("stray.txt") == "stray.txt"
+    assert projects_hairstyle_limit(true) == 512000 && projects_hairstyle_limit(false) == 130000000
+}
+
+test "projects thumbnails, GLB headers, bundles and hairstyle bytes validate exactly" {
+    assert projects_thumbnail_valid([255, 216])
+    assert !projects_thumbnail_valid([255])
+    assert !projects_thumbnail_valid([1, 216])
+    let jpg_bytes = Vec.new<u8>()
+    jpg_bytes.push(255)
+    jpg_bytes.push(216)
+    jpg_bytes.push(255)
+    jpg_bytes.push(217)
+    let jpg = projects_validate_thumbnail(ProjectsThumbnailAudit { present: true, bytes: jpg_bytes })?
+    assert jpg.len() == 4
+    let missing = try projects_validate_thumbnail(ProjectsThumbnailAudit { present: false, bytes: Vec.new<u8>() })
+    assert missing.is_err()
+    let bad_bytes = Vec.new<u8>()
+    bad_bytes.push(1)
+    bad_bytes.push(2)
+    let bad_thumb = try projects_validate_thumbnail(ProjectsThumbnailAudit { present: true, bytes: bad_bytes })
+    assert bad_thumb.is_err()
+    let glb = prj_test_glb()
+    assert projects_glb_header_valid(glb, 24)
+    projects_validate_glb("Character.glb", glb)?
+    let short = glb[0..22]
+    let short_result = try projects_validate_glb("Character.glb", short)
+    assert short_result.is_err()
+    let obj_result = try projects_validate_glb("Other.obj", glb)
+    assert obj_result.is_err()
+    let path_result = try projects_validate_glb("../Character.glb", glb)
+    assert path_result.is_err()
+    assert !projects_glb_header_valid(glb, PROJECTS_LIMIT + 1)
+    let audit = ProjectsBundleAudit {
+        document_valid: true, libraries_valid: true, attachments_valid: true,
+        thumbnail_valid: true, thumbnail_present: true,
+    }
+    assert projects_validate_bundle(audit.clone())?
+    let no_thumb = ProjectsBundleAudit {
+        document_valid: true, libraries_valid: true, attachments_valid: true,
+        thumbnail_valid: true, thumbnail_present: false,
+    }
+    assert !projects_validate_bundle(no_thumb)?
+    let broken = ProjectsBundleAudit {
+        document_valid: true, libraries_valid: false, attachments_valid: true,
+        thumbnail_valid: true, thumbnail_present: true,
+    }
+    let bundle_error = try projects_validate_bundle(broken)
+    assert bundle_error.is_err()
+    projects_validate_hairstyle_bytes([80, 75, 3, 4], false)?
+    projects_validate_hairstyle_bytes([255, 216, 255, 217], true)?
+    let bad_archive = try projects_validate_hairstyle_bytes([1, 2, 3, 4], false)
+    assert bad_archive.is_err()
+    let bad_jpg = try projects_validate_hairstyle_bytes([80, 75, 3, 4], true)
+    assert bad_jpg.is_err()
+}
+
+test "projects stats, metadata and inspect decisions preserve version proofs" {
+    let stat = prj_test_stat(10, 100, 200)
+    assert projects_stamp(stat, false) == "1:2:10:100"
+    assert projects_stamp(stat, true) == "0:2:10:100"
+    let version = projects_version(stat, false)
+    assert version.len() == 64
+    let same_stamp_new_ctime = prj_test_stat(10, 100, 300)
+    assert projects_version(same_stamp_new_ctime, false) != version
+    assert projects_stamp(same_stamp_new_ctime, false) == projects_stamp(stat, false)
+    let row = projects_metadata("Arpi 01 · Երևան.humanoit", stat, true, false)
+    assert row.name == "Arpi 01 · Երևան"
+    assert row.updated == 50 && row.size == 10 && row.hasThumbnail
+    assert projects_metadata("View.FORMA", stat, false, false).name == "View"
+    let data = std.bytes.of_str("xxthumbnail.jpgyy")
+    let inspected = projects_inspect_decision(ProjectsInspectInput {
+        file: "Sample.humanoit", read: true, is_file: true, stat,
+        stat_after: .Some(stat), bytes: data.clone(),
+    }, false)?
+    assert inspected.row.hasThumbnail && inspected.bytes.len() == data.len()
+    let not_file = try projects_inspect_decision(ProjectsInspectInput {
+        file: "Sample.humanoit", read: false, is_file: false, stat,
+        stat_after: .None, bytes: Vec.new<u8>(),
+    }, false)
+    assert not_file.is_err()
+    let huge = prj_test_stat(PROJECTS_LIMIT + 1, 100, 200)
+    let too_big = try projects_inspect_decision(ProjectsInspectInput {
+        file: "Sample.humanoit", read: true, is_file: true, stat: huge,
+        stat_after: .Some(huge), bytes: Vec.new<u8>(),
+    }, false)
+    assert too_big.is_err()
+    let changed = try projects_inspect_decision(ProjectsInspectInput {
+        file: "Sample.humanoit", read: true, is_file: true, stat,
+        stat_after: .Some(same_stamp_new_ctime), bytes: Vec.new<u8>(),
+    }, false)
+    assert changed.is_err()
+    let no_after = try projects_inspect_decision(ProjectsInspectInput {
+        file: "Sample.humanoit", read: true, is_file: true, stat,
+        stat_after: .None, bytes: Vec.new<u8>(),
+    }, false)
+    assert no_after.is_err()
+}
+
+test "projects listing, sorting and unreadable entries skip only expected codes" {
+    let row1 = ProjectsRow { file: "A.humanoit", name: "A", updated: 20, size: 1, version: "v1", hasThumbnail: true }
+    let row2 = ProjectsRow { file: "B.humanoit", name: "B", updated: 10, size: 1, version: "v2", hasThumbnail: false }
+    let row3 = ProjectsRow { file: "C.humanoit", name: "C", updated: 20, size: 1, version: "v3", hasThumbnail: false }
+    let entries = Vec.new<ProjectsListEntry>()
+    entries.push(ProjectsListEntry { name: "B.humanoit", is_file: true, row: .Some(row2), error_code: .None })
+    entries.push(ProjectsListEntry { name: "C.humanoit", is_file: true, row: .Some(row3), error_code: .None })
+    entries.push(ProjectsListEntry { name: "A.humanoit", is_file: true, row: .Some(row1.clone()), error_code: .None })
+    entries.push(ProjectsListEntry { name: ".hidden.humanoit", is_file: true, row: .Some(row1.clone()), error_code: .None })
+    entries.push(ProjectsListEntry { name: "Dir.humanoit", is_file: false, row: .None, error_code: .None })
+    entries.push(ProjectsListEntry { name: "Gone.humanoit", is_file: true, row: .None, error_code: .Some("ENOENT") })
+    entries.push(ProjectsListEntry { name: "Busy.humanoit", is_file: true, row: .None, error_code: .Some("EBUSY") })
+    let rows = projects_list_collect(entries)?
+    assert rows.len() == 3
+    assert rows[0].file == "A.humanoit" && rows[1].file == "C.humanoit" && rows[2].file == "B.humanoit"
+    let bad = Vec.new<ProjectsListEntry>()
+    bad.push(ProjectsListEntry { name: "Err.humanoit", is_file: true, row: .None, error_code: .Some("EIO") })
+    let bad_result = try projects_list_collect(bad)
+    assert bad_result.is_err()
+}
+
+test "projects hairstyle rows, checks and folder ownership follow the shared library rules" {
+    let style = ProjectsStyleInfo { size: 12, updated: 20, version: "v1" }
+    let style2 = ProjectsStyleInfo { size: 8, updated: 30, version: "v2" }
+    let preview = ProjectsStyleInfo { size: 100, updated: 0, version: "p" }
+    let styles = Vec.new<Option<ProjectsStyleInfo>>()
+    styles.push(.Some(style.clone()))
+    styles.push(.None)
+    styles.push(.Some(style2))
+    styles.push(.Some(ProjectsStyleInfo { size: 0, updated: 1, version: "z" }))
+    styles.push(.Some(ProjectsStyleInfo { size: 130000001, updated: 1, version: "big" }))
+    let previews = Vec.new<Option<ProjectsStyleInfo>>()
+    previews.push(.Some(preview.clone()))
+    previews.push(.None)
+    previews.push(.Some(ProjectsStyleInfo { size: 512001, updated: 0, version: "bigp" }))
+    previews.push(.None)
+    previews.push(.None)
+    let names = Vec.new<str>()
+    names.push("Test 01 · Երևան & #1.HAIR")
+    names.push("Missing.hair")
+    names.push("Bob.hair")
+    names.push("Zero.hair")
+    names.push("Huge.hair")
+    let rows = projects_hairstyle_rows(names, styles, previews)
+    assert rows.len() == 2
+    assert rows[0].file == "Bob.hair" && rows[0].name == "Bob" && !rows[0].hasThumbnail
+    assert rows[1].file == "Test 01 · Երևան & #1.HAIR"
+    assert rows[1].name == "Test 01 · Երևան & #1" && rows[1].hasThumbnail
+    projects_check_hairstyle(.Some(style.clone()), .Some("v1"))?
+    let missing = try projects_check_hairstyle(.None, .Some("v1"))
+    assert missing.is_err()
+    let ch = try projects_check_hairstyle(.Some(style.clone()), .Some("old"))
+    assert ch.is_err()
+    let empty_version = try projects_check_hairstyle(.Some(style.clone()), .Some(""))
+    assert empty_version.is_err()
+    let too_big = try projects_check_hairstyle(.Some(ProjectsStyleInfo { size: 130000001, updated: 0, version: "v" }), .Some("v"))
+    assert too_big.is_err()
+    assert projects_hairstyle_selection(.None, false, .None, .None, .None)? is .Listing
+    let no_name = try projects_hairstyle_selection(.None, true, .None, .None, .None)
+    assert no_name.is_err()
+    let bad_name = try projects_hairstyle_selection(.Some("../out.hair"), false, .Some("v1"), .Some(style.clone()), .None)
+    assert bad_name.is_err()
+    let no_style = try projects_hairstyle_selection(.Some("Test.hair"), false, .Some("v1"), .None, .None)
+    assert no_style.is_err()
+    let selected = projects_hairstyle_selection(
+        .Some("Test.HAIR"), true, .Some("v1"), .Some(style.clone()), .Some(preview.clone()),
+    )?
+    match selected {
+        .Read { name, selected: chosen } => {
+            assert name == "Test.jpg" && chosen.version == "p"
+        }
+        _ => assert false,
+    }
+    let no_preview = try projects_hairstyle_selection(
+        .Some("Test.hair"), true, .Some("v1"), .Some(style.clone()), .None,
+    )
+    assert no_preview.is_err()
+    let stat = prj_test_stat(12, 100, 200)
+    let good = ProjectsDirProbe { error_code: .None, is_directory: true }
+    projects_check_hairstyles_folders(good, good, false)?
+    projects_check_hairstyles_folders(
+        ProjectsDirProbe { error_code: .Some("ENOENT"), is_directory: false },
+        good, true,
+    )?
+    let missing_dir = try projects_check_hairstyles_folders(
+        ProjectsDirProbe { error_code: .Some("ENOENT"), is_directory: false },
+        good, false,
+    )
+    assert missing_dir.is_err()
+    let linked_dir = try projects_check_hairstyles_folders(
+        good, ProjectsDirProbe { error_code: .None, is_directory: false }, false,
+    )
+    assert linked_dir.is_err()
+    let io_dir = try projects_check_hairstyles_folders(
+        good, ProjectsDirProbe { error_code: .Some("EIO"), is_directory: false }, false,
+    )
+    assert io_dir.is_err()
+    let info = projects_style_from_stat(stat, false)
+    projects_check_hairstyle_open(info, stat, true, false, false)?
+    let open_missing = try projects_check_hairstyle_open(info, stat, false, false, false)
+    assert open_missing.is_err()
+    let open_large = try projects_check_hairstyle_open(info, prj_test_stat(130000001, 1, 2), true, false, false)
+    assert open_large.is_err()
+    let open_changed = try projects_check_hairstyle_open(info, prj_test_stat(12, 100, 999), true, false, false)
+    assert open_changed.is_err()
+    let after_stat = prj_test_stat(12, 100, 200)
+    projects_check_hairstyle_complete(info, stat, after_stat, .Some(info.clone()), .Some(info.version.clone()), false, [80, 75, 3, 4], false)?
+    let changed_during = try projects_check_hairstyle_complete(info, stat, prj_test_stat(12, 100, 999), .Some(info.clone()), .Some(info.version.clone()), false, [80, 75, 3, 4], false)
+    assert changed_during.is_err()
+    let bad_after_bytes = try projects_check_hairstyle_complete(info, stat, after_stat, .Some(info.clone()), .Some(info.version.clone()), false, [1, 2, 3, 4], false)
+    assert bad_after_bytes.is_err()
+    assert projects_check_projects_directory(good) is .None
+    assert projects_check_projects_directory(ProjectsDirProbe { error_code: .None, is_directory: false }) is .Some(_)
+    assert projects_check_projects_directory(ProjectsDirProbe { error_code: .Some("EIO"), is_directory: true }) is .Some(_)
+}
+
+test "projects route classification enforces local origin, filenames and methods" {
+    let base = prj_test_request("GET", "/")
+    assert projects_classify_request(base) is .List
+    let bad_remote = prj_test_request("GET", "/")
+    bad_remote.connection.remote_address = "192.0.2.7"
+    prj_test_expect_error(projects_classify_request(bad_remote), 403, "Use the local Humanoit editor.")
+    let bad_host = prj_test_request("GET", "/")
+    bad_host.headers.host = "example.com"
+    prj_test_expect_error(projects_classify_request(bad_host), 403, "Use the local Humanoit editor.")
+    let localhost = prj_test_request("GET", "/")
+    localhost.headers.host = "localhost:8080"
+    localhost.headers.origin = .Some("http://localhost:8080")
+    localhost.connection.remote_address = "::1"
+    assert projects_classify_request(localhost) is .List
+    let ipv6 = prj_test_request("GET", "/")
+    ipv6.headers.host = "[::1]:80"
+    ipv6.headers.origin = .Some("http://[::1]:80")
+    ipv6.connection.remote_address = "::ffff:127.0.0.1"
+    assert projects_classify_request(ipv6) is .List
+    let bad_port = prj_test_request("GET", "/")
+    bad_port.headers.host = "127.0.0.1:abc"
+    bad_port.headers.origin = .Some("http://127.0.0.1:abc")
+    prj_test_expect_error(projects_classify_request(bad_port), 403, "Use the local Humanoit editor.")
+    let no_header = prj_test_request("GET", "/")
+    no_header.headers.x_humanoit = .None
+    prj_test_expect_error(projects_classify_request(no_header), 403, "Use the local Humanoit editor.")
+    let bad_origin = prj_test_request("GET", "/")
+    bad_origin.headers.origin = .Some("https://example.com")
+    prj_test_expect_error(projects_classify_request(bad_origin), 403, "Use the local Humanoit editor.")
+    let no_origin_get = prj_test_request("GET", "/")
+    no_origin_get.headers.origin = .None
+    assert projects_classify_request(no_origin_get) is .List
+    let image = prj_test_request("GET", "/?file=Arpi.humanoit&thumbnail=1")
+    image.headers.x_humanoit = .None
+    image.headers.origin = .None
+    image.headers.sec_fetch_site = .Some("same-origin")
+    image.headers.sec_fetch_dest = .Some("image")
+    match projects_classify_request(image) {
+        .Read { file, preview, mesh } => assert file == "Arpi.humanoit" && preview && !mesh,
+        _ => assert false,
+    }
+    let img_only = prj_test_request("GET", "/?thumbnail=1")
+    img_only.headers.x_humanoit = .None
+    img_only.headers.origin = .None
+    img_only.headers.sec_fetch_site = .Some("same-origin")
+    img_only.headers.sec_fetch_dest = .Some("image")
+    assert projects_classify_request(img_only) is .Error { status: 400, .. }
+    let post_no_origin = prj_test_request("POST", "/?file=Arpi.humanoit")
+    post_no_origin.headers.origin = .None
+    prj_test_expect_error(projects_classify_request(post_no_origin), 403, "Use the local Humanoit editor.")
+    let post_ok = prj_test_request("POST", "/?file=Arpi.humanoit")
+    match projects_classify_request(post_ok) {
+        .Save { file, exporting, .. } => assert file == "Arpi.humanoit" && !exporting,
+        _ => assert false,
+    }
+    let post_forma = prj_test_request("POST", "/?file=Sample.forma")
+    prj_test_expect_error(projects_classify_request(post_forma), 400, "Save as a .humanoit project.")
+    let post_bad_type = prj_test_request("POST", "/?file=Arpi.humanoit")
+    post_bad_type.headers.content_type = .Some("application/json")
+    prj_test_expect_error(projects_classify_request(post_bad_type), 400, "Save as a .humanoit project.")
+    let post_obj = prj_test_request("POST", "/?file=Other.obj")
+    prj_test_expect_error(projects_classify_request(post_obj), 400, "Choose a valid project filename.")
+    let glb = prj_test_request("POST", "/?file=Character.glb")
+    match projects_classify_request(glb) {
+        .Save { exporting, .. } => assert exporting,
+        _ => assert false,
+    }
+    let bad_glb = prj_test_request("POST", "/?file=.private.glb")
+    prj_test_expect_error(projects_classify_request(bad_glb), 400, "Choose a valid project filename.")
+    let mesh_ok = prj_test_request("GET", "/?file=Target.OBJ&mesh=1")
+    match projects_classify_request(mesh_ok) {
+        .Read { file, preview, mesh } => assert file == "Target.OBJ" && !preview && mesh,
+        _ => assert false,
+    }
+    let mesh_bad = prj_test_request("GET", "/?file=Target.humanoit&mesh=1")
+    prj_test_expect_error(projects_classify_request(mesh_bad), 400, "Choose an OBJ or GLB filename.")
+    let mesh_missing = prj_test_request("GET", "/?mesh=1")
+    prj_test_expect_error(projects_classify_request(mesh_missing), 400, "Choose an OBJ or GLB filename.")
+    let mesh_thumb = prj_test_request("GET", "/?file=Target.OBJ&mesh=1&thumbnail=1")
+    prj_test_expect_error(projects_classify_request(mesh_thumb), 400, "Choose a valid project filename.")
+    for bad in ["../test.humanoit", "a/b.humanoit", "a\\b.humanoit", ".hidden.humanoit", "test.json"] {
+        let r = prj_test_request("GET", "/?file=${bad}")
+        prj_test_expect_error(projects_classify_request(r), 400, "Choose a valid project filename.")
+    }
+    let encoded = prj_test_request("GET", "/?file=Arpi%2001%20%C2%B7%20%D4%B5%D6%80%D6%87%D5%A1%D5%B6.humanoit")
+    match projects_classify_request(encoded) {
+        .Read { file, .. } => assert file == "Arpi 01 · Երևան.humanoit",
+        _ => assert false,
+    }
+    let hair = prj_test_request("GET", "/hairstyles")
+    match projects_classify_request(hair) {
+        .Hairstyles { file, preview, .. } => assert file is .None && !preview,
+        _ => assert false,
+    }
+    let hair_post = prj_test_request("POST", "/hairstyles")
+    prj_test_expect_error(projects_classify_request(hair_post), 405, "The Hairstyles folder is read-only.")
+    let unknown = prj_test_request("GET", "/other")
+    prj_test_expect_error(projects_classify_request(unknown), 404, "Unknown project request.")
+}
+
+test "projects revisions tolerate metadata edits and reject changed bytes or inodes" {
+    let stat1 = prj_test_stat(10, 100, 200)
+    let bytes1 = std.bytes.of_str("first-bytes")
+    let v1 = projects_version(stat1, false)
+    let revs = projects_revisions_new()
+    let revs = projects_revisions_remember(revs, "Sample.humanoit", stat1, bytes1.view_of(), false)
+    let known = projects_revisions_lookup(revs, v1) ?? ProjectsKnown { file: "", stamp: "", hash: "" }
+    assert known.file == "Sample.humanoit" && known.hash.len() == 64
+    assert known.stamp == projects_stamp(stat1, false)
+    projects_revisions_check(revs, "Sample.humanoit", stat1, true, v1, .None, .None, false)?
+    let stat2 = prj_test_stat(10, 100, 300)
+    let observed = ProjectsInspectResult {
+        row: projects_metadata("Sample.humanoit", stat2, false, false),
+        bytes: bytes1.clone(),
+        stat: stat2,
+    }
+    projects_revisions_check(revs, "Sample.humanoit", stat2, true, v1, .Some(observed.clone()), .Some(stat2), false)?
+    let bad_bytes = ProjectsInspectResult {
+        row: projects_metadata("Sample.humanoit", stat2, false, false),
+        bytes: std.bytes.of_str("bad"),
+        stat: stat2,
+    }
+    let changed = try projects_revisions_check(revs, "Sample.humanoit", stat2, true, v1, .Some(bad_bytes), .Some(stat2), false)
+    assert changed.is_err()
+    let bad_final = try projects_revisions_check(revs, "Sample.humanoit", stat2, true, v1, .Some(observed.clone()), .Some(prj_test_stat(10, 100, 999)), false)
+    assert bad_final.is_err()
+    let wrong_file = try projects_revisions_check(revs, "Other.humanoit", stat2, true, v1, .Some(observed.clone()), .Some(stat2), false)
+    assert wrong_file.is_err()
+    let not_file = try projects_revisions_check(revs, "Sample.humanoit", stat1, false, v1, .None, .None, false)
+    assert not_file.is_err()
+    let missing = try projects_revisions_check(revs, "Sample.humanoit", stat2, true, "unknown", .Some(observed), .Some(stat2), false)
+    assert missing.is_err()
+    let many = projects_revisions_new()
+    let mut_many = many
+    let i: i64 = 0
+    while i < 260 {
+        let st = prj_test_stat(10, i, i + 1000)
+        mut_many = projects_revisions_remember(mut_many, "Many.humanoit", st, bytes1.view_of(), false)
+        i += 1
+    }
+    assert mut_many.entries.len() == 256
+    let first_key = projects_version(prj_test_stat(10, 0, 1000), false)
+    let last_key = projects_version(prj_test_stat(10, 259, 1259), false)
+    assert projects_revisions_lookup(mut_many, first_key) is .None
+    assert projects_revisions_lookup(mut_many, last_key) is .Some(_)
+}
+
+test "projects save plans, lock names, rename retries and error replies match source" {
+    let glb = prj_test_glb()
+    let audit = ProjectsBundleAudit {
+        document_valid: true, libraries_valid: true, attachments_valid: true,
+        thumbnail_valid: true, thumbnail_present: true,
+    }
+    let plan = projects_save_plan("Sample.humanoit", .None, glb, audit.clone())?
+    assert !plan.exporting && plan.has_thumbnail
+    let glb_plan = projects_save_plan("Character.glb", .None, glb, audit.clone())?
+    assert glb_plan.exporting && !glb_plan.has_thumbnail
+    let empty_expected_ok = projects_save_plan("Character.glb", .Some(""), glb, audit.clone())?
+    assert empty_expected_ok.exporting
+    let glb_version = try projects_save_plan("Character.glb", .Some("v1"), glb, audit.clone())
+    assert glb_version.is_err()
+    let broken_audit = ProjectsBundleAudit {
+        document_valid: false, libraries_valid: true, attachments_valid: true,
+        thumbnail_valid: true, thumbnail_present: true,
+    }
+    let broken = try projects_save_plan("Sample.humanoit", .None, glb, broken_audit)
+    assert broken.is_err()
+    let lock = projects_save_lock_name("Sample.humanoit")
+    assert lock.starts_with(".") && lock.ends_with(".lock") && lock.len() == 70
+    assert projects_save_lock_name("Sample.humanoit") == lock
+    assert projects_save_temp_name("abc") == ".abc.tmp"
+    assert projects_rename_decision(true, false, 0, .None) is .Done
+    assert projects_rename_decision(false, true, 0, .Some("EPERM")) is .Retry { .. }
+    assert projects_rename_decision(false, true, 20, .Some("EPERM")) is .Fail { .. }
+    assert projects_rename_decision(false, false, 0, .Some("EBUSY")) is .Fail { .. }
+    assert projects_rename_decision(false, true, 0, .Some("EIO")) is .Fail { .. }
+    assert !projects_should_remove_temp(.Some("EEXIST"))
+    assert projects_should_remove_temp(.Some("EIO"))
+    let eexist = projects_save_eexist_error(.Some("EEXIST")) ?? projects_problem(400, "")
+    assert projects_error_status(eexist) == 409
+    assert projects_error_message(eexist) == "That project name is already in use. Choose a different name."
+    assert projects_save_eexist_error(.Some("EIO")) is .None
+    assert projects_security_headers().len() == 3
+    let destroyed = projects_thrown_reply(true, .Some(400), .Some("x"), .None)
+    assert destroyed.destroyed && destroyed.status == 0
+    let problem = projects_thrown_reply(false, .Some(413), .Some("Too large"), .Some("ENOSPC"))
+    assert problem.status == 413 && problem.error == "Too large"
+    let missing = projects_thrown_reply(false, .None, .None, .Some("ENOENT"))
+    assert missing.status == 404 && missing.error == "Project not found."
+    let stall = projects_thrown_reply(false, .None, .None, .Some("ELOOP"))
+    assert stall.status == 404
+    let disk = projects_thrown_reply(false, .None, .None, .Some("ENOSPC"))
+    assert disk.status == 507 && disk.error == "Not enough disk space to save this project."
+    let unknown = projects_thrown_reply(false, .None, .None, .Some("EIO"))
+    assert unknown.status == 500 && unknown.error == "Could not access the Humanoit Projects folder."
+    assert projects_hairstyles_validate_query(.None, false) is .None
+    assert projects_hairstyles_validate_query(.Some("Test.hair"), false) is .None
+    assert projects_hairstyles_validate_query(.Some("../out.hair"), false) is .Some(_)
+    assert projects_hairstyles_validate_query(.None, true) is .Some(_)
+}
+
+test "projects request JSON exposes route, stat, inspect, save plan and error replies" {
+    let filename = request("projects.filename", "{\"name\":\"Sample.humanoit\",\"kind\":\"project\"}") ?? ""
+    assert std.json.Cursor.new(filename).field("valid")?.as_bool()?
+    let preview = request("projects.filename", "{\"name\":\"Test.HAIR\",\"kind\":\"preview\"}") ?? ""
+    assert std.json.Cursor.new(preview).field("name")?.as_str()? == "Test.jpg"
+    let route = request("projects.route", "{\"host\":\"127.0.0.1:5173\",\"origin\":\"http://127.0.0.1:5173\",\"method\":\"GET\",\"url\":\"/\",\"xHumanoit\":\"projects\",\"remoteAddress\":\"127.0.0.1\"}") ?? ""
+    assert std.json.Cursor.new(route).field("kind")?.as_str()? == "list"
+    let rejected = request("projects.route", "{\"host\":\"example.com\",\"method\":\"GET\",\"url\":\"/\",\"xHumanoit\":\"projects\",\"remoteAddress\":\"127.0.0.1\"}") ?? ""
+    assert std.json.Cursor.new(rejected).field("status")?.as_u64()? == 403
+    let stat = request("projects.stat", "{\"file\":\"Sample.humanoit\",\"size\":10,\"mtimeNs\":100,\"ctimeNs\":200,\"mtimeMs\":50}") ?? ""
+    assert std.json.Cursor.new(stat).field("stamp")?.as_str()? == "0:0:10:100"
+    let glb = prj_test_glb()
+    let b64 = std.enc.base64_str(glb, .Standard)
+    let save = request("projects.save_plan", "{\"file\":\"Character.glb\",\"bytesBase64\":\"${b64}\"}") ?? ""
+    assert std.json.Cursor.new(save).field("ok")?.as_bool()?
+    assert std.json.Cursor.new(save).field("exporting")?.as_bool()?
+    let bad_save = request("projects.save_plan", "{\"file\":\"Character.glb\",\"expected\":\"v1\",\"bytesBase64\":\"${b64}\"}") ?? ""
+    assert !(std.json.Cursor.new(bad_save).field("ok")?.as_bool()?)
+    assert std.json.Cursor.new(bad_save).field("status")?.as_u64()? == 409
+    let reply = request("projects.error_reply", "{\"code\":\"ENOSPC\"}") ?? ""
+    assert std.json.Cursor.new(reply).field("status")?.as_u64()? == 507
+    assert request("projects.route", "{} {}").is_none()
+    assert request("projects.save_plan", "{\"file\":\"x\",\"bytesBase64\":\"***\"}").is_none()
+    assert request("projects.unknown", "{}").is_none()
+}

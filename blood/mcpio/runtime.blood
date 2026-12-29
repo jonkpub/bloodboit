@@ -1,0 +1,418 @@
+// Native protocol engine runtime: startup, guide loading, event handling and
+// effect routing. All MCP and pairing decisions live in humanoit.mcp.
+namespace humanoit.mcpio
+
+@derive(Show, Eq)
+pub struct RuntimeError {
+    pub message: str
+}
+
+pub struct InitConfig {
+    pub catalog: humanoit.mcp.CatalogData
+    pub origin: str
+    pub profile: Option<str>
+    pub server_path: str
+    pub repo_root: str
+    pub platform: humanoit.mcp.Platform
+    pub home: str
+    pub local_app_data: Option<str>
+    pub xdg_config_home: Option<str>
+    pub debug: bool
+    pub now: u64
+}
+
+pub struct Runtime {
+    pub server: humanoit.mcp.ServerState
+    pub store: Option<humanoit.mcp.PairedEditor>
+    pub profile: Option<str>
+    pub server_path: str
+    pub platform: humanoit.mcp.Platform
+    pub home: str
+    pub local_app_data: Option<str>
+    pub xdg_config_home: Option<str>
+    pub restored_checked: bool
+    pub last_now: u64
+    pub running: bool,
+    pub exit_code: u8,
+}
+
+priv fn json_string(value: std.json.Value, key: str) -> Option<str> {
+    let field = humanoit.mcp.json_field(value, key) ?? return .None
+    let text = field.as_str() ?? return .None
+    .Some(text.clone())
+}
+
+priv fn json_optional_string(value: std.json.Value, key: str) -> Option<Option<str>> {
+    let field = humanoit.mcp.json_field(value, key) ?? return .None
+    if field.is_null() { return .Some(.None) }
+    let text = field.as_str() ?? return .None
+    .Some(.Some(text.clone()))
+}
+
+priv fn json_u64_field(value: std.json.Value, key: str) -> Option<u64> {
+    let field = humanoit.mcp.json_field(value, key) ?? return .None
+    humanoit.mcp.json_u64(field)
+}
+
+priv fn read_text_bounded(path: str, max_bytes: u64) -> Option<str> needs { std.sys.Fs } {
+    let data = try { std.sys.Fs.read_regular_bounded(path, max_bytes)? } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    let text = try { data.to_str()? } catch {
+        std.Malformed { .. } => return .None,
+    }
+    .Some(text)
+}
+
+pub fn load_guides(repo_root: str) -> Option<Vec<(str, str)>> needs { std.sys.Fs } {
+    let guides = Vec.new<(str, str)>()
+    for i in 0..GUIDE_PATHS.len() {
+        let name = GUIDE_PATHS[i].0.clone()
+        let relative = guide_path(name) ?? return .None
+        let path = std.path.join(repo_root, relative)
+        let text = read_text_bounded(path, MAX_GUIDE_BYTES) ?? return .None
+        guides.push((name, text))
+    }
+    .Some(guides)
+}
+
+pub fn read_version(repo_root: str) -> Option<str> needs { std.sys.Fs } {
+    let path = std.path.join(repo_root, "package.json")
+    let text = read_text_bounded(path, MAX_PACKAGE_BYTES) ?? return .None
+    let value = humanoit.mcp.json_value_parse(text) ?? return .None
+    let version = json_string(value, "version") ?? return .None
+    if version.is_empty() || version.len() > 128 { return .None }
+    .Some(version)
+}
+
+priv fn guide_text(guides: Vec<(str, str)>, name: str) -> Option<str> {
+    for i in 0..guides.len() {
+        if guides[i].0 == name { return .Some(guides[i].1.clone()) }
+    }
+    .None
+}
+
+pub fn init_config_from_event(value: std.json.Value) -> Option<InitConfig> {
+    if !value.is_object() { return .None }
+    let event_name = json_string(value, "event") ?? return .None
+    if event_name != "init" { return .None }
+    let origin = json_string(value, "origin") ?? return .None
+    let profile = json_optional_string(value, "profile") ?? return .None
+    let server_path = json_string(value, "serverPath") ?? return .None
+    let repo_root = json_string(value, "repoRoot") ?? return .None
+    if server_path.is_empty() || repo_root.is_empty() { return .None }
+    let platform_name = json_string(value, "platform") ?? return .None
+    let platform = if platform_name == "darwin" {
+        humanoit.mcp.Platform.Darwin
+    } else if platform_name == "win32" {
+        humanoit.mcp.Platform.Windows
+    } else {
+        humanoit.mcp.Platform.Other
+    }
+    let home = json_string(value, "home") ?? return .None
+    if home.is_empty() { return .None }
+    let local_app_data = json_optional_string(value, "localAppData") ?? return .None
+    let xdg_config_home = json_optional_string(value, "xdgConfigHome") ?? return .None
+    let debug = if humanoit.mcp.json_field(value, "debug") is .Some(field) {
+        field.as_bool() ?? return .None
+    } else { false }
+    let now = json_u64_field(value, "now") ?? 0
+    let catalog = humanoit.mcp.catalog_parse(humanoit.mcp.json_field(value, "catalog")?)?
+    .Some(InitConfig {
+        catalog,
+        origin,
+        profile,
+        server_path,
+        repo_root,
+        platform,
+        home,
+        local_app_data,
+        xdg_config_home,
+        debug,
+        now,
+    })
+}
+
+pub fn runtime_init(config: InitConfig) -> Runtime needs { std.sys.Fs } fails { RuntimeError } {
+    let guides = load_guides(config.repo_root) ?? fail RuntimeError { message: "Missing bundled Humanoit guides." }
+    let instructions = guide_text(guides, "guide") ?? fail RuntimeError { message: "Missing Humanoit assistant guide." }
+    let version = read_version(config.repo_root) ?? fail RuntimeError { message: "Missing Humanoit package version." }
+    let table = humanoit.mcp.full_fallback_tool_table(config.catalog.tools)
+    let server = humanoit.mcp.server_new(
+        config.origin,
+        humanoit.mcp.DEFAULT_PORT,
+        table,
+        config.catalog.tools,
+        guides,
+        config.catalog.hair_brief,
+        instructions,
+        version,
+        config.debug,
+    ) catch {
+        humanoit.mcp.McpError { message } => fail RuntimeError { message: message.clone() },
+    }
+    Runtime {
+        server,
+        store: .None,
+        profile: config.profile.clone(),
+        server_path: config.server_path.clone(),
+        platform: config.platform,
+        home: config.home.clone(),
+        local_app_data: config.local_app_data.clone(),
+        xdg_config_home: config.xdg_config_home.clone(),
+        restored_checked: false,
+        last_now: config.now,
+        running: true,
+        exit_code: 0,
+    }
+}
+
+priv fn fresh_uuid() -> Option<str> needs { std.sys.Random } {
+    let id = try { std.Uuid.v4()? } catch {
+        std.os.Errno { .. } => return .None,
+    }
+    .Some(id.text())
+}
+
+priv fn fatal(mut rt: Runtime, message: str, mut lines: Vec<str>) {
+    lines.push(fatal_envelope(message))
+    rt.running = false
+    rt.exit_code = 1
+}
+
+priv fn process_output(mut rt: Runtime, out: humanoit.mcp.ServerOutput, mut lines: Vec<str>) needs { std.sys.Fs, std.sys.Random } {
+    for i in 0..out.logs.len() {
+        lines.push(log_envelope(out.logs[i].clone()))
+    }
+    for i in 0..out.outputs.len() {
+        lines.push(rpc_envelope(out.outputs[i].clone()))
+    }
+    for i in 0..out.effects.len() {
+        match out.effects[i].clone() {
+            humanoit.mcp.BridgeEffect.SavePairing { port, key } => {
+                let saved = if rt.store is .Some(editor) {
+                    humanoit.mcp.paired_save(editor, port, key)
+                } else {
+                    false
+                }
+                let follow = humanoit.mcp.server_on_save_result(mut rt.server, saved)
+                process_output(mut rt, follow, mut lines)
+            }
+            humanoit.mcp.BridgeEffect.RevokePairing { key } => {
+                if rt.store is .Some(editor) {
+                    let _ = humanoit.mcp.paired_revoke(editor, key)
+                }
+            }
+            humanoit.mcp.BridgeEffect.HostValidateInput { validation_id, name, input_json } => {
+                lines.push(validate_envelope(validation_id, "input", name, input_json))
+            }
+            humanoit.mcp.BridgeEffect.HostValidateOutput { request_id, name, result_json } => {
+                lines.push(validate_envelope(request_id, "output", name, result_json))
+            }
+            humanoit.mcp.BridgeEffect.OpenListener { port } => {
+                lines.push(open_listener_envelope(port))
+            }
+            humanoit.mcp.BridgeEffect.CloseListener => {
+                lines.push(close_listener_envelope())
+            }
+            humanoit.mcp.BridgeEffect.SendText { conn, text } => {
+                lines.push(send_text_envelope(conn, text))
+            }
+            humanoit.mcp.BridgeEffect.TerminateSocket { conn } => {
+                lines.push(terminate_socket_envelope(conn))
+            }
+            _ => (),
+        }
+    }
+}
+
+priv fn maybe_restore_identity(mut rt: Runtime, mut lines: Vec<str>) needs { std.sys.Fs, std.sys.Random } {
+    if rt.restored_checked { return }
+    rt.restored_checked = true
+    let identified = humanoit.mcp.client_identity(rt.profile, rt.server.client_name) ?? return
+    let dir = humanoit.mcp.paired_directory(rt.platform, rt.home, rt.local_app_data, rt.xdg_config_home)
+    let spec = humanoit.mcp.PairedEditorSpec {
+        server_path: rt.server_path.clone(),
+        origin: rt.server.bridge.origin.clone(),
+        client: identified,
+        dir,
+    }
+    let editor = humanoit.mcp.paired_editor_new(spec)
+    let saved = humanoit.mcp.paired_load(editor)
+    rt.store = .Some(editor.clone())
+    let out = humanoit.mcp.server_initialized(
+        mut rt.server,
+        rt.profile.clone(),
+        rt.server.client_name.clone(),
+        .Some(editor),
+        saved,
+        rt.last_now,
+    )
+    process_output(mut rt, out, mut lines)
+}
+
+fn rpc_method(text: str) -> Option<str> {
+    let value = humanoit.mcp.json_value_parse(text) ?? return .None
+    if !value.is_object() { return .None }
+    json_string(value, "method")
+}
+
+pub fn runtime_handle_event(mut rt: Runtime, event: std.json.Value, mut lines: Vec<str>) needs { std.sys.Fs, std.sys.Random } {
+    if !event.is_object() {
+        fatal(mut rt, "Invalid transport event.", mut lines)
+        return
+    }
+    let event_name = json_string(event, "event") ?? {
+        fatal(mut rt, "Invalid transport event.", mut lines)
+        return
+    }
+    let now = json_u64_field(event, "now") ?? rt.last_now
+    rt.last_now = now
+    if event_name == "rpc" {
+        let text = json_string(event, "text") ?? {
+            fatal(mut rt, "Invalid rpc transport event.", mut lines)
+            return
+        }
+        let call_id = fresh_uuid() ?? {
+            fatal(mut rt, "Random source unavailable.", mut lines)
+            return
+        }
+        let catalog_id = fresh_uuid() ?? {
+            fatal(mut rt, "Random source unavailable.", mut lines)
+            return
+        }
+        let out = humanoit.mcp.server_handle_message(mut rt.server, text, now, call_id, catalog_id)
+        process_output(mut rt, out, mut lines)
+        if !rt.restored_checked {
+            let method = rpc_method(text)
+            if method is .Some(name) && name == "notifications/initialized" {
+                maybe_restore_identity(mut rt, mut lines)
+            }
+        }
+        return
+    }
+    if event_name == "tick" {
+        let out = humanoit.mcp.server_tick(mut rt.server, now)
+        process_output(mut rt, out, mut lines)
+        return
+    }
+    if event_name == "socket_check" {
+        let id = json_u64_field(event, "id") ?? {
+            fatal(mut rt, "Invalid socket check event.", mut lines)
+            return
+        }
+        let origin = json_string(event, "origin") ?? ""
+        let host = json_string(event, "host") ?? ""
+        let url = json_string(event, "url") ?? ""
+        let clients = json_u64_field(event, "clients") ?? 0
+        let accept = humanoit.mcp.server_verify_connection(rt.server, origin, host, url, clients)
+        lines.push(verify_result_envelope(id, accept))
+        return
+    }
+    if event_name == "socket_open" {
+        let ws = json_u64_field(event, "ws") ?? {
+            fatal(mut rt, "Invalid socket open event.", mut lines)
+            return
+        }
+        let conn_opt = humanoit.mcp.server_accept_connection(mut rt.server, now)
+        if conn_opt is .Some(conn) {
+            lines.push(map_ws_envelope(ws, conn))
+        } else {
+            lines.push(reject_ws_envelope(ws))
+        }
+        return
+    }
+    if event_name == "socket_message" {
+        let conn = json_u64_field(event, "conn") ?? {
+            fatal(mut rt, "Invalid socket message event.", mut lines)
+            return
+        }
+        let binary = if humanoit.mcp.json_field(event, "binary") is .Some(field) {
+            field.as_bool() ?? false
+        } else { false }
+        let byte_len = json_u64_field(event, "len") ?? 0
+        let packet_text = json_string(event, "text") ?? ""
+        let catalog_id = fresh_uuid() ?? {
+            fatal(mut rt, "Random source unavailable.", mut lines)
+            return
+        }
+        let out = humanoit.mcp.server_on_message(mut rt.server, conn, binary, byte_len, packet_text, now, catalog_id)
+        process_output(mut rt, out, mut lines)
+        return
+    }
+    if event_name == "socket_close" {
+        let conn = json_u64_field(event, "conn") ?? {
+            fatal(mut rt, "Invalid socket close event.", mut lines)
+            return
+        }
+        let status = json_u64_field(event, "status") ?? {
+            fatal(mut rt, "Invalid socket close status.", mut lines)
+            return
+        }
+        if status > 65535 {
+            fatal(mut rt, "Invalid socket close status.", mut lines)
+            return
+        }
+        let out = humanoit.mcp.server_on_socket_close(mut rt.server, conn, status.to_u16(), now)
+        process_output(mut rt, out, mut lines)
+        return
+    }
+    if event_name == "listener_error" {
+        let kind_name = json_string(event, "kind") ?? "Other"
+        let kind = if kind_name == "AddrInUse" { humanoit.mcp.ListenerError.AddrInUse } else { humanoit.mcp.ListenerError.Other }
+        let out = humanoit.mcp.server_listener_error(mut rt.server, kind)
+        process_output(mut rt, out, mut lines)
+        return
+    }
+    if event_name == "validation_result" {
+        let id = json_string(event, "id") ?? {
+            fatal(mut rt, "Invalid validation result event.", mut lines)
+            return
+        }
+        let ok_raw = if humanoit.mcp.json_field(event, "ok") is .Some(field) {
+            field.as_bool() ?? false
+        } else { false }
+        let parsed_ok = ok_raw
+        let value = std.json.Value.Null
+        if parsed_ok {
+            if humanoit.mcp.json_field(event, "json") is .Some(field) {
+                if field.as_str() is .Some(text) {
+                    if humanoit.mcp.json_value_parse(text) is .Some(parsed) {
+                        value = parsed
+                    } else {
+                        parsed_ok = false
+                    }
+                } else {
+                    parsed_ok = false
+                }
+            } else {
+                parsed_ok = false
+            }
+        }
+        let input_match = false
+        for i in 0..rt.server.input_validations.len() {
+            if rt.server.input_validations[i].validation_id == id { input_match = true }
+        }
+        if input_match {
+            let error_message = "Invalid editor arguments."
+            if humanoit.mcp.json_field(event, "error") is .Some(field) {
+                if field.as_str() is .Some(text) { error_message = text.clone() }
+            }
+            let out = humanoit.mcp.server_validation_input_result(mut rt.server, id, parsed_ok, value, error_message, now)
+            process_output(mut rt, out, mut lines)
+        } else {
+            let out = humanoit.mcp.server_validation_output_result(mut rt.server, id, parsed_ok, value)
+            process_output(mut rt, out, mut lines)
+        }
+        return
+    }
+    if event_name == "eof" {
+        let out = humanoit.mcp.server_shutdown(mut rt.server)
+        process_output(mut rt, out, mut lines)
+        lines.push(exit_envelope())
+        rt.running = false
+        rt.exit_code = 0
+        return
+    }
+    fatal(mut rt, "Unknown transport event.", mut lines)
+}

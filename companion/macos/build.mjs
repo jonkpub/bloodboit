@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process'
-import { constants } from 'node:fs'
+import { constants, existsSync } from 'node:fs'
 import { access, cp, mkdir, mkdtemp, rename, rm } from 'node:fs/promises'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -31,6 +31,11 @@ export async function buildMac({ stage, out, arch }) {
   await access(node, constants.X_OK)
   await access(join(stage, 'companion/main.mjs'), constants.R_OK)
   await run('/usr/bin/lipo', [node, '-verify_arch', cpu])
+  const server = join(stage, 'output/humanoit-mcp')
+  if (existsSync(server)) {
+    await access(server, constants.X_OK)
+    await run('/usr/bin/lipo', [server, '-verify_arch', cpu])
+  }
 
   const zip = `humanoit-companion-macos-${arch}.zip`
   const work = await mkdtemp(join(out, '.macos-'))

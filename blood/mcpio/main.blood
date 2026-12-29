@@ -1,0 +1,126 @@
+// Native MCP stdio entry. Reads private transport events from the host and
+// writes only wrapped RPC responses or transport effects back.
+namespace humanoit.mcpio
+
+pub struct LineReader {
+    pub buffer: Vec<u8>
+    pub scanned: u64
+    pub eof: bool
+}
+
+priv fn line_reader_new() -> LineReader {
+    LineReader { buffer: Vec.new<u8>(), scanned: 0, eof: false }
+}
+
+priv fn next_line(mut reader: LineReader) -> Option<str> needs { std.sys.Stdio } fails { std.sys.IoError } {
+    loop {
+        let length = reader.buffer.len()
+        let index = reader.scanned
+        while index < length {
+            if reader.buffer[index] == 10 {
+                let end = if index > 0 && reader.buffer[index - 1] == 13 { index - 1 } else { index }
+                let content = Vec.with_capacity<u8>(end)
+                for i in 0..end {
+                    content.push(reader.buffer[i])
+                }
+                let rest = Vec.with_capacity<u8>(length - index - 1)
+                for i in index + 1..length {
+                    rest.push(reader.buffer[i])
+                }
+                reader.buffer = rest
+                reader.scanned = 0
+                let text = std.text.from_utf8(content) catch {
+                    std.Malformed { .. } => return .Some("")
+                }
+                return .Some(text)
+            }
+            index += 1
+        }
+        reader.scanned = length
+        if reader.eof { return .None }
+        let chunk = std.bytes.Bytes.with_capacity(65536)
+        let got = std.sys.Stdio.read_in(mut chunk)?
+        if got == 0 {
+            reader.eof = true
+            return .None
+        }
+        let bytes = chunk.view_of()
+        for i in 0..bytes.len() {
+            reader.buffer.push(bytes[i])
+        }
+        if reader.buffer.len() > MAX_HOST_LINE {
+            return .None
+        }
+    }
+}
+
+priv fn write_lines(lines: Vec<str>) -> bool needs { std.sys.Stdio } {
+    for i in 0..lines.len() {
+        let ok = try {
+            std.sys.Stdio.write_out(lines[i].clone())?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn run() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Random } {
+    let reader = line_reader_new()
+    let first_line = next_line(mut reader) catch {
+        std.sys.IoError { .. } => return 1,
+    } ?? return 0
+    let first_event = humanoit.mcp.json_value_parse(first_line) ?? {
+        let failed = Vec.new<str>()
+        failed.push(fatal_envelope("Invalid transport initialization."))
+        let _ = write_lines(failed)
+        return 1
+    }
+    let config = init_config_from_event(first_event) ?? {
+        let failed = Vec.new<str>()
+        failed.push(fatal_envelope("Invalid transport initialization."))
+        let _ = write_lines(failed)
+        return 1
+    }
+    let runtime = runtime_init(config) catch {
+        RuntimeError { message } => {
+            let failed = Vec.new<str>()
+            failed.push(fatal_envelope(message))
+            let _ = write_lines(failed)
+            return 1
+        }
+    }
+    while runtime.running {
+        let line_opt = next_line(mut reader) catch {
+            std.sys.IoError { .. } => return 1,
+        }
+        let lines = Vec.new<str>()
+        if line_opt is .None {
+            let shutdown_value = humanoit.mcp.json_value_parse(r#"{"event":"eof"}"#) ?? std.json.Value.Null
+            runtime_handle_event(mut runtime, shutdown_value, mut lines)
+            let written = write_lines(lines)
+            if !written { return 1 }
+            break
+        }
+        let line = line_opt ?? ""
+        let event_value = humanoit.mcp.json_value_parse(line) ?? {
+            lines.push(fatal_envelope("Invalid transport event."))
+            runtime.running = false
+            runtime.exit_code = 1
+            std.json.Value.Null
+        }
+        if runtime.running {
+            runtime_handle_event(mut runtime, event_value, mut lines)
+        }
+        if !write_lines(lines) { return 1 }
+    }
+    runtime.exit_code
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        run()
+    }
+}

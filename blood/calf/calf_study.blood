@@ -1,0 +1,304 @@
+// Port of src/dynamics/calf-study.js
+namespace humanoit.calf
+
+@derive(std.Json)
+pub struct StudySettings {
+    pub mode: str = "press"
+    pub force: f64 = 0.0
+    pub height: f64 = 0.0
+    pub brace: f64 = 0.0
+    pub mass: f64 = 70.0
+    pub resistance: f64 = 0.0
+}
+
+pub struct CalfStudy {
+    pub fit: CalfMechanicsLab,
+    pub minimum: f64
+    pub knee: f64
+    pub limit: f64
+    pub fine: bool
+    pub has_history: bool
+    pub history: MechanicsResult
+    pub has_previous_frame: bool
+    pub previous_frame: u64
+    pub has_free: bool
+    pub free: MechanicsResult
+    pub free_mass: f64
+    pub free_brace: f64
+    pub track_load: f64
+    pub has_track: bool
+    pub track: Vec<AnkleState>
+}
+
+pub fn calf_study_new(
+    fit: CalfMechanicsLab,
+    fine: bool,
+    minimum: f64,
+    knee: f64,
+    limit: f64
+) -> CalfStudy {
+    CalfStudy {
+        fit: fit.clone(), minimum, knee, limit, fine,
+        has_history: false, history: empty_mechanics_result(),
+        has_previous_frame: false, previous_frame: 0,
+        has_free: false, free: empty_mechanics_result(),
+        free_mass: 0.0, free_brace: 0.0,
+        track_load: 0.0, has_track: false, track: [],
+    }
+}
+
+pub fn empty_mechanics_result() -> MechanicsResult {
+    let leg_basis = LegBasis {
+        hip: v3_zero(), ankle: v3_zero(), knee: v3_zero(),
+        up: Vec3 { x: 0.0, y: 1.0, z: 0.0 },
+        front: Vec3 { x: 0.0, y: 0.0, z: 1.0 },
+        out: Vec3 { x: 1.0, y: 0.0, z: 0.0 },
+        length: 0.0, q: .None, pitch: 0.0, flexion: 0.0,
+    }
+    MechanicsResult {
+        reference: [], positions: [], ankle: empty_ankle_state(),
+        balance: empty_balance_state(), tissue: empty_tissue_solution(),
+        space: leg_basis, has_tool: false, tool: v3_zero(), arm: 0.0, force: 0.0,
+    }
+}
+
+/// Angles relative to the bind pose from a sampled leg space.
+pub fn study_angles(bind: LegBasis, space: LegBasis) -> (f64, f64) {
+    (space.pitch - bind.pitch, space.flexion - bind.flexion)
+}
+
+/// Build the rotary test-bench trajectory once per resistance.
+pub fn study_pedal_track(
+    units: [FibreUnit],
+    minimum: f64,
+    knee: f64,
+    limit: f64,
+    load: f64
+) -> Vec<AnkleState> fails { AnkleError } {
+    let state = solve_ankle(units, minimum, knee, 0.0, 0.0, 0.0, true, 0.0, false, no_ankle_last())?
+    state.omega = 0.0
+    state.stop = 0.0
+    state.net = state.torque - load
+    state.stop = -state.net
+    let track: Vec<AnkleState> = [state.clone()]
+    let i: u64 = 1
+    while i <= 480 {
+        let command = 0.17 * (1.0 - (i.to_f64() * std.f64.PI / 240.0).cos())
+        state = pedal_step(units, state, 1.0 / 120.0, command, load, 0.9, 9.0, limit, minimum, knee)?
+        if i % 4 == 0 {
+            track.push(state.clone())
+        }
+        i += 1
+    }
+    track
+}
+
+pub fn study_pedal(mut study: CalfStudy, load: f64) -> Vec<AnkleState> fails { AnkleError } {
+    if study.has_track && study.track_load == load {
+        return study.track.clone()
+    }
+    let track = study_pedal_track(study.fit.units, study.minimum, study.knee, study.limit, load)?
+    study.track = track.clone()
+    study.track_load = load
+    study.has_track = true
+    track
+}
+
+pub struct StudyPlan {
+    pub press: bool
+    pub has_actuator: bool
+    pub actuator_index: u64
+    pub amp: f64,
+    pub t: f64,
+    pub has_probe: bool,
+    pub probe: VolumeProbe,
+    pub brace: f64,
+    pub mass: f64,
+    pub iterations: u64,
+    pub free_iterations: u64,
+    pub use_prior: bool,
+    pub reused_free: bool,
+    pub time_value: f64,
+    pub section: f64,
+}
+
+/// Compute the time and control plan for one study step. The host samples
+/// the trajectory at plan.t before calling study_resolve.
+pub fn study_plan(
+    mut study: CalfStudy,
+    settings: StudySettings,
+    k: u64,
+    play: bool
+) -> StudyPlan fails { AnkleError } {
+    let press = settings.mode == "press"
+    let has_actuator = false
+    let actuator_index: u64 = 0
+    let amp = 0.0
+    if settings.mode == "drive" {
+        if !(study.has_track && study.track_load == settings.resistance) {
+            let built = study_pedal_track(study.fit.units, study.minimum, study.knee, study.limit, settings.resistance)?
+            study.track = built
+            study.track_load = settings.resistance
+            study.has_track = true
+        }
+        if k < study.track.len() {
+            has_actuator = true
+            actuator_index = k
+            let angle = study.track[k].angle
+            let span = study.limit - study.minimum
+            amp = if span != 0.0 { clamp((angle - study.minimum) / span, 0.0, 1.0) } else { 0.0 }
+        }
+    }
+    let t = if press {
+        0.0
+    } else if has_actuator {
+        let arg = clamp(1.0 - 2.0 * amp, -1.0, 1.0)
+        2.0 * arg.acos() / std.f64.PI
+    } else {
+        k.to_f64() / 30.0
+    }
+    let has_probe = press && settings.force > 0.0
+    let probe = VolumeProbe {
+        angle: 0.0, t: settings.height * 0.01, radius: 0.027,
+        force: if has_probe { .Some(settings.force) } else { .None }, depth: .None,
+    }
+    let use_prior = play && study.has_previous_frame && k == study.previous_frame + 1
+    let iterations = if use_prior {
+        if study.fine { 85 } else { 58 }
+    } else {
+        if study.fine { 320 } else { 225 }
+    }
+    let free_iterations = if study.fine { 275 } else { 180 }
+    let brace = if press { settings.brace * 0.01 } else { 0.0 }
+    let reused_free = press && study.has_free && study.free_mass == settings.mass && study.free_brace == settings.brace
+    StudyPlan {
+        press, has_actuator, actuator_index, amp, t, has_probe, probe,
+        brace, mass: settings.mass, iterations, free_iterations, use_prior,
+        reused_free, time_value: k.to_f64() / 30.0,
+        section: if press { settings.height * 0.01 } else { 0.63 },
+    }
+}
+
+pub struct StudyStepResult {
+    pub result: MechanicsResult
+    pub peak: f64
+    pub indent: f64
+    pub section: f64
+    pub has_probe: bool
+    pub probe: VolumeProbe
+}
+
+/// Resolve one study step with the host-sampled frame at plan.t.
+pub fn study_resolve(
+    mut study: CalfStudy,
+    plan: StudyPlan,
+    frame_positions: Vec<f64>,
+    frame_joints: Vec<f64>,
+    frame_rotations: Vec<f64>,
+    has_rotations: bool,
+    digits: Digits,
+    k: u64
+) -> StudyStepResult fails { ContactError, AnkleError, SystemError } {
+    let actuator = empty_ankle_state()
+    if plan.has_actuator && study.has_track && plan.actuator_index < study.track.len() {
+        actuator = study.track[plan.actuator_index].clone()
+    }
+    let free_result = empty_mechanics_result()
+    if plan.press {
+        let needs_free = !plan.reused_free
+        if needs_free {
+            let free_input = base_study_input(
+                frame_positions.clone(), frame_joints.clone(), frame_rotations.clone(),
+                has_rotations, digits, plan.mass, plan.brace, plan.free_iterations,
+                0.0, false, VolumeProbe {}, false, empty_mechanics_prior(),
+            )
+            let lab_copy = clone_lab(study.fit)
+            free_result = mechanics_solve(mut lab_copy, free_input)?
+            study.free = free_result.clone()
+            study.free_mass = plan.mass
+            study.free_brace = plan.brace
+            study.has_free = true
+        } else {
+            free_result = study.free.clone()
+        }
+    }
+    let solve_input = base_study_input(
+        frame_positions.clone(), frame_joints.clone(), frame_rotations.clone(),
+        has_rotations, digits, plan.mass, plan.brace, plan.iterations,
+        plan.time_value, plan.has_probe, plan.probe, plan.has_actuator, empty_mechanics_prior(),
+    )
+    solve_input.has_actuator = plan.has_actuator
+    if plan.has_actuator {
+        solve_input.actuator = actuator
+    }
+    if plan.use_prior && study.has_history {
+        solve_input.has_prior = true
+        solve_input.prior = mechanics_prior_from(study.history.clone())
+    }
+    let lab_copy = clone_lab(study.fit)
+    let result = mechanics_solve(mut lab_copy, solve_input)?
+    study.history = result.clone()
+    study.has_history = true
+    study.previous_frame = k
+    study.has_previous_frame = true
+    let peak = 0.0
+    let indent = 0.0
+    let axis = result.space.front
+    for p in study.fit.leg.points {
+        let i = p.k
+        let dx = frame_positions[i] - result.positions[i]
+        let dy = frame_positions[i + 1] - result.positions[i + 1]
+        let dz = frame_positions[i + 2] - result.positions[i + 2]
+        let dist = (dx * dx + dy * dy + dz * dz).sqrt()
+        if dist > peak { peak = dist }
+        if plan.press {
+            let q = free_result.positions.clone()
+            let v = (result.positions[i] - q[i]) * axis.x
+                + (result.positions[i + 1] - q[i + 1]) * axis.y
+                + (result.positions[i + 2] - q[i + 2]) * axis.z
+            if v > indent { indent = v }
+        }
+    }
+    StudyStepResult {
+        result, peak, indent, section: plan.section,
+        has_probe: plan.has_probe, probe: plan.probe,
+    }
+}
+
+priv fn base_study_input(
+    frame_positions: Vec<f64>,
+    frame_joints: Vec<f64>,
+    frame_rotations: Vec<f64>,
+    has_rotations: bool,
+    digits: Digits,
+    mass: f64,
+    brace: f64,
+    iterations: u64,
+    time_value: f64,
+    has_probe: bool,
+    probe: VolumeProbe,
+    has_actuator: bool,
+    prior: MechanicsPrior
+) -> MechanicsSolveInput {
+    let out = default_mechanics_input()
+    out.frame_positions = frame_positions.clone()
+    out.frame_joints = frame_joints.clone()
+    out.frame_rotations = frame_rotations.clone()
+    out.has_rotations = has_rotations
+    out.digits = digits.clone()
+    out.mass = mass
+    out.brace = brace
+    out.iterations = iterations
+    out.time = time_value
+    out.has_probe = has_probe
+    out.probe = probe
+    out.has_actuator = has_actuator
+    out.has_prior = prior.has
+    out.prior = prior.clone()
+    out
+}
+
+priv fn clone_lab(lab: CalfMechanicsLab) -> CalfMechanicsLab {
+    // Kept explicit for callers that solve on a shared lab.
+    lab.clone()
+}

@@ -1,0 +1,515 @@
+// Port of src/dynamics/plantar.js
+namespace humanoit.footloads
+
+pub fn plantar_height_at(i: u64) -> f64 {
+    match i {
+        0 => 0.035, 1 => 0.021, 2 => 0.021, 3 => 0.020, 4 => 0.019, 5 => 0.019,
+        6 => 0.013, 7 => 0.010, 8 => 0.010, 9 => 0.009, _ => 0.008,
+    }
+}
+pub fn plantar_travel_at(i: u64) -> f64 {
+    match i {
+        0 => 0.0055, 1 => 0.0037, 2 => 0.0033, 3 => 0.0033, 4 => 0.0031, 5 => 0.0030,
+        6 => 0.0022, 7 => 0.0019, 8 => 0.0018, 9 => 0.0017, _ => 0.0016,
+    }
+}
+const plantar_count: u64 = 11
+const plantar_patch: f64 = 0.003
+
+pub fn plantar_fraction(value: Option<f64>, fallback: f64) -> f64 {
+    if value is .Some(v) && v.is_finite() {
+        clamp(v * 0.01, 0.0, 2.0)
+    } else {
+        fallback * 0.01
+    }
+}
+
+pub fn pad_strength(side: DigitValues) -> f64 {
+    1.0f64.min(plantar_fraction(side.pad_response, 0.0))
+}
+
+@derive(std.Json)
+pub struct PadControl {
+    pub id: str
+    pub initial: f64
+    pub max: f64
+}
+
+pub fn pad_controls() -> Vec<PadControl> {
+    let rows: Vec<PadControl> = Vec.new()
+    rows.push(PadControl { id: "padResponse", initial: 100.0, max: 100.0 })
+    rows.push(PadControl { id: "heelSoftness", initial: 100.0, max: 200.0 })
+    rows.push(PadControl { id: "ballSoftness", initial: 100.0, max: 200.0 })
+    rows.push(PadControl { id: "tipSoftness", initial: 100.0, max: 200.0 })
+    rows.push(PadControl { id: "padSpread", initial: 100.0, max: 200.0 })
+    rows.push(PadControl { id: "padRecovery", initial: 100.0, max: 200.0 })
+    rows.push(PadControl { id: "soleFriction", initial: 100.0, max: 200.0 })
+    rows
+}
+
+// Do not invalidate a motion bake when a disabled or purely cosmetic
+// control changes. Preserve authored toe locks, including explicit zeros.
+pub fn motion_pad_inputs(digits: Digits, base: Option<Digits>) -> Option<Digits> {
+    let result: Option<Digits> = if base is .Some(b) { Option.Some(b.clone()) } else { Option.None }
+    let changed = false
+    let sides = ["left", "right"]
+    let si: u64 = 0
+    while si < 2 {
+        let side = sides[si]
+        let response = digits.lookup(side, "padResponse")
+        if plantar_fraction(response, 0.0) != 0.0 {
+            if !changed {
+                if result is .None {
+                    result = Option.Some(Digits {})
+                }
+            }
+            let current = result ?? Digits {}
+            let controls = pad_controls()
+            let ci: u64 = 0
+            while ci < controls.len() {
+                let c = controls[ci]
+                let v = digits.lookup(side, c.id)
+                let next = if v is .Some(x) && x.is_finite() {
+                    Option.Some(clamp(x, 0.0, c.max))
+                } else {
+                    Option.Some(c.initial)
+                }
+                current.set_local(side, c.id, next)
+                ci += 1
+            }
+            result = Option.Some(current)
+            changed = true
+        }
+        si += 1
+    }
+    result
+}
+
+// Source loads are shares of body weight. Memory follows tissue strain,
+// never ground pressure. A heel in the air cannot pull down the ankle.
+priv fn plantar_recover(current: f64, previous: f64, side: DigitValues, dt: f64) -> f64 {
+    let rate = if current >= previous {
+        34.0
+    } else {
+        5.0 + 11.0 * plantar_fraction(side.pad_recovery, 100.0)
+    }
+    current + (previous - current) * (-dt * rate).exp()
+}
+
+pub fn heel_sink(
+    side: DigitValues,
+    load: f64,
+    gap: f64,
+    previous_load: f64
+) -> f64 {
+    let amount = pad_strength(side)
+    if amount == 0.0 || load <= 0.0 {
+        return 0.0
+    }
+    let strain = plantar_recover(
+        log1p(2.0 * clamp(load, 0.0, 1.0)),
+        log1p(2.0 * clamp(previous_load, 0.0, 1.0)),
+        side,
+        0.075
+    )
+    let soft = plantar_fraction(side.heel_softness, 100.0)
+    amount * 0.0058f64.min(0.0055 * strain * soft) * smooth_range(0.0065, 0.00042, gap)
+}
+
+@derive(Copy, std.Json)
+pub struct PlantarRay {
+    pub index: u64
+    pub x: f64
+    pub z: f64
+}
+
+pub struct PlantarNode {
+    pub k: u64
+    pub a: u64
+    pub b: u64
+    pub t: f64
+    pub rear: f64
+    pub mobility: f64
+    pub witness: i64
+    pub tip: f64
+    pub digit: u64
+    pub band: f64
+}
+
+pub struct PlantarArch {
+    pub k: u64
+    pub w: f64
+}
+
+pub struct PlantarField {
+    pub nodes: Vec<PlantarNode>
+    pub arch: Vec<PlantarArch>
+}
+
+@derive(Copy, std.Json)
+pub struct Chamber {
+    pub gap: f64
+    pub travel: f64
+    pub pressure: f64
+}
+
+@derive(Copy, std.Json)
+pub struct PlantarParams {
+    pub floor: f64 = 0.0
+    pub share: f64
+    pub previous: Option<f64> = .None
+    pub dt: f64 = 0.075
+    pub heel: f64 = 0.0
+    pub whole: f64 = 0.0
+    pub softness: f64 = 1.0
+}
+
+priv fn heel_weight_at(heel_weight: Option<Vec<f64>>, idx: u64) -> Option<f64> {
+    if heel_weight is .Some(hw) && idx < hw.len() {
+        Option.Some(hw[idx])
+    } else {
+        Option.None
+    }
+}
+
+// Chamber order matches the tissue view. Local centroids follow the posed
+// skin. Bind-space weights are invariant under turn-out and plantar flexion.
+// The five metatarsal heads share a sheet of fat, so interpolate their
+// travel across rays instead of creating ridges at ownership boundaries.
+pub fn create_plantar_field(
+    anchor: [f64],
+    groups: Vec<Vec<u64>>,
+    freedom: [f64],
+    heel_weight: Option<Vec<f64>>
+) -> PlantarField {
+    let nodes: Vec<PlantarNode> = Vec.new()
+    let arch: Vec<PlantarArch> = Vec.new()
+    let rays: Vec<PlantarRay> = Vec.new()
+    let ray_count = if groups.len() < 5 { groups.len() } else { 5 }
+    let ri: u64 = 0
+    while ri < ray_count {
+        let group = groups[ri]
+        if group.len() > 0 {
+            let xsum: f64 = 0.0
+            let zmin: f64 = std.f64.INFINITY
+            let end: f64 = std.f64.NEG_INFINITY
+            let gi: u64 = 0
+            while gi < group.len() {
+                let k = group[gi]
+                xsum += anchor[k].abs()
+                let z = anchor[k + 2]
+                if z < zmin { zmin = z }
+                if z > end { end = z }
+                gi += 1
+            }
+            let rz = zmin.min(end - 0.013)
+            rays.push(PlantarRay { index: ri + 1, x: xsum / group.len().to_f64(), z: rz })
+        }
+        ri += 1
+    }
+    // Stable insertion sort by radial x position.
+    let si: u64 = 1
+    while si < rays.len() {
+        let cur = rays[si]
+        let mut_j: u64 = si
+        while mut_j > 0 && rays[mut_j - 1].x > cur.x {
+            rays[mut_j] = rays[mut_j - 1]
+            mut_j -= 1
+        }
+        rays[mut_j] = cur
+        si += 1
+    }
+    let zi: u64 = 0
+    while zi < groups.len() {
+        let zone = zi
+        let group = groups[zi]
+        let gi: u64 = 0
+        while gi < group.len() {
+            let k = group[gi]
+            let z = anchor[k + 2]
+            let x = anchor[k].abs()
+            let mut_a: u64 = 0
+            let mut_b: u64 = 0
+            let mut_t: f64 = 0.0
+            let mut_line: Option<f64> = Option.None
+            if zone != 5 {
+                let mut_i: u64 = 0
+                while mut_i + 1 < rays.len() && rays[mut_i + 1].x < x {
+                    mut_i += 1
+                }
+                let has_ray = rays.len() > 0
+                let has_next = has_ray && mut_i + 1 < rays.len()
+                mut_a = if has_ray { rays[mut_i].index } else { 1 }
+                mut_b = if has_next { rays[mut_i + 1].index } else { mut_a }
+                if has_next && rays[mut_i + 1].x > rays[mut_i].x {
+                    mut_t = smooth_range(rays[mut_i].x, rays[mut_i + 1].x, x)
+                }
+                if has_ray {
+                    let rz = if has_next { rays[mut_i + 1].z } else { rays[mut_i].z }
+                    mut_line = Option.Some(rays[mut_i].z + mut_t * (rz - rays[mut_i].z))
+                }
+            }
+            // Windlass: the first two rays tether the inside of the arch.
+            // Bind through to the instep, without moving the heel or MTPs.
+            // Use the adapter's taper to avoid assuming an absolute heel origin.
+            let blend = heel_weight_at(heel_weight, k / 3)
+            let bridge = if blend is .Some(bw) {
+                4.0 * bw * (1.0 - bw) * smooth_range(0.105, 0.054, anchor[k + 1])
+            } else if zone == 6 {
+                1.0
+            } else {
+                0.0
+            }
+            if bridge != 0.0 {
+                arch.push(PlantarArch {
+                    k
+                    w: bridge * (0.24 + 0.76 * smooth_range(4.0, 1.0, mut_a.to_f64() + mut_t * (mut_b.to_f64() - mut_a.to_f64())))
+                })
+            }
+            let head = if mut_t < 0.5 { mut_a } else { mut_b }
+            let digit = if zone < 5 { zone + 6 } else { head + 5 }
+            let witness: i64 = if zone < 5 {
+                digit.to_i64()
+            } else if zone == 6 {
+                -1
+            } else {
+                head.to_i64()
+            }
+            // The toe/ball skin-weight boundary cuts through the web, sometimes
+            // across a single triangle. Fade over the base of each digit instead.
+            let tip = if mut_line is .Some(line) {
+                smooth_range(line - 0.009, line + 0.013, z)
+            } else {
+                0.0
+            }
+            let rear = heel_weight_at(heel_weight, k / 3) ?? (if zone == 5 { 1.0 } else { 0.0 })
+            let idx = k / 3
+            let mobility = if zone < 5 {
+                if idx < freedom.len() { freedom[idx] } else { 0.0 }
+            } else {
+                1.0
+            }
+            let h = plantar_height_at(mut_a) + mut_t * (plantar_height_at(mut_b) - plantar_height_at(mut_a))
+            let band = h + rear * (plantar_height_at(0) - h) + tip * (plantar_height_at(digit) - h)
+            nodes.push(PlantarNode { k, a: mut_a, b: mut_b, t: mut_t, rear, mobility, witness, tip, digit, band })
+            gi += 1
+        }
+        zi += 1
+    }
+    PlantarField { nodes, arch }
+}
+
+pub fn plantar_apply(
+    field: PlantarField,
+    mut p: [f64],
+    mut pressure: [f64],
+    side: DigitValues,
+    params: PlantarParams
+) -> Vec<Chamber> {
+    let floor = params.floor
+    let share = params.share
+    let previous = params.previous ?? share
+    let dt = params.dt
+    let heel = params.heel
+    let whole = params.whole
+    let softness = params.softness
+    let response = pad_strength(side)
+    let spread = plantar_fraction(side.pad_spread, 100.0)
+    let grip = plantar_fraction(side.sole_friction, 100.0)
+    let strain = plantar_recover(log1p(2.0 * share), log1p(2.0 * previous), side, dt)
+    let low = Vec.filled<f64>(plantar_count, std.f64.INFINITY)
+    let sx = Vec.filled<f64>(plantar_count, 0.0)
+    let sz = Vec.filled<f64>(plantar_count, 0.0)
+    let sum = Vec.filled<f64>(plantar_count, 0.0)
+    let depth = Vec.filled<f64>(plantar_count, 0.0)
+    let load = Vec.filled<f64>(plantar_count, 0.0)
+    let release = Vec.filled<f64>(plantar_count, 0.0)
+    let chamber = Vec.filled<Chamber>(plantar_count, Chamber { gap: 0.0, travel: 0.0, pressure: 0.0 })
+    let bx: f64 = 0.0
+    let bz: f64 = 0.0
+    let bw: f64 = 0.0
+    let ni: u64 = 0
+    while ni < field.nodes.len() {
+        let node = field.nodes[ni]
+        if node.witness >= 0 {
+            let k = node.k
+            let j = node.witness.to_u64()
+            let y = p[k + 1] - floor + whole + heel * node.rear
+            if y < low[j] { low[j] = y }
+            if y < plantar_height_at(j) {
+                let w = smooth_range(plantar_height_at(j), 0.0, y)
+                sx[j] += w * p[k]
+                sz[j] += w * p[k + 2]
+                sum[j] += w
+                if j > 0 && j < 6 {
+                    bx += w * p[k]
+                    bz += w * p[k + 2]
+                    bw += w
+                }
+            }
+        }
+        ni += 1
+    }
+    if bw != 0.0 {
+        bx /= bw
+        bz /= bw
+    }
+    let purchase: f64 = 0.0
+    let j: u64 = 0
+    while j < plantar_count {
+        let ball = j > 0 && j < 6
+        let reach = if j == 0 { 0.0065 } else { 0.0045 }
+        let acceptance = smooth_range(reach, 0.00042, low[j])
+        let compliance = plantar_fraction(
+            if j == 0 { side.heel_softness } else if ball { side.ball_softness } else { side.tip_softness },
+            100.0
+        )
+        let cap = if j == 0 { 0.0058 } else { 0.006 }
+        depth[j] = (plantar_height_at(j) * 0.22).min(cap).min(plantar_travel_at(j) * strain * compliance * softness) * acceptance
+        // A toe clearing its support should follow the lowered phalanx,
+        // not stay compressed by the other pads. Spread the release over
+        // 1.5 times the IK drop to bound the slope of the cubic.
+        if j >= 6 {
+            release[j] = if whole != 0.0 && whole.is_finite() && low[j].is_finite() {
+                smooth_range(0.0, 1.5 * whole, low[j] - reach)
+            } else {
+                0.0
+            }
+        }
+        load[j] = 1.0f64.min(share * 2.0) * acceptance
+        // Use the strongest forefoot support within the shared ankle
+        // drop. A pad already below the floor also bears weight.
+        if whole != 0.0 && j != 0 {
+            let bought = whole.min(depth[j]) - low[j]
+            if bought > purchase { purchase = bought }
+        }
+        if sum[j] != 0.0 {
+            sx[j] /= sum[j]
+            sz[j] /= sum[j]
+        }
+        if ball {
+            let local = if sum[j] != 0.0 { 0.22 } else { 0.0 }
+            sx[j] = bx + (sx[j] - bx) * local
+            sz[j] = bz + (sz[j] - bz) * local
+        }
+        chamber[j] = Chamber { gap: low[j], travel: depth[j] * response, pressure: load[j] }
+        j += 1
+    }
+    let stroke = purchase.min(2.0 * plantar_patch * share)
+    let rebound = if stroke != 0.0 && stroke.is_finite() {
+        smooth_range(0.0, (0.5 * plantar_patch).max(whole * response * 2.0 / 3.0), stroke) *
+            smooth_range(0.00042, 0.0065 + whole, low[0])
+    } else {
+        0.0
+    }
+    // At partial response leave room for the classic pad and arch pass.
+    let clearance = plantar_patch + (1.0 - response) * 0.015
+    let mi: u64 = 0
+    while mi < field.nodes.len() {
+        let node = field.nodes[mi]
+        let k = node.k
+        let a = node.a
+        let b = node.b
+        let t = node.t
+        let rear = node.rear
+        let mobility = node.mobility
+        let band = node.band
+        let digit = node.digit
+        let tip = node.tip
+        let applied = whole + heel * rear
+        let y = p[k + 1] - floor
+        let h = 0.0f64.max(y + applied)
+        if !(h > band * 1.65 && y >= 0.0) {
+            let head = depth[a] + t * (depth[b] - depth[a])
+            let down = head + rear * (depth[0] - head) + tip * (depth[digit] - head)
+            // A smooth stop keeps the bottom ring grounded with a small gap
+            // between successive rings. Release the correction above the pad.
+            let weight = response * smooth_range(band * 1.35, band * 0.44, h)
+            let shift = down - applied
+            let limit = if shift < 0.0 {
+                shift * response * smooth_range(band * 1.65, 0.0, h)
+            } else {
+                (h * 0.98 * response).min(shift * weight)
+            }
+            let finish = 0.0f64.max(y - limit)
+            // Keep the pressure patch and at least half the gap above it.
+            let mut_free = if tip != 0.0 && limit < 0.0 && finish > plantar_patch {
+                (-limit * tip * release[digit]).min(0.5 * (finish - plantar_patch))
+            } else {
+                0.0
+            }
+            if rebound != 0.0 && rear != 0.0 && limit < 0.0 && finish > clearance {
+                // Return part of the upward IK correction without changing
+                // the pressure rim or consuming more than half its clearance.
+                let lift = -limit * rear * rebound
+                let room = 0.5 * (finish - clearance)
+                // On short rays both tapers can meet. Never undo a toe release.
+                mut_free = mut_free.max(lift * room / (lift + room))
+            }
+            p[k + 1] = floor + finish - mut_free
+            // Outside the pressure patch the interpolated load has no effect.
+            let mut_local: f64 = 0.0
+            if finish < plantar_patch {
+                let bearing = load[a] + t * (load[b] - load[a])
+                let amount = bearing + rear * (load[0] - bearing) + tip * (load[digit] - bearing)
+                mut_local = response * amount * smooth_range(plantar_patch, 0.00012, finish)
+            }
+            let pi = k / 3
+            if pi < pressure.len() && mut_local > pressure[pi] {
+                pressure[pi] = mut_local
+            }
+            if down != 0.0 && mobility != 0.0 && spread != 0.0 {
+                // Only a yielding chamber contributes a centre. A lifted
+                // neighbour can have no samples; it is not at the world origin.
+                let ha = (1.0 - rear - tip) * (1.0 - t) * depth[a]
+                let hb = (1.0 - rear - tip) * t * depth[b]
+                let ht = tip * depth[digit]
+                let hr = rear * depth[0]
+                let dx = p[k] - (ha * sx[a] + hb * sx[b] + hr * sx[0] + ht * sx[digit]) / down
+                let dz = p[k + 2] - (ha * sz[a] + hb * sz[b] + hr * sz[0] + ht * sz[digit]) / down
+                // Displaced pulp flows to the free walls. Keep the bearing surface
+                // pinned at normal friction and spare the interdigital seams.
+                let rim = smooth_range(0.0, band * 0.29, finish) * smooth_range(band, band * 0.49, finish)
+                let wall = weight * rim * mobility * (1.0 - 0.48 * grip * smooth_range(band * 0.47, 0.0, finish))
+                let expansion = 0.00365f64.min(down * spread * 0.64)
+                let pulp = 0.00055f64.min(down * spread * 0.28)
+                // A zero wall has no lateral component to normalise.
+                let scale = if wall != 0.0 {
+                    wall * (expansion * (1.0 - tip) * (1.0 - tip) + tip * tip * pulp) /
+                        (0.030 - 0.021 * tip).max(hypot2(dx, dz))
+                } else {
+                    0.0
+                }
+                p[k] += dx * scale
+                p[k + 2] += dz * scale
+            }
+        }
+        mi += 1
+    }
+    // A supported bridge yields under the heel. As the heel rises,
+    // the plantar sheet tightens only while the inner toes still bear.
+    // Bridge deflection is relative to the posed foot. Unlike pad
+    // compression it is not a second way to lower the ankle via IK.
+    let fore = low[1].min(low[2])
+    if low[0].is_finite() && fore.is_finite() {
+        // Let strain recover through zero load while still touching.
+        // In flight the clearance terms already remove both responses.
+        // Measure support at the *lowered* foot. Independent chambers
+        // can finish yielding before the adjacent ray has taken over.
+        let toe = low[6].min(low[7])
+        let roll = smooth_range(0.003, 0.040, low[0] - fore) * smooth_range(0.008, 0.0, toe - whole)
+        let tension = 0.0036f64.min(0.0034 * strain * softness)
+        let yield_depth = 0.61 * depth[0].min(depth[1].max(depth[2]))
+        let rise = tension * roll * smooth_range(0.008, 0.0, fore - whole) - yield_depth
+        if rise != 0.0 {
+            let ai: u64 = 0
+            while ai < field.arch.len() {
+                let entry = field.arch[ai]
+                let k = entry.k
+                p[k + 1] += response * rise * entry.w * smooth_range(0.003, 0.015, p[k + 1] - floor)
+                ai += 1
+            }
+        }
+    }
+    chamber
+}

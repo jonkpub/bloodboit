@@ -1,0 +1,510 @@
+// Port of src/motion/take.js
+namespace humanoit.motioncapture
+
+pub const TAKE_HEAD: u64 = 24049
+pub const TAKE_FACE_CHANNELS: u64 = 263
+pub const TAKE_BODY_JOINTS: u64 = 342
+pub const TAKE_FOOT_WIDTH: u64 = 100
+pub const TAKE_FOOT_STRIDE: u64 = 202
+pub const TAKE_BODY_WIDTH: u64 = 342 * 7
+
+@derive(Eq, Show)
+pub enum TakeError {
+    ShortTake
+    MissingBind
+    MissingIdle
+}
+
+pub struct CaptureOptions {
+    pub voice: bool
+    pub body: bool
+    pub face: bool
+}
+
+pub struct TakeContext {
+    pub dynamics_enabled: bool
+    pub joint_count: u64
+}
+
+pub struct CaptureFootPose {
+    pub left: Vec<f32>
+    pub right: Vec<f32>
+    pub previous_left: f64
+    pub previous_right: f64
+}
+
+pub struct CapturePose {
+    pub raw: Vec<f32>
+    pub rotations: Vec<f32>
+    pub translations: Vec<f32>
+    pub feet: Option<CaptureFootPose>
+}
+
+pub struct CaptureClip {
+    pub length: f64
+    pub fps: f64
+    pub footsie: bool
+    pub right_toe: bool
+    pub external: bool
+    pub planted: bool
+    pub baked: bool
+    pub body: bool
+    pub face: bool
+    pub seated: bool
+    pub bytes: Vec<u8>
+    pub support: Option<str>
+    pub revision: Option<u32>
+}
+
+pub struct CaptureTake {
+    pub baked: bool
+    pub bytes: Vec<u8>
+    pub fps: f64
+    pub count: u64
+    pub stride: u64
+    pub physics: bool
+    pub length: f64
+    pub width: u64
+    pub motion: Vec<f32>
+    pub raw: Vec<f32>
+    pub feet: Vec<f32>
+    pub has_motion: bool
+    pub has_raw: bool
+    pub has_feet: bool
+    pub voice: bool
+    pub external: bool
+    pub planted: bool
+    pub right_toe: bool
+    pub support: Option<str>
+    pub revision: Option<u32>
+}
+
+pub struct TakeFootSample {
+    pub left: Vec<f32>
+    pub right: Vec<f32>
+}
+
+pub struct TakeSample {
+    pub raw: Option<Vec<f32>>
+    pub rotations: Option<Vec<f32>>
+    pub translations: Option<Vec<f32>>
+    pub scales: Option<Vec<f32>>
+    pub stance: Option<f64>
+    pub pupil: Option<f64>
+    pub feet: Option<TakeFootSample>
+    pub previous_load: Option<(f32, f32)>
+    pub time: Option<f64>
+    pub support: Option<str>
+}
+
+pub struct TakeTrack {
+    pub length: f64
+    pub fps: f64
+    pub count: u64
+    pub stride: u64
+    pub width: u64
+    pub footsie: bool
+    pub body: bool
+    pub face: bool
+    pub external: bool
+    pub right_toe: bool
+    pub planted: bool
+    pub voice: bool
+    pub raw: Vec<f32>
+    pub motion: Vec<f32>
+    pub feet: Vec<f32>
+    pub has_raw: bool
+    pub has_motion: bool
+    pub support: Option<str>
+    pub revision: Option<u32>
+    pub quiet: Option<fn(f64) -> RoutinePose>
+}
+
+pub struct BakePose {
+    pub positions: Vec<Vec<f32>>
+    pub rotations: Vec<f32>
+    pub raw: Vec<f32>
+}
+
+pub struct FaceKey {
+    pub positions: Vec<Vec<f32>>
+    pub rotations: Vec<f32>
+    pub raw: Vec<f32>
+    pub expressions: Vec<Vec<i16>>
+}
+
+priv fn take_js_round(x: f64) -> f64 {
+    (x + 0.5).floor()
+}
+
+priv fn take_ceil_div(a: u64, b: u64) -> u64 {
+    if a == 0 { 0 } else { (a + b - 1) / b }
+}
+
+pub fn capture_take(
+    ctx: TakeContext,
+    clip: CaptureClip,
+    sample: fn(f64) -> CapturePose,
+    bind_sample: Option<fn(f64) -> Vec<f32>>,
+    options: CaptureOptions
+) -> CaptureTake fails { TakeError } {
+    let footsie = options.body && clip.footsie
+    let fps = if footsie {
+        clip.fps
+    } else if options.voice {
+        50.0
+    } else {
+        std.num.min(60.0, std.num.max(30.0, take_js_round(clip.fps)))
+    }
+    if !clip.length.is_finite() || clip.length < 0.0 || clip.length > 1e12 ||
+        !clip.fps.is_finite() || clip.fps <= 0.0 { fail .ShortTake }
+    let count_f = std.num.max(2.0, (clip.length * fps - 1e-7).ceil() + 1.0)
+    if !count_f.is_finite() || count_f > 1e12 { fail .ShortTake }
+    let count = count_f.to_u64()
+    let stride = if footsie || clip.right_toe {
+        1
+    } else {
+        let rate = if clip.external { 20.0 } else { 10.0 }
+        let value = take_js_round(fps / rate)
+        if value < 1.0 { 1 } else { value.to_u64() }
+    }
+    let keys = take_ceil_div(count - 1, stride) + 1
+    if keys > 30000 { fail .ShortTake }
+    let physics = !footsie && ctx.dynamics_enabled
+    if clip.baked {
+        return CaptureTake {
+            baked: true, bytes: clip.bytes.clone(), fps, count, stride, physics: false,
+            length: clip.length, width: 0, motion: [], raw: [], feet: [],
+            has_motion: false, has_raw: false, has_feet: false,
+            voice: options.voice, external: false, planted: false, right_toe: false,
+            support: .None, revision: .None,
+        }
+    }
+    let moving_body = options.body && clip.body
+    let external = moving_body && clip.external
+    if external && bind_sample is .None { fail .MissingBind }
+    // The built-in 30,000-key rig uses about 274 MiB. Bound external
+    // motion by the same byte budget before calculating its matrix width.
+    if external && (ctx.joint_count == 0 || ctx.joint_count > 30000 * TAKE_BODY_WIDTH / keys / 9) {
+        fail .ShortTake
+    }
+    let width = if external { ctx.joint_count * 9 } else { TAKE_BODY_WIDTH }
+    let raw_present = options.face && (clip.face || clip.seated)
+    let raw = if raw_present { Vec.filled<f32>(count * TAKE_FACE_CHANNELS, 0.0) } else { Vec.new() }
+    let motion = if moving_body { Vec.filled<f32>(width * keys, 0.0) } else { Vec.new() }
+    let feet = if footsie { Vec.filled<f32>(count * TAKE_FOOT_STRIDE, 0.0) } else { Vec.new() }
+    for i in 0..count {
+        let t = std.num.min(clip.length, i.to_f64() / fps)
+        let key = i % stride == 0 || i == count - 1
+        if !raw_present && !key { continue }
+        let pose = sample(t)
+        if raw_present {
+            for j in 0..TAKE_FACE_CHANNELS {
+                raw[TAKE_FACE_CHANNELS * i + j] =
+                    if j < pose.raw.len() { pose.raw[j] } else { 0.0 }
+            }
+        }
+        if !moving_body || !key { continue }
+        if footsie {
+            let k = i * TAKE_FOOT_STRIDE
+            match pose.feet {
+                .Some(pair) => {
+                    for j in 0..TAKE_FOOT_WIDTH {
+                        feet[k + j] = if j < pair.left.len() { pair.left[j] } else { 0.0 }
+                        feet[k + TAKE_FOOT_WIDTH + j] =
+                            if j < pair.right.len() { pair.right[j] } else { 0.0 }
+                    }
+                    feet[k + TAKE_FOOT_STRIDE - 2] = pair.previous_left.to_f32()
+                    feet[k + TAKE_FOOT_STRIDE - 1] = pair.previous_right.to_f32()
+                },
+                .None => {},
+            }
+        }
+        let start = take_ceil_div(i, stride) * width
+        if external {
+            let bound = match bind_sample {
+                .Some(f) => f(t),
+                .None => fail .MissingBind,
+            }
+            for j in 0..width {
+                motion[start + j] = if j < bound.len() { bound[j] } else { 0.0 }
+            }
+        } else {
+            for j in 0..(TAKE_BODY_JOINTS * 4) {
+                if j < pose.rotations.len() {
+                    if start + j < motion.len() { motion[start + j] = pose.rotations[j] }
+                }
+            }
+            for j in 0..(TAKE_BODY_JOINTS * 3) {
+                if j < pose.translations.len() {
+                    let idx = start + TAKE_BODY_JOINTS * 4 + j
+                    if idx < motion.len() { motion[idx] = pose.translations[j] }
+                }
+            }
+        }
+    }
+    CaptureTake {
+        baked: false, bytes: [], fps, count, stride, physics, length: clip.length,
+        width, motion, raw, feet, has_motion: moving_body, has_raw: raw_present, has_feet: footsie,
+        voice: options.voice, external, planted: clip.planted, right_toe: clip.right_toe,
+        support: clip.support.clone(), revision: clip.revision,
+    }
+}
+
+priv fn take_index(take: TakeTrack, t: f64) -> u64 {
+    let x = take_js_round(t * take.fps)
+    if !x.is_finite() || x <= 0.0 { return 0 }
+    let max_i = take.count - 1
+    if x >= max_i.to_f64() { return max_i }
+    x.to_u64()
+}
+
+pub fn take_track(take: CaptureTake, quiet: Option<fn(f64) -> RoutinePose>) -> TakeTrack fails { TakeError } {
+    if take.voice && quiet is .None { fail .MissingIdle }
+    TakeTrack {
+        length: take.length, fps: take.fps, count: take.count, stride: take.stride,
+        width: take.width, footsie: take.has_feet, body: take.has_motion || take.voice,
+        face: take.has_raw, external: take.external, right_toe: take.right_toe,
+        planted: take.voice || take.planted, voice: take.voice,
+        raw: take.raw.clone(), motion: take.motion.clone(), feet: take.feet.clone(),
+        has_raw: take.has_raw, has_motion: take.has_motion,
+        support: take.support.clone(), revision: take.revision, quiet,
+    }
+}
+
+pub fn TakeTrack.bind_into(track: TakeTrack, t: f64, mut out: Vec<f32>) {
+    let i = take_index(track, t)
+    let k = take_ceil_div(i, track.stride) * track.width
+    for j in 0..track.width {
+        if j < out.len() {
+            out[j] = if k + j < track.motion.len() { track.motion[k + j] } else { 0.0 }
+        }
+    }
+}
+
+pub fn TakeTrack.sample(track: TakeTrack, t: f64) -> TakeSample {
+    let i = take_index(track, t)
+    let k = take_ceil_div(i, track.stride) * track.width
+    let mut_raw: Option<Vec<f32>> = .None
+    let mut_rotations: Option<Vec<f32>> = .None
+    let mut_translations: Option<Vec<f32>> = .None
+    let mut_scales: Option<Vec<f32>> = .None
+    let mut_stance: Option<f64> = .None
+    let mut_pupil: Option<f64> = .None
+    if track.quiet is .Some(stand) {
+        match track.quiet {
+            .Some(f) => {
+                let pose = f(t)
+                mut_raw = .Some(pose.raw)
+                mut_rotations = .Some(pose.rotations)
+                mut_translations = .Some(pose.translations)
+                mut_scales = .Some(pose.scales)
+                mut_stance = .Some(pose.stance)
+                mut_pupil = .Some(pose.pupil)
+            },
+            .None => {},
+        }
+        let _ = stand
+    }
+    let mut_feet: Option<TakeFootSample> = .None
+    let mut_previous: Option<(f32, f32)> = .None
+    let mut_time: Option<f64> = .None
+    if track.footsie && track.feet.len() >= (i + 1) * TAKE_FOOT_STRIDE {
+        let j = i * TAKE_FOOT_STRIDE
+        let left: Vec<f32> = []
+        let right: Vec<f32> = []
+        for x in 0..TAKE_FOOT_WIDTH {
+            left.push(track.feet[j + x])
+            right.push(track.feet[j + TAKE_FOOT_WIDTH + x])
+        }
+        mut_feet = .Some(TakeFootSample { left, right })
+        mut_previous = .Some((track.feet[j + TAKE_FOOT_STRIDE - 2], track.feet[j + TAKE_FOOT_STRIDE - 1]))
+        mut_time = .Some(t)
+    }
+    if track.has_raw {
+        let start = i * TAKE_FACE_CHANNELS
+        let slice: Vec<f32> = []
+        for j in 0..TAKE_FACE_CHANNELS {
+            slice.push(if start + j < track.raw.len() { track.raw[start + j] } else { 0.0 })
+        }
+        mut_raw = .Some(slice)
+    }
+    if track.has_motion && !track.external {
+        let rotations: Vec<f32> = []
+        let translations: Vec<f32> = []
+        for j in 0..(TAKE_BODY_JOINTS * 4) {
+            rotations.push(if k + j < track.motion.len() { track.motion[k + j] } else { 0.0 })
+        }
+        for j in 0..(TAKE_BODY_JOINTS * 3) {
+            let idx = k + TAKE_BODY_JOINTS * 4 + j
+            translations.push(if idx < track.motion.len() { track.motion[idx] } else { 0.0 })
+        }
+        mut_rotations = .Some(rotations)
+        mut_translations = .Some(translations)
+    }
+    TakeSample {
+        raw: mut_raw, rotations: mut_rotations, translations: mut_translations,
+        scales: mut_scales, stance: mut_stance, pupil: mut_pupil, feet: mut_feet,
+        previous_load: mut_previous, time: mut_time,
+        support: if track.footsie { track.support.clone() } else { .None },
+    }
+}
+
+priv fn take_slerp_segment(mut dst: Vec<f32>, offset: u64, src0: [f32], src1: [f32], t_in: f64) {
+    let x0_in = src0[offset].to_f64()
+    let y0_in = src0[offset + 1].to_f64()
+    let z0_in = src0[offset + 2].to_f64()
+    let w0_in = src0[offset + 3].to_f64()
+    let mut_x0 = x0_in
+    let mut_y0 = y0_in
+    let mut_z0 = z0_in
+    let mut_w0 = w0_in
+    let mut_x1 = src1[offset].to_f64()
+    let mut_y1 = src1[offset + 1].to_f64()
+    let mut_z1 = src1[offset + 2].to_f64()
+    let mut_w1 = src1[offset + 3].to_f64()
+    if t_in <= 0.0 {
+        dst[offset] = mut_x0.to_f32()
+        dst[offset + 1] = mut_y0.to_f32()
+        dst[offset + 2] = mut_z0.to_f32()
+        dst[offset + 3] = mut_w0.to_f32()
+        return
+    }
+    if t_in >= 1.0 {
+        dst[offset] = mut_x1.to_f32()
+        dst[offset + 1] = mut_y1.to_f32()
+        dst[offset + 2] = mut_z1.to_f32()
+        dst[offset + 3] = mut_w1.to_f32()
+        return
+    }
+    let mut_t = t_in
+    if mut_w0 != mut_w1 || mut_x0 != mut_x1 || mut_y0 != mut_y1 || mut_z0 != mut_z1 {
+        let mut_dot = mut_x0 * mut_x1 + mut_y0 * mut_y1 + mut_z0 * mut_z1 + mut_w0 * mut_w1
+        if mut_dot < 0.0 {
+            mut_x1 = -mut_x1
+            mut_y1 = -mut_y1
+            mut_z1 = -mut_z1
+            mut_w1 = -mut_w1
+            mut_dot = -mut_dot
+        }
+        let mut_s = 1.0 - mut_t
+        if mut_dot < 0.9995 {
+            let theta = mut_dot.acos()
+            let sin_theta = theta.sin()
+            mut_s = ((1.0 - mut_t) * theta).sin() / sin_theta
+            mut_t = (mut_t * theta).sin() / sin_theta
+            mut_x0 = mut_x0 * mut_s + mut_x1 * mut_t
+            mut_y0 = mut_y0 * mut_s + mut_y1 * mut_t
+            mut_z0 = mut_z0 * mut_s + mut_z1 * mut_t
+            mut_w0 = mut_w0 * mut_s + mut_w1 * mut_t
+        } else {
+            mut_x0 = mut_x0 * mut_s + mut_x1 * mut_t
+            mut_y0 = mut_y0 * mut_s + mut_y1 * mut_t
+            mut_z0 = mut_z0 * mut_s + mut_z1 * mut_t
+            mut_w0 = mut_w0 * mut_s + mut_w1 * mut_t
+            let factor = 1.0 / (mut_x0 * mut_x0 + mut_y0 * mut_y0 +
+                mut_z0 * mut_z0 + mut_w0 * mut_w0).sqrt()
+            mut_x0 *= factor
+            mut_y0 *= factor
+            mut_z0 *= factor
+            mut_w0 *= factor
+        }
+    }
+    dst[offset] = mut_x0.to_f32()
+    dst[offset + 1] = mut_y0.to_f32()
+    dst[offset + 2] = mut_z0.to_f32()
+    dst[offset + 3] = mut_w0.to_f32()
+}
+
+pub fn bake_face_key_range(
+    take: CaptureTake,
+    mut a: FaceKey,
+    b: FaceKey,
+    first: u64,
+    fit: fn(BakePose) -> Vec<Vec<f32>>
+) {
+    if take.raw.len() == 0 || take.stride == 1 { return }
+    if first >= take.count { return }
+    let steps = std.num.min(take.stride, take.count - 1 - first)
+    let sizes: Vec<u64> = []
+    for j in 0..6u64 {
+        if j == 0 { sizes.push(3 * TAKE_HEAD) } else {
+            let len = if j < a.positions.len() { a.positions[j].len() } else { 0 }
+            sizes.push(len)
+        }
+    }
+    let size: u64 = 0
+    for s in sizes { size += s }
+    a.expressions = []
+    for i in 1..steps {
+        let f = i.to_f64() / steps.to_f64()
+        let mix: Vec<Vec<f32>> = []
+        for j in 0..6u64 {
+            let out = Vec.filled<f32>(sizes[j], 0.0)
+            let p = if j < a.positions.len() { a.positions[j].clone() } else { Vec.new() }
+            let q = if j < b.positions.len() { b.positions[j].clone() } else { Vec.new() }
+            for k in 0..sizes[j] {
+                let pv = if k < p.len() { p[k].to_f64() } else { 0.0 }
+                let qv = if k < q.len() { q[k].to_f64() } else { 0.0 }
+                out[k] = (pv + (qv - pv) * f).to_f32()
+            }
+            mix.push(out)
+        }
+        let rotations = a.rotations.clone()
+        let quats = rotations.len() / 4
+        for qidx in 0..quats {
+            let offset = 4 * qidx
+            take_slerp_segment(mut rotations, offset, a.rotations, b.rotations, f)
+        }
+        let start_raw = (first + i) * TAKE_FACE_CHANNELS
+        let raw_slice: Vec<f32> = []
+        for j in 0..TAKE_FACE_CHANNELS {
+            raw_slice.push(if start_raw + j < take.raw.len() { take.raw[start_raw + j] } else { 0.0 })
+        }
+        let fit_pose = BakePose {
+            positions: {
+                let copy: Vec<Vec<f32>> = []
+                for part in mix { copy.push(part.clone()) }
+                copy
+            },
+            rotations: rotations.clone(),
+            raw: raw_slice,
+        }
+        let deformed = fit(fit_pose)
+        let delta = Vec.filled<i16>(size, 0)
+        let at: u64 = 0
+        for j in 0..6u64 {
+            for k in 0..sizes[j] {
+                let base = if j < mix.len() && k < mix[j].len() { mix[j][k].to_f64() } else { 0.0 }
+                let moved = if j < deformed.len() && k < deformed[j].len() {
+                    deformed[j][k].to_f64()
+                } else { 0.0 }
+                let d = (moved - base) * 1e5
+                let rounded = take_js_round(d)
+                let clamped = std.num.clamp(rounded, -32767.0, 32767.0)
+                delta[at] = clamped.to_i16()
+                at += 1
+            }
+        }
+        a.expressions.push(delta)
+    }
+}
+
+pub fn restore_face_key(mut out: FaceKey, delta: [i16], raw: [f32]) {
+    let at: u64 = 0
+    for j in 0..6u64 {
+        let n = if j > 0 {
+            if j < out.positions.len() { out.positions[j].len() } else { 0 }
+        } else { 3 * TAKE_HEAD }
+        for i in 0..n {
+            if j < out.positions.len() && i < out.positions[j].len() && at < delta.len() {
+                out.positions[j][i] = (out.positions[j][i].to_f64() +
+                    delta[at].to_f64() * 0.00001).to_f32()
+            }
+            at += 1
+        }
+    }
+    for i in 0..raw.len() {
+        if i < out.raw.len() { out.raw[i] = raw[i] }
+    }
+}

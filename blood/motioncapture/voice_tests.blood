@@ -1,0 +1,117 @@
+// Port of src/motion/voice.js
+namespace humanoit.motioncapture
+
+priv fn voice_test_pack(names: [str], samples: u32, tail: [u8]) -> Vec<u8> {
+    let text = std.bytes.Bytes.new()
+    text.push_str("[")
+    for i in 0..names.len() {
+        if i > 0 { text.push_str(",") }
+        text.push_str("\"")
+        text.push_str(names[i])
+        text.push_str("\"")
+    }
+    text.push_str("]")
+    let channels = std.bytes.Bytes.view_of(text)
+    let header = std.bytes.Bytes.new()
+    header.push_bytes(std.bytes.of_str("UHV1"))
+    header.push_u32_le(samples)
+    header.push_u32_le(channels.len().to_u32())
+    header.push_u32_le(2)
+    header.push_bytes(channels)
+    header.push_bytes(tail)
+    std.bytes.Bytes.into_vec(move header)
+}
+
+test "voice channels map by name, interpolate, and hold through the tail" {
+    let tail: [u8] = [0, 0, 255, 255, 255, 255, 0, 0]
+    let packed = voice_test_pack(["jawOpen", "blink"], 800, tail)
+    let audio = std.bytes.of_str("audio")
+    let joined: Vec<u8> = []
+    for b in packed { joined.push(b) }
+    for b in audio { joined.push(b) }
+    let clip = read_voice(joined, ["blink", "smile", "jawOpen"], .Some(VoiceMeta { duration: 0.05 }))?
+    assert clip.frames == 2
+    assert clip.audio_bytes == audio
+    let p0 = clip.sample(-1.0)
+    assert p0[0] == 1.0 && p0[1] == 0.0 && p0[2] == 0.0
+    let p1 = clip.sample(0.01)
+    assert (p1[0] - 0.5).abs() < 1e-5 && p1[1] == 0.0 && (p1[2] - 0.5).abs() < 1e-5
+    let p2 = clip.sample(0.049)
+    assert p2[0] == 0.0 && p2[1] == 0.0 && p2[2] == 1.0
+}
+
+test "voice rejects malformed curves, missing audio, and duration mismatch" {
+    let tail: [u8] = [0, 0, 255, 255, 255, 255, 0, 0]
+    let packed = voice_test_pack(["jawOpen", "blink"], 800, tail)
+    let short: Vec<u8> = []
+    for i in 0..12 { short.push(packed[i]) }
+    let rejected = try { let _ = read_voice(short, ["blink", "smile", "jawOpen"], .None)?; false } catch { err => { let _ = err; true } }
+    assert rejected
+    let truncated: Vec<u8> = []
+    for i in 0..(packed.len() - 1) { truncated.push(packed[i]) }
+    let rejected2 = try { let _ = read_voice(truncated, ["blink", "smile", "jawOpen"], .None)?; false } catch { err => { let _ = err; true } }
+    assert rejected2
+    let dup = voice_test_pack(["blink", "blink"], 800, tail)
+    let rejected3 = try { let _ = read_voice(dup, ["blink", "smile", "jawOpen"], .None)?; false } catch { err => { let _ = err; true } }
+    assert rejected3
+    let unknown = voice_test_pack(["unknown", "blink"], 800, tail)
+    let rejected4 = try { let _ = read_voice(unknown, ["blink", "smile", "jawOpen"], .None)?; false } catch { err => { let _ = err; true } }
+    assert rejected4
+    let mismatch = try { let _ = read_voice(packed, ["blink", "smile", "jawOpen"], .Some(VoiceMeta { duration: 0.05 }))?; false } catch { err => { let _ = err; true } }
+    assert mismatch
+    let one_audio: Vec<u8> = []
+    for b in packed { one_audio.push(b) }
+    one_audio.push(1)
+    let bad_duration = try { let _ = read_voice(one_audio, ["blink", "smile", "jawOpen"], .Some(VoiceMeta { duration: 0.04 }))?; false } catch { err => { let _ = err; true } }
+    assert bad_duration
+}
+
+test "voice metadata validates slots and waveform normalization" {
+    let id = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    assert voice_slot("voice_$id")
+    assert !voice_slot("voice_abc")
+    let peaks = waveform([-0.25, 1.0])?
+    assert peaks.len() == 96
+    assert peaks[0] == 50
+    let top: u8 = 0
+    for p in peaks { if p > top { top = p } }
+    assert top == 100
+    let item = VoiceItem { id: id.clone(), name: "example.wav", duration: 0.05, mime: "audio/wav", peaks: [50.0, 100.0] }
+    let silent = try { let _ = waveform([0.0, 0.0])?; false } catch { err => { let _ = err; true } }
+    assert silent
+    let clipped = try { let _ = check_voice("voice_$id", item)?; false } catch { err => { let _ = err; true } }
+    assert clipped
+}
+
+test "voice layouts separate bounded headers, face frames and attached bytes" {
+    let tail: [u8] = [0, 0, 255, 255, 255, 255, 0, 0, 1]
+    let pack = voice_test_pack(["jaw", "blink"], 800, tail)
+    let names = ["blink", "eye", "jaw"]
+    let meta = VoiceMeta { duration: 0.05 }
+    let header = pack[0..pack.len() - 9]
+    let layout = voice_layout(header, pack.len(), names, .Some(meta))?
+    assert layout.frames == 2 && layout.width == 2 && layout.end == pack.len() - 1
+    assert layout.ids.view_of() == [2, 0]
+    assert (try voice_layout(header, pack.len(), names, .None)).is_err()
+    assert (try voice_layout(header, std.u64.MAX, names, .Some(meta))).is_err()
+    assert (try voice_layout(header[0..16], pack.len(), names, .Some(meta))).is_err()
+    let empty = Vec.filled<f32>(FACE_CONTROLS, 7.0)
+    assert !voice_interpolate(tail, layout.ids, 0.5, mut empty)
+    assert !voice_interpolate(tail[0..8], [0, 263], 0.5, mut empty)
+    assert !voice_interpolate(tail[0..8], layout.ids, -0.1, mut empty)
+    assert voice_interpolate(tail[0..8], layout.ids, 0.25, mut empty)
+    assert empty[0] == 0.75 && empty[1] == 0.0 && empty[2] == 0.25
+    assert voice_interpolate(tail[4..8], layout.ids, 0.5, mut empty)
+    assert empty[0] == 0.0 && empty[2] == 1.0
+}
+
+test "recording names count UTF-16 units and waveform peaks round to nearest" {
+    let units = ""
+    for _ in 0..72 { units.push("𐐀") }
+    assert voice_name_ok(units)
+    units.push("a")
+    assert !voice_name_ok(units)
+    assert !voice_name_ok("　 \t ")
+    let peaks = waveform([0.5, 1.0])?
+    assert peaks[0] == 71 && peaks[48] == 100
+}

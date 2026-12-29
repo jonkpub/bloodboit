@@ -1,0 +1,482 @@
+// Port of services/package-catalog.mjs
+namespace humanoit.catalog
+
+pub const UNREAL_EULA_URL: str = "https://www.unrealengine.com/eula/unrealengine"
+pub const ANATOMY_ARCHIVE_URL: str = "https://dbarchive.biosciencedbc.jp/data/bodyparts3d/20130619/isa_BP3D_4.0_obj_99.zip"
+pub const ANATOMY_ARCHIVE_BYTES: u64 = 142717267
+pub const PACKAGE_BASE: str = "/api/humanoit/packages"
+pub const ATLAS_KEY: str = "Addons/anatomy/atlas.json"
+pub const CONTACT_KEY: str = "Addons/stockings/contact.txt"
+pub const SAFE_INTEGER_MAX: u64 = 9007199254740991
+
+@derive(Eq, Show)
+pub enum Error {
+    InvalidRevision
+    InvalidManifest
+    InvalidLibraryFile
+    PackageTooLarge
+    ChecksumMismatch
+    UnexpectedPackageLink
+    UnexpectedTableFile
+    UnknownPackageFile
+    UnknownPackage
+    InvalidDependencyPack
+    InvalidCharacterOutput { key: str }
+    IncompleteDownload
+    UnexpectedArchive
+    VerificationFailed { name: str }
+    UnsupportedPackage
+    UnknownCharacterPackage
+    ToolsRequired { reason: str }
+    BodyModelRequired
+    ConversionFailed { text: str }
+    IncompatibleOutput { key: str }
+    UnexpectedDestination
+    LocalImportOnly
+    UnknownLibraryFile
+    PublisherUnavailable
+    UnexpectedDownloadResponse { status: u64 }
+    UnexpectedRedirect
+    TooManyPublisherRedirects
+    TransferExceeded
+    FileExceeded
+    DownloadMismatch
+    MissingPrivateFile
+    UnexpectedBodyArchive
+    UnknownCharacterComponent
+    UnavailableInProfileOnly
+    UnknownConverter
+    Aborted
+    InvalidSourceUrl
+    Setup { text: str }
+    InvalidTableData
+    IoFailure
+}
+
+pub fn error_text(error: Error) -> str {
+    match error {
+        .InvalidRevision => "Invalid library revision.",
+        .InvalidManifest => "Invalid library manifest.",
+        .InvalidLibraryFile => "Invalid library file.",
+        .PackageTooLarge => "Library package too large.",
+        .ChecksumMismatch => "Package checksum mismatch.",
+        .UnexpectedPackageLink => "Unexpected package link.",
+        .UnexpectedTableFile => "Unexpected table file.",
+        .UnknownPackageFile => "Unknown package file.",
+        .UnknownPackage => "Unknown package.",
+        .InvalidDependencyPack => "Invalid dependency pack.",
+        .InvalidCharacterOutput { key } => "Invalid character package output $key",
+        .IncompleteDownload => "Incomplete source download. Retry the package.",
+        .UnexpectedArchive => "Unexpected Epic dependency archive. Check for a package update.",
+        .VerificationFailed { name } => "Source verification failed for $name. No new package was mounted.",
+        .UnsupportedPackage => "Unsupported package. Update Companion.",
+        .UnknownCharacterPackage => "Unknown character package.",
+        .ToolsRequired { reason } => if reason.is_empty() { "Install the required conversion tools first." } else { reason.clone() },
+        .BodyModelRequired => "Set up the body model before installing skin shading.",
+        .ConversionFailed { text } => text.clone(),
+        .IncompatibleOutput { key } => "Incompatible output for $key. Your existing files were preserved.",
+        .UnexpectedDestination => "Unexpected character package destination.",
+        .LocalImportOnly => "Local import only.",
+        .UnknownLibraryFile => "Unknown library file.",
+        .PublisherUnavailable => "Publisher unavailable.",
+        .UnexpectedDownloadResponse { status } => "Unexpected download response (HTTP $status).",
+        .UnexpectedRedirect => "Unexpected publisher redirect.",
+        .TooManyPublisherRedirects => "Too many publisher redirects.",
+        .TransferExceeded => "Download exceeded expected size.",
+        .FileExceeded => "File exceeded expected size.",
+        .DownloadMismatch => "Size or SHA-256 verification failed.",
+        .MissingPrivateFile => "Missing private file",
+        .UnexpectedBodyArchive => "Unexpected body archive",
+        .UnknownCharacterComponent => "Unknown character component",
+        .UnavailableInProfileOnly => "Unavailable in profile-only mode",
+        .UnknownConverter => "Unknown converter.",
+        .Aborted => "The operation was aborted.",
+        .InvalidSourceUrl => "Invalid dependency pack.",
+        .Setup { text } => text.clone(),
+        .InvalidTableData => "Invalid generated table",
+        .IoFailure => "I/O failure.",
+    }
+}
+
+pub struct PackRecord {
+    pub key: str
+    pub group: str
+    pub bytes: u64
+    pub sha256: str
+    pub legacy: Option<PinRecord>
+    pub original: Option<PinRecord>
+    pub previous: Vec<PinRecord>
+}
+
+pub struct RouteRecord {
+    pub path: str
+    pub methods: Vec<str>
+}
+
+pub struct GroupEntry {
+    pub id: str
+    pub title: str
+    pub use_text: str
+    pub publisher: str
+    pub license: str
+    pub terms: str
+    pub source: Option<str>
+    pub revision: Option<str>
+    pub keys: Option<Vec<str>>
+}
+
+pub struct ManagedItem {
+    pub id: str
+    pub title: str
+    pub use_text: str
+    pub publisher: str
+    pub license: str
+    pub terms: str
+    pub bytes: u64
+    pub url: str
+    pub sha256: Option<str>
+    pub revision: str
+    pub path: str
+    pub key: Option<str>
+    pub archive_bytes: Option<u64>
+}
+
+pub struct InventoryGroup {
+    pub id: str
+    pub count: u64
+    pub bytes: u64
+    pub missing: Vec<str>
+}
+
+pub struct AddonPath {
+    pub route: str
+    pub key: str
+}
+
+pub struct ServiceSupport {
+    pub lower_leg: bool = false
+    pub library: Option<u64> = .None
+}
+
+pub struct TransferAsset {
+    pub url: str
+    pub bytes: u64
+    pub sha256: str
+    pub compressed: Option<u64> = .None
+    pub start: u64 = 0
+    pub archive_bytes: Option<u64> = .None
+}
+
+pub fn sha256_hex(bytes: [u8]) -> str {
+    let hash = std.crypto.sha256(bytes)
+    let hex = ""
+    std.enc.push_hex(mut hex, hash, 32)
+    hex
+}
+
+pub fn sha1_hex(bytes: [u8]) -> str {
+    let hash = std.crypto.sha1(bytes)
+    let hex = ""
+    std.enc.push_hex(mut hex, hash, 20)
+    hex
+}
+
+pub fn pack_record(key: str) -> Option<PackRecord> {
+    for record in pack_entries() {
+        if record.key == key { return .Some(record.clone()) }
+    }
+    .None
+}
+
+pub fn pack_record_or(key: str, records: Vec<PackRecord>) -> PackRecord fails { Error } {
+    for record in records {
+        if record.key == key { return record.clone() }
+    }
+    fail .UnknownPackageFile
+}
+
+pub fn pack_required(key: str) -> PackRecord fails { Error } {
+    for record in pack_entries() {
+        if record.key == key { return record.clone() }
+    }
+    fail .UnknownPackageFile
+}
+
+pub fn file_versions(record: PackRecord) -> Vec<PinRecord> {
+    let result: Vec<PinRecord> = [PinRecord { bytes: record.bytes, sha256: record.sha256.clone() }]
+    if record.legacy is .Some(pin) { result.push(pin.clone()) }
+    if record.original is .Some(pin) { result.push(pin.clone()) }
+    for pin in record.previous { result.push(pin.clone()) }
+    result
+}
+
+pub fn expected_hash(record: PackRecord, size: u64) -> Option<str> {
+    for pin in file_versions(record) {
+        if pin.bytes == size { return .Some(pin.sha256.clone()) }
+    }
+    .None
+}
+
+pub fn matches_hash(record: PackRecord, size: u64, hash: str) -> bool {
+    if size > SAFE_INTEGER_MAX { return false }
+    for pin in file_versions(record) {
+        if pin.bytes == size && pin.sha256 == hash { return true }
+    }
+    false
+}
+
+pub fn validate_matches(bytes: [u8], record: PackRecord) -> bool {
+    matches_hash(record, bytes.len(), sha256_hex(bytes))
+}
+
+pub fn validate_bytes(bytes: [u8], record: PackRecord) -> Vec<u8> fails { Error } {
+    if !validate_matches(bytes, record) { fail .ChecksumMismatch }
+    let copy = std.bytes.Bytes.new()
+    copy.push_bytes(bytes)
+    std.bytes.Bytes.into_vec(move copy)
+}
+
+pub fn file_route(key: str) -> str {
+    "$PACKAGE_BASE/file/$key"
+}
+
+pub fn model_route(id: str) -> str {
+    "$PACKAGE_BASE/model/$id"
+}
+
+pub fn package_groups() -> Vec<GroupEntry> {
+    let epic_license = "Unreal Engine EULA · 5.9"
+    let result: Vec<GroupEntry> = [
+        GroupEntry {
+            id: "character", title: "Character editor",
+            use_text: "Body, head, rig, DNA and generated tables.",
+            publisher: "Epic Games", license: epic_license.clone(), terms: UNREAL_EULA_URL,
+            source: .None, revision: .None, keys: .None,
+        },
+        GroupEntry {
+            id: "skin", title: "Skin detail",
+            use_text: "Nine optional 2K normal and cavity maps in Skin.",
+            publisher: "Epic Games", license: epic_license.clone(), terms: UNREAL_EULA_URL,
+            source: .None, revision: .None, keys: .None,
+        },
+    ]
+    for item in content_items() {
+        result.push(GroupEntry {
+            id: item.id.clone(), title: item.title.clone(), use_text: item.use_text.clone(), publisher: item.publisher.clone(),
+            license: item.license.clone(), terms: item.terms.clone(),
+            source: if item.source.is_empty() { .None } else { .Some(item.source.clone()) },
+            revision: .Some(item.revision.clone()), keys: .Some(item.keys.clone()),
+        })
+    }
+    result.push(GroupEntry {
+        id: "athletic", title: "Athletic shape", use_text: "Optional body source in BodySources.",
+        publisher: "Epic Games", license: epic_license.clone(), terms: UNREAL_EULA_URL,
+        source: .None, revision: .None, keys: .None,
+    })
+    result.push(GroupEntry {
+        id: "momentum", title: "Momentum Human Rig", use_text: "Legacy body rig and studio shading. Repack the v1.2.2 rig locally.",
+        publisher: "Meta", license: "Apache 2.0", terms: "./body/NOTICE.txt",
+        source: .None, revision: .None, keys: .None,
+    })
+    result.push(GroupEntry {
+        id: "anatomy", title: "Facial anatomy", use_text: "Skull geometry for tissue simulation. Run the atlas converter locally.",
+        publisher: "BodyParts3D", license: "CC BY 4.0", terms: "./licenses/BodyParts3D.txt",
+        source: .None, revision: .None, keys: .None,
+    })
+    result.push(GroupEntry {
+        id: "lowerLeg", title: "Lower leg anatomy", use_text: "Optional calf, shin and ankle atlas for the Calf inspector in Feet.",
+        publisher: "BodyParts3D", license: "CC BY 4.0", terms: "./licenses/BodyParts3D.txt",
+        source: .None, revision: .None, keys: .None,
+    })
+    result.push(GroupEntry {
+        id: "textiles", title: "After Hours textile detail",
+        use_text: "Optional garment surface maps. Import only an authorized local copy and reopen the workspace.",
+        publisher: "Humanoit · private authoring",
+        license: "Local use only · distribution pending review",
+        terms: "https://ai.google.dev/gemini-api/terms",
+        source: .Some("Local material swatches generated with Google Nano Banana from user-supplied references"),
+        revision: .Some("after-hours-textiles-v1"), keys: .None,
+    })
+    result.push(GroupEntry {
+        id: "stockings", title: "Stocking detail",
+        use_text: "Fold, weave and tear maps. Only use locally converted files from a source you have permission to use.",
+        publisher: "Sakura Rabbit", license: "Rights review pending",
+        terms: "", source: .None, revision: .None, keys: .None,
+    })
+    result
+}
+
+pub fn footsie_keys() -> Vec<str> {
+    let result: Vec<str> = []
+    for record in pack_entries() {
+        if record.group == "footsie2" || record.group == "footsie2-profile" {
+            result.push(record.key.clone())
+        }
+    }
+    result
+}
+
+pub fn textile_keys() -> Vec<str> {
+    let result: Vec<str> = []
+    for record in pack_entries() {
+        if record.group == "textiles" { result.push(record.key.clone()) }
+    }
+    result
+}
+
+pub fn managed_models() -> Vec<ManagedItem> {
+    let face_sha = "64184e229b263107bc2b804c6625db1341ff2bb731874b0bcc2fe6544e0bc9ff"
+    let pose_sha = "5134a3aad27a58b93da0088d431f366da362b44e3ccfbe3462b3827a839011b1"
+    [
+        ManagedItem {
+            id: "face", title: "Face landmarks", use_text: "Find facial features in a reference photo.",
+            publisher: "Google MediaPipe", license: "Apache 2.0", terms: "./licenses/MediaPipe.txt",
+            bytes: 3758596,
+            url: "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task",
+            sha256: .Some(face_sha.clone()), revision: "mediapipe-v1-$face_sha", path: "face.task",
+            key: .None, archive_bytes: .None,
+        },
+        ManagedItem {
+            id: "pose", title: "Body landmarks", use_text: "Match a pose and silhouette to a reference photo.",
+            publisher: "Google MediaPipe", license: "Apache 2.0", terms: "./licenses/MediaPipe.txt",
+            bytes: 9398198,
+            url: "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_full/float16/1/pose_landmarker_full.task",
+            sha256: .Some(pose_sha.clone()), revision: "mediapipe-v1-$pose_sha", path: "pose.task",
+            key: .None, archive_bytes: .None,
+        },
+    ]
+}
+
+pub fn managed_conversions() -> Vec<ManagedItem> fails { Error } {
+    let lower_sha = pack_required("Addons/anatomy/lower-leg.bin")?.sha256
+    let atlas_sha = pack_required(ATLAS_KEY)?.sha256
+    [
+        ManagedItem {
+            id: "lowerLeg", title: "Lower leg anatomy",
+            use_text: "Optional calf, shin and ankle atlas for the Calf inspector in Feet.",
+            publisher: "BodyParts3D", license: "CC BY 4.0", terms: "./licenses/BodyParts3D.txt",
+            bytes: 1606542, url: ANATOMY_ARCHIVE_URL, sha256: .None,
+            revision: "lowerLeg-v1-$lower_sha", path: "lower-leg.bin",
+            key: .Some("Addons/anatomy/lower-leg.bin"), archive_bytes: .Some(ANATOMY_ARCHIVE_BYTES),
+        },
+        ManagedItem {
+            id: "anatomy", title: "Facial anatomy",
+            use_text: "Download selected skull surfaces and simplify them locally for tissue simulation.",
+            publisher: "BodyParts3D", license: "CC BY 4.0", terms: "./licenses/BodyParts3D.txt",
+            bytes: 2797236, url: ANATOMY_ARCHIVE_URL, sha256: .None,
+            revision: "anatomy-v1-$atlas_sha", path: "atlas.json",
+            key: .Some(ATLAS_KEY), archive_bytes: .Some(ANATOMY_ARCHIVE_BYTES),
+        },
+    ]
+}
+
+pub fn managed_items() -> Vec<ManagedItem> fails { Error } {
+    let result = managed_models()
+    for item in managed_conversions()? { result.push(item.clone()) }
+    result
+}
+
+pub fn managed_item(id: str) -> Option<ManagedItem> {
+    for item in managed_models() {
+        if item.id == id { return .Some(item.clone()) }
+    }
+    for item in managed_conversions() ?? [] {
+        if item.id == id { return .Some(item.clone()) }
+    }
+    .None
+}
+
+pub fn package_routes() -> Vec<RouteRecord> {
+    let result: Vec<RouteRecord> = [
+        RouteRecord { path: PACKAGE_BASE, methods: ["GET"] },
+        RouteRecord { path: LIBRARY_ROUTE, methods: ["GET", "POST"] },
+        RouteRecord { path: LIBRARY_STATUS_ROUTE, methods: ["GET"] },
+    ]
+    for route in character_routes() { result.push(route.clone()) }
+    for record in pack_entries() {
+        result.push(RouteRecord { path: file_route(record.key), methods: ["GET"] })
+    }
+    for item in managed_items() ?? [] {
+        result.push(RouteRecord { path: model_route(item.id), methods: ["GET", "POST"] })
+    }
+    result
+}
+
+pub fn route_methods(path: str) -> Option<Vec<str>> {
+    for route in package_routes() {
+        if route.path == path { return .Some(route.methods.clone()) }
+    }
+    .None
+}
+
+pub fn supports_package_route(path: str, service: ServiceSupport) -> bool {
+    let lower = managed_conversions() ?? []
+    if lower.len() > 0 && (path == model_route("lowerLeg") || path == file_route("Addons/anatomy/lower-leg.bin")) {
+        return service.lower_leg
+    }
+    if path == LIBRARY_ROUTE || path == LIBRARY_STATUS_ROUTE {
+        return service.library is .Some(version) && version == LIBRARY_PROTOCOL
+    }
+    route_methods(path).is_some()
+}
+
+pub fn inventory(present: Vec<str>) -> Vec<InventoryGroup> {
+    let records = pack_entries()
+    let result: Vec<InventoryGroup> = []
+    for group in package_groups() {
+        let list: Vec<str> = []
+        if group.id == "character" {
+            list = required_keys()
+        } else if group.keys is .Some(keys) {
+            list = keys.clone()
+        } else {
+            for record in records {
+                if record.group == group.id { list.push(record.key.clone()) }
+            }
+        }
+        let missing: Vec<str> = []
+        let bytes: u64 = 0
+        for key in list {
+            let record = pack_record_or(key, records) ?? PackRecord {
+                key: "", group: "", bytes: 0, sha256: "", legacy: .None, original: .None, previous: [],
+            }
+            bytes += record.bytes
+            let found = false
+            for item in present {
+                if item == key { found = true }
+            }
+            if !found { missing.push(key.clone()) }
+        }
+        result.push(InventoryGroup { id: group.id.clone(), count: list.len(), bytes, missing })
+    }
+    result
+}
+
+pub fn addon_paths() -> Vec<AddonPath> {
+    let footsies = footsie_keys()
+    let result: Vec<AddonPath> = []
+    for record in pack_entries() {
+        let key = record.key.clone()
+        if key.starts_with("Addons/") {
+            let is_text = key.ends_with(".txt") || key.ends_with(".json")
+            let allowed = !is_text || key.starts_with("Addons/accessories/")
+            if allowed {
+                result.push(AddonPath { route: key[7..key.len()].clone(), key: key.clone() })
+                continue
+            }
+            for foot in footsies {
+                if foot == key {
+                    result.push(AddonPath { route: key[7..key.len()].clone(), key: key.clone() })
+                }
+            }
+        }
+    }
+    result
+}
+
+pub fn addon_path_key(route: str) -> Option<str> {
+    for item in addon_paths() {
+        if item.route == route { return .Some(item.key.clone()) }
+    }
+    .None
+}

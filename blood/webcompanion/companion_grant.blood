@@ -1,0 +1,269 @@
+// Port of src/platform/web/companion-grant.js
+namespace humanoit.webcompanion
+
+// The browser retains only an encrypted grant for this editor origin. The
+// running local service still decides whether it is valid on every request.
+pub const GRANT_PREFERENCE: str = "humanoit.remember-companion"
+pub const GRANT_DURATION_MS: i64 = 43_200_000
+pub const GRANT_DB_NAME: str = "humanoit.companion"
+pub const GRANT_DB_VERSION: u64 = 1
+pub const GRANT_STORE: str = "access"
+pub const GRANT_RECORD_KEY: str = "grant"
+pub const GRANT_TOKEN_LENGTH: u64 = 43
+pub const GRANT_IV_BYTES: u64 = 12
+pub const GRANT_KEY_BITS: u64 = 256
+pub const GRANT_ALGORITHM: str = "AES-GCM"
+
+@derive(Eq)
+pub struct Grant {
+    pub token: str
+    pub id: str
+    pub expires: Option<i64>
+}
+
+pub fn valid_token(token: str) -> bool {
+    if token.len() != GRANT_TOKEN_LENGTH { return false }
+    for c in token.chars() {
+        let ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+            (c >= '0' && c <= '9') || c == '-' || c == '_'
+        if !ok { return false }
+    }
+    true
+}
+
+pub fn new_grant(token: str, id: str, permanent: bool, now_ms: i64) -> Grant {
+    Grant {
+        token: token.clone()
+        id: id.clone()
+        expires: if permanent { .None } else { .Some(grant_deadline(now_ms)) }
+    }
+}
+
+pub fn valid_grant(grant: Grant, now_ms: i64) -> bool {
+    match grant.expires {
+        .None => true,
+        .Some(expires) => expires > now_ms,
+    }
+}
+
+priv fn grant_push_json_string(mut out: str, text: str) {
+    out.push_byte('"')
+    for c in text.chars() {
+        if c == '"' { out.push("\\\"") }
+        else if c == '\\' { out.push("\\\\") }
+        else if c == 8 { out.push("\\b") }
+        else if c == 9 { out.push("\\t") }
+        else if c == 10 { out.push("\\n") }
+        else if c == 12 { out.push("\\f") }
+        else if c == 13 { out.push("\\r") }
+        else if c < 32 {
+            out.push("\\u00")
+            out.push(std.text.from_scalar(std.enc.hex_digit_lower(((c >> 4) & 15).to_u64()).to_u32()))
+            out.push(std.text.from_scalar(std.enc.hex_digit_lower((c & 15).to_u64()).to_u32()))
+        } else if c < 128 {
+            out.push_byte(c.to_u8())
+        } else {
+            out.push(std.text.from_scalar(c))
+        }
+    }
+    out.push_byte('"')
+}
+
+/// JSON.stringify([origin, id, expires]) used as AES-GCM additional data.
+pub fn grant_additional_data(origin: str, id: str, expires: Option<i64>) -> str {
+    let out = "["
+    grant_push_json_string(mut out, origin)
+    out.push(",")
+    grant_push_json_string(mut out, id)
+    out.push(",")
+    match expires {
+        .None => out.push("null"),
+        .Some(value) => std.text.push_i64(mut out, value),
+    }
+    out.push("]")
+    out
+}
+
+@derive(Eq)
+pub struct GrantParameters {
+    pub algorithm: str
+    pub iv_bytes: u64
+    pub key_bits: u64
+    pub additional_data: str
+}
+
+pub fn grant_parameters(origin: str, id: str, expires: Option<i64>) -> GrantParameters {
+    GrantParameters {
+        algorithm: GRANT_ALGORITHM,
+        iv_bytes: GRANT_IV_BYTES,
+        key_bits: GRANT_KEY_BITS,
+        additional_data: grant_additional_data(origin, id, expires),
+    }
+}
+
+@derive(Eq, Copy)
+pub struct PreferenceResult {
+    pub value: bool
+    pub write: Option<bool>
+    pub available: bool
+}
+
+pub fn preference_text(value: bool) -> str {
+    if value { "yes" } else { "no" }
+}
+
+pub fn preference_value(stored: Option<str>) -> bool {
+    match stored {
+        .Some(text) => text != "no",
+        .None => true,
+    }
+}
+
+/// A successful write is read back; an unavailable or throwing storage
+/// returns false without performing the read.
+pub fn remember_preference(value: Option<bool>, storage_available: bool, current: Option<str>) -> PreferenceResult {
+    if !storage_available {
+        return PreferenceResult { value: false, write: .None, available: false }
+    }
+    let after = match value {
+        .Some(flag) => Option.Some(preference_text(flag))
+        .None => current
+    }
+    let enabled = match after {
+        .Some(text) => text != "no",
+        .None => true,
+    }
+    PreferenceResult { value: enabled, write: value, available: true }
+}
+
+@derive(Eq, Copy)
+pub enum StoredExpiry {
+    Missing
+    Null
+    Integer(i64)
+    Invalid
+}
+
+// Browser clocks use Date.now(). Keep time arithmetic in the safe integer
+// range and never require a credential or its key to check an expiry.
+pub fn grant_deadline(now_ms: i64) -> i64 {
+    if now_ms > std.i64.MAX - GRANT_DURATION_MS { return now_ms }
+    now_ms + GRANT_DURATION_MS
+}
+
+@derive(std.Json)
+pub struct GrantTiming {
+    pub deadline: i64
+    pub active: bool
+    pub restorable: bool
+}
+
+pub fn grant_timing(now_ms: i64, expiry: StoredExpiry) -> GrantTiming {
+    let active = match expiry {
+        .Null => true,
+        .Integer(value) => value > now_ms,
+        _ => false,
+    }
+    GrantTiming {
+        deadline: grant_deadline(now_ms),
+        active,
+        restorable: stored_expiry_in_range(expiry, now_ms),
+    }
+}
+pub fn stored_expiry_in_range(expiry: StoredExpiry, now_ms: i64) -> bool {
+    match expiry {
+        .Null => true,
+        .Integer(expires) => expires > now_ms && expires <= grant_deadline(now_ms),
+        _ => false,
+    }
+}
+
+pub fn can_attempt_decrypt(
+    id: str,
+    expiry: StoredExpiry,
+    key_extractable: Option<bool>,
+    now_ms: i64
+) -> bool {
+    if id.is_empty() { return false }
+    if !stored_expiry_in_range(expiry, now_ms) { return false }
+    key_extractable != .Some(true)
+}
+
+/// Decryption succeeds only inside try/catch; an invalid shape or token leads
+/// the caller to forgetGrant(id).
+pub fn loaded_grant(
+    id: str,
+    expiry: StoredExpiry,
+    token: str,
+    decrypt_ok: bool,
+    key_extractable: Option<bool>,
+    now_ms: i64
+) -> Option<Grant> {
+    if !can_attempt_decrypt(id, expiry, key_extractable, now_ms) { return .None }
+    if !decrypt_ok || !valid_token(token) { return .None }
+    let expires: Option<i64> = match expiry {
+        .Null => Option.None,
+        .Integer(value) => Option.Some(value),
+        _ => Option.None,
+    }
+    Option.Some(Grant { token: token.clone(), id: id.clone(), expires })
+}
+
+@derive(Eq)
+pub struct StoredGrantRecord {
+    pub id: str
+    pub expires: Option<i64>
+    pub key_extractable: Option<bool>
+}
+
+@derive(Eq)
+pub struct GrantSaveRecord {
+    pub id: str
+    pub expires: Option<i64>
+    pub iv_bytes: u64
+    pub key_bits: u64
+    pub key_extractable: bool
+    pub algorithm: str
+    pub additional_data: str
+}
+
+/// The host generates a non-extractable AES-GCM key and 12 random IV bytes,
+/// encrypts the UTF-8 token with additional data, then stores only when the
+/// preference is still enabled.
+pub fn grant_save_record(origin: str, grant: Grant) -> GrantSaveRecord {
+    GrantSaveRecord {
+        id: grant.id.clone()
+        expires: grant.expires
+        iv_bytes: GRANT_IV_BYTES
+        key_bits: GRANT_KEY_BITS
+        key_extractable: false
+        algorithm: GRANT_ALGORITHM
+        additional_data: grant_additional_data(origin, grant.id, grant.expires),
+    }
+}
+
+pub fn save_should_store(remember_enabled: bool) -> bool {
+    remember_enabled
+}
+
+/// forgetGrant(id): a falsy id deletes unconditionally; otherwise deletion
+/// only happens when the stored record still carries that same id.
+pub fn should_delete_grant(delete_id: Option<str>, current_id: Option<str>) -> bool {
+    match delete_id {
+        .None => true,
+        .Some(id) => {
+            if id.is_empty() { return true }
+            match current_id {
+                .Some(current) => current == id,
+                .None => false,
+            }
+        }
+    }
+}
+
+/// After loadGrant inspects a present record that did not yield a grant,
+/// return the id to pass to forgetGrant (Some(None) means falsy id).
+pub fn loaded_forget_id(record_present: bool, loaded_ok: bool, record_id: Option<str>) -> Option<Option<str>> {
+    if !record_present || loaded_ok { return .None }
+    Option.Some(record_id.clone())
+}

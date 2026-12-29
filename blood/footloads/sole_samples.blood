@@ -1,0 +1,316 @@
+// Port of src/dynamics/sole-samples.js
+namespace humanoit.footloads
+
+// Bind regions using +x forward and +z out of the foot. Posed contact
+// points are in world coordinates (metres).
+// Contact cells have different effective stiffnesses.
+// No cell carries tensile load. An absent cell cannot transmit shear.
+pub fn sole_pad_name(i: u64) -> str {
+    match i {
+        0 => "medialHeel", 1 => "lateralHeel", 2 => "medialArch", 3 => "lateralArch",
+        4 => "firstRay", 5 => "centralRays", 6 => "lateralRays", 7 => "hallux",
+        8 => "secondToe", 9 => "thirdToe", 10 => "fourthToe", _ => "fifthToe",
+    }
+}
+pub fn sole_pad_stiffness(i: u64) -> f64 {
+    match i {
+        0 => 5.1, 1 => 5.4, 2 => 0.19, 3 => 0.69, 4 => 1.55, 5 => 2.4,
+        6 => 1.25, 7 => 0.32, 8 => 0.106, 9 => 0.092, 10 => 0.077, _ => 0.055,
+    }
+}
+
+pub fn sole_region(x: f64, z: f64) -> u64 {
+    if x < 0.16 {
+        return if z >= 0.0 { 1 } else { 0 }
+    }
+    if x < 0.59 {
+        return 2 + (if z >= 0.0 { 1 } else { 0 })
+    }
+    if x < 1.12 - 0.14 * z {
+        if z < -0.34 { return 4 }
+        if z < 0.36 { return 5 }
+        return 6
+    }
+    if z < -0.29 { 7 } else { 8 }
+}
+
+@derive(std.Json)
+pub struct SoleBody {
+    pub anchor: Vec<f64>
+    pub triangles: Vec<u64>
+    pub joint_names: Vec<str>
+}
+
+@derive(std.Json)
+pub struct SoleRest {
+    pub positions: Vec<f64>
+    pub joints: Vec<f64>
+    pub rotations: Vec<Quat> = []
+}
+
+@derive(std.Json)
+pub struct SoleLeg {
+    pub foot: u64
+    pub ball: u64
+    pub basis_out: Vec3
+    pub map: Vec<u64>
+}
+
+@derive(std.Json)
+pub struct SoleFrame {
+    pub positions: Vec<f64>
+    pub joints: Vec<f64>
+    pub rotations: Vec<Quat> = []
+}
+
+@derive(Copy, std.Json)
+pub struct SoleCell {
+    pub k: u64
+    pub w: f64
+}
+
+@derive(std.Json)
+pub struct SolePatch {
+    pub id: u64
+    pub name: str
+    pub y: f64
+    pub k: f64
+    pub x: f64
+    pub z: f64
+}
+
+@derive(std.Json)
+pub struct SoleSample {
+    pub patches: Vec<SolePatch>
+    pub floor: f64
+    pub axis: Vec3
+}
+
+pub struct SoleSampler {
+    pub cells: Vec<Vec<SoleCell>>
+    pub digital: bool
+    pub size: f64
+    pub foot: u64
+    pub ball: u64
+    pub side: Vec3
+    pub inverse: Option<Quat>
+}
+
+// Transport the transverse axis through toe-off. The ankle-to-ball
+// projection can vanish or point backwards. Keep the vertical component
+// too: on a rolled foot a vertical load can have no ankle lever at all.
+pub fn foot_axis_at(
+    rest_rotations: Option<Vec<Quat>>,
+    foot: u64,
+    ball: u64,
+    basis_out: Vec3,
+    index: bool,
+    frame_rotations: Option<Vec<Quat>>,
+    frame_joints: [f64]
+) -> Vec3 {
+    let side = basis_out.scale(if index { -1.0 } else { 1.0 })
+    let inv: Option<Quat> = if rest_rotations is .Some(rr) && foot < rr.len() {
+        Option.Some(rr[foot].normalize().invert())
+    } else {
+        Option.None
+    }
+    if inv is .Some(inverse) && frame_rotations is .Some(fr) && foot < fr.len() {
+        let posed = fr[foot].normalize()
+        let rel = posed.mul(inverse)
+        return side.rotate(rel)
+    }
+    // Positions alone cannot distinguish a flipped foot from a turn.
+    // Follow the posed toes, falling back to the bind axis at vertical.
+    let fi = 3 * foot
+    let bi = 3 * ball
+    if fi + 2 < frame_joints.len() && bi + 2 < frame_joints.len() {
+        let x = frame_joints[bi] - frame_joints[fi]
+        let z = frame_joints[bi + 2] - frame_joints[fi + 2]
+        let span = hypot2(x, z)
+        if span > 0.001 {
+            return vec3(z / span, 0.0, -x / span)
+        }
+    }
+    side
+}
+
+priv fn joint_index_by_name(names: Vec<str>, wanted: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < names.len() {
+        if names[i] == wanted {
+            return Option.Some(i)
+        }
+        i += 1
+    }
+    Option.None
+}
+
+// The contact set is bound in material space. At run time integrate the
+// bottom of each cell, not the ankle or a single extreme vertex.
+pub fn fit_sole(
+    body: SoleBody,
+    rest: SoleRest,
+    leg: SoleLeg,
+    index: bool
+) -> SoleSampler {
+    let sign = if index { -1.0 } else { 1.0 }
+    let ankle = 3 * leg.foot
+    let ball = 3 * leg.ball
+    let p = rest.positions
+    let j = rest.joints
+    let dx = j[ball] - j[ankle]
+    let dz = j[ball + 2] - j[ankle + 2]
+    let span = 0.035f64.max(hypot2(dx, dz))
+    let fx = dx / span
+    let fz = dz / span
+    let skin = Vec.filled<f64>(p.len() / 3, 0.0)
+    let tri = body.triangles
+    let ti: u64 = 0
+    while ti + 2 < tri.len() {
+        let a = 3 * tri[ti]
+        let b = 3 * tri[ti + 1]
+        let c = 3 * tri[ti + 2]
+        if body.anchor[a + 1] <= 0.044 {
+            let w = ((p[b] - p[a]) * (p[c + 2] - p[a + 2]) -
+                (p[c] - p[a]) * (p[b + 2] - p[a + 2])).abs()
+            skin[a / 3] += w
+            skin[b / 3] += w
+            skin[c / 3] += w
+        }
+        ti += 3
+    }
+    let cells: Vec<Vec<SoleCell>> = Vec.new()
+    let ci: u64 = 0
+    while ci < 12 {
+        cells.push(Vec.new())
+        ci += 1
+    }
+    let suffix = if index { "r" } else { "l" }
+    let mut_centres: Vec<i64> = Vec.new()
+    let digital = true
+    let td: u64 = 0
+    while td < 5 {
+        let wanted = "${toe_name(td)}_02_${suffix}"
+        if joint_index_by_name(body.joint_names, wanted) is .Some(idx) {
+            mut_centres.push((3 * idx).to_i64())
+        } else {
+            mut_centres.push(-1)
+            digital = false
+        }
+        td += 1
+    }
+    let width: f64 = 0.0
+    let mi: u64 = 0
+    while mi < leg.map.len() {
+        let vi = leg.map[mi]
+        let k = 3 * vi
+        if body.anchor[k + 1] <= 0.038 && skin[vi] != 0.0 {
+            let x = p[k] - j[ankle]
+            let z = p[k + 2] - j[ankle + 2]
+            let along = (x * fx + z * fz) / span
+            let out = (x * fz - z * fx) * sign
+            if along > 0.52 && along < 1.14 {
+                width = width.max(out.abs() * 2.0)
+            }
+            let id = sole_region(along, out / (0.34 * span))
+            let cell_id = if id >= 7 && digital {
+                let mut_nearest: u64 = 0
+                let mut_best: f64 = std.f64.INFINITY
+                let d: u64 = 0
+                while d < 5 {
+                    let centre = mut_centres[d].to_u64()
+                    let ddx = p[k] - j[centre]
+                    let ddz = p[k + 2] - j[centre + 2]
+                    let dist = ddx * ddx + ddz * ddz
+                    if dist < mut_best {
+                        mut_best = dist
+                        mut_nearest = d
+                    }
+                    d += 1
+                }
+                mut_nearest + 7
+            } else {
+                id
+            }
+            cells[cell_id].push(SoleCell { k, w: skin[vi] })
+        }
+        mi += 1
+    }
+    let size = clamp(span * width / 0.0137, 0.42, 2.3)
+    let inverse: Option<Quat> = if rest.rotations.len() > leg.foot {
+        Option.Some(rest.rotations[leg.foot].normalize().invert())
+    } else {
+        Option.None
+    }
+    SoleSampler {
+        cells
+        digital
+        size
+        foot: leg.foot
+        ball: leg.ball
+        side: leg.basis_out.scale(if index { -1.0 } else { 1.0 })
+        inverse
+    }
+}
+
+pub fn sole_sample(sampler: SoleSampler, frame: SoleFrame) -> SoleSample {
+    let p = frame.positions
+    let mut_floor: f64 = std.f64.INFINITY
+    let patches: Vec<SolePatch> = Vec.new()
+    let id: u64 = 0
+    while id < sampler.cells.len() {
+        let cell = sampler.cells[id]
+        if cell.len() != 0 {
+            let mut_y: f64 = std.f64.INFINITY
+            let i: u64 = 0
+            while i < cell.len() {
+                let k = cell[i].k
+                if p[k + 1] < mut_y { mut_y = p[k + 1] }
+                i += 1
+            }
+            if mut_y < mut_floor { mut_floor = mut_y }
+            let mut_x: f64 = 0.0
+            let mut_z: f64 = 0.0
+            let mut_sum: f64 = 0.0
+            let j: u64 = 0
+            while j < cell.len() {
+                let k = cell[j].k
+                let a = cell[j].w * smooth_range(0.009, 0.0, p[k + 1] - mut_y)
+                mut_x += a * p[k]
+                mut_z += a * p[k + 2]
+                mut_sum += a
+                j += 1
+            }
+            let stiffness = if id == 8 && !sampler.digital { 0.33 } else { sole_pad_stiffness(id) }
+            let kk = stiffness * sampler.size
+            let inv = if mut_sum != 0.0 { 1.0 / mut_sum } else { 0.0 }
+            patches.push(SolePatch {
+                id
+                name: sole_pad_name(id)
+                y: mut_y
+                k: kk
+                x: mut_x * inv
+                z: mut_z * inv
+            })
+        }
+        id += 1
+    }
+    let axis = if sampler.inverse is .Some(inv) && frame.rotations.len() > sampler.foot {
+        let posed = frame.rotations[sampler.foot].normalize()
+        sampler.side.rotate(posed.mul(inv))
+    } else {
+        let fi = 3 * sampler.foot
+        let bi = 3 * sampler.ball
+        let mut_axis = sampler.side
+        if fi + 2 < frame.joints.len() && bi + 2 < frame.joints.len() {
+            let x = frame.joints[bi] - frame.joints[fi]
+            let z = frame.joints[bi + 2] - frame.joints[fi + 2]
+            let span = hypot2(x, z)
+            if span > 0.001 {
+                mut_axis = vec3(z / span, 0.0, -x / span)
+            }
+        }
+        mut_axis
+    }
+    SoleSample { patches, floor: mut_floor, axis }
+}

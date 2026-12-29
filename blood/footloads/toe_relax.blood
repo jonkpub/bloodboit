@@ -1,0 +1,578 @@
+// Port of src/extremities/relax.js (core toe relaxation; see final notes for omissions)
+namespace humanoit.footloads
+
+const relax_rad: f64 = 0.017453292519943295
+pub fn relax_limit(i: u64) -> f64 {
+    if i == 0 { 60.0 } else if i == 1 { 43.0 } else if i == 2 { 43.0 } else if i == 3 { 42.0 } else { 37.0 }
+}
+pub fn relax_release_at(i: u64) -> f64 {
+    if i == 0 { 0.18 } else if i == 1 { 0.10 } else if i == 2 { 0.04 } else if i == 3 { 0.07 } else { 0.15 }
+}
+pub fn relax_default_curl_at(i: u64) -> f64 {
+    if i == 0 { 4.0 } else if i == 1 { 16.0 } else if i == 2 { 24.0 } else if i == 3 { 28.0 } else { 14.0 }
+}
+
+@derive(std.Json)
+pub struct RelaxSkin {
+    pub joint_ids: Vec<u64>
+    pub weights: Vec<f64>
+    pub offsets: Vec<u64>
+}
+
+@derive(std.Json)
+pub struct RelaxBody {
+    pub joint_names: Vec<str>
+}
+
+@derive(std.Json)
+pub struct RelaxModel {
+    pub rest_positions: Vec<f64>
+    pub rest_joints: Vec<f64>
+    pub rest_rotations: Vec<Quat>
+    pub skin: RelaxSkin
+}
+
+@derive(std.Json)
+pub struct RelaxFrame {
+    pub positions: Vec<f64>
+    pub joints: Vec<f64>
+    pub rotations: Vec<Quat>
+    pub pose_euler: Vec<f64> = []
+    pub digits: Digits = Digits {}
+    pub normals: Vec<f64> = []
+}
+
+@derive(std.Json)
+pub struct RelaxProfile {
+    pub spring: Option<SpringProfile> = .None
+    pub floor: f64 = 0.0
+    pub load: f64 = 0.0
+    pub moving: bool = false
+    pub curl: Vec<f64> = []
+    pub tip: f64 = 45.0
+    pub applied: Option<DigitValues> = .None
+}
+
+pub struct ToeRayVertex {
+    pub k: u64
+    pub sum: f64
+    pub weight: f64
+    pub ip: f64
+    pub dip: f64
+    pub pad: f64
+}
+
+pub struct ToeRay {
+    pub name: str
+    pub d: u64
+    pub base: u64
+    pub tip: u64
+    pub ball: u64
+    pub sign: f64
+    pub vertices: Vec<ToeRayVertex>
+    pub base_bind: Quat
+    pub tip_bind: Quat
+    pub pivot: Vec3
+}
+
+pub struct ToeRelaxSet {
+    pub rays: Vec<Vec<ToeRay>>
+}
+
+pub struct RelaxOutcome {
+    pub frame: RelaxFrame
+    pub record: DigitValues
+}
+
+priv fn relax_rot(rotations: [Quat], i: u64) -> Quat {
+    if i < rotations.len() {
+        rotations[i].normalize()
+    } else {
+        Quat.identity()
+    }
+}
+
+priv fn relax_local(rotations: [Quat], i: u64, parent: u64) -> Quat {
+    relax_rot(rotations, parent).invert().mul(relax_rot(rotations, i))
+}
+
+priv fn relax_lateral(q: Quat) -> Vec3 {
+    vec3(0.0, 0.0, 1.0).rotate(q)
+}
+
+priv fn relax_flex(delta: Quat) -> f64 {
+    if delta.w < 0.0 {
+        2.0 * delta.z.atan2(-delta.w) / relax_rad
+    } else {
+        -2.0 * delta.z.atan2(delta.w) / relax_rad
+    }
+}
+
+priv fn relax_budget(value: f64, used: f64, low: f64, high: f64) -> f64 {
+    clamp(value, 0.0f64.min(low - used), 0.0f64.max(high - used))
+}
+
+priv fn find_joint(names: Vec<str>, name: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < names.len() {
+        if names[i] == name {
+            return Option.Some(i)
+        }
+        i += 1
+    }
+    Option.None
+}
+
+priv fn relax_bind_side(body: RelaxBody, model: RelaxModel, side: str) -> Vec<ToeRay> {
+    let sign = if side == "left" { 1.0 } else { -1.0 }
+    let suffix = if sign > 0.0 { "l" } else { "r" }
+    let ball = find_joint(body.joint_names, "ball_${suffix}") ?? 0
+    let rays: Vec<ToeRay> = Vec.new()
+    let ti: u64 = 0
+    while ti < 5 {
+        let name = toe_name(ti)
+        let base = find_joint(body.joint_names, "${name}_01_${suffix}") ?? 0
+        let tip = find_joint(body.joint_names, "${name}_02_${suffix}") ?? 0
+        let base_bind = relax_local(model.rest_rotations, base, ball).invert()
+        let tip_bind = relax_local(model.rest_rotations, tip, base).invert()
+        rays.push(ToeRay {
+            name
+            d: ti
+            base
+            tip
+            ball
+            sign
+            vertices: Vec.new()
+            base_bind
+            tip_bind
+            pivot: vec3_zero()
+        })
+        ti += 1
+    }
+    let vcount = model.rest_positions.len() / 3
+    let vi: u64 = 0
+    while vi < vcount {
+        let start = if vi < model.skin.offsets.len() { model.skin.offsets[vi] } else { 0 }
+        let end = if vi + 1 < model.skin.offsets.len() { model.skin.offsets[vi + 1] } else { start }
+        let mut_sum: f64 = 0.0
+        let mut_j = start
+        while mut_j < end && mut_j < model.skin.joint_ids.len() {
+            let id = model.skin.joint_ids[mut_j]
+            let mut_r: i64 = -1
+            let ri: u64 = 0
+            while ri < 5 {
+                if id == rays[ri].base || id == rays[ri].tip {
+                    mut_r = ri.to_i64()
+                }
+                ri += 1
+            }
+            if mut_r >= 0 && mut_j < model.skin.weights.len() {
+                mut_sum += model.skin.weights[mut_j]
+            }
+            mut_j += 1
+        }
+        if mut_sum != 0.0 {
+            let mut_j2 = start
+            while mut_j2 < end && mut_j2 < model.skin.joint_ids.len() && mut_j2 < model.skin.weights.len() {
+                let id = model.skin.joint_ids[mut_j2]
+                let w = model.skin.weights[mut_j2]
+                let ri: u64 = 0
+                while ri < 5 {
+                    if w != 0.0 && (id == rays[ri].base || id == rays[ri].tip) {
+                        let mut_ray = rays[ri].clone()
+                        let k = 3 * vi
+                        let last = mut_ray.vertices.len()
+                        if last == 0 || mut_ray.vertices[last - 1].k != k {
+                            mut_ray.vertices.push(ToeRayVertex {
+                                k, sum: mut_sum, weight: 0.0, ip: 0.0, dip: 0.0, pad: 0.0
+                            })
+                        }
+                        let idx = mut_ray.vertices.len() - 1
+                        mut_ray.vertices[idx].weight += w
+                        if id == mut_ray.tip {
+                            mut_ray.vertices[idx].ip += w
+                        }
+                        rays[ri] = mut_ray
+                    }
+                    ri += 1
+                }
+                mut_j2 += 1
+            }
+        }
+        vi += 1
+    }
+    let ri: u64 = 0
+    while ri < rays.len() {
+        let mut_ray = rays[ri].clone()
+        let origin = flat_point(model.rest_joints, mut_ray.tip)
+        let inv = relax_rot(model.rest_rotations, mut_ray.tip).invert()
+        let mut_length: f64 = 0.001
+        let mut_vi: u64 = 0
+        while mut_vi < mut_ray.vertices.len() {
+            let v = mut_ray.vertices[mut_vi]
+            let ip = if v.weight != 0.0 { v.ip / v.weight } else { 0.0 }
+            let p0 = flat_point(model.rest_positions, v.k / 3).sub(origin).rotate(inv).scale(mut_ray.sign)
+            mut_ray.vertices[mut_vi].ip = ip
+            mut_ray.vertices[mut_vi].dip = p0.x
+            mut_ray.vertices[mut_vi].pad = smooth_range(-0.001, -0.006, p0.y)
+            if v.weight > 0.8 {
+                mut_length = mut_length.max(mut_ray.vertices[mut_vi].dip)
+            }
+            mut_vi += 1
+        }
+        // Transition behind the cuticle. The entire nail bed follows the tip.
+        let mut_vi2: u64 = 0
+        while mut_vi2 < mut_ray.vertices.len() {
+            let v = mut_ray.vertices[mut_vi2]
+            let fraction = v.dip / mut_length
+            // Keep the little toe's tight fold against the metatarsal still.
+            let bend = if mut_ray.d == 4 {
+                smooth_range(0.001, 0.015, v.dip)
+            } else {
+                smooth_range(-0.008, 0.012, v.dip)
+            }
+            let next_ip = v.ip + v.pad * (bend - v.ip)
+            let next_dip = smooth_range(0.19, 0.55 + 0.23 * v.pad, fraction)
+            mut_ray.vertices[mut_vi2].ip = next_ip
+            mut_ray.vertices[mut_vi2].dip = next_dip
+            mut_vi2 += 1
+        }
+        mut_ray.pivot = vec3(0.395 * mut_length * mut_ray.sign, -0.0024 * mut_ray.sign, 0.0)
+        rays[ri] = mut_ray
+        ri += 1
+    }
+    rays
+}
+
+pub fn create_toe_relax(body: RelaxBody, model: RelaxModel) -> ToeRelaxSet {
+    let rays: Vec<Vec<ToeRay>> = Vec.new()
+    rays.push(relax_bind_side(body, model, "left"))
+    rays.push(relax_bind_side(body, model, "right"))
+    ToeRelaxSet { rays }
+}
+
+priv struct PosePass {
+    pub ok: bool
+    pub extension: f64
+}
+
+priv fn relax_pose_pass(
+    source: RelaxFrame,
+    ray: ToeRay,
+    root: Quat,
+    hinge: Quat,
+    final_q: Quat,
+    axis: Vec3,
+    start: Vec3,
+    middle: Vec3,
+    end: Vec3,
+    mtp: f64,
+    ip: f64,
+    dip: f64,
+    write: bool,
+    seat: bool,
+    extension_in: f64,
+    floor: f64,
+    mut out_positions: [f64],
+    mut out_rotations: [Quat],
+    mut out_joints: [f64]
+) -> PosePass {
+    let p = source.positions
+    let mut_extension = extension_in
+    let ok = true
+    let vi: u64 = 0
+    while vi < ray.vertices.len() {
+        let v = ray.vertices[vi]
+        let k = v.k
+        if k + 2 < p.len() {
+            let pv = vec3(p[k], p[k + 1], p[k + 2])
+            let x0 = start.add(root.rotate(pv.sub(start)))
+            let x1 = start.add(root.rotate(middle.add(hinge.rotate(pv.sub(middle))).sub(start)))
+            let mut_x = x0.lerp(x1, v.ip)
+            if v.dip != 0.0 {
+                let o = start.add(root.rotate(middle.add(hinge.rotate(end.add(final_q.rotate(pv.sub(end))).sub(middle))).sub(start)))
+                mut_x = mut_x.lerp(o, v.dip)
+            }
+            if !write {
+                let limit = p[k + 1] - 0.0f64.max(p[k + 1] - floor) / v.sum
+                if mut_x.y < limit {
+                    if !seat {
+                        return PosePass { ok: false, extension: mut_extension }
+                    }
+                    // Every distal sample shares the MTP rotation after blending.
+                    // Its height above the base follows h + u cos(t) + v sin(t).
+                    // Solve the first ascending crossing for each loaded sample.
+                    let rel = mut_x.sub(start)
+                    let h = axis.y * rel.dot(axis)
+                    let u = rel.y - h
+                    let vv = axis.z * rel.x - axis.x * rel.z
+                    if vv > 0.0 {
+                        let goal = clamp((limit - start.y - h) / hypot2(u, vv), -1.0, 1.0)
+                        let ext = goal.asin() - u.atan2(vv)
+                        if ext > mut_extension { mut_extension = ext }
+                    }
+                }
+            } else {
+                if k + 2 < out_positions.len() {
+                    out_positions[k] += (mut_x.x - p[k]) * v.weight
+                    out_positions[k + 1] += (mut_x.y - p[k + 1]) * v.weight
+                    out_positions[k + 2] += (mut_x.z - p[k + 2]) * v.weight
+                }
+            }
+        }
+        vi += 1
+    }
+    if write && ok {
+        if ray.base < out_rotations.len() {
+            out_rotations[ray.base] = root.mul(relax_rot(source.rotations, ray.base)).normalize()
+        }
+        if ray.tip < out_rotations.len() {
+            out_rotations[ray.tip] = root.mul(hinge).mul(relax_rot(source.rotations, ray.tip)).normalize()
+        }
+        let moved = start.add(root.rotate(middle.sub(start)))
+        let jk = 3 * ray.tip
+        if jk + 2 < out_joints.len() {
+            out_joints[jk] = moved.x
+            out_joints[jk + 1] = moved.y
+            out_joints[jk + 2] = moved.z
+        }
+    }
+    PosePass { ok, extension: mut_extension }
+}
+
+priv fn relax_bend(
+    source: RelaxFrame,
+    mut out: RelaxFrame,
+    ray: ToeRay,
+    amount: f64,
+    profile: RelaxProfile,
+    record_in: DigitValues,
+    limit: f64
+) -> (bool, DigitValues) {
+    let record = record_in.clone()
+    let spring = profile.spring
+    let name = ray.name
+    let d = ray.d
+    let mut_curl = if spring is .Some(sp) {
+        if d < sp.rest.len() { sp.rest[d] } else { 0.0 }
+    } else if d < profile.curl.len() {
+        profile.curl[d]
+    } else {
+        relax_default_curl_at(d)
+    }
+    if mut_curl == 0.0 {
+        return (false, record.clone())
+    }
+    if spring is .Some(_) {
+        let base_key = 3 * ray.base + 2
+        let tip_key = 3 * ray.tip + 2
+        let base_locked = base_key < source.pose_euler.len() && source.pose_euler[base_key].abs() > 1e-6
+        let tip_locked = tip_key < source.pose_euler.len() && source.pose_euler[tip_key].abs() > 1e-6
+        if base_locked || tip_locked {
+            return (false, record.clone())
+        }
+    }
+    let r = source.rotations
+    let j = source.joints
+    let a = relax_rot(r, ray.base)
+    let b = relax_rot(r, ray.tip)
+    let start = flat_point(j, ray.base)
+    let middle = flat_point(j, ray.tip)
+    let end = ray.pivot.rotate(b).add(middle)
+    // Release the central toes first. Angle targets use lift progress, so
+    // reversing the preview or seeking a frame never accumulates rotations.
+    let t = smooth_range(relax_release_at(d), 1.0, amount) * limit
+    if t == 0.0 {
+        return (false, record.clone())
+    }
+    let base_used = relax_flex(ray.base_bind.mul(relax_local(r, ray.base, ray.ball)))
+    let tip_used = relax_flex(ray.tip_bind.mul(relax_local(r, ray.tip, ray.base)))
+    let floor = profile.floor
+    let mut_contact: f64 = 0.0
+    let mut_tip_target: Option<f64> = Option.None
+    let applied = profile.applied
+    if spring is .Some(sp) {
+        // Sample the distal pad only. A planted heel or neighbour must not
+        // pin this ray. Read the lever in the current fitted pose.
+        let p = source.positions
+        let mut_low: f64 = std.f64.INFINITY
+        let mut_arm: f64 = 0.0
+        let vi: u64 = 0
+        while vi < ray.vertices.len() {
+            let v = ray.vertices[vi]
+            let mut_skip = v.weight < 0.70 || v.ip < 0.5 || v.dip < 0.15
+            if v.k + 1 < p.len() {
+                if !mut_skip && p[v.k + 1] >= mut_low { mut_skip = true }
+                if !mut_skip {
+                    mut_low = p[v.k + 1]
+                    mut_arm = hypot2(p[v.k] - middle.x, p[v.k + 2] - middle.z)
+                }
+            }
+            vi += 1
+        }
+        if !mut_low.is_finite() {
+            return (false, record.clone())
+        }
+        let gap = 0.0f64.max(mut_low - floor)
+        mut_contact = smooth_range(0.003, 0.001, gap)
+        let arm = clamp(mut_arm, 0.006, 0.035)
+        let depth = clamp(middle.y - mut_low, 0.002, 0.018)
+        let applied_mtp = if applied is .Some(ap) { ap.lookup("${name}Mtp") ?? 0.0 } else { 0.0 }
+        let applied_ip = if applied is .Some(ap) { ap.lookup("${name}Ip") ?? 0.0 } else { 0.0 }
+        let applied_dip = if applied is .Some(ap) { ap.lookup("${name}Dip") ?? 0.0 } else { 0.0 }
+        let extension = -base_used - applied_mtp
+        mut_curl = supported_curl(sp, d, profile.load * mut_contact, gap, arm, depth, extension, profile.moving)
+        if mut_curl == 0.0 {
+            return (false, record.clone())
+        }
+        // Lift starts on the editor's loaded pose. Include only the remaining
+        // travel, returning the opposed base and distal hinges as it releases.
+        mut_tip_target = Option.Some(mut_curl * (0.06 - 0.34 * mut_contact) - applied_dip)
+        mut_curl = 0.0f64.max(mut_curl - applied_ip)
+    }
+    let applied_mtp_now = if applied is .Some(ap) { ap.lookup("${name}Mtp") ?? 0.0 } else { 0.0 }
+    let applied_dip_now = if applied is .Some(ap) { ap.lookup("${name}Dip") ?? 0.0 } else { 0.0 }
+    let max_mtp = if d != 0 { 23.0 } else { 32.0 }
+    let mut_mtp = relax_budget(
+        if spring is .Some(_) { applied_mtp_now } else { mut_curl * 0.18 },
+        base_used,
+        -63.0,
+        max_mtp
+    ) * t
+    let target = relax_budget(mut_curl, tip_used, -20.0, relax_limit(d))
+    let ip = target * t
+    let existing_value = source.digits.lookup(source_side_record(ray), "${name}Dip") ?? 0.0
+    // On shorter outer toes the tip can reach the ball before either
+    // slider reaches its own stop. Share flexion at the full target, then
+    // ease toward that fixed target without overshooting on the way up.
+    let combined = tip_used + target
+    let room = if d == 4 {
+        26.0f64.min(50.0 - combined)
+    } else if d == 3 {
+        34.0f64.min(58.0 - combined)
+    } else {
+        34.0
+    }
+    let ratio = clamp(profile.tip, 0.0, 100.0) * 0.01
+    let mut_dip: f64 = 0.0
+    if d != 0 {
+        let source_val = mut_tip_target ?? (mut_curl * ratio)
+        let used_dip = existing_value + applied_dip_now
+        mut_dip = relax_budget(source_val, used_dip, -12.0, room) * t
+    }
+    if mut_mtp == 0.0 && ip == 0.0 && mut_dip == 0.0 {
+        return (false, record.clone())
+    }
+    let axis = relax_lateral(a)
+    let angle = -relax_rad
+    let root = Quat.from_axis_angle(axis, angle * mut_mtp)
+    let hinge = Quat.from_axis_angle(relax_lateral(b), angle * ip)
+    let final_q = Quat.from_axis_angle(relax_lateral(b), angle * mut_dip)
+    // The flexing middle joint must lift when the distal pad is on the
+    // floor. Find the least base extension which seats the fitted skin.
+    let mut_extension: f64 = 0.0
+    if spring is .Some(_) {
+        let seat = relax_pose_pass(
+            source, ray, root, hinge, final_q, axis, start, middle, end,
+            mut_mtp, ip, mut_dip, false, true, mut_extension, floor,
+            mut out.positions, mut out.rotations, mut out.joints
+        )
+        mut_extension = seat.extension
+        if mut_extension > 0.0 {
+            let floor_limit = -(23.0f64.min(ip * 0.86));
+            let candidate = mut_mtp - mut_extension / relax_rad - 0.00001
+            mut_mtp = relax_budget(candidate.max(floor_limit), base_used, -63.0, max_mtp)
+        }
+    }
+    // Reduce the bend itself on contact instead of clipping the skin flat.
+    let mut_scale: f64 = 1.0
+    let check = relax_pose_pass(
+        source, ray, root, hinge, final_q, axis, start, middle, end,
+        mut_mtp, ip, mut_dip, false, false, mut_extension, floor,
+        mut out.positions, mut out.rotations, mut out.joints
+    )
+    if !check.ok {
+        let mut_lo: f64 = 0.0
+        let mut_hi: f64 = 1.0
+        let bi: u64 = 0
+        while bi < 9 {
+            let mid = (mut_lo + mut_hi) * 0.5
+            let root2 = Quat.from_axis_angle(axis, angle * mut_mtp * mid)
+            let hinge2 = Quat.from_axis_angle(relax_lateral(b), angle * ip * mid)
+            let final2 = Quat.from_axis_angle(relax_lateral(b), angle * mut_dip * mid)
+            let pass = relax_pose_pass(
+                source, ray, root2, hinge2, final2, axis, start, middle, end,
+                mut_mtp * mid, ip * mid, mut_dip * mid, false, false, mut_extension, floor,
+                mut out.positions, mut out.rotations, mut out.joints
+            )
+            if pass.ok {
+                mut_lo = mid
+            } else {
+                mut_hi = mid
+            }
+            bi += 1
+        }
+        mut_scale = mut_lo
+    }
+    if mut_scale == 0.0 {
+        return (false, record.clone())
+    }
+    let root3 = Quat.from_axis_angle(axis, angle * mut_mtp * mut_scale)
+    let hinge3 = Quat.from_axis_angle(relax_lateral(b), angle * ip * mut_scale)
+    let final3 = Quat.from_axis_angle(relax_lateral(b), angle * mut_dip * mut_scale)
+    let written = relax_pose_pass(
+        source, ray, root3, hinge3, final3, axis, start, middle, end,
+        mut_mtp * mut_scale, ip * mut_scale, mut_dip * mut_scale, true, false, mut_extension, floor,
+        mut out.positions, mut out.rotations, mut out.joints
+    )
+    if !written.ok {
+        return (false, record.clone())
+    }
+    record.set("${name}Mtp", Option.Some(-mut_mtp * mut_scale))
+    record.set("${name}Ip", Option.Some(ip * mut_scale))
+    if d != 0 {
+        record.set("${name}Dip", Option.Some(mut_dip * mut_scale))
+    }
+    (true, record.clone())
+}
+
+priv fn source_side_record(ray: ToeRay) -> str {
+    if ray.sign > 0.0 { "left" } else { "right" }
+}
+
+pub fn toe_relax_apply(
+    relax: ToeRelaxSet,
+    source: RelaxFrame,
+    side: str,
+    amount: f64,
+    profile: RelaxProfile
+) -> RelaxOutcome {
+    let mut_record = DigitValues {}
+    if !(amount > 0.0) {
+        return RelaxOutcome { frame: source.clone(), record: mut_record }
+    }
+    let side_index = if side == "left" { 0 } else { 1 }
+    let out = RelaxFrame {
+        positions: source.positions.clone()
+        joints: source.joints.clone()
+        rotations: source.rotations.clone()
+        pose_euler: source.pose_euler.clone()
+        digits: source.digits.clone()
+        normals: source.normals.clone()
+    }
+    let mut_changed = false
+    let rays = relax.rays[side_index]
+    let ri: u64 = 0
+    while ri < rays.len() {
+        let (changed, next_record) = relax_bend(source, mut out, rays[ri], amount, profile, mut_record.clone(), 1.0)
+        if changed {
+            mut_changed = true
+        }
+        mut_record = next_record
+        ri += 1
+    }
+    if !mut_changed {
+        return RelaxOutcome { frame: source.clone(), record: mut_record }
+    }
+    RelaxOutcome { frame: out, record: mut_record }
+}

@@ -1,0 +1,209 @@
+// Port of src/dynamics/calf-corrector.js
+namespace humanoit.calf
+
+pub struct CorrectorTool {
+    pub has: bool
+    pub load: Vec<f64>
+    pub target: f64
+    pub series: f64
+    pub compliance: f64
+    pub response: Vec<f64>
+}
+
+pub fn empty_corrector_tool(n: u64) -> CorrectorTool {
+    CorrectorTool {
+        has: false, load: Vec.filled<f64>(n, 0.0), target: 0.0,
+        series: 0.0, compliance: 0.0, response: Vec.filled<f64>(n, 0.0),
+    }
+}
+
+pub struct CorrectorResult {
+    pub steps: u64
+    pub energy: f64
+    pub decrease: f64
+    pub residual: f64
+}
+
+pub struct Corrector {
+    pub mesh: TissueMesh
+    pub modes: Vec<Vec<f64>>
+    pub free: Vec<i64>
+    pub m: Vec<f64>
+    pub n: u64
+    pub g: Vec<f64>
+    pub gradient: Vec<f64>
+    pub trial: Vec<f64>
+    pub force: Vec<f64>
+    pub weights: Vec<Vec<f64>>
+}
+
+pub fn corrector_new(nodes: [CageNode], cells: [CageCell], fit: CalfFit) -> Corrector fails { MeshError } {
+    let mesh = build_tissue_mesh(nodes, cells)?
+    let dof = if fit.modes.len() > 0 { fit.modes[0].len() } else { 0 }
+    let weights: Vec<Vec<f64>> = []
+    for node in nodes {
+        weights.push(node.weights.clone())
+    }
+    Corrector {
+        g: Vec.filled<f64>(mesh.rest.len(), 0.0),
+        gradient: Vec.filled<f64>(fit.n, 0.0),
+        trial: Vec.filled<f64>(fit.n, 0.0),
+        force: Vec.filled<f64>(dof, 0.0),
+        mesh, modes: fit.modes.clone(), free: fit.free.clone(), m: fit.m.clone(), n: fit.n, weights,
+    }
+}
+
+pub fn corrector_prepare(mut c: Corrector, state_strain: [f64], state_activation: [f64], stiffness: f64) {
+    let drive = regional_drive(c.weights, state_strain, state_activation)
+    mesh_prepare(mut c.mesh, drive.0, drive.1, stiffness)
+}
+
+priv fn corrector_evaluate(
+    mut c: Corrector,
+    mut material: CalfMaterial,
+    q: [f64],
+    inertia: f64,
+    external: [f64],
+    tool: CorrectorTool
+) -> f64 {
+    if material_expand(mut material, q) > 0.016 { return std.f64.INFINITY }
+    for v in mut c.g { v = 0.0 }
+    let energy = tissue_internal(c.mesh, material.positions, mut c.g)
+    if !energy.is_finite() { return std.f64.INFINITY }
+    let j: u64 = 0
+    while j < c.free.len() {
+        let p = c.free[j]
+        if p >= 0 {
+            let pu = p.to_u64()
+            c.force[pu] = c.g[3 * j]
+            c.force[pu + 1] = c.g[3 * j + 1]
+            c.force[pu + 2] = c.g[3 * j + 2]
+        }
+        j += 1
+    }
+    let n = c.n
+    let i: u64 = 0
+    while i + 3 < n {
+        let a = c.modes[i]
+        let b = c.modes[i + 1]
+        let cc = c.modes[i + 2]
+        let d = c.modes[i + 3]
+        let x = 0.0
+        let y = 0.0
+        let z = 0.0
+        let w = 0.0
+        let fi: u64 = 0
+        while fi < c.force.len() {
+            let f = c.force[fi]
+            x += f * a[fi]
+            y += f * b[fi]
+            z += f * cc[fi]
+            w += f * d[fi]
+            fi += 1
+        }
+        c.gradient[i] = x
+        c.gradient[i + 1] = y
+        c.gradient[i + 2] = z
+        c.gradient[i + 3] = w
+        i += 4
+    }
+    while i < n {
+        c.gradient[i] = dot_slice(c.force, c.modes[i])
+        i += 1
+    }
+    i = 0
+    while i < n {
+        let dynamic = 0.0
+        let jj: u64 = 0
+        while jj < n {
+            dynamic += c.m[n * i + jj] * q[jj]
+            jj += 1
+        }
+        dynamic *= inertia
+        c.gradient[i] = c.gradient[i] + dynamic - external[i]
+        energy += q[i] * (0.5 * dynamic - external[i])
+        i += 1
+    }
+    if tool.has {
+        let compression0 = tool.target - dot_slice(q, tool.load)
+        let compression = if compression0 > 0.0 { compression0 } else { 0.0 }
+        let f = compression / tool.series
+        i = 0
+        while i < n {
+            c.gradient[i] -= f * tool.load[i]
+            i += 1
+        }
+        energy += 0.5 * compression * f
+    }
+    energy
+}
+
+pub fn corrector_correct(
+    mut c: Corrector,
+    mut material: CalfMaterial,
+    mut q: [f64],
+    l: [f64],
+    inertia: f64,
+    external: [f64],
+    iterations: u64,
+    tool: CorrectorTool
+) -> CorrectorResult {
+    let n = c.n
+    let value = corrector_evaluate(mut c, mut material, q, inertia, external, tool)
+    let before = value
+    let steps: u64 = 0
+    while steps < iterations && value.is_finite() {
+        let direction = c.gradient.clone()
+        system_substitute(l, mut direction)
+        if tool.has {
+            let x = dot_slice(tool.load, direction) / (tool.series + tool.compliance)
+            let i: u64 = 0
+            while i < n {
+                direction[i] -= x * tool.response[i]
+                i += 1
+            }
+        }
+        let slope = dot_slice(direction, c.gradient)
+        if slope < 1e-12 { break }
+        let step = 1.0
+        let next = std.f64.INFINITY
+        let accepted = false
+        loop {
+            let i: u64 = 0
+            while i < n {
+                c.trial[i] = q[i] - step * direction[i]
+                i += 1
+            }
+            next = corrector_evaluate(mut c, mut material, c.trial, inertia, external, tool)
+            if next <= value - 0.0001 * step * slope {
+                accepted = true
+                break
+            }
+            step *= 0.5
+            if step < 1.0 / 64.0 { break }
+        }
+        if !accepted && step < 1.0 / 64.0 {
+            corrector_evaluate(mut c, mut material, q, inertia, external, tool)
+            break
+        }
+        if step < 1.0 / 64.0 {
+            corrector_evaluate(mut c, mut material, q, inertia, external, tool)
+            break
+        }
+        let i: u64 = 0
+        while i < n {
+            q[i] = c.trial[i]
+            i += 1
+        }
+        value = next
+        steps += 1
+    }
+    let residual = std.f64.NEG_INFINITY
+    let i: u64 = 0
+    while i < n {
+        let v = c.gradient[i].abs()
+        if v > residual { residual = v }
+        i += 1
+    }
+    CorrectorResult { steps, energy: value, decrease: before - value, residual }
+}

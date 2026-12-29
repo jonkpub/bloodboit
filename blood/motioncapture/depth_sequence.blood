@@ -1,0 +1,414 @@
+// Port of src/motion/depth-sequence.js
+namespace humanoit.motioncapture
+
+pub const DEPTH_MIB: u64 = 1024 * 1024
+pub const DEPTH_MAX_SECONDS: f64 = 180.0
+pub const DEPTH_MAX_PIXELS: u64 = 4_194_304
+
+@derive(Eq, Show)
+pub enum DepthError {
+    Dimensions
+    Intrinsics
+    Timing
+    FrameArray
+    SampleCount
+    Size
+    DuplicateEntry
+    MissingEntry
+    InvalidJson
+    Cancelled
+}
+
+pub struct DepthIntrinsics {
+    pub fx: f64
+    pub fy: f64
+    pub cx: f64
+    pub cy: f64
+}
+
+pub struct DepthAnchor {
+    pub u: f64
+    pub v: f64
+}
+
+pub struct DepthCalibration {
+    pub neutral: Option<f64>
+    pub blink: Option<f64>
+    pub jaw_open: Option<f64>
+    pub mouth_close: Option<f64>
+    pub smile: Option<f64>
+    pub brow_raise: Option<f64>
+}
+
+pub struct DepthSequenceMeta {
+    pub width: u64
+    pub height: u64
+    pub fps: f64
+    pub intrinsics: DepthIntrinsics
+    pub mm_per_unit: f64
+    pub frames: Option<Vec<Option<Vec<u16>>>>
+    pub anchors: Option<Vec<DepthAnchor>>
+    pub calibration: Option<DepthCalibration>
+}
+
+pub struct DepthCamera {
+    pub width: u64
+    pub height: u64
+    pub fps: f64
+    pub count: u64
+    pub fx: f64
+    pub fy: f64
+    pub cx: f64
+    pub cy: f64
+    pub mm_per_unit: f64
+    pub anchors: Option<Vec<DepthAnchor>>
+    pub calibration: Option<DepthCalibration>
+    pub missing: Vec<u8>
+    pub samples: Vec<u16>
+}
+
+pub struct DepthZipEntry {
+    pub name: str
+    pub original_size: u64
+    pub bytes: Vec<u8>
+}
+
+pub struct DepthSource {
+    pub name: str
+    pub size: u64
+    pub cancelled_before: bool
+    pub cancelled_during_read: bool
+    pub cancelled_during_unzip: bool
+    pub text: Option<Vec<u8>>
+    pub zip_entries: Option<Vec<DepthZipEntry>>
+}
+
+pub fn depth_action_label(action: str) -> Option<str> {
+    match action {
+        "blink" => .Some("Blink"),
+        "jawOpen" => .Some("Open jaw"),
+        "mouthClose" => .Some("Lip seal"),
+        "smile" => .Some("Smile"),
+        "browRaise" => .Some("Raise brows"),
+        _ => .None,
+    }
+}
+
+pub fn depth_actions() -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    out.insert("blink", "Blink")
+    out.insert("jawOpen", "Open jaw")
+    out.insert("mouthClose", "Lip seal")
+    out.insert("smile", "Smile")
+    out.insert("browRaise", "Raise brows")
+    out
+}
+
+pub fn DepthCalibration.lookup(cal: DepthCalibration, action: str) -> Option<f64> {
+    match action {
+        "neutral" => cal.neutral,
+        "blink" => cal.blink,
+        "jawOpen" => cal.jaw_open,
+        "mouthClose" => cal.mouth_close,
+        "smile" => cal.smile,
+        "browRaise" => cal.brow_raise,
+        _ => .None,
+    }
+}
+
+pub fn depth_sequence(meta: DepthSequenceMeta, bytes: Option<[u8]>) -> DepthCamera fails { DepthError } {
+    let w = meta.width
+    let h = meta.height
+    if w < 32 || w > 4096 || h < 32 || h > 4096 || w * h > DEPTH_MAX_PIXELS {
+        fail .Dimensions
+    }
+    let fx = meta.intrinsics.fx
+    let fy = meta.intrinsics.fy
+    let cx = meta.intrinsics.cx
+    let cy = meta.intrinsics.cy
+    if !fx.is_finite() || !fy.is_finite() || !cx.is_finite() || !cy.is_finite() ||
+       !meta.mm_per_unit.is_finite() || !(fx > 0.0) || !(fy > 0.0) ||
+       !(meta.mm_per_unit > 0.0) || cx < 0.0 || cy < 0.0 ||
+       cx >= w.to_f64() || cy >= h.to_f64() {
+        fail .Intrinsics
+    }
+    let size = w * h
+    let count: u64 = 0
+    match bytes {
+        .Some(raw) => {
+            if raw.len() % (2 * size) != 0 { fail .Timing }
+            count = raw.len() / (2 * size)
+        },
+        .None => match meta.frames {
+            .Some(frames) => count = frames.len(),
+            .None => fail .FrameArray,
+        },
+    }
+    if count < 2 || !meta.fps.is_finite() || meta.fps < 1.0 || meta.fps > 120.0 ||
+       (count - 1).to_f64() / meta.fps > DEPTH_MAX_SECONDS ||
+       size * count * 2 > 512 * DEPTH_MIB {
+        fail .Timing
+    }
+    let samples = Vec.filled<u16>(size * count, 0)
+    let missing = Vec.filled<u8>(count, 0)
+    match bytes {
+        .Some(raw) => {
+            for i in 0..(size * count) {
+                let at = 2 * i
+                let value = raw[at].to_u16() | (raw[at + 1].to_u16() << 8)
+                samples[i] = value
+            }
+        },
+        .None => {
+            let frames = match meta.frames { .Some(v) => v, .None => fail .FrameArray }
+            for fi in 0..frames.len() {
+                match frames[fi] {
+                    .None => missing[fi] = 1,
+                    .Some(image) => {
+                        if image.len() != size { fail .SampleCount }
+                        for j in 0..size { samples[fi * size + j] = image[j] }
+                    },
+                }
+            }
+        },
+    }
+    DepthCamera {
+        width: w, height: h, fps: meta.fps, count,
+        fx, fy, cx, cy, mm_per_unit: meta.mm_per_unit,
+        anchors: meta.anchors.clone(), calibration: meta.calibration.clone(),
+        missing, samples,
+    }
+}
+
+pub fn DepthCamera.frame(camera: DepthCamera, index: u64) -> Option<Vec<u16>> {
+    if index >= camera.count || camera.missing[index] != 0 { return .None }
+    let size = camera.width * camera.height
+    let start = size * index
+    let out: Vec<u16> = []
+    for i in start..(start + size) { out.push(camera.samples[i]) }
+    .Some(out)
+}
+
+priv fn depth_json_number(cur: Option<std.json.Cursor>, fallback: f64) -> f64 fails { DepthError } {
+    match cur {
+        .None => fallback,
+        .Some(c) => {
+            let kind = c.kind() catch { _ => fail .InvalidJson }
+            match kind {
+                .Number => c.as_f64() catch { _ => fail .InvalidJson },
+                .Null => fallback,
+                _ => fallback,
+            }
+        },
+    }
+}
+
+priv fn depth_json_required_number(root: std.json.Cursor, key: str) -> f64 fails { DepthError } {
+    let field = root.get_field(key) catch { _ => fail .InvalidJson }
+    match field {
+        .None => std.f64.NAN,
+        .Some(c) => {
+            let kind = c.kind() catch { _ => fail .InvalidJson }
+            match kind {
+                .Number => c.as_f64() catch { _ => fail .InvalidJson },
+                _ => std.f64.NAN,
+            }
+        },
+    }
+}
+
+priv fn depth_json_int_field(root: std.json.Cursor, key: str, fallback: f64) -> f64 fails { DepthError } {
+    let field = root.get_field(key) catch { _ => fail .InvalidJson }
+    match field {
+        .None => fallback,
+        .Some(c) => {
+            let kind = c.kind() catch { _ => fail .InvalidJson }
+            match kind {
+                .Number => c.as_f64() catch { _ => fail .InvalidJson },
+                .Null => fallback,
+                _ => fallback,
+            }
+        },
+    }
+}
+
+priv fn depth_calib_value(holder: std.json.Cursor, key: str) -> Option<f64> {
+    let f = holder.get_field(key) catch { err => { let _ = err; return .None } }
+    match f {
+        .None => .None,
+        .Some(c) => {
+            let k = c.kind() catch { err => { let _ = err; return .None } }
+            if k == .Null { return .None }
+            if k != .Number { return .Some(std.f64.NAN) }
+            .Some(c.as_f64() catch { err => { let _ = err; std.f64.NAN } })
+        },
+    }
+}
+
+pub fn depth_meta_from_json(text: [u8]) -> DepthSequenceMeta fails { DepthError } {
+    let root = std.json.Cursor.new(text)
+    let kind = root.kind() catch { _ => fail .InvalidJson }
+    if !(kind == .Object) {
+        return DepthSequenceMeta {
+            width: 0, height: 0, fps: std.f64.NAN,
+            intrinsics: DepthIntrinsics { fx: std.f64.NAN, fy: std.f64.NAN, cx: std.f64.NAN, cy: std.f64.NAN },
+            mm_per_unit: 1.0, frames: .None, anchors: .None, calibration: .None,
+        }
+    }
+    let raw_w = depth_json_int_field(root, "width", 0.0)?
+    let raw_h = depth_json_int_field(root, "height", 0.0)?
+    let width = if raw_w.is_finite() && raw_w >= 0.0 && raw_w.floor() == raw_w { raw_w.to_u64() } else { 0 }
+    let height = if raw_h.is_finite() && raw_h >= 0.0 && raw_h.floor() == raw_h { raw_h.to_u64() } else { 0 }
+    let fps = depth_json_required_number(root, "fps")?
+    let mm_per_unit = depth_json_int_field(root, "mmPerUnit", 1.0)?
+    let mut_fx = std.f64.NAN
+    let mut_fy = std.f64.NAN
+    let mut_cx = std.f64.NAN
+    let mut_cy = std.f64.NAN
+    let intr_field = root.get_field("intrinsics") catch { _ => fail .InvalidJson }
+    match intr_field {
+        .Some(intr) => {
+            let ik = intr.kind() catch { _ => fail .InvalidJson }
+            if ik == .Object {
+                mut_fx = depth_json_required_number(intr, "fx")?
+                mut_fy = depth_json_required_number(intr, "fy")?
+                mut_cx = depth_json_required_number(intr, "cx")?
+                mut_cy = depth_json_required_number(intr, "cy")?
+            }
+        },
+        .None => {},
+    }
+    let frames_field = root.get_field("frames") catch { _ => fail .InvalidJson }
+    let frames: Option<Vec<Option<Vec<u16>>>> = match frames_field {
+        .None => .None,
+        .Some(holder) => {
+            let cursor = holder
+            let hk = cursor.kind() catch { _ => fail .InvalidJson }
+            if hk != .Array { .None } else {
+                let out: Vec<Option<Vec<u16>>> = []
+                while true {
+                    let next = cursor.next_elem() catch { _ => fail .InvalidJson }
+                    if next is .None { break }
+                    let item = match next { .Some(v) => v, .None => fail .InvalidJson }
+                    let element = item
+                    let ek = element.kind() catch { _ => fail .InvalidJson }
+                    if ek == .Null {
+                        out.push(.None)
+                    } else if ek == .Array {
+                        let image: Vec<u16> = []
+                        while true {
+                            let n2 = element.next_elem() catch { _ => fail .InvalidJson }
+                            if n2 is .None { break }
+                            let cell = match n2 { .Some(v) => v, .None => fail .InvalidJson }
+                            let ck = cell.kind() catch { _ => fail .InvalidJson }
+                            if ck != .Number { fail .InvalidJson }
+                            let value = cell.as_f64() catch { _ => fail .InvalidJson }
+                            if !(value >= 0.0 && value <= 65535.0) || value.floor() != value {
+                                fail .SampleCount
+                            }
+                            image.push(value.to_u16())
+                        }
+                        out.push(.Some(image))
+                    } else {
+                        fail .InvalidJson
+                    }
+                }
+                .Some(out)
+            }
+        },
+    }
+    let anchors_field = root.get_field("anchors") catch { _ => fail .InvalidJson }
+    let anchors: Option<Vec<DepthAnchor>> = match anchors_field {
+        .None => .None,
+        .Some(holder) => {
+            let cursor = holder
+            let ak = cursor.kind() catch { _ => fail .InvalidJson }
+            if ak != .Array { .None } else {
+                let out: Vec<DepthAnchor> = []
+                let bad = false
+                while true {
+                    let next = cursor.next_elem() catch { _ => fail .InvalidJson }
+                    if next is .None { break }
+                    let item = match next { .Some(v) => v, .None => fail .InvalidJson }
+                    let element = item
+                    let ik = element.kind() catch { _ => fail .InvalidJson }
+                    if ik != .Array { bad = true; continue }
+                    let vals: Vec<f64> = []
+                    while true {
+                        let n2 = element.next_elem() catch { _ => fail .InvalidJson }
+                        if n2 is .None { break }
+                        let cell = match n2 { .Some(v) => v, .None => fail .InvalidJson }
+                        let ck = cell.kind() catch { _ => fail .InvalidJson }
+                        if ck != .Number { bad = true; continue }
+                        let value = cell.as_f64() catch { _ => fail .InvalidJson }
+                        vals.push(value)
+                    }
+                    if vals.len() != 2 { bad = true; continue }
+                    out.push(DepthAnchor { u: vals[0], v: vals[1] })
+                }
+                if bad { .None } else { .Some(out) }
+            }
+        },
+    }
+    let calibration_field = root.get_field("calibration") catch { _ => fail .InvalidJson }
+    let calibration: Option<DepthCalibration> = match calibration_field {
+        .None => .None,
+        .Some(holder) => {
+            let ck = holder.kind() catch { _ => fail .InvalidJson }
+            if ck != .Object { .None } else {
+                .Some(DepthCalibration {
+                    neutral: depth_calib_value(holder, "neutral"),
+                    blink: depth_calib_value(holder, "blink"),
+                    jaw_open: depth_calib_value(holder, "jawOpen"),
+                    mouth_close: depth_calib_value(holder, "mouthClose"),
+                    smile: depth_calib_value(holder, "smile"),
+                    brow_raise: depth_calib_value(holder, "browRaise"),
+                })
+            }
+        },
+    }
+    DepthSequenceMeta {
+        width, height, fps,
+        intrinsics: DepthIntrinsics { fx: mut_fx, fy: mut_fy, cx: mut_cx, cy: mut_cy },
+        mm_per_unit, frames, anchors, calibration,
+    }
+}
+
+priv fn depth_ends_with_zip(name: str) -> bool {
+    if name.len() < 4 { return false }
+    let s = name[name.len() - 4..name.len()]
+    return std.text.eq_ignore_ascii_case(s, ".zip")
+}
+
+pub fn open_depth(source: DepthSource) -> DepthCamera fails { DepthError } {
+    if source.cancelled_before { fail .Cancelled }
+    let zip = depth_ends_with_zip(source.name)
+    let limit = if zip { 512 * DEPTH_MIB } else { 64 * DEPTH_MIB }
+    if source.size == 0 || source.size > limit { fail .Size }
+    if !zip {
+        let text_bytes = match source.text { .Some(v) => v, .None => fail .InvalidJson }
+        if source.cancelled_during_read { fail .Cancelled }
+        let meta = depth_meta_from_json(text_bytes)?
+        depth_sequence(meta, .None)?
+    } else {
+        let entries = match source.zip_entries { .Some(v) => v, .None => fail .InvalidJson }
+        if source.cancelled_during_read { fail .Cancelled }
+        if source.cancelled_during_unzip { fail .Cancelled }
+        let seen: Set<str> = Set.new()
+        let json_bytes: Option<Vec<u8>> = .None
+        let raw_bytes: Option<Vec<u8>> = .None
+        for entry in entries {
+            if entry.name != "depth.json" && entry.name != "depth.raw" { continue }
+            let cap = if entry.name == "depth.json" { DEPTH_MIB } else { 512 * DEPTH_MIB }
+            if seen.contains(entry.name) || entry.original_size > cap { fail .DuplicateEntry }
+            seen.insert(entry.name.clone())
+            if entry.name == "depth.json" { json_bytes = .Some(entry.bytes.clone()) } else {
+                raw_bytes = .Some(entry.bytes.clone())
+            }
+        }
+        if seen.len() != 2 { fail .MissingEntry }
+        let meta = depth_meta_from_json(match json_bytes { .Some(v) => v, .None => fail .MissingEntry })?
+        let raw = match raw_bytes { .Some(v) => v, .None => fail .MissingEntry }
+        depth_sequence(meta, .Some(raw))?
+    }
+}

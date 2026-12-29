@@ -1,0 +1,234 @@
+// Port of src/motion/voice.js
+namespace humanoit.motioncapture
+
+pub const VOICE_RATE: u64 = 16000
+pub const VOICE_FPS: u64 = 50
+pub const MAX_VOICE_SECONDS: u64 = 600
+pub const MAX_VOICE_BYTES: u64 = 64 * 1024 * 1024
+pub const FACE_CONTROLS: u64 = 263
+
+@derive(Eq, Show)
+pub enum VoiceError {
+    InvalidRecording
+    Silent
+    Incomplete
+}
+
+pub struct VoiceItem {
+    pub id: str
+    pub name: str
+    pub duration: f64
+    pub mime: str
+    pub peaks: Vec<f64>
+}
+
+@derive(Copy)
+pub struct VoiceMeta {
+    pub duration: f64
+}
+
+pub struct VoiceClip {
+    pub frames: u64
+    pub fps: u64
+    pub length: f64
+    pub id: str
+    pub audio_bytes: Vec<u8>
+    pub start: u64
+    pub end: u64
+    pub width: u64
+    pub packed: Vec<u8>
+    pub ids: Vec<u32>
+}
+
+priv fn voice_is_hex_lower(b: u8) -> bool {
+    b >= '0' && b <= '9' || b >= 'a' && b <= 'f'
+}
+
+pub fn voice_slot(key: str) -> bool {
+    if key.len() != 70 || !key.starts_with("voice_") { return false }
+    for i in 6..70 {
+        if !voice_is_hex_lower(key.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn voice_is_audio_mime(mime: str) -> bool {
+    if mime.len() < 7 { return false }
+    let prefix = "audio/"
+    for i in 0..6 {
+        let b = mime.byte(i)
+        let lower = if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+        if lower != prefix.byte(i) { return false }
+    }
+    let rest = mime.len() - 6
+    if rest < 1 || rest > 64 { return false }
+    for i in 6..mime.len() {
+        let b = mime.byte(i)
+        let ok = b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' ||
+            b >= '0' && b <= '9' || b == '.' || b == '+' || b == '_' || b == '-'
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn voice_integral(value: f64) -> bool {
+    value.is_finite() && value.floor() == value
+}
+
+// Browser names are counted in UTF-16 code units, including both halves of
+// supplementary characters. Whitespace must match String.prototype.trim.
+priv fn voice_name_ok(name: str) -> bool {
+    let units: u64 = 0
+    let visible = false
+    for ch in name.chars() {
+        units += if ch > 0xffff { 2 } else { 1 }
+        if units > 144 { return false }
+        if (ch >= 9 && ch <= 13) || ch == 32 || ch == 160 || ch == 0x1680 ||
+           (ch >= 0x2000 && ch <= 0x200a) || ch == 0x2028 || ch == 0x2029 ||
+           ch == 0x202f || ch == 0x205f || ch == 0x3000 || ch == 0xfeff { continue }
+        visible = true
+    }
+    visible
+}
+pub fn check_voice(slot: str, item: VoiceItem) -> () fails { VoiceError } {
+    if slot != "voice_${item.id}" { fail .InvalidRecording }
+    if !voice_name_ok(item.name) { fail .InvalidRecording }
+    if !item.duration.is_finite() || item.duration < 0.02 ||
+       item.duration > MAX_VOICE_SECONDS.to_f64() { fail .InvalidRecording }
+    if !voice_is_audio_mime(item.mime) { fail .InvalidRecording }
+    if item.peaks.len() != 96 { fail .InvalidRecording }
+    for peak in item.peaks {
+        if !voice_integral(peak) || peak < 0.0 || peak > 100.0 { fail .InvalidRecording }
+    }
+}
+
+pub fn waveform(samples: [f64]) -> Vec<u8> fails { VoiceError } {
+    let peaks = Vec.filled<f64>(96, 0.0)
+    let top: f64 = 0.0
+    let invalid = false
+    if samples.len() == 0 { fail .Silent }
+    for i in 0..samples.len() {
+        let value = samples[i].abs()
+        if !value.is_finite() {
+            invalid = true
+            continue
+        }
+        let j = (i * 96) / samples.len()
+        if value > peaks[j] { peaks[j] = value }
+        if value > top { top = value }
+    }
+    if invalid || !top.is_finite() || top == 0.0 { fail .Silent }
+    let out: Vec<u8> = []
+    for i in 0..96 {
+        let scaled = (100.0 * (peaks[i] / top).sqrt() + 0.5).floor()
+        out.push(std.num.clamp(scaled, 0.0, 100.0).to_u64().to_u8())
+    }
+    out
+}
+
+priv fn voice_u32_le(bytes: [u8], at: u64) -> u32 {
+    bytes[at].to_u32() | (bytes[at + 1].to_u32() << 8) |
+        (bytes[at + 2].to_u32() << 16) | (bytes[at + 3].to_u32() << 24)
+}
+
+priv fn voice_u32_be(bytes: [u8], at: u64) -> u32 {
+    (bytes[at].to_u32() << 24) | (bytes[at + 1].to_u32() << 16) |
+        (bytes[at + 2].to_u32() << 8) | bytes[at + 3].to_u32()
+}
+
+priv fn voice_u16_le(bytes: [u8], at: u64) -> u64 {
+    bytes[at].to_u64() | (bytes[at + 1].to_u64() << 8)
+}
+
+@derive(std.Json)
+pub struct VoiceLayout {
+    pub frames: u64
+    pub fps: u64
+    pub length: f64
+    pub start: u64
+    pub end: u64
+    pub width: u64
+    pub ids: Vec<u32>
+}
+
+// A caller can keep the audio in an attachment. Only the header and channel
+// table are required to validate its layout and map the facial controls.
+pub fn voice_layout(
+    header: [u8], total: u64, names: [str], meta: Option<VoiceMeta>,
+) -> VoiceLayout fails { VoiceError } {
+    if header.len() < 16 || header.len() > total || voice_u32_be(header, 0) != 0x55485631 { fail .Incomplete }
+    let samples = voice_u32_le(header, 4)
+    let size = voice_u32_le(header, 8).to_u64()
+    let width = voice_u32_le(header, 12).to_u64()
+    let frames = samples.to_u64() / 320
+    let length = samples.to_f64() / VOICE_RATE.to_f64()
+    if size > 16384 || frames == 0 || length > MAX_VOICE_SECONDS.to_f64() ||
+       width > names.len() || width > FACE_CONTROLS { fail .Incomplete }
+    let start = 16 + size
+    if start > header.len() { fail .Incomplete }
+    let end = start + 2 * frames * width
+    if meta is .Some(entry) {
+        if entry.duration != length || total <= end || total - end > MAX_VOICE_BYTES { fail .Incomplete }
+    } else if total != end {
+        fail .Incomplete
+    }
+    let channels = std.json.decode_bytes<Vec<str>>(header[16..start]) catch {
+        std.json.Bad { .. } => fail .Incomplete,
+    }
+    if channels.len() != width { fail .Incomplete }
+    let ids: Vec<u32> = []
+    let seen = Vec.filled<bool>(FACE_CONTROLS, false)
+    for channel in channels {
+        let limit = std.num.min(names.len(), FACE_CONTROLS)
+        let index = for i in 0..limit {
+            if names[i] == channel { break i }
+        } else { fail .Incomplete }
+        if seen[index] { fail .Incomplete }
+        seen[index] = true
+        ids.push(index.to_u32())
+    }
+    VoiceLayout { frames, fps: VOICE_FPS, length, start, end, width, ids }
+}
+
+pub fn read_voice(bytes: [u8], names: [str], meta: Option<VoiceMeta>) -> VoiceClip fails { VoiceError } {
+    let layout = voice_layout(bytes, bytes.len(), names, meta)?
+    VoiceClip {
+        id: "Voice", frames: layout.frames, fps: layout.fps, length: layout.length,
+        audio_bytes: bytes[layout.end..bytes.len()].to_vec(),
+        packed: bytes[layout.start..layout.end].to_vec(),
+        start: layout.start, end: layout.end, width: layout.width, ids: layout.ids,
+    }
+}
+
+// One or two packed UHV1 rows. A single row holds the final frame for
+// the rest of the clip, including any audio after the last recorded pose.
+pub fn voice_interpolate(rows: [u8], ids: [u32], f: f64, mut raw: [f32]) -> bool {
+    if ids.len() > FACE_CONTROLS || raw.len() != FACE_CONTROLS ||
+        !f.is_finite() || f < 0.0 || f > 1.0 { return false }
+    let width = ids.len() * 2
+    if rows.len() != width && rows.len() != 2 * width { return false }
+    for id in ids { if id.to_u64() >= FACE_CONTROLS { return false } }
+    for value in mut raw { value = 0.0 }
+    let b = rows.len() - width
+    for j in 0..ids.len() {
+        let u = voice_u16_le(rows, 2 * j).to_f64()
+        let v = voice_u16_le(rows, b + 2 * j).to_f64()
+        raw[ids[j].to_u64()] = ((u + (v - u) * f) / 65535.0).to_f32()
+    }
+    true
+}
+
+pub fn VoiceClip.sample(clip: VoiceClip, t: f64) -> Vec<f32> {
+    let raw = Vec.filled<f32>(FACE_CONTROLS, 0.0)
+    if clip.frames == 0 || clip.width != clip.ids.len() || clip.width > FACE_CONTROLS ||
+       clip.frames > MAX_VOICE_SECONDS * VOICE_FPS || clip.packed.len() != clip.width * 2 * clip.frames {
+        return raw
+    }
+    let lo = (clip.frames - 1).to_f64()
+    let pos = if t.is_nan() { 0.0 } else { std.f64.max(0.0, std.f64.min(lo, t * VOICE_FPS.to_f64())) }
+    let i = pos.floor().to_u64()
+    let a = i * clip.width * 2
+    let b = std.num.min(a + clip.width * 4, clip.packed.len())
+    let _ = voice_interpolate(clip.packed[a..b], clip.ids, pos - i.to_f64(), mut raw)
+    raw
+}

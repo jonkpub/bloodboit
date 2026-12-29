@@ -1,0 +1,359 @@
+// Port of services/content-store.mjs
+namespace humanoit.catalog
+
+pub const LIBRARY_MAX_FILE_BYTES: u64 = 64 * 1024 * 1024
+pub const LIBRARY_MAX_TOTAL_BYTES: u64 = 256 * 1024 * 1024
+pub const LIBRARY_MAX_FILES: u64 = 64
+
+pub struct ContentManifest {
+    pub id: str
+    pub version: u64
+    pub files: Vec<PinRecord>
+    pub total: u64
+}
+
+pub struct VirtualBlob {
+    pub name: str
+    pub bytes: Vec<u8>
+}
+
+pub struct OfferedDownload {
+    pub sha256: str
+    pub bytes: Option<Vec<u8>>
+    pub progress: Vec<u64>
+}
+
+pub struct LibraryInstallOutcome {
+    pub reports: Vec<u64>
+    pub downloaded: Vec<str>
+    pub objects: Vec<VirtualBlob>
+    pub total: Option<u64>
+    pub error: Option<Error>
+}
+
+pub struct ImportOutcome {
+    pub saved: Vec<VirtualBlob>
+    pub total: Option<u64>
+    pub error: Option<Error>
+}
+
+priv fn cs_valid_library_id(id: str) -> bool {
+    if id.is_empty() || id.len() > 80 { return false }
+    for i in 0..id.len() {
+        let b = id.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-'
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn cs_valid_sha(sha: str) -> bool {
+    if sha.len() != 64 { return false }
+    for i in 0..sha.len() {
+        let b = sha.byte(i)
+        if !((b >= 'a' && b <= 'f') || (b >= '0' && b <= '9')) { return false }
+    }
+    true
+}
+
+pub fn parse_manifest(bytes: [u8]) -> ContentManifest fails { Error } {
+    let cursor = std.json.Cursor.new(bytes)
+    let first = cursor.next_doc() catch { _ => fail .InvalidManifest }
+    let .Some(doc) = first else { fail .InvalidManifest }
+    let trailing = cursor.next_doc() catch { _ => fail .InvalidManifest }
+    if trailing is .Some(_) { fail .InvalidManifest }
+    let kind = doc.kind() catch { _ => fail .InvalidManifest }
+    if !(kind is .Object) { fail .InvalidManifest }
+    let format_node = doc.field("format") catch { _ => fail .InvalidManifest }
+    let format_value = format_node.as_str() catch { _ => fail .InvalidManifest }
+    if format_value != CONTENT_FORMAT { fail .InvalidManifest }
+    let id_node = doc.field("id") catch { _ => fail .InvalidManifest }
+    let id = id_node.as_str() catch { _ => fail .InvalidManifest }
+    if !cs_valid_library_id(id) { fail .InvalidManifest }
+    let version_node = doc.field("version") catch { _ => fail .InvalidManifest }
+    let version = version_node.as_u64() catch { _ => fail .InvalidManifest }
+    if version > SAFE_INTEGER_MAX || version < 1 { fail .InvalidManifest }
+    let files_node = doc.field("files") catch { _ => fail .InvalidManifest }
+    let files_kind = files_node.kind() catch { _ => fail .InvalidManifest }
+    if !(files_kind is .Array) { fail .InvalidManifest }
+    let files: Vec<PinRecord> = []
+    let total: u64 = 0
+    let files_cursor = files_node
+    while (files_cursor.next_elem() catch { _ => fail .InvalidManifest }) is .Some(elem) {
+        if files.len() >= LIBRARY_MAX_FILES { fail .InvalidManifest }
+        let elem_kind = elem.kind() catch { _ => fail .InvalidLibraryFile }
+        if !(elem_kind is .Object) { fail .InvalidLibraryFile }
+        let bytes_node = elem.field("bytes") catch { _ => fail .InvalidLibraryFile }
+        let size = bytes_node.as_u64() catch { _ => fail .InvalidLibraryFile }
+        if size > SAFE_INTEGER_MAX || size < 1 || size > LIBRARY_MAX_FILE_BYTES {
+            fail .InvalidLibraryFile
+        }
+        let sha_node = elem.field("sha256") catch { _ => fail .InvalidLibraryFile }
+        let sha = sha_node.as_str() catch { _ => fail .InvalidLibraryFile }
+        if !cs_valid_sha(sha) { fail .InvalidLibraryFile }
+        files.push(PinRecord { bytes: size, sha256: sha.clone() })
+        total += size
+    }
+    if files.is_empty() { fail .InvalidManifest }
+    if total > LIBRARY_MAX_TOTAL_BYTES { fail .PackageTooLarge }
+    ContentManifest { id: id.clone(), version, files, total }
+}
+
+pub fn known_revision(revisions: Vec<ContentItem>, revision: str) -> Option<ContentItem> {
+    for item in revisions {
+        if item.revision == revision { return .Some(item.clone()) }
+    }
+    .None
+}
+
+pub fn library_revisions() -> Vec<ContentItem> {
+    let result = local_feet()
+    for item in content_items() { result.push(item.clone()) }
+    result
+}
+
+pub fn verified_pin(bytes: [u8], record: PinRecord) -> bool {
+    bytes.len() == record.bytes && sha256_hex(bytes) == record.sha256
+}
+
+pub fn read_object(objects: Vec<VirtualBlob>, record: PinRecord) -> Option<Vec<u8>> {
+    for blob in objects {
+        if blob.name == record.sha256 && verified_pin(blob.bytes, record) {
+            return .Some(blob.bytes.clone())
+        }
+    }
+    .None
+}
+
+priv fn cs_write_object(objects: Vec<VirtualBlob>, name: str, bytes: Vec<u8>) -> Vec<VirtualBlob> {
+    let result: Vec<VirtualBlob> = []
+    let found = false
+    for blob in objects {
+        if blob.name == name {
+            if !found {
+                result.push(VirtualBlob { name: blob.name.clone(), bytes: bytes.clone() })
+                found = true
+            }
+        } else {
+            result.push(VirtualBlob { name: blob.name.clone(), bytes: blob.bytes.clone() })
+        }
+    }
+    if !found {
+        result.push(VirtualBlob { name: name.clone(), bytes: bytes.clone() })
+    }
+    result
+}
+
+priv fn cs_mounted_bytes(mounted: Vec<VirtualBlob>, name: str) -> Option<Vec<u8>> {
+    for blob in mounted {
+        if blob.name == name { return .Some(blob.bytes.clone()) }
+    }
+    .None
+}
+
+pub fn library_manifest(revision: str, revisions: Vec<ContentItem>, objects: Vec<VirtualBlob>) -> ContentManifest fails { Error } {
+    let record = manifest_record(revision)?
+    let known = known_revision(revisions, revision)
+    if known is .Some(item) {
+        let bytes = content_manifest(item)?
+        if !verified_pin(std.bytes.of_str(bytes), PinRecord { bytes: record.bytes, sha256: record.sha256.clone() }) { fail .ChecksumMismatch }
+        return parse_manifest(std.bytes.of_str(bytes))?
+    }
+    let .Some(bytes) = read_object(objects, PinRecord { bytes: record.bytes, sha256: record.sha256 }) else {
+        fail .InvalidManifest
+    }
+    parse_manifest(bytes)?
+}
+
+priv fn cs_try_read_library_file(revision: str, doc: ContentManifest, index: u64,
+        revisions: Vec<ContentItem>, objects: Vec<VirtualBlob>, mounted: Vec<VirtualBlob>) -> Option<Vec<u8>> {
+    let data = cs_read_library_file(revision, doc, index, revisions, objects, mounted) ?? return .None
+    .Some(data)
+}
+
+priv fn cs_read_library_file(revision: str, doc: ContentManifest, index: u64,
+        revisions: Vec<ContentItem>, objects: Vec<VirtualBlob>, mounted: Vec<VirtualBlob>) -> Vec<u8> fails { Error } {
+    if index >= doc.files.len() { fail .UnknownLibraryFile }
+    let record = doc.files[index].clone()
+    let known = known_revision(revisions, revision)
+    if known is .Some(item) {
+        if index < item.keys.len() {
+            let key = item.keys[index].clone()
+            let selected: Option<Vec<u8>> = .None
+            if pack_record(key) is .Some(pack) {
+                let cached = read_object(objects, PinRecord { bytes: pack.bytes, sha256: pack.sha256 })
+                if cached is .Some(data) { selected = .Some(data) }
+            }
+            if selected is .None {
+                if cs_mounted_bytes(mounted, key) is .Some(data) { selected = .Some(data) }
+            }
+            let .Some(data) = selected else { fail .ChecksumMismatch }
+            if item.distributable {
+                if !verified_pin(data, record) { fail .ChecksumMismatch }
+            }
+            return data
+        }
+    }
+    let .Some(data) = read_object(objects, record) else { fail .ChecksumMismatch }
+    data
+}
+
+pub fn library_get(revision: str, index: u64, revisions: Vec<ContentItem>,
+        objects: Vec<VirtualBlob>, mounted: Vec<VirtualBlob>) -> Vec<u8> fails { Error } {
+    let doc = library_manifest(revision, revisions, objects)?
+    cs_read_library_file(revision, doc, index, revisions, objects, mounted)?
+}
+
+pub fn library_check(revision: str, revisions: Vec<ContentItem>,
+        objects: Vec<VirtualBlob>, mounted: Vec<VirtualBlob>) -> u64 fails { Error } {
+    let doc = library_manifest(revision, revisions, objects)?
+    for index in 0..doc.files.len() {
+        let _ = cs_read_library_file(revision, doc, index, revisions, objects, mounted)?
+    }
+    doc.total
+}
+
+priv fn cs_abort_check(abort_after: Option<u64>, reports_count: u64) -> bool {
+    if abort_after is .Some(limit) { reports_count >= limit } else { false }
+}
+
+pub fn library_install(revision: str, revisions: Vec<ContentItem>, initial_objects: Vec<VirtualBlob>,
+        mounted: Vec<VirtualBlob>, downloads: Vec<OfferedDownload>, abort_after: Option<u64>) -> LibraryInstallOutcome {
+    let reports: Vec<u64> = []
+    let downloaded: Vec<str> = []
+    let mut_objects = initial_objects.clone()
+    let record = manifest_record(revision) catch { error => return LibraryInstallOutcome {
+        reports: reports.clone(), downloaded: downloaded.clone(), objects: mut_objects.clone(), total: .None, error: .Some(error),
+    } }
+    let known = known_revision(revisions, revision)
+    if known is .Some(item) && !item.distributable {
+        return LibraryInstallOutcome {
+            reports: reports.clone(), downloaded: downloaded.clone(), objects: mut_objects.clone(), total: .None, error: .Some(.LocalImportOnly),
+        }
+    }
+    if cs_abort_check(abort_after, 0) {
+        return LibraryInstallOutcome {
+            reports: reports.clone(), downloaded: downloaded.clone(), objects: mut_objects.clone(), total: .None, error: .Some(.Aborted),
+        }
+    }
+    let manifest_pin = PinRecord { bytes: record.bytes, sha256: record.sha256.clone() }
+    if read_object(mut_objects, manifest_pin) is .None {
+        let found = cs_find_download(downloads, record.sha256)
+        let .Some(offer) = found else {
+            return LibraryInstallOutcome {
+                reports: reports.clone(), downloaded: downloaded.clone(), objects: mut_objects.clone(), total: .None, error: .Some(.DownloadMismatch),
+            }
+        }
+        downloaded.push(record.sha256.clone())
+        if offer.bytes is .Some(data) {
+            mut_objects = cs_write_object(mut_objects, record.sha256, data)
+        } else {
+            return LibraryInstallOutcome {
+                reports: reports.clone(), downloaded: downloaded.clone(), objects: mut_objects.clone(), total: .None, error: .Some(.DownloadMismatch),
+            }
+        }
+        if read_object(mut_objects, manifest_pin) is .None {
+            return LibraryInstallOutcome {
+                reports: reports.clone(), downloaded: downloaded.clone(), objects: mut_objects.clone(), total: .None, error: .Some(.ChecksumMismatch),
+            }
+        }
+    }
+    let .Some(manifest_bytes) = read_object(mut_objects, manifest_pin) else {
+        return LibraryInstallOutcome {
+            reports: reports.clone(), downloaded: downloaded.clone(), objects: mut_objects.clone(), total: .None, error: .Some(.InvalidManifest),
+        }
+    }
+    let doc = parse_manifest(manifest_bytes) catch { error => return LibraryInstallOutcome {
+        reports: reports.clone(), downloaded: downloaded.clone(), objects: mut_objects.clone(), total: .None, error: .Some(error),
+    } }
+    let done: u64 = 0
+    for index in 0..doc.files.len() {
+        if cs_abort_check(abort_after, reports.len()) {
+            return LibraryInstallOutcome {
+                reports: reports.clone(), downloaded: downloaded.clone(), objects: mut_objects.clone(), total: .None, error: .Some(.Aborted),
+            }
+        }
+        let item = doc.files[index].clone()
+        let present = cs_try_read_library_file(revision, doc, index, revisions, mut_objects, mounted)
+        if present is .None {
+            let found = cs_find_download(downloads, item.sha256)
+            let .Some(offer) = found else {
+                return LibraryInstallOutcome {
+                    reports: reports.clone(), downloaded: downloaded.clone(), objects: mut_objects.clone(), total: .None, error: .Some(.DownloadMismatch),
+                }
+            }
+            downloaded.push(item.sha256.clone())
+            if offer.bytes is .Some(data) {
+                mut_objects = cs_write_object(mut_objects, item.sha256, data)
+            } else {
+                return LibraryInstallOutcome {
+                    reports: reports.clone(), downloaded: downloaded.clone(), objects: mut_objects.clone(), total: .None, error: .Some(.DownloadMismatch),
+                }
+            }
+            for chunk in offer.progress {
+                reports.push(done + chunk)
+            }
+        }
+        done += item.bytes
+        reports.push(done)
+    }
+    if cs_abort_check(abort_after, reports.len()) {
+        return LibraryInstallOutcome {
+            reports: reports.clone(), downloaded: downloaded.clone(), objects: mut_objects.clone(), total: .None, error: .Some(.Aborted),
+        }
+    }
+    let total = library_check(revision, revisions, mut_objects, mounted) catch { error => return LibraryInstallOutcome {
+        reports: reports.clone(), downloaded: downloaded.clone(), objects: mut_objects.clone(), total: .None, error: .Some(error),
+    } }
+    LibraryInstallOutcome { reports: reports.clone(), downloaded: downloaded.clone(), objects: mut_objects.clone(), total: .Some(total), error: .None }
+}
+
+priv fn cs_find_download(downloads: Vec<OfferedDownload>, sha256: str) -> Option<OfferedDownload> {
+    for offer in downloads {
+        if offer.sha256 == sha256 { return .Some(offer.clone()) }
+    }
+    .None
+}
+
+pub fn import_content(item: ContentItem, load_names: Vec<str>, load_bytes: Vec<Vec<u8>>) -> ImportOutcome {
+    let saved: Vec<VirtualBlob> = []
+    let record = manifest_record(item.revision) catch { error => return ImportOutcome {
+        saved, total: .None, error: .Some(error),
+    } }
+    let manifest_text = content_manifest(item) catch { error => return ImportOutcome {
+        saved, total: .None, error: .Some(error),
+    } }
+    let manifest_raw = std.bytes.of_str(manifest_text)
+    if !verified_pin(manifest_raw, PinRecord { bytes: record.bytes, sha256: record.sha256.clone() }) {
+        return ImportOutcome { saved, total: .None, error: .Some(.ChecksumMismatch) }
+    }
+    let doc = parse_manifest(manifest_raw) catch { error => return ImportOutcome {
+        saved, total: .None, error: .Some(error),
+    } }
+    let result: Vec<VirtualBlob> = []
+    let index: u64 = 0
+    for key in item.keys {
+        let bytes = cs_import_lookup(load_names, load_bytes, key)
+        let .Some(data) = bytes else {
+            return ImportOutcome { saved: result, total: .None, error: .Some(.ChecksumMismatch) }
+        }
+        if index >= doc.files.len() {
+            return ImportOutcome { saved: result, total: .None, error: .Some(.UnknownLibraryFile) }
+        }
+        let pin = doc.files[index].clone()
+        if !verified_pin(data, pin) {
+            return ImportOutcome { saved: result, total: .None, error: .Some(.ChecksumMismatch) }
+        }
+        result = cs_write_object(result, pin.sha256, data)
+        index += 1
+    }
+    let saved_manifest = cs_write_object(result, record.sha256, manifest_raw)
+    ImportOutcome { saved: saved_manifest, total: .Some(doc.total), error: .None }
+}
+
+priv fn cs_import_lookup(names: Vec<str>, bytes: Vec<Vec<u8>>, key: str) -> Option<Vec<u8>> {
+    for i in 0..names.len() {
+        if names[i] == key && i < bytes.len() { return .Some(bytes[i].clone()) }
+    }
+    .None
+}

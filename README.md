@@ -11,7 +11,7 @@
 </p>
 
 [![Code license MIT](https://img.shields.io/badge/code-MIT-388160?style=flat-square)](LICENSE)
-[![Blood 0.0.25](https://img.shields.io/badge/Blood-0.0.25-9b2743?style=flat-square)](docs/blood.md#build)
+[![Blood 0.0.26](https://img.shields.io/badge/Blood-0.0.26-9b2743?style=flat-square)](docs/blood.md#build)
 [![Node.js 22.12 or newer](https://img.shields.io/badge/Node.js-22.12%2B-567846?style=flat-square)](#run-locally)
 [![Desktop Chrome and Edge](https://img.shields.io/badge/desktop-Chrome_%C2%B7_Edge-496eaa?style=flat-square)](#run-locally)
 
@@ -24,13 +24,17 @@ The editor runs Blood code through WebAssembly. A native executable uses the sam
 | Create, inspect and edit projects, change a pose, undo edits and validate GLB files | [Native CLI](docs/blood.md#work-with-local-files) |
 | Load and save project archives, recover drafts, manage history and preview edits | [Browser editor](src/app/) with the [Blood engine](blood/) |
 | Apply character controls, morph shapes, calculate skin weights, read DNA and rig data, and run measurement, skirt and lip tools | [WebAssembly bindings](blood/wasm/) |
-| Render with Three.js, interact with browser storage, connect to Companion and use MCP | Existing JavaScript hosts, with parts of their logic in Blood |
+| Frame hand and foot presets, preview eye motion and check raised fingernails | [Editor previews](blood/digitpanel/) with Three.js rendering |
+| Import facial curves, sample voice clips and play seated motion | [Motion tools](blood/motioncapture/) and [seated playback](blood/seated/) |
+| Check Companion compatibility and save versioned projects through editor automation | [Companion decisions](blood/webcompanion/) and [file operations](blood/autofiles/) |
+| Pair an assistant with the editor, list tools and restore saved profiles | [Native Blood MCP server](docs/blood.md#native-mcp-server) with a Node host and portable SDK fallback |
+| Render with Three.js, interact with browser storage and connect to Companion | JavaScript hosts with shared Blood libraries |
 
 The [porting guide](docs/blood.md#code-map) distinguishes live integrations from libraries still being connected. Full feature parity remains unverified. Character packages are installed separately.
 
 ## Try the native CLI
 
-With [Blood 0.0.25 and Clang](docs/blood.md#build), run these commands from a fresh checkout. The example needs no browser, Node.js or character download.
+With [Blood 0.0.26 and Clang](docs/blood.md#build), run these commands from a fresh checkout. The example needs no browser, Node.js or character download.
 
 ```sh
 blood pkg fetch
@@ -91,8 +95,9 @@ The local browser preview opens Petite in desktop Chrome or Edge without Compani
 
 ## Run locally
 
-Use **Node.js 22.12 or newer**, [Blood 0.0.25, Clang and `wasm-ld`](docs/blood.md#build).
-To build the browser editor and run the public tests without downloading a character:
+Use **Node.js 22.12 or newer**, [Blood 0.0.26, Clang and `wasm-ld`](docs/blood.md#build).
+If your compiler requires a newer checkout pin, [select Blood 0.0.26 for this workspace](docs/blood.md#build).
+To build the CLI, MCP server and browser editor, then run the public tests without downloading a character:
 
 ```sh
 npm ci

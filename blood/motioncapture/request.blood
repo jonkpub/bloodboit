@@ -1,0 +1,246 @@
+// Port of src/motion/voice.js, src/motion/face-performance.js, src/motion/performance-take.js,
+// src/motion/sequences.js, src/motion/depth-sequence.js, src/motion/routines.js and src/motion/prompted.js
+// Typed JSON dispatch over the public motion-capture operations.
+namespace humanoit.motioncapture
+
+@derive(std.Json)
+priv struct VoiceLayoutInput {
+    header: Vec<u8>
+    total: u64
+    names: Vec<str>
+    duration: Option<f64> = .None
+}
+
+@derive(std.Json)
+priv struct VoiceConfig {
+    voiceRate: u64
+    voiceFps: u64
+    maxVoiceSeconds: u64
+    maxVoiceBytes: u64
+    controls: u64
+}
+
+@derive(std.Json)
+priv struct VoiceSlotInput {
+    key: str
+}
+
+@derive(std.Json)
+priv struct VoiceWaveInput {
+    samples: Vec<f64>
+}
+
+@derive(std.Json)
+priv struct VoiceCheckInput {
+    slot: str
+    id: str
+    name: str
+    duration: f64
+    mime: str
+    peaks: Vec<f64>
+}
+
+@derive(std.Json)
+priv struct FaceMeasuresInput {
+    points: Vec<Vec<f64>>
+    aspect: Option<f64>
+}
+
+@derive(std.Json)
+priv struct FaceBindPoseInput {
+    name: str
+    channels: Map<str, f64>
+}
+
+@derive(std.Json)
+priv struct FaceBindInput {
+    names: Vec<str>
+    poses: Vec<FaceBindPoseInput>
+}
+
+@derive(std.Json)
+priv struct FaceBindReply {
+    has_lip_closure: bool
+    rows: u64
+}
+
+@derive(std.Json)
+priv struct SequenceCsvInput {
+    text: str
+    names: Vec<str>
+    file: str
+}
+
+@derive(std.Json)
+priv struct SequenceTemplateInput {
+    names: Vec<str>
+}
+
+@derive(std.Json)
+priv struct SequenceCsvReply {
+    asset: str
+    length: f64
+    fps: f64
+    frames: u64
+    width: u64
+}
+
+@derive(std.Json)
+priv struct PerformanceSampleInput {
+    time: f64
+    raw: Vec<f32>
+}
+
+@derive(std.Json)
+priv struct PerformanceTakeInput {
+    samples: Vec<PerformanceSampleInput>
+    names: Vec<str>
+    source: str
+    end: Option<f64>
+}
+
+@derive(std.Json)
+priv struct PerformanceTakeReply {
+    csv: str
+    peaks: Vec<u8>
+    duration: f64
+    source: str
+}
+
+@derive(std.Json)
+priv struct PerformanceCheckInput {
+    slot: str
+    id: str
+    name: str
+    source: str
+    duration: f64
+    peaks: Vec<f64>
+}
+
+@derive(std.Json)
+priv struct DepthValidateReply {
+    width: u64
+    height: u64
+    count: u64
+    fps: f64
+}
+
+pub fn request(operation: str, input: [u8]) -> Option<str> {
+    let doc = std.json.Cursor.new(input)
+    motion_request(operation, doc) ?? .None
+}
+
+priv fn motion_request(operation: str, doc: std.json.Cursor) -> Option<str> fails { std.json.Bad } {
+    match operation {
+        "voice.config" => {
+            .Some(std.json.encode(VoiceConfig {
+                voiceRate: VOICE_RATE, voiceFps: VOICE_FPS,
+                maxVoiceSeconds: MAX_VOICE_SECONDS, maxVoiceBytes: MAX_VOICE_BYTES,
+                controls: FACE_CONTROLS,
+            }))
+        },
+        "voice.layout" => {
+            let data = doc.decode<VoiceLayoutInput>()?
+            let meta: Option<VoiceMeta> = if data.duration is .Some(duration) {
+                .Some(VoiceMeta { duration })
+            } else { .None }
+            let reply = (try voice_layout(data.header, data.total, data.names, meta)).ok() ?? return .None
+            .Some(std.json.encode(reply))
+        },
+        "voice.slot" => {
+            let data = doc.decode<VoiceSlotInput>()?
+            .Some(std.json.encode(voice_slot(data.key)))
+        },
+        "voice.waveform" => {
+            let data = doc.decode<VoiceWaveInput>()?
+            let peaks = waveform(data.samples) catch { err => { let _ = err; return .None } }
+            .Some(std.json.encode(peaks))
+        },
+        "voice.check" => {
+            let data = doc.decode<VoiceCheckInput>()?
+            check_voice(data.slot, VoiceItem {
+                id: data.id, name: data.name, duration: data.duration,
+                mime: data.mime, peaks: data.peaks,
+            }) catch { err => { let _ = err; return .None } }
+            .Some(std.json.encode(true))
+        },
+        "sequences.face_csv" => {
+            let data = doc.decode<SequenceCsvInput>()?
+            let parsed = face_csv(data.text, data.names, data.file) catch { err => { let _ = err; return .None } }
+            let reply = SequenceCsvReply {
+                asset: parsed.face.asset, length: parsed.face.length ?? 0.0,
+                fps: parsed.face.fps, frames: parsed.face.frames, width: parsed.width,
+            }
+            .Some(std.json.encode(reply))
+        },
+        "sequences.face_csv_template" => {
+            let data = doc.decode<SequenceTemplateInput>()?
+            .Some(std.json.encode(face_csv_template(data.names)))
+        },
+        "face.measures" => {
+            let data = doc.decode<FaceMeasuresInput>()?
+            let points: Vec<FacePoint3> = []
+            for row in data.points {
+                if row.len() < 3 { return .None }
+                points.push(FacePoint3 { x: row[0], y: row[1], z: row[2] })
+            }
+            let aspect = data.aspect ?? 1.0
+            .Some(std.json.encode(face_measures(points, aspect)))
+        },
+        "face.bind" => {
+            let data = doc.decode<FaceBindInput>()?
+            let poses: Vec<FacePose> = []
+            for pose in data.poses {
+                let weights: Vec<FaceWeight> = []
+                for key in pose.channels.keys_view() {
+                    weights.push(FaceWeight { control: key.clone(), weight: pose.channels.lookup(key) ?? 0.0 })
+                }
+                poses.push(FacePose { name: pose.name.clone(), channels: weights })
+            }
+            let binding = bind_face_performance(data.names, poses) catch { err => { let _ = err; return .None } }
+            .Some(std.json.encode(FaceBindReply {
+                has_lip_closure: binding.has_lip_closure, rows: binding.rows.len(),
+            }))
+        },
+        "performance.take" => {
+            let data = doc.decode<PerformanceTakeInput>()?
+            let samples: Vec<PerformanceSample> = []
+            for sample in data.samples {
+                samples.push(PerformanceSample { time: sample.time, raw: sample.raw.clone() })
+            }
+            let take = performance_take(samples, data.names, data.source, data.end) catch { err => { let _ = err; return .None } }
+            let csv = std.text.from_utf8_slice(take.bytes) catch { err => { let _ = err; return .None } }
+            .Some(std.json.encode(PerformanceTakeReply {
+                csv, peaks: take.meta.peaks, duration: take.meta.duration, source: take.meta.source,
+            }))
+        },
+        "performance.check" => {
+            let data = doc.decode<PerformanceCheckInput>()?
+            check_performance(data.slot, PerformanceItem {
+                id: data.id, name: data.name, source: data.source,
+                duration: data.duration, peaks: data.peaks,
+            }) catch { err => { let _ = err; return .None } }
+            .Some(std.json.encode(true))
+        },
+        "depth.validate" => {
+            let meta = depth_meta_from_json(doc.raw()?) catch { err => { let _ = err; return .None } }
+            let camera = depth_sequence(meta, .None) catch { err => { let _ = err; return .None } }
+            .Some(std.json.encode(DepthValidateReply {
+                width: camera.width, height: camera.height, count: camera.count, fps: camera.fps,
+            }))
+        },
+        "depth.actions" => .Some(std.json.encode(depth_actions())),
+        "eyes.bindings" => {
+            let names = doc.field("names")?.decode<Vec<str>>()?
+            if names.len() > 100000 { return .None }
+            .Some(std.json.encode(humanoit.motion.eye_bindings(names)))
+        },
+        "eyes.cells" => .Some(std.json.encode(humanoit.motion.EYE_CELLS)),
+        "routines.catalog" => .Some(std.json.encode(routine_defs())),
+        "prompt.local_host" => {
+            let host = doc.field("hostname")?.as_str()?
+            .Some(std.json.encode(prompt_local_host(host)))
+        },
+        _ => .None,
+    }
+}

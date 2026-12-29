@@ -1,0 +1,952 @@
+// Port of src/character/surface-flow.js
+// Includes private ports of fit-edges.js, quad-pairing.js, local-normals.js,
+// and the narrow f32 mesh normal accumulator used by the fitted surface.
+namespace humanoit.facemesh
+
+pub struct FlowContour {
+    pub anchors: Vec<Vec<f64>> = []
+}
+
+pub struct FlowKeypoint {
+    pub anchor: Option<Vec<f64>> = .None
+}
+
+pub struct FlowSurfaceEntry {
+    pub anchor: Option<Vec<f64>> = .None
+}
+
+pub struct FlowScanPoint {
+    pub index: u64
+    pub anchor: Option<Vec<f64>> = .None
+}
+
+pub struct FlowScanCurve {
+    pub indices: Vec<u64> = []
+    pub is_loop: bool = false
+}
+
+pub struct FlowScanSupports {
+    pub custom_keypoints: Vec<FlowScanPoint> = []
+    pub custom_face_landmarks: Vec<FlowScanPoint> = []
+    pub custom_face_curves: Vec<FlowScanCurve> = []
+}
+
+pub struct SurfaceFlowInput {
+    pub surface_flow: Option<f64> = .None
+    pub surface_fit: bool = false
+    pub origin_mesh: Vec<f32> = []
+    pub base: Vec<f32> = []
+    pub quads: Vec<u32> = []
+    pub diagonal: Vec<u8> = []
+    pub triangles: Vec<u32> = []
+    pub indices: Vec<u32> = []
+    pub uv: Vec<f32> = []
+    pub vertex_count: u64 = 0
+    pub head_end: u64 = 0
+    pub base_index: Vec<u32> = []
+    pub lining_faces: Option<Vec<u32>> = .None
+    pub has_chart_source: bool = false
+    pub contours: Vec<FlowContour> = []
+    pub keypoints: Vec<FlowKeypoint> = []
+    pub surface: Vec<FlowSurfaceEntry> = []
+    pub scan_supports: Option<FlowScanSupports> = .None
+}
+
+pub struct SurfaceChartSource {
+    pub quads: Vec<u32>
+    pub triangles: Vec<u32>
+    pub indices: Vec<u32>
+}
+
+pub struct SurfaceFlowOutput {
+    pub quads: Vec<u32>
+    pub diagonal: Vec<u8>
+    pub triangles: Vec<u32>
+    pub indices: Vec<u32>
+    pub chart_source: SurfaceChartSource
+    pub edge_rotations: Option<Vec<u32>> = .None
+}
+
+pub struct FlowShading {
+    pub vertex_count: u64
+    pub ids: Vec<u32>
+    pub local_triangles: Vec<u32>
+    pub affected: u64 = 0
+}
+
+pub struct SurfaceNormalsBody {
+    pub vertex_count: u64
+    pub triangles: Vec<u32>
+    pub chart_source: Option<SurfaceChartSource> = .None
+}
+
+pub struct SurfaceNormalsCtx {
+    pub faces: Vec<u32>
+    pub shading: Option<FlowShading> = .None
+}
+
+@derive(Copy)
+priv struct SFV3 {
+    x: f64
+    y: f64
+    z: f64
+}
+
+priv fn sf_v(x: f64, y: f64, z: f64) -> SFV3 { SFV3 { x: x, y: y, z: z } }
+priv fn sf_sub(a: SFV3, b: SFV3) -> SFV3 { sf_v(a.x - b.x, a.y - b.y, a.z - b.z) }
+priv fn sf_cross(a: SFV3, b: SFV3) -> SFV3 {
+    sf_v(a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x)
+}
+priv fn sf_dot(a: SFV3, b: SFV3) -> f64 { a.x * b.x + a.y * b.y + a.z * b.z }
+priv fn sf_sq(a: SFV3) -> f64 { sf_dot(a, a) }
+priv fn sf_min2(a: f64, b: f64) -> f64 {
+    if a.is_nan() || b.is_nan() { return 0.0 / 0.0 }
+    if a < b { a } else { b }
+}
+priv fn sf_max3(a: f64, b: f64, c: f64) -> f64 {
+    if a.is_nan() || b.is_nan() || c.is_nan() { return 0.0 / 0.0 }
+    let m = if a > b { a } else { b }
+    if c > m { c } else { m }
+}
+priv fn sf_quality(a: SFV3, b: SFV3, c: SFV3) -> f64 {
+    let u = sf_sub(b, a)
+    let v = sf_sub(c, a)
+    let x = sf_sq(u)
+    let y = sf_sq(v)
+    let z = sf_sq(sf_sub(c, b))
+    sf_sq(sf_cross(u, v)) / sf_max3(x * y, y * z, z * x)
+}
+priv fn sf_improves(p: [SFV3], ratio: f64) -> bool {
+    let ac = sf_min2(sf_quality(p[0], p[1], p[2]), sf_quality(p[0], p[2], p[3]))
+    let bd = sf_min2(sf_quality(p[0], p[1], p[3]), sf_quality(p[1], p[2], p[3]))
+    bd > ratio * ratio * ac
+}
+priv fn sf_crossing(p: [SFV3], limit: f64) -> Option<(f64, f64)> {
+    let u = sf_sub(p[2], p[0])
+    let v = sf_sub(p[3], p[1])
+    let w = sf_sub(p[1], p[0])
+    let n = sf_cross(u, v)
+    let den = sf_sq(n)
+    let s = sf_dot(sf_cross(w, v), n) / den
+    let t = sf_dot(sf_cross(w, u), n) / den
+    let wn = sf_dot(w, n)
+    if s > 0.0 && s < 1.0 && t > 0.0 && t < 1.0 && wn * wn <= den * limit * limit {
+        .Some((s, t))
+    } else { .None }
+}
+priv fn sf_turn(x: SFV3, y: SFV3, normal: SFV3, nsq: f64, minimum: f64) -> bool {
+    sf_dot(sf_cross(x, y), normal) > minimum * (nsq * sf_sq(x) * sf_sq(y)).sqrt()
+}
+
+priv fn sf_convex(p: [SFV3], minimum: f64) -> bool {
+    let normal = sf_cross(sf_sub(p[2], p[0]), sf_sub(p[3], p[1]))
+    let u = sf_sub(p[1], p[0])
+    let v = sf_sub(p[2], p[1])
+    let w = sf_sub(p[3], p[2])
+    let z = sf_sub(p[0], p[3])
+    let nsq = sf_sq(normal)
+    sf_turn(u, v, normal, nsq, minimum) && sf_turn(v, w, normal, nsq, minimum) &&
+        sf_turn(w, z, normal, nsq, minimum) && sf_turn(z, u, normal, nsq, minimum)
+}
+priv fn sf_accepts(p: [SFV3], base: [SFV3], uv: [SFV3], balanced: bool) -> bool {
+    if balanced {
+        if !sf_improves(base, 0.95) || !sf_improves(p, 0.995) ||
+            (!sf_improves(p, 1.005) && !sf_improves(uv, 1.015)) { return false }
+    } else if !sf_improves(p, 1.02) || !sf_improves(base, 0.98) { return false }
+    let limit = if balanced { 0.00003 } else { 0.00002 }
+    if sf_crossing(base, 100.0 * limit).is_none() { return false }
+    let x = match sf_crossing(p, limit) { .Some(v) => v, .None => return false }
+    if !sf_convex(uv, 0.05) { return false }
+    let s = x.0
+    let t = x.1
+    let d0 = uv[0].x * (1.0 - s) + uv[2].x * s - uv[1].x * (1.0 - t) - uv[3].x * t
+    let d1 = uv[0].y * (1.0 - s) + uv[2].y * s - uv[1].y * (1.0 - t) - uv[3].y * t
+    let e = 0.1 / 2048.0
+    d0 * d0 + d1 * d1 <= e * e
+}
+
+priv fn sf_point(p: [f32], i: u64) -> SFV3 {
+    sf_v(p[3 * i].to_f64(), p[3 * i + 1].to_f64(), p[3 * i + 2].to_f64())
+}
+priv fn sf_tex(uv: [f32], row: u64) -> Option<SFV3> {
+    if 2 * row + 1 >= uv.len() { return .None }
+    .Some(sf_v(uv[2 * row].to_f64() * 2.0, uv[2 * row + 1].to_f64(), 0.0))
+}
+priv fn sf_next(i: u64) -> u64 { if i % 3 == 2 { i - 2 } else { i + 1 } }
+priv fn sf_prev(i: u64) -> u64 { if i % 3 == 0 { i + 2 } else { i - 1 } }
+priv fn sf_at(i: u64, k: u64) -> u64 { i - i % 4 + (i + k) % 4 }
+
+priv fn sf_index(x: f64) -> u64 {
+    if x.is_finite() && x >= 0.0 && x <= 4294967295.0 { x.to_u64() } else { 0 }
+}
+
+priv fn sf_index_u64(x: u64) -> u64 {
+    if x <= 4294967295 { x } else { 0 }
+}
+
+priv fn sf_edge_key(a: u64, b: u64, n: u64) -> Option<u64> {
+    let low = if a < b { a } else { b }
+    let high = if a > b { a } else { b }
+    if n == 0 { return .Some(high) }
+    if low > (std.u64.MAX - high) / n { return .None }
+    .Some(low * n + high)
+}
+
+priv fn sf_keep_edge(mut keep: Set<u64>, a: u64, b: u64, n: u64) {
+    if a == b { return }
+    match sf_edge_key(a, b, n) {
+        .Some(key) => { let _ = keep.insert(key) }
+        .None => {}
+    }
+}
+
+priv fn sf_keep_triangle(mut keep: Set<u64>, a: u64, b: u64, c: u64, n: u64) {
+    sf_keep_edge(mut keep, a, b, n)
+    sf_keep_edge(mut keep, b, c, n)
+    sf_keep_edge(mut keep, c, a, n)
+}
+
+priv fn sf_keep_anchor(mut keep: Set<u64>, anchor: [f64], n: u64) {
+    if anchor.len() >= 3 {
+        sf_keep_triangle(mut keep, sf_index(anchor[0]), sf_index(anchor[1]),
+            sf_index(anchor[2]), n)
+    }
+}
+
+priv fn sf_fit_edges(data: SurfaceFlowInput) -> Set<u64> {
+    let keep = Set.new<u64>()
+    let n = data.vertex_count
+    for contour in data.contours.view_of() {
+        for anchor in contour.anchors.view_of() {
+            sf_keep_anchor(mut keep, anchor.view_of(), n)
+        }
+    }
+    for keypoint in data.keypoints.view_of() {
+        match keypoint.anchor {
+            .Some(anchor) => { sf_keep_anchor(mut keep, anchor.view_of(), n) }
+            .None => {}
+        }
+    }
+    for entry in data.surface.view_of() {
+        match entry.anchor {
+            .Some(anchor) => { sf_keep_anchor(mut keep, anchor.view_of(), n) }
+            .None => {}
+        }
+    }
+    match data.scan_supports {
+        .Some(supports) => {
+            for point in supports.custom_keypoints.view_of() {
+                match point.anchor {
+                    .Some(anchor) => {
+                        if anchor.len() >= 2 {
+                            sf_keep_triangle(mut keep, sf_index_u64(point.index),
+                                sf_index(anchor[0]), sf_index(anchor[1]), n)
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            for point in supports.custom_face_landmarks.view_of() {
+                match point.anchor {
+                    .Some(anchor) => {
+                        if anchor.len() >= 2 {
+                            sf_keep_triangle(mut keep, sf_index_u64(point.index),
+                                sf_index(anchor[0]), sf_index(anchor[1]), n)
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            for curve in supports.custom_face_curves.view_of() {
+                let idx = curve.indices.view_of()
+                if idx.len() > 1 {
+                    for i in 1..idx.len() {
+                        sf_keep_edge(mut keep, sf_index_u64(idx[i - 1]),
+                            sf_index_u64(idx[i]), n)
+                    }
+                    if curve.is_loop {
+                        sf_keep_edge(mut keep, sf_index_u64(idx[idx.len() - 1]),
+                            sf_index_u64(idx[0]), n)
+                    }
+                }
+            }
+        }
+        .None => {}
+    }
+    keep
+}
+
+// Narrow f32 normal accumulation: doubles are rounded at each destination store.
+priv fn sf_normals_into(p: [f32], triangles: [u32], mut out: [f32]) {
+    for i in 0..out.len() { out[i] = 0.0 }
+    let mut_f: u64 = 0
+    while mut_f < triangles.len() / 3 {
+        let i = 3 * triangles[3 * mut_f].to_u64()
+        let j = 3 * triangles[3 * mut_f + 1].to_u64()
+        let k = 3 * triangles[3 * mut_f + 2].to_u64()
+        if i + 2 >= p.len() || j + 2 >= p.len() || k + 2 >= p.len() ||
+            i + 2 >= out.len() || j + 2 >= out.len() || k + 2 >= out.len() {
+            mut_f += 1
+            continue
+        }
+        let ax = p[j].to_f64() - p[i].to_f64()
+        let ay = p[j + 1].to_f64() - p[i + 1].to_f64()
+        let az = p[j + 2].to_f64() - p[i + 2].to_f64()
+        let bx = p[k].to_f64() - p[i].to_f64()
+        let by = p[k + 1].to_f64() - p[i + 1].to_f64()
+        let bz = p[k + 2].to_f64() - p[i + 2].to_f64()
+        let cx = ay * bz - az * by
+        let cy = az * bx - ax * bz
+        let cz = ax * by - ay * bx
+        let verts: [u64; 3] = [i, j, k]
+        for v in verts {
+            out[v] = (out[v].to_f64() + cx).to_f32()
+            out[v + 1] = (out[v + 1].to_f64() + cy).to_f32()
+            out[v + 2] = (out[v + 2].to_f64() + cz).to_f32()
+        }
+        mut_f += 1
+    }
+    let mut_v: u64 = 0
+    while mut_v + 2 < out.len() {
+        let x = out[mut_v].to_f64()
+        let y = out[mut_v + 1].to_f64()
+        let z = out[mut_v + 2].to_f64()
+        let len = (x * x + y * y + z * z).sqrt()
+        let inv = if len > 0.0 { 1.0 / len } else { 1.0 }
+        out[mut_v] = (x * inv).to_f32()
+        out[mut_v + 1] = (y * inv).to_f32()
+        out[mut_v + 2] = (z * inv).to_f32()
+        mut_v += 3
+    }
+}
+
+pub fn sf_mesh_normals(positions: [f32], triangles: [u32]) -> Vec<f32> {
+    let out = Vec.filled<f32>(positions.len(), 0.0)
+    sf_normals_into(positions, triangles, mut out)
+    out
+}
+
+pub fn flow_shading(vertex_count: u64, triangles: [u32], chart_source: Option<SurfaceChartSource>) -> Option<FlowShading> {
+    let source = match chart_source.clone() { .Some(c) => c, .None => return .None }
+    let old = source.triangles
+    let active = Set.new<u64>()
+    let mut_k: u64 = 0
+    while mut_k < old.len() {
+        let same = mut_k + 2 < old.len() && mut_k + 2 < triangles.len() &&
+            old[mut_k] == triangles[mut_k] &&
+            old[mut_k + 1] == triangles[mut_k + 1] &&
+            old[mut_k + 2] == triangles[mut_k + 2]
+        if !same {
+            let end = if mut_k + 3 < old.len() { mut_k + 3 } else { old.len() }
+            let mut_i: u64 = mut_k
+            while mut_i < end {
+                let id = old[mut_i].to_u64()
+                if id < vertex_count { active.insert(id) }
+                mut_i += 1
+            }
+        }
+        mut_k += 3
+    }
+    let sorted = Vec.new<u64>()
+    for id in active.items_view() { sorted.push(id) }
+    sorted.sort()
+    let ids = Vec.new<u32>()
+    let map = Map.new<u64, u64>()
+    let mut_idx: u64 = 0
+    while mut_idx < sorted.len() {
+        map.insert(sorted[mut_idx], mut_idx)
+        ids.push(sorted[mut_idx].to_u32())
+        mut_idx += 1
+    }
+    let affected = ids.len()
+    let local_triangles = Vec.new<u32>()
+    let mut_f: u64 = 0
+    while mut_f + 2 < old.len() {
+        let a = old[mut_f].to_u64()
+        let b = old[mut_f + 1].to_u64()
+        let c = old[mut_f + 2].to_u64()
+        if active.contains(a) || active.contains(b) || active.contains(c) {
+            let verts: [u64; 3] = [a, b, c]
+            for v in verts {
+                let index = match map.lookup(v) {
+                    .Some(idx) => idx,
+                    .None => {
+                        if v < vertex_count {
+                            let idx = ids.len()
+                            map.insert(v, idx)
+                            ids.push(v.to_u32())
+                            idx
+                        } else { 0 }
+                    }
+                }
+                local_triangles.push(index.to_u32())
+            }
+        }
+        mut_f += 3
+    }
+    .Some(FlowShading {
+        vertex_count: vertex_count,
+        ids: ids,
+        local_triangles: local_triangles,
+        affected: affected,
+    })
+}
+
+pub fn flow_shade(shading: FlowShading, positions: [f32], source: [f32]) -> Vec<f32> fails { Error } {
+    if shading.vertex_count > std.u64.MAX / 3 {
+        fail Error { message: "Invalid surface flow shading" }
+    }
+    let out_len = shading.vertex_count * 3
+    if source.len() > out_len {
+        fail Error { message: "Invalid surface flow shading" }
+    }
+    let out = Vec.filled<f32>(out_len, 0.0)
+    for i in 0..source.len() { out[i] = source[i] }
+    let n = shading.ids.len()
+    if n > std.u64.MAX / 3 { fail Error { message: "Invalid surface flow shading" } }
+    let points = Vec.filled<f32>(3 * n, 0.0)
+    for i in 0..n {
+        let g = shading.ids[i].to_u64() * 3
+        if g + 2 >= positions.len() { fail Error { message: "Invalid surface flow shading" } }
+        points[3 * i] = positions[g]
+        points[3 * i + 1] = positions[g + 1]
+        points[3 * i + 2] = positions[g + 2]
+    }
+    let normal = Vec.filled<f32>(3 * n, 0.0)
+    sf_normals_into(points.view_of(), shading.local_triangles.view_of(), mut normal)
+    let limit = if shading.affected < n { shading.affected } else { n }
+    for i in 0..limit {
+        let g = 3 * shading.ids[i].to_u64()
+        if g + 2 < out.len() {
+            out[g] = normal[3 * i]
+            out[g + 1] = normal[3 * i + 1]
+            out[g + 2] = normal[3 * i + 2]
+        }
+    }
+    out
+}
+
+pub fn surface_normals(body: SurfaceNormalsBody, faces: Option<Vec<u32>>) -> SurfaceNormalsCtx {
+    let face_list = match faces.clone() { .Some(f) => f, .None => body.triangles.clone() }
+    let shading = flow_shading(body.vertex_count, body.triangles.view_of(), body.chart_source.clone())
+    SurfaceNormalsCtx { faces: face_list, shading: shading }
+}
+
+pub fn surface_normals_apply(ctx: SurfaceNormalsCtx, positions: [f32], mut out: [f32]) -> () fails { Error } {
+    sf_normals_into(positions, ctx.faces.view_of(), mut out)
+    match ctx.shading {
+        .Some(shade) => {
+            let field = flow_shade(shade, positions, out)?
+            if out.len() < field.len() {
+                fail Error { message: "Invalid surface normal output" }
+            }
+            for i in 0..field.len() { out[i] = field[i] }
+        }
+        .None => {}
+    }
+}
+
+priv fn sf_edge(a: u64, b: u64, first: [i64], next: [i64], q: [u32]) -> i64 {
+    let k = if a < first.len() { first[a] } else { -1 }
+    while k >= 0 {
+        let ku = k.to_u64()
+        if q[sf_at(ku, 1)].to_u64() == b { return k }
+        k = next[ku]
+    }
+    -1
+}
+
+priv fn sf_is_fixed(pinned: Set<u64>, has_pinned: bool, n: u64, a: u64, b: u64) -> bool {
+    if !has_pinned { return false }
+    match sf_edge_key(a, b, n) {
+        .Some(key) => pinned.contains(key),
+        .None => false,
+    }
+}
+
+priv fn sf_cell_ok(cell: [u64; 4], q_in: [u32], p: [f32], base: [f32], uv: [f32], rows: [u32]) -> bool {
+    let cp: [SFV3; 4] = [sf_v(0.0, 0.0, 0.0); 4]
+    let cb: [SFV3; 4] = [sf_v(0.0, 0.0, 0.0); 4]
+    let cc: [SFV3; 4] = [sf_v(0.0, 0.0, 0.0); 4]
+    let mut_ok: bool = true
+    for k in 0..4 {
+        let id = q_in[cell[k]].to_u64()
+        cp[k] = sf_point(p, id)
+        cb[k] = sf_point(base, id)
+        match sf_tex(uv, rows[cell[k]].to_u64()) {
+            .Some(v) => cc[k] = v,
+            .None => { mut_ok = false; return false },
+        }
+    }
+    mut_ok && sf_convex(cp, 0.15) && sf_convex(cb, 0.15) && sf_convex(cc, 0.05)
+}
+
+pub fn surface_flow(data: SurfaceFlowInput) -> Option<SurfaceFlowOutput> fails { Error } {
+    let flow_version = match data.surface_flow { .Some(v) => v, .None => return .None }
+    let fit = flow_version == 2.0
+    let n = data.vertex_count
+    let diag_len = data.diagonal.len()
+    if diag_len > std.u64.MAX / 6 || n > std.u64.MAX / 3 {
+        fail Error { message: "Invalid fitted surface flow" }
+    }
+    if (!fit && flow_version != 1.0) || !data.surface_fit ||
+        data.quads.len() != diag_len * 4 ||
+        data.triangles.len() != diag_len * 6 ||
+        data.indices.len() != data.triangles.len() ||
+        data.origin_mesh.len() != 3 * n || data.base.len() != 3 * n ||
+        data.head_end % 6 != 0 || data.has_chart_source {
+        fail Error { message: "Invalid fitted surface flow" }
+    }
+    for value in data.diagonal.view_of() {
+        if value > 1 { fail Error { message: "Invalid fitted surface flow" } }
+    }
+    let p = data.origin_mesh.clone()
+    let base = data.base.clone()
+    let q_in = data.quads.clone()
+    let diag_in = data.diagonal.clone()
+    let uv = data.uv.clone()
+    let rows = Vec.filled<u32>(4 * diag_in.len(), 0)
+    let blocked = Vec.filled<u8>(diag_in.len(), 0)
+    match data.lining_faces {
+        .Some(faces) => {
+            for id in faces.view_of() {
+                let qidx = id.to_u64() >> 1
+                if qidx < blocked.len() { blocked[qidx] = 1 }
+            }
+        }
+        .None => {}
+    }
+    let mut_f: u64 = 0
+    while mut_f < diag_in.len() {
+        let i = 6 * mut_f
+        let j = 4 * mut_f
+        let flip = diag_in[mut_f].to_u64()
+        if data.indices[i + flip] != data.indices[i + 3] ||
+            data.indices[i + 2] != data.indices[i + 4 + flip] {
+            blocked[mut_f] = 1
+        }
+        rows[j] = data.indices[i]
+        rows[j + 1] = data.indices[i + 1]
+        rows[j + 2] = data.indices[i + 4]
+        rows[j + 3] = data.indices[i + 5]
+        mut_f += 1
+    }
+    let pinned: Set<u64> = if fit { sf_fit_edges(data.clone()) } else { Set.new<u64>() }
+    let has_pinned = fit
+    let quads = q_in.clone()
+    let flip = diag_in.clone()
+    let mapped = data.indices.clone()
+    let changed = Set.new<u64>()
+    let used = Vec.filled<u8>(n, 0)
+    // helper local function equivalents are inlined for stateful mutations.
+
+    let first = Vec.filled<i64>(n, -1)
+    let next = Vec.filled<i64>(q_in.len(), -1)
+    let degree = Vec.filled<i64>(n, 0)
+    let qi: u64 = 0
+    while qi < q_in.len() {
+        let v = q_in[qi].to_u64()
+        if v >= n { fail Error { message: "Invalid fitted surface flow" } }
+        next[qi] = first[v]
+        first[v] = qi.to_i64()
+        degree[v] += 1
+        qi += 1
+    }
+
+    if !fit {
+        let i: u64 = 0
+        while i < q_in.len() {
+            let f = i >> 2
+            let a = q_in[sf_at(i, 1)].to_u64()
+            let c = q_in[i].to_u64()
+            let pa = sf_point(p, a)
+            let pc = sf_point(p, c)
+            let close = sf_sq(sf_sub(pa, pc)) <= 0.003 * 0.003
+            if blocked[f] == 0 && a < c && degree[a] > 3 && degree[c] > 3 && close {
+                let j = sf_edge(a, c, first.view_of(), next.view_of(), q_in.view_of())
+                if j >= 0 {
+                    let ju = j.to_u64()
+                    let g = ju >> 2
+                    let boundary_ok = (6 * f < data.head_end) == (6 * g < data.head_end)
+                    if blocked[g] == 0 && boundary_ok &&
+                        rows[i] == rows[sf_at(ju, 1)] && rows[sf_at(i, 1)] == rows[ju] {
+                        let d = (diag_in[f] ^ (i & 1).to_u8()) & 1
+                        if d == ((diag_in[g] ^ (ju & 1).to_u8()) & 1) {
+                            let shift = 1 + d.to_u64()
+                            let ring: [u64; 6] = [sf_at(i, 1), sf_at(i, 2), sf_at(i, 3),
+                                sf_at(ju, 1), sf_at(ju, 2), sf_at(ju, 3)]
+                            let ids: [u32; 6] = [q_in[ring[0]], q_in[ring[1]], q_in[ring[2]],
+                                q_in[ring[3]], q_in[ring[4]], q_in[ring[5]]]
+                            let b = ids[shift].to_u64()
+                            let e = ids[shift + 3].to_u64()
+                            let distinct = Set.new<u32>()
+                            let all_distinct = true
+                            for v in ids {
+                                if distinct.contains(v) { all_distinct = false } else { distinct.insert(v) }
+                            }
+                            if degree[b] < 5 && degree[e] < 5 && sf_edge(b, e, first.view_of(), next.view_of(), q_in.view_of()) < 0 &&
+                                sf_sq(sf_sub(sf_point(p, b), sf_point(p, e))) <= 0.003 * 0.003 &&
+                                all_distinct && used[b] == 0 && used[e] == 0 {
+                                let any_used = false
+                                for v in ids { if used[v.to_u64()] != 0 { any_used = true } }
+                                if !any_used {
+                                    let inner = [0u64, shift, 3, shift + 3]
+                                    let pts: [SFV3; 4] = [
+                                        sf_point(p, ids[inner[0]].to_u64()),
+                                        sf_point(p, ids[inner[1]].to_u64()),
+                                        sf_point(p, ids[inner[2]].to_u64()),
+                                        sf_point(p, ids[inner[3]].to_u64()),
+                                    ]
+                                    let bs: [SFV3; 4] = [
+                                        sf_point(base, ids[inner[0]].to_u64()),
+                                        sf_point(base, ids[inner[1]].to_u64()),
+                                        sf_point(base, ids[inner[2]].to_u64()),
+                                        sf_point(base, ids[inner[3]].to_u64()),
+                                    ]
+                                    let tex_pts = Vec.with_capacity<SFV3>(4)
+                                    let tex_ok = true
+                                    for idx in inner {
+                                        let rv = rows[ring[idx]].to_u64()
+                                        match sf_tex(uv, rv) {
+                                            .Some(v) => tex_pts.push(v),
+                                            .None => tex_ok = false,
+                                        }
+                                    }
+                                    if tex_ok && sf_accepts(pts, bs, tex_pts.view_of(), false) {
+                                        let c0: [u64; 4] = [
+                                            ring[(shift) % 6], ring[(shift + 1) % 6],
+                                            ring[(shift + 2) % 6], ring[(shift + 3) % 6],
+                                        ]
+                                        let c1: [u64; 4] = [
+                                            ring[(3 + shift) % 6], ring[(3 + shift + 1) % 6],
+                                            ring[(3 + shift + 2) % 6], ring[(3 + shift + 3) % 6],
+                                        ]
+                                        let cell_ok = sf_cell_ok(c0, q_in.view_of(), p.view_of(), base.view_of(), uv.view_of(), rows.view_of()) &&
+                                            sf_cell_ok(c1, q_in.view_of(), p.view_of(), base.view_of(), uv.view_of(), rows.view_of())
+                                        if cell_ok {
+                                            let q0: [u32; 4] = [q_in[c0[0]], q_in[c0[1]], q_in[c0[2]], q_in[c0[3]]]
+                                            let r0: [u32; 4] = [rows[c0[0]], rows[c0[1]], rows[c0[2]], rows[c0[3]]]
+                                            let q1: [u32; 4] = [q_in[c1[0]], q_in[c1[1]], q_in[c1[2]], q_in[c1[3]]]
+                                            let r1: [u32; 4] = [rows[c1[0]], rows[c1[1]], rows[c1[2]], rows[c1[3]]]
+                                            for k in 0..4 {
+                                                quads[4 * f + k] = q0[k]
+                                                rows[4 * f + k] = r0[k]
+                                            }
+                                            flip[f] = d
+                                            changed.insert(f)
+                                            blocked[f] = 1
+                                            for k in 0..4 {
+                                                quads[4 * g + k] = q1[k]
+                                                rows[4 * g + k] = r1[k]
+                                            }
+                                            flip[g] = d
+                                            changed.insert(g)
+                                            blocked[g] = 1
+                                            for v in ids { used[v.to_u64()] = 1 }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            i += 1
+        }
+    }
+    let rotations = Vec.new<u32>()
+    let f2: u64 = 0
+    while f2 < diag_in.len() {
+        if blocked[f2] != 0 { f2 += 1; continue }
+        let i = 4 * f2 + diag_in[f2].to_u64()
+        let a = quads[i].to_u64()
+        let b = quads[sf_at(i, 1)].to_u64()
+        let c = quads[sf_at(i, 2)].to_u64()
+        let d = quads[sf_at(i, 3)].to_u64()
+        let small_ac = sf_sq(sf_sub(sf_point(p, a), sf_point(p, c))) <= 0.003 * 0.003
+        let small_bd = sf_sq(sf_sub(sf_point(p, b), sf_point(p, d))) <= 0.003 * 0.003
+        if !small_ac || !small_bd || used[a] != 0 || used[b] != 0 || used[c] != 0 || used[d] != 0 ||
+            sf_edge(b, d, first.view_of(), next.view_of(), q_in.view_of()) >= 0 || sf_is_fixed(pinned, has_pinned, n, a, c) {
+            f2 += 1
+            continue
+        }
+        if fit && 6 * f2 < data.head_end && (sf_point(base, a).z >= 2.59 ||
+            sf_point(base, b).z >= 2.59 || sf_point(base, c).z >= 2.59 || sf_point(base, d).z >= 2.59) {
+            f2 += 1
+            continue
+        }
+        let bal_ac = sf_sq(sf_sub(sf_point(p, a), sf_point(p, c))) <= 0.0025 * 0.0025
+        let bal_bd = sf_sq(sf_sub(sf_point(p, b), sf_point(p, d))) <= 0.0025 * 0.0025
+        let balanced = fit && bal_ac && bal_bd
+        let pts: [SFV3; 4] = [sf_point(p, a), sf_point(p, b), sf_point(p, c), sf_point(p, d)]
+        let bs: [SFV3; 4] = [sf_point(base, a), sf_point(base, b), sf_point(base, c), sf_point(base, d)]
+        let tex_pts = Vec.with_capacity<SFV3>(4)
+        let tex_ok = true
+        for k in 0..4 {
+            let row = rows[sf_at(i, k)].to_u64()
+            match sf_tex(uv, row) {
+                .Some(v) => tex_pts.push(v),
+                .None => tex_ok = false,
+            }
+        }
+        if !tex_ok || !sf_accepts(pts, bs, tex_pts.view_of(), balanced) {
+            f2 += 1
+            continue
+        }
+        if fit {
+            rotations.push(a.to_u32())
+            rotations.push(c.to_u32())
+            rotations.push(b.to_u32())
+            rotations.push(d.to_u32())
+        }
+        flip[f2] = flip[f2] ^ 1
+        changed.insert(f2)
+        f2 += 1
+    }
+    let result = triangulate(quads.view_of(), flip.view_of())?
+    for f in changed.items_view() {
+        let fu = f
+        let start = 4 * fu
+        for j in 6 * fu..6 * fu + 6 {
+            let k: Option<u64> = .None
+            for slot in 0..4 {
+                if k.is_none() && quads[start + slot].to_u64() == result[j].to_u64() { k = .Some(slot) }
+            }
+            let mapped_idx = match k {
+                .Some(slot) => rows[start + slot],
+                .None => fail Error { message: "Invalid reconnected material corner" },
+            }
+            mapped[j] = mapped_idx
+            let bracket = mapped_idx.to_u64()
+            if bracket >= data.base_index.len() || data.base_index[bracket].to_u64() != result[j].to_u64() {
+                fail Error { message: "Invalid reconnected material corner" }
+            }
+        }
+    }
+    let out = SurfaceFlowOutput {
+        quads: quads,
+        diagonal: flip,
+        triangles: result,
+        indices: mapped,
+        chart_source: SurfaceChartSource {
+            quads: q_in.clone(),
+            triangles: data.triangles.clone(),
+            indices: data.indices.clone(),
+        },
+        edge_rotations: .None,
+    }
+    if fit {
+        out.edge_rotations = .Some(rotations.clone())
+        sf_pair_quads(data.clone(), mut out, blocked.view_of(), p.view_of(), base.view_of(), uv.view_of(), rows.view_of())?
+    }
+    return .Some(out)
+}
+
+// Pair-quad alternating walks, using an explicit stack instead of the
+// recursive visitor in JS. All state arrays mirror the source layout.
+priv fn sf_pair_quads(data: SurfaceFlowInput, mut out: SurfaceFlowOutput, blocked: [u8],
+                      p: [f32], base: [f32], uv: [f32], rows: [u32]) -> () fails { Error } {
+    let n = data.vertex_count
+    let head_end = data.head_end
+    let t = out.triangles.clone()
+    let m = out.indices.clone()
+    let count = t.len() / 3
+    let quads_n = out.quads.len() / 4
+    let first = Vec.filled<i64>(n, -1)
+    let link = Vec.filled<i64>(t.len(), -1)
+    let degree = Vec.filled<i64>(n, 0)
+    for v in out.quads.view_of() {
+        let vu = v.to_u64()
+        if vu >= n { fail Error { message: "Invalid fitted surface flow" } }
+        degree[vu] += 1
+    }
+    let opposite = Vec.filled<i64>(t.len(), -1)
+    let choices = Vec.filled<u64>(count, 0)
+    let i: u64 = 0
+    while i < t.len() {
+        let f = i / 3
+        if blocked[f >> 1] == 0 {
+            let a = t[i]
+            let c = t[sf_next(i)]
+            let j = if c.to_u64() < first.len() { first[c.to_u64()] } else { -1 }
+            while j >= 0 {
+                if t[sf_next(j.to_u64())] == a {
+                    let ju = j.to_u64()
+                    let g = ju / 3
+                    if (f >> 1) == (g >> 1) || (i < head_end) != (ju < head_end) ||
+                        m[i] != m[sf_next(ju)] || m[sf_next(i)] != m[ju] {
+                        break
+                    }
+                    let ring: [u64; 4] = [i, sf_prev(ju), sf_next(i), sf_prev(i)]
+                    let ids: [u32; 4] = [t[ring[0]], t[ring[1]], t[ring[2]], t[ring[3]]]
+                    let chart: [u32; 4] = [m[ring[0]], m[ring[1]], m[ring[2]], m[ring[3]]]
+                    let valid = true
+                    let pts: [SFV3; 4] = [sf_v(0.0, 0.0, 0.0); 4]
+                    let bs: [SFV3; 4] = [sf_v(0.0, 0.0, 0.0); 4]
+                    let cs: [SFV3; 4] = [sf_v(0.0, 0.0, 0.0); 4]
+                    for k in 0..4 {
+                        pts[k] = sf_point(p, ids[k].to_u64())
+                        bs[k] = sf_point(base, ids[k].to_u64())
+                        match sf_tex(uv, chart[k].to_u64()) {
+                            .Some(v) => cs[k] = v,
+                            .None => valid = false,
+                        }
+                    }
+                    if valid && !(sf_convex(pts, 0.16) && sf_convex(bs, 0.16) && sf_convex(cs, 0.05)) {
+                        valid = false
+                    }
+                    if valid {
+                        opposite[i] = j
+                        opposite[ju] = i.to_i64()
+                        choices[f] += 1
+                        choices[g] += 1
+                    }
+                    break
+                }
+                j = link[j.to_u64()]
+            }
+            link[i] = first[a.to_u64()]
+            first[a.to_u64()] = i.to_i64()
+        }
+        i += 1
+    }
+    let dead = Vec.new<u64>()
+    let done = Vec.filled<u8>(quads_n, 0)
+    let f: u64 = 0
+    while f < count {
+        if choices[f] == 0 { dead.push(f >> 1) }
+        f += 1
+    }
+    let di: u64 = 0
+    while di < dead.len() {
+        let q = dead[di]
+        di += 1
+        if done[q] != 0 { continue }
+        done[q] = 1
+        for ci in q * 6..q * 6 + 6 {
+            let j = opposite[ci]
+            if j < 0 { continue }
+            opposite[j.to_u64()] = -1
+            let g = j.to_u64() / 3
+            choices[g] -= 1
+            if choices[g] == 0 { dead.push(g >> 1) }
+        }
+    }
+    let trail = Vec.new<u64>()
+    let steps: u64 = 0
+    // Explicit stack frame: f, next_i, end_i, and start stored per visit.
+    let stack_f = Vec.new<u64>()
+    let stack_i = Vec.new<u64>()
+    let stack_end = Vec.new<u64>()
+    let path = Vec.filled<u8>(quads_n, 0)
+    let seen = Vec.filled<u64>(count, 0)
+    let delta = Vec.filled<i64>(n, 0)
+    let touched = Vec.new<u64>()
+    let root: u64 = 0
+    while root < count {
+        if done[root >> 1] != 0 { root += 1; continue }
+        steps = 0
+        // enter root
+        let can_enter = done[root >> 1] == 0 && path[root >> 1] == 0 &&
+            seen[root] != root + 1 && trail.len() <= 128
+        if !can_enter { root += 1; continue }
+        steps += 1
+        if steps > 1024 { root += 1; continue }
+        seen[root] = root + 1
+        path[root >> 1] = 1
+        stack_f.clear()
+        stack_i.clear()
+        stack_end.clear()
+        stack_f.push(root)
+        stack_i.push(root * 3)
+        stack_end.push(root * 3 + 3)
+        let success = false
+        while stack_f.len() > 0 {
+            let top = stack_f.len() - 1
+            if stack_i[top] >= stack_end[top] {
+                let finished_f = stack_f.pop() ?? 0
+                let _a = stack_i.pop() ?? 0
+                let _b = stack_end.pop() ?? 0
+                path[finished_f >> 1] = 0
+                if stack_f.len() > 0 { let _p = trail.pop() ?? 0 }
+                continue
+            }
+            let ci = stack_i[top]
+            stack_i[top] = ci + 1
+            let j = opposite[ci]
+            if j < 0 { continue }
+            trail.push(ci)
+            let g = (j.to_u64() / 3) ^ 1
+            if g == root {
+                // acceptable()
+                touched.clear()
+                for edge_i in trail.view_of() {
+                    let qf = edge_i / 6
+                    let k = qf * 4 + out.diagonal[qf].to_u64()
+                    let a = out.quads[k]
+                    let b = out.quads[k + 2]
+                    let c = t[edge_i]
+                    let d = t[sf_next(edge_i)]
+                    delta[a.to_u64()] += 1
+                    delta[b.to_u64()] += 1
+                    delta[c.to_u64()] -= 1
+                    delta[d.to_u64()] -= 1
+                    touched.push(a.to_u64())
+                    touched.push(b.to_u64())
+                    touched.push(c.to_u64())
+                    touched.push(d.to_u64())
+                }
+                let ok = true
+                for vu in touched.view_of() {
+                    if delta[vu] != 0 {
+                        let nv = degree[vu] + delta[vu]
+                        if !(nv >= 3 && nv <= 6) { ok = false }
+                    }
+                }
+                for vu in touched.view_of() {
+                    if ok { degree[vu] += delta[vu] }
+                    delta[vu] = 0
+                }
+                if ok {
+                    success = true
+                    break
+                }
+                let _p = trail.pop() ?? 0
+            } else {
+                let enter = done[g >> 1] == 0 && path[g >> 1] == 0 &&
+                    seen[g] != root + 1 && trail.len() <= 128
+                if !enter { let _p = trail.pop() ?? 0; continue }
+                steps += 1
+                if steps > 1024 { let _p = trail.pop() ?? 0; continue }
+                seen[g] = root + 1
+                path[g >> 1] = 1
+                stack_f.push(g)
+                stack_i.push(g * 3)
+                stack_end.push(g * 3 + 3)
+            }
+        }
+        if success {
+            for edge_i in trail.view_of() {
+                let j = opposite[edge_i]
+                let q = edge_i / 6
+                done[q] = 1
+                let ring: [u64; 4] = [sf_next(edge_i), sf_prev(edge_i),
+                    edge_i, sf_prev(j.to_u64())]
+                for k in 0..4 { out.quads[4 * q + k] = t[ring[k]] }
+                out.diagonal[q] = 0
+                let seq: [u64; 6] = [sf_next(edge_i), sf_prev(edge_i),
+                    edge_i, sf_next(edge_i), edge_i, sf_prev(j.to_u64())]
+                let k = 6 * q
+                for c in seq {
+                    out.triangles[k] = t[c]
+                    out.indices[k] = m[c]
+                    k += 1
+                }
+            }
+            trail.clear()
+        }
+        root += 1
+    }
+    let _ = rows
+    let _ = data
+}

@@ -1,0 +1,458 @@
+// Port of src/dynamics/calf-contact.js
+namespace humanoit.calf
+
+const CONTACT_MODULUS: f64 = 48e6
+
+@derive(Copy, Eq)
+pub enum ContactError {
+    ProbeOutsideCalf
+}
+
+@derive(Copy, std.Json)
+pub struct ProbeInput {
+    pub origin: Vec3
+    pub axis: Vec3
+    pub radius: f64
+    pub force: Option<f64> = .None
+    pub depth: Option<f64> = .None
+}
+
+@derive(Copy, std.Json)
+pub struct Obstacle {
+    pub a: Vec3
+    pub b: Option<Vec3> = .None
+    pub axis: Option<Vec3> = .None
+    pub radius: f64 = 0.0
+    pub normal: Option<Vec3> = .None
+    pub friction: f64 = 0.0
+    pub modulus: Option<f64> = .None
+    pub delta: Option<Vec3> = .None
+}
+
+pub struct ContactPoint {
+    pub p: Vec3
+    pub k: u64
+    pub ids: Vec<u64>
+    pub w: Vec<f64>
+    pub area: f64
+}
+
+@derive(Copy)
+pub struct ShearState {
+    pub u: f64
+    pub v: f64
+    pub z: f64
+    pub r: f64
+    pub s: f64
+    pub t: f64
+    pub load: f64
+}
+
+pub struct ContactPrevious {
+    pub has: bool
+    pub depth: f64
+    pub patches: Vec<Map<u64, ShearState>>
+}
+
+pub fn empty_contact_previous() -> ContactPrevious {
+    ContactPrevious { has: false, depth: 0.0, patches: [] }
+}
+
+pub struct ContactCandidate {
+    pub pair: u64
+    pub p: Vec3
+    pub ids: Vec<u64>
+    pub w: Vec<f64>
+    pub area: f64
+    pub k: u64
+}
+
+pub struct ShearEntry {
+    pub u: f64
+    pub v: f64
+    pub z: f64
+    pub r: f64
+    pub s: f64
+    pub t: f64
+    pub load: f64
+    pub candidate: u64
+}
+
+pub struct ActiveContact {
+    pub a: Vec3
+    pub b: Option<Vec3>
+    pub axis: Vec3
+    pub normal: Option<Vec3>
+    pub radius: f64
+    pub friction: f64
+    pub modulus: Option<f64>
+    pub delta: Vec3
+    pub probe: bool
+    pub dx: f64
+    pub dy: f64
+    pub dz: f64
+    pub inv: f64
+    pub candidates: Vec<ContactCandidate>
+    pub shear: Vec<ShearEntry>
+}
+
+pub struct ContactModel {
+    pub contacts: Vec<ActiveContact>
+    pub force: f64
+    pub initial: f64
+    pub compliance: f64
+}
+
+pub struct ContactReaction {
+    pub force: Vec3
+    pub center: Vec3
+}
+
+pub struct ContactReport {
+    pub depth: f64
+    pub force: f64
+    pub reactions: Vec<ContactReaction>
+    pub peak: f64
+    pub overlap: f64
+    pub patches: Vec<Map<u64, ShearState>>
+    pub center: Option<Vec3>
+}
+
+pub fn empty_contact_report() -> ContactReport {
+    ContactReport {
+        depth: 0.0, force: 0.0, reactions: [], peak: 0.0, overlap: 0.0,
+        patches: [], center: .None,
+    }
+}
+
+pub fn bind_contact(
+    points: [ContactPoint],
+    count: u64,
+    probe: Option<ProbeInput>,
+    obstacles: [Obstacle],
+    previous: ContactPrevious
+) -> ContactModel fails { ContactError } {
+    let active: Vec<ActiveContact> = []
+    let force = 0.0
+    let initial = 0.0
+    let compliance = 0.0
+    for c in obstacles {
+        let axis = c.axis ?? v3(0.0, 0.0, 0.0)
+        let delta = c.delta ?? v3(0.0, 0.0, 0.0)
+        active.push(ActiveContact {
+            a: c.a, b: c.b, axis, normal: c.normal, radius: c.radius,
+            friction: c.friction, modulus: c.modulus, delta, probe: false,
+            dx: 0.0, dy: 0.0, dz: 0.0, inv: 1.0, candidates: [], shear: [],
+        })
+    }
+    if probe is .Some(p) {
+        let edge = std.f64.NEG_INFINITY
+        for pair in points {
+            let dx = pair.p.x - p.origin.x
+            let dy = pair.p.y - p.origin.y
+            let dz = pair.p.z - p.origin.z
+            let along = dx * p.axis.x + dy * p.axis.y + dz * p.axis.z
+            let radial = p.radius * p.radius - (dx * dx + dy * dy + dz * dz - along * along)
+            if radial >= 0.0 {
+                let candidate = along + radial.sqrt()
+                if candidate > edge { edge = candidate }
+            }
+        }
+        if !edge.is_finite() { fail ContactError.ProbeOutsideCalf }
+        force = p.force ?? 0.0
+        let prior_depth = if previous.has { previous.depth } else { 0.0 }
+        initial = p.depth ?? prior_depth
+        let comp: f64 = if p.depth.is_none() { 1.0 / 16000.0 } else { 0.0 }
+        compliance = comp
+        active.push(ActiveContact {
+            a: v3(
+                p.origin.x + p.axis.x * edge,
+                p.origin.y + p.axis.y * edge,
+                p.origin.z + p.axis.z * edge,
+            ),
+            b: .None,
+            axis: p.axis,
+            normal: .None,
+            radius: p.radius,
+            friction: 0.0,
+            modulus: .None,
+            delta: v3(0.0, 0.0, 0.0),
+            probe: true,
+            dx: 0.0, dy: 0.0, dz: 0.0, inv: 1.0,
+            candidates: [], shear: [],
+        })
+    }
+    let ci: u64 = 0
+    while ci < active.len() {
+        let c = active[ci]
+        let dx = if c.b is .Some(b) { b.x - c.a.x } else { 0.0 }
+        let dy = if c.b is .Some(b) { b.y - c.a.y } else { 0.0 }
+        let dz = if c.b is .Some(b) { b.z - c.a.z } else { 0.0 }
+        let len2 = dx * dx + dy * dy + dz * dz
+        let inv = 1.0 / (if len2 != 0.0 { len2 } else { 1.0 })
+        let candidates: Vec<ContactCandidate> = []
+        for pair in points {
+            let x = pair.p.x - c.a.x
+            let y = pair.p.y - c.a.y
+            let z = pair.p.z - c.a.z
+            let raw = (dx * x + dy * y + dz * z) * inv
+            let t = if raw < 0.0 { 0.0 } else if raw > 1.0 { 1.0 } else { raw }
+            let rx = x - t * dx
+            let ry = y - t * dy
+            let rz = z - t * dz
+            let limit = c.radius + 0.065
+            if c.normal.is_some() || rx * rx + ry * ry + rz * rz < limit * limit {
+                let pair_index = candidates.len()
+                candidates.push(ContactCandidate {
+                    pair: pair_index,
+                    p: pair.p, ids: pair.ids.clone(), w: pair.w.clone(),
+                    area: pair.area, k: pair.k,
+                })
+            }
+        }
+        let shear: Vec<ShearEntry> = []
+        if previous.has && c.friction > 0.0 {
+            for pair in candidates {
+                let q: Option<ShearState> = if ci < previous.patches.len() {
+                    previous.patches[ci].lookup(pair.k)
+                } else {
+                    Option.None
+                }
+                if q is .Some(sample) {
+                    let x = pair.p.x + sample.r - c.a.x
+                    let y = pair.p.y + sample.s - c.a.y
+                    let z = pair.p.z + sample.t - c.a.z
+                    let raw = (dx * x + dy * y + dz * z) * inv
+                    let h = if raw < 0.0 { 0.0 } else if raw > 1.0 { 1.0 } else { raw }
+                    let gap = if c.normal is .Some(n) {
+                        x * n.x + y * n.y + z * n.z
+                    } else {
+                        let gx = x - h * dx
+                        let gy = y - h * dy
+                        let gz = z - h * dz
+                        (gx * gx + gy * gy + gz * gz).sqrt() - c.radius
+                    }
+                    if gap <= 0.0 {
+                        shear.push(ShearEntry {
+                            u: sample.u, v: sample.v, z: sample.z,
+                            r: sample.r, s: sample.s, t: sample.t,
+                            load: sample.load, candidate: pair.pair,
+                        })
+                    }
+                }
+            }
+        }
+        let current = active[ci]
+        active[ci] = ActiveContact {
+            a: current.a, b: current.b, axis: current.axis, normal: current.normal,
+            radius: current.radius, friction: current.friction, modulus: current.modulus,
+            delta: current.delta, probe: current.probe,
+            dx, dy, dz, inv, candidates, shear,
+        }
+        ci += 1
+    }
+    let _ = count
+    ContactModel { contacts: active, force, initial, compliance }
+}
+
+/// Evaluate contact energy and accumulate its gradient. The final degree of
+/// freedom is the probe depth; finish fills the detailed report.
+pub fn contact_energy(
+    model: ContactModel,
+    x: [f64],
+    mut g: [f64],
+    finish: bool
+) -> (f64, ContactReport) {
+    let count = x.len() - 1
+    let depth = x[count]
+    let energy = -depth * model.force
+    let report = empty_contact_report()
+    if finish {
+        report.depth = depth
+        report.force = 0.0
+        report.reactions = []
+        report.peak = 0.0
+        report.overlap = 0.0
+        report.patches = []
+    }
+    g[count] = -model.force
+    let cidx: u64 = 0
+    while cidx < model.contacts.len() {
+        let c = model.contacts[cidx]
+        let fx = 0.0
+        let fy = 0.0
+        let fz = 0.0
+        let fxp = 0.0
+        let fyp = 0.0
+        let fzp = 0.0
+        let sum = 0.0
+        let patch: Map<u64, ShearState> = Map.new()
+        for entry in c.shear {
+            let pair = c.candidates[entry.candidate]
+            let l = -entry.r - c.delta.x
+            let m = -entry.s - c.delta.y
+            let n = -entry.t - c.delta.z
+            let i: u64 = 0
+            while i < 4 {
+                let k = pair.ids[i]
+                let w = pair.w[i]
+                l += w * x[k]
+                m += w * x[k + 1]
+                n += w * x[k + 2]
+                i += 1
+            }
+            let dot = entry.u * l + entry.v * m + entry.z * n
+            l -= dot * entry.u
+            m -= dot * entry.v
+            n -= dot * entry.z
+            let slip = (l * l + m * m + n * n + 1e-6).sqrt()
+            let mu = c.friction * entry.load
+            energy += mu * (slip - 0.001)
+            let k_factor = mu / slip
+            let j: u64 = 0
+            while j < 4 {
+                let k = pair.ids[j]
+                let f = k_factor * pair.w[j]
+                g[k] += f * l
+                g[k + 1] += f * m
+                g[k + 2] += f * n
+                j += 1
+            }
+            fx -= k_factor * l
+            fy -= k_factor * m
+            fz -= k_factor * n
+        }
+        for cand in c.candidates {
+            let r = 0.0
+            let s = 0.0
+            let t = 0.0
+            let j: u64 = 0
+            while j < 4 {
+                let k = cand.ids[j]
+                let w = cand.w[j]
+                r += w * x[k]
+                s += w * x[k + 1]
+                t += w * x[k + 2]
+                j += 1
+            }
+            let u = cand.p.x + r - c.a.x + c.axis.x * depth
+            let v = cand.p.y + s - c.a.y + c.axis.y * depth
+            let z = cand.p.z + t - c.a.z + c.axis.z * depth
+            let pen = 0.0
+            if c.normal is .Some(normal) {
+                pen = -(u * normal.x + v * normal.y + z * normal.z)
+                if pen <= 0.0 { continue }
+                u = normal.x
+                v = normal.y
+                z = normal.z
+            } else {
+                let raw = (c.dx * u + c.dy * v + c.dz * z) * c.inv
+                let h = if raw < 0.0 { 0.0 } else if raw > 1.0 { 1.0 } else { raw }
+                u -= h * c.dx
+                v -= h * c.dy
+                z -= h * c.dz
+                let dist = (u * u + v * v + z * z).sqrt()
+                pen = c.radius - dist
+                if pen <= 0.0 { continue }
+                if dist < 1e-9 { return (std.f64.INFINITY, report) }
+                u /= dist
+                v /= dist
+                z /= dist
+            }
+            let modulus = c.modulus ?? CONTACT_MODULUS
+            let pressure = modulus * pen
+            let load = pressure * cand.area
+            energy += 0.5 * load * pen
+            let tx = load * u
+            let ty = load * v
+            let tz = load * z
+            let m: u64 = 0
+            while m < 4 {
+                let k = cand.ids[m]
+                let w = cand.w[m]
+                g[k] -= w * tx
+                g[k + 1] -= w * ty
+                g[k + 2] -= w * tz
+                m += 1
+            }
+            g[count] -= tx * c.axis.x + ty * c.axis.y + tz * c.axis.z
+            if finish {
+                if c.friction > 0.0 {
+                    patch.insert(cand.k, ShearState { u, v, z, r, s, t, load })
+                }
+                if pressure > report.peak { report.peak = pressure }
+                if pen > report.overlap { report.overlap = pen }
+                sum += load
+                fx += tx
+                fy += ty
+                fz += tz
+                fxp += (cand.p.x + r) * load
+                fyp += (cand.p.y + s) * load
+                fzp += (cand.p.z + t) * load
+            }
+        }
+        if finish {
+            report.patches.push(patch)
+            let center = v3(
+                c.a.x - depth * c.axis.x,
+                c.a.y - depth * c.axis.y,
+                c.a.z - depth * c.axis.z,
+            )
+            let reaction_center = if sum != 0.0 {
+                v3(fxp / sum, fyp / sum, fzp / sum)
+            } else {
+                center
+            }
+            report.reactions.push(ContactReaction {
+                force: v3(fx, fy, fz),
+                center: reaction_center,
+            })
+            if c.probe {
+                report.center = .Some(center)
+                report.force = -(fx * c.axis.x + fy * c.axis.y + fz * c.axis.z)
+            }
+        }
+        cidx += 1
+    }
+    (energy, report)
+}
+
+/// Push displayed surface points out of every active contact volume.
+pub fn contact_surface(
+    model: ContactModel,
+    p: Vec3,
+    r: f64,
+    s: f64,
+    t: f64,
+    depth: f64
+) -> (f64, f64, f64) {
+    let out_r = r
+    let out_s = s
+    let out_t = t
+    for c in model.contacts {
+        let u = p.x + out_r - c.a.x + c.axis.x * depth
+        let v = p.y + out_s - c.a.y + c.axis.y * depth
+        let z = p.z + out_t - c.a.z + c.axis.z * depth
+        if c.normal is .Some(normal) {
+            let raw = normal.x * u + normal.y * v + normal.z * z
+            let q = if raw < 0.0 { raw } else { 0.0 }
+            out_r -= normal.x * q
+            out_s -= normal.y * q
+            out_t -= normal.z * q
+        } else {
+            let raw = (c.dx * u + c.dy * v + c.dz * z) * c.inv
+            let h = if raw < 0.0 { 0.0 } else if raw > 1.0 { 1.0 } else { raw }
+            u -= h * c.dx
+            v -= h * c.dy
+            z -= h * c.dz
+            let length = (u * u + v * v + z * z).sqrt()
+            let denom = if length != 0.0 { length } else { 1.0 }
+            let raw_q = c.radius / denom - 1.0
+            let q = if raw_q > 0.0 { raw_q } else { 0.0 }
+            out_r += u * q
+            out_s += v * q
+            out_t += z * q
+        }
+    }
+    (out_r, out_s, out_t)
+}

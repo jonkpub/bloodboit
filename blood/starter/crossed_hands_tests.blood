@@ -1,0 +1,171 @@
+// Port of src/content/crossed-hands.js
+namespace humanoit.starter
+
+priv fn ct_identity() -> HandIdentity {
+    let left_digits = Map.new<str, f64>()
+    left_digits.insert("wristWidth", 50.0)
+    left_digits.insert("grip", 120.0)
+    let right_digits = Map.new<str, f64>()
+    right_digits.insert("wristDepth", -30.0)
+    let left_detail = Map.new<str, f64>()
+    left_detail.insert("tendon", 999.0)
+    HandIdentity {
+        version: 1,
+        left: HandIdentitySide { digits: left_digits, detail: .Some(left_detail) },
+        right: HandIdentitySide { digits: right_digits, detail: .None },
+    }
+}
+
+test "crossed hands matches the source pose, look, camera and applied identity" {
+    let state = crossed_hands()?
+    assert state.name == "Crossed hands"
+    assert state.pose == "a"
+    assert state.angles.len() == 8
+    assert state.angles.get("clavicle_l")?[2] == -15.88158
+    assert state.angles.get("upperarm_r")?[0] == 46.76884
+    assert state.angles.get("hand_r")?[2] == -22.25416
+    assert !state.look.clothing
+    assert state.look.skin == "#eed9db"
+    assert state.look.skinLibrary == "porcelain"
+    assert state.look.light == "daylight"
+    assert state.look.keyTarget[0] == -0.104791 && state.look.keyTarget[2] == 0.305599
+    assert state.look.keySpot && state.look.fillSpot && state.look.rimIndependent
+    assert state.look.polishStrip && !state.look.floor
+    assert state.look.backdrop == "#030304"
+    assert state.look.handDetail is .Some(_)
+    let camera = state.camera
+    assert camera.focal == 42.941243 && camera.near == 0.8
+    assert state.viewpoint.crop == "handPair" && state.viewpoint.side == "both"
+    assert state.viewpoint.gate == 0.5632458233890215
+    assert state.viewpoint.depth == 0.116439
+    assert state.viewpoint.position[0] == 0.0881941
+    assert state.viewpoint.up[2] == -0.2484432
+    assert state.digits.left.len() == 142
+    assert state.digits.right.len() == 142
+    let encoded = std.json.encode(state)
+    assert encoded.contains("\"name\":\"Crossed hands\"")
+    assert encoded.contains("\"clavicle_l\":[2.94643,3.29374,-15.88158]")
+    let roundtrip = std.json.decode<CrossedState>(encoded)?
+    assert std.json.encode(roundtrip) == encoded
+}
+
+test "apply_hands validates sides, versions, keys and clamps values" {
+    let invalid_side = try {
+        let _ = apply_hands(HandState {}, built_in_hands()[0].identity.clone(), "middle", true)?
+        false
+    } catch {
+        HandError.InvalidIdentity => false,
+        HandError.UnsupportedVersion => false,
+        HandError.InvalidSide => true,
+    }
+    assert invalid_side
+    let bad_version = HandIdentity {
+        version: 2,
+        left: HandIdentitySide {}, right: HandIdentitySide {},
+    }
+    let version_message = try {
+        let _ = validate_hand_identity(bad_version)?
+        ""
+    } catch {
+        HandError.UnsupportedVersion => "Unsupported hand identity version.",
+        HandError.InvalidIdentity => "Invalid hand identity.",
+        HandError.InvalidSide => "Choose left, right or both hands.",
+    }
+    assert version_message == "Unsupported hand identity version."
+    let bad_digits = Map.new<str, f64>()
+    bad_digits.insert("constructor", 1.0)
+    let unknown_digit = HandIdentity {
+        version: 1,
+        left: HandIdentitySide { digits: bad_digits, detail: .None },
+        right: HandIdentitySide {},
+    }
+    let digit_error = try {
+        let _ = validate_hand_identity(unknown_digit)?
+        false
+    } catch {
+        HandError.InvalidIdentity => true,
+        HandError.UnsupportedVersion => false,
+        HandError.InvalidSide => false,
+    }
+    assert digit_error
+    let bad_detail = Map.new<str, f64>()
+    bad_detail.insert("nope", 1.0)
+    let unknown_detail = HandIdentity {
+        version: 1,
+        left: HandIdentitySide { detail: .Some(bad_detail) },
+        right: HandIdentitySide {},
+    }
+    let detail_error = try {
+        let _ = validate_hand_identity(unknown_detail)?
+        false
+    } catch {
+        HandError.InvalidIdentity => true,
+        HandError.UnsupportedVersion => false,
+        HandError.InvalidSide => false,
+    }
+    assert detail_error
+
+    let checked = validate_hand_identity(ct_identity())?
+    assert checked.left.digits.get("wristWidth")? == 20.0
+    assert checked.left.digits.get("grip")? == 100.0
+    assert checked.right.digits.get("wristDepth")? == -15.0
+    assert checked.left.detail is .Some(_)
+    let left_detail = checked.left.detail ?? Map.new<str, f64>()
+    assert left_detail.get("tendon")? == 150.0
+    assert left_detail.get("veinPattern")? == 50.0
+    assert left_detail.len() == 33
+    assert checked.right.detail is .None
+}
+
+test "apply_hands honours pose selection, shared legacy controls and detail removal" {
+    let identity = ct_identity()
+    let pose_state = apply_hands(HandState {}, identity, "left", true)?
+    assert pose_state.digits.left.get("wristWidth")? == 20.0
+    assert pose_state.digits.left.get("grip")? == 100.0
+    assert pose_state.digits.right.len() == 0
+    assert pose_state.look.handDetail is .Some(_)
+    let pairs = pose_state.look.handDetail ?? HandDetailPair {}
+    assert pairs.left.get("tendon")? == 150.0
+    assert pairs.right.len() == 0
+
+    let anatomy_state = apply_hands(HandState {}, identity, "both", false)?
+    assert anatomy_state.digits.left.get("wristWidth")? == 20.0
+    assert anatomy_state.digits.left.lookup("grip") is .None
+    assert anatomy_state.digits.right.get("wristDepth")? == -15.0
+    assert anatomy_state.look.handDetail is .Some(_)
+    let anatomy_pairs = anatomy_state.look.handDetail ?? HandDetailPair {}
+    assert anatomy_pairs.left.len() == 33
+    assert anatomy_pairs.right.len() == 0
+
+    let shared = Map.new<str, f64>()
+    shared.insert("grip", 77.0)
+    let base = HandState { digits: HandDigits { shared } }
+    let with_shared = apply_hands(base, identity, "left", true)?
+    assert with_shared.digits.left.get("grip")? == 100.0
+    let missing_grip = HandIdentity {
+        version: 1,
+        left: HandIdentitySide { digits: Map.new<str, f64>(), detail: .None },
+        right: HandIdentitySide { digits: Map.new<str, f64>(), detail: .None },
+    }
+    let from_shared = apply_hands(with_shared, missing_grip, "left", true)?
+    assert from_shared.digits.left.get("grip")? == 0.0
+    assert from_shared.digits.left.lookup("wristWidth") is .None
+
+    let removed = apply_hands(pose_state, missing_grip, "left", true)?
+    assert removed.look.handDetail is .None
+}
+
+test "apply_hands removes only the requested side detail and keeps siblings" {
+    let crossed = crossed_hands()?
+    let state = HandState { digits: HandDigits {}, look: HandLook { handDetail: crossed.look.handDetail.clone() } }
+    let no_left_detail = HandIdentity {
+        version: 1,
+        left: HandIdentitySide { digits: Map.new<str, f64>(), detail: .None },
+        right: HandIdentitySide { digits: Map.new<str, f64>(), detail: .None },
+    }
+    let half = apply_hands(state, no_left_detail, "left", false)?
+    assert half.look.handDetail is .Some(_)
+    let pair = half.look.handDetail ?? HandDetailPair {}
+    assert pair.left.len() == 0
+    assert pair.right.len() == 33
+}

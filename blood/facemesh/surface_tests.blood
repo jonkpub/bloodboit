@@ -1,0 +1,123 @@
+// Port of src/character/surface.js tests
+namespace humanoit.facemesh
+
+priv fn surf_test_u32(xs: [f64]) -> Vec<u32> {
+    let v = Vec.with_capacity<u32>(xs.len())
+    for x in xs { v.push(x.to_u32()) }
+    v
+}
+
+priv fn surf_test_f32(xs: [f64]) -> Vec<f32> {
+    let v = Vec.with_capacity<f32>(xs.len())
+    for x in xs { v.push(x.to_f32()) }
+    v
+}
+
+priv fn surf_test_push_u32(mut out: Vec<u8>, value: u32) {
+    out.push_byte((value & 255).to_u8())
+    out.push_byte(((value >> 8) & 255).to_u8())
+    out.push_byte(((value >> 16) & 255).to_u8())
+    out.push_byte(((value >> 24) & 255).to_u8())
+}
+
+test "triangulate honours each quad diagonal bit" {
+    let quads = surf_test_u32([0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0])
+    let diag = Vec.with_capacity<u8>(2)
+    diag.push(0)
+    diag.push(1)
+    match try triangulate(quads.view_of(), diag.view_of()) {
+        .Ok(out) => {
+            assert out.view_of() == [0, 1, 2, 0, 2, 3, 4, 5, 7, 5, 6, 7]
+        }
+        .Err(_) => assert false,
+    }
+    let bad = surf_test_u32([0.0, 1.0, 2.0])
+    match try triangulate(bad.view_of(), diag.view_of()) {
+        .Ok(_) => assert false,
+        .Err(err) => assert err.message == "Invalid quad count",
+    }
+}
+
+test "split lining duplicates shared seam rows without moving triangle corners" {
+    let indices = surf_test_u32([0.0, 1.0, 2.0, 0.0, 2.0, 3.0])
+    let uv = surf_test_f32([0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0])
+    let base = surf_test_u32([0.0, 1.0, 2.0, 3.0])
+    let data = LayoutData { indices: indices.clone(), base_index: base.clone(), uv: uv.clone() }
+    match try split_lining(mut data, [1]) {
+        .Ok(_) => {}
+        .Err(_) => assert false,
+    }
+    let mapped = data.indices.clone()
+    assert mapped.view_of() == [0, 1, 2, 4, 5, 3]
+    let rows = data.base_index.clone()
+    assert rows.len() == 6
+    for pos in 0..6 {
+        let r = mapped[pos].to_u64()
+        assert rows[r] == indices[pos]
+    }
+    // original corners remain unchanged after remap
+    assert indices.view_of() == [0, 1, 2, 0, 2, 3]
+    let lining = match data.lining { .Some(l) => l.clone(), .None => Vec.new<u8>() }
+    assert lining.view_of() == [0, 0, 0, 1, 1, 1]
+    assert data.tile_uv.len() == 12
+    for row in 0..6 {
+        let orig = rows[row].to_u64()
+        assert data.tile_uv[2 * row] == uv[2 * orig]
+        assert data.tile_uv[2 * row + 1] == uv[2 * orig + 1]
+    }
+    let bad = LayoutData { indices: surf_test_u32([0.0, 1.0, 2.0, 0.0, 2.0, 3.0]), base_index: base.clone(), uv: uv.clone() }
+    match try split_lining(mut bad, [2]) {
+        .Ok(_) => assert false,
+        .Err(err) => assert err.message == "Invalid oral material face",
+    }
+}
+
+test "apply layout decodes combined chart bytes and rejects corrupt correspondence" {
+    let base = surf_test_u32([0.0, 1.0, 2.0, 3.0])
+    let indices = surf_test_u32([0.0, 1.0, 2.0, 0.0, 2.0, 3.0])
+    let uv = surf_test_f32([0.0, 0.0, 2.0, 0.0, 1.0, 1.0, 0.0, 1.0])
+    let source = surf_test_u32([0.0, 1.0, 2.0, 3.0])
+    let native = surf_test_f32([0.0, 0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 3.5])
+    let bytes = Vec.new<u8>()
+    for v in indices.view_of() { surf_test_push_u32(mut bytes, v) }
+    for v in source.view_of() { surf_test_push_u32(mut bytes, v) }
+    for v in native.view_of() { surf_test_push_u32(mut bytes, std.f32.to_bits(v)) }
+    let data = LayoutData { indices: indices.clone(), base_index: base.clone(), uv: uv.clone() }
+    match try apply_layout(mut data, bytes.view_of()) {
+        .Ok(_) => {}
+        .Err(_) => assert false,
+    }
+    assert data.base_index.len() == 4
+    assert data.indices.view_of() == [0, 1, 2, 0, 2, 3]
+    assert data.uv.len() == 8
+    for i in 0..8 { assert data.uv[i] == native[i] }
+    for i in 0..4 {
+        assert data.tile_uv[2 * i] == (uv[2 * i].to_f64() * 0.5).to_f32()
+        assert data.tile_uv[2 * i + 1] == uv[2 * i + 1]
+    }
+    match data.original_layout {
+        .Some(orig) => {
+            assert orig.indices.view_of() == indices.view_of()
+            assert orig.source.len() == 4
+        }
+        .None => assert false,
+    }
+
+    let bad_bytes = bytes.clone()
+    bad_bytes[0] = 3
+    bad_bytes[1] = 232
+    bad_bytes[2] = 3
+    bad_bytes[3] = 0
+    let fresh = LayoutData { indices: indices.clone(), base_index: base.clone(), uv: uv.clone() }
+    match try apply_layout(mut fresh, bad_bytes.view_of()) {
+        .Ok(_) => assert false,
+        .Err(err) => assert err.message == "Layout changed triangle correspondence",
+    }
+    let short = Vec.with_capacity<u8>(bytes.len() - 1)
+    for i in 0..bytes.len() - 1 { short.push(bytes[i]) }
+    let fresh2 = LayoutData { indices: indices.clone(), base_index: base.clone(), uv: uv.clone() }
+    match try apply_layout(mut fresh2, short.view_of()) {
+        .Ok(_) => assert false,
+        .Err(err) => assert err.message == "Invalid layout size",
+    }
+}

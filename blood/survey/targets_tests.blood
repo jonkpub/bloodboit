@@ -1,0 +1,123 @@
+// Port of src/survey/targets.js
+// Tests against the JS reference.
+
+namespace humanoit.survey
+
+test "targets: sources and all 50 AIST rows keep their metadata" {
+    let src = sources()
+    assert src.statistics == "https://www.airc.aist.go.jp/dhrt/97-98_Statistics.pdf#page=2"
+    assert src.definitions == "https://www.airc.aist.go.jp/dhrt/97-98_ListOfMeasurement.pdf"
+    let rows = raw_rows()
+    assert rows.len() == 50
+    let seen = Map.new<u64, bool>()
+    let unsupported: u64 = 0
+    for r in rows {
+        assert !seen.contains(r.id)
+        seen.insert(r.id, true)
+        if r.status == "unsupported" { unsupported += 1 }
+    }
+    assert unsupported == 8
+    assert rows[2].id == 12 && rows[2].key == "height" && rows[2].unit == "mm"
+    assert rows[2].p5 == 1511.6 && rows[2].median == 1581.0 && rows[2].p95 == 1668.1
+    assert rows[42].id == 67 && rows[42].unit == "deg" && rows[42].p5 == 73.5
+    assert rows[46].key == "skinfold99" && rows[46].unit == "log"
+}
+
+test "targets: default height targets match the JS interpolation" {
+    let targets = survey_targets(TargetOptions {})?
+    assert targets.lookup(99) == .Some(.None)
+    assert targets.lookup(6) == .Some(.None)
+    assert targets.value(12) == .Some(1540.0)
+    let v62 = targets.value(62)
+    assert v62.is_some()
+    if v62 is .Some(v) { assert (v - 772.5979827089337).abs() < 1e-8 }
+    let v70 = targets.value(70)
+    if v70 is .Some(v) { assert (v - 54.04610951008646).abs() < 1e-8 }
+    assert targets.value(67) == .Some(78.0)
+    let rows = raw_rows()
+    let t = (1540.0 - 1511.6) / (1581.0 - 1511.6)
+    for r in rows {
+        if r.status == "unsupported" {
+            assert targets.value(r.id).is_none()
+            continue
+        }
+        let expected = if r.unit == "deg" {
+            r.median
+        } else {
+            r.p5 + (r.median - r.p5) * t
+        }
+        let actual = targets.value(r.id)
+        assert actual.is_some()
+        if actual is .Some(v) { assert (v - expected).abs() < 1e-8 }
+    }
+}
+
+test "targets: percentiles round-trip p5, median and p95" {
+    let rows = raw_rows()
+    for p in [5.0f64, 50.0, 95.0] {
+        let targets = survey_targets(TargetOptions { percentile: .Some(p) })?
+        for r in rows {
+            if r.status == "unsupported" {
+                assert targets.value(r.id).is_none()
+                continue
+            }
+            let expected = if p == 5.0 { r.p5 } else if p == 50.0 { r.median } else { r.p95 }
+            let actual = targets.value(r.id)
+            assert actual.is_some()
+            if actual is .Some(v) { assert (v - expected).abs() < 1e-8 }
+        }
+    }
+    let p30 = survey_targets(TargetOptions { percentile: .Some(30.0) })?
+    assert p30.value(67) == .Some(76.0)
+    let p50 = survey_targets(TargetOptions { percentile: .Some(50.0) })?
+    assert p50.value(67) == .Some(78.0)
+}
+
+test "targets: height endpoints and non-median angles match the layout" {
+    let low = survey_targets(TargetOptions { height: 1511.6 })?
+    assert low.value(12) == .Some(1511.6)
+    let high = survey_targets(TargetOptions { height: 1668.1 })?
+    assert high.value(12) == .Some(1668.1)
+    let mean = survey_targets(TargetOptions { angles: "mean" })?
+    let angle = mean.value(67)
+    assert angle.is_some()
+    if angle is .Some(v) { assert (v - 75.34149855907782).abs() < 1e-8 }
+    let ignored = survey_targets(TargetOptions {
+        height: 0.0 / 0.0
+        percentile: .Some(50.0)
+    })?
+    assert ignored.value(67) == .Some(78.0)
+}
+
+test "targets: extrapolation and non-finite options are rejected" {
+    for p in [4.9f64, 95.1, 99.0, 0.0 / 0.0, 1.0 / 0.0] {
+        let r = try survey_targets(TargetOptions { percentile: .Some(p) })
+        assert r.is_err()
+        if r is .Err(e) { assert e.message() == "Percentile must be between 5 and 95" }
+    }
+    for h in [1500.0f64, 1750.0, 0.0 / 0.0, -1.0 / 0.0] {
+        let r = try survey_targets(TargetOptions { height: h })
+        assert r.is_err()
+        if r is .Err(e) {
+            assert e.message() == "Height outside the published 5th to 95th percentile range"
+        }
+    }
+}
+
+test "targets: survey rows carry default targets and the JSON request validates input" {
+    let rows = survey()?
+    assert rows.len() == 50
+    assert rows[2].target == .Some(1540.0)
+    assert rows[42].target == .Some(78.0)
+    let unsupported_rows = rows.filter { r => r.status == "unsupported" }
+    assert unsupported_rows.len() == 8
+    for r in unsupported_rows { assert r.target.is_none() }
+    let ok = measurement_request("targets", "{\"percentile\":50,\"angles\":\"median\"}")
+    assert ok.is_some()
+    let bad = measurement_request("targets", "{\"percentile\":99}")
+    assert bad.is_none()
+    let malformed = measurement_request("targets", "{\"percentile\":\"high\"}")
+    assert malformed.is_none()
+    assert measurement_request("targets", "[]").is_none()
+    assert measurement_request("unknown_operation", "{}").is_none()
+}

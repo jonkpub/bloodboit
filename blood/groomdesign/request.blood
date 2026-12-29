@@ -1,0 +1,688 @@
+// Port of src/hair-studio/design/schema.js and src/hair-studio/author.js (typed JSON request dispatch for the groomdesign package)
+namespace humanoit.groomdesign
+
+@derive(std.Json)
+pub struct AuthorSummary {
+    pub groom: Groom,
+    pub color: str,
+    pub name: str,
+    pub src_len: u64,
+    pub fibers_len: u64,
+    pub links_len: u64,
+    pub first_guide: Vec<f64>,
+}
+
+@derive(std.Json)
+pub struct BalanceResponse {
+    pub stroke: Option<PinStroke>,
+}
+
+@derive(std.Json)
+pub struct InspectResponse {
+    pub groups: Vec<InspectGroup>,
+}
+
+@derive(std.Json)
+pub struct LibraryResponse {
+    pub locks: Vec<LockPath>,
+}
+
+@derive(std.Json)
+pub struct ExampleSummary {
+    pub vertex_count: u64,
+    pub index_count: u64,
+    pub first_positions: Vec<f64>,
+    pub first_indices: Vec<u64>,
+}
+
+@derive(std.Json)
+pub struct ReqBalance {
+    pub out: Vec<f64>,
+    pub holds: Vec<f64>,
+    pub zones: Vec<u64>,
+    pub section: u64,
+}
+
+@derive(std.Json)
+pub struct ReqInspect {
+    pub base_src: Vec<f64>,
+    pub styled_out: Vec<f64>,
+    pub groups: Vec<LockGroup>,
+}
+
+@derive(std.Json)
+pub struct ReqResearch {
+    pub source: str,
+    pub cut: str,
+    pub strand_only: bool,
+    pub asset_strand_only: bool,
+    pub asset_follicle_ids: bool,
+    pub asset_id: str,
+}
+
+@derive(std.Json)
+pub struct ResearchResponse {
+    pub research: bool,
+}
+
+@derive(std.Json)
+pub struct ReqConfirm {
+    pub source: str,
+    pub cut: str,
+    pub strand_only: bool,
+    pub asset_strand_only: bool,
+    pub asset_follicle_ids: bool,
+    pub asset_id: str,
+    pub hide_research_hair: bool,
+    pub accepted: bool,
+}
+
+@derive(std.Json)
+pub struct ConfirmResponse {
+    pub accepted: bool,
+    pub error: Option<str>,
+}
+
+@derive(std.Json)
+pub struct ReqWeights {
+    pub groom: Groom,
+    pub weights: Vec<GroupWeight>,
+}
+
+@derive(std.Json)
+pub struct EmptyReq {}
+
+priv fn reqBad(message: str) -> GroomError {
+    GroomError { message: message.clone() }
+}
+
+priv fn parseDesignTop(input: [u8]) -> Result<DesignSpec, GroomError> {
+    let c = std.json.Cursor.new(input)
+    let spec = parseDesignCursor(c) catch {
+        _ => { return .Err(reqBad("invalid request")) },
+    }
+    .Ok(spec)
+}
+
+priv fn parseAuthorTop(input: [u8]) -> Result<AuthorRecipe, GroomError> {
+    let c = std.json.Cursor.new(input)
+    let recipe = parseAuthorCursor(c) catch {
+        _ => { return .Err(reqBad("invalid request")) },
+    }
+    .Ok(recipe)
+}
+
+priv fn decodeRequest<T: std.Json>(input: [u8]) -> Result<T, GroomError> {
+    let text = std.text.from_utf8_slice(input) catch {
+        _ => { return .Err(reqBad("invalid utf8")) },
+    }
+    let value = std.json.decode<T>(text) catch {
+        _ => { return .Err(reqBad("invalid json")) },
+    }
+    .Ok(value)
+}
+
+priv fn parseNumberArray(c: std.json.Cursor) -> Vec<f64> fails { std.json.Bad } {
+    let out = Vec.new<f64>()
+    let mut_it = c
+    while (mut_it.next_elem()?) is .Some(elem) {
+        out.push(elem.as_f64()?)
+    }
+    out
+}
+
+priv fn parseStringArray(c: std.json.Cursor) -> Vec<str> fails { std.json.Bad } {
+    let out = Vec.new<str>()
+    let mut_it = c
+    while (mut_it.next_elem()?) is .Some(elem) {
+        out.push(elem.as_str()?)
+    }
+    out
+}
+
+priv fn parseU64Array(c: std.json.Cursor) -> Vec<u64> fails { std.json.Bad } {
+    let out = Vec.new<u64>()
+    let mut_it = c
+    while (mut_it.next_elem()?) is .Some(elem) {
+        out.push(elem.as_u64()?)
+    }
+    out
+}
+
+priv fn parsePoint(c: std.json.Cursor) -> V3 fails { std.json.Bad, GroomError } {
+    let arr = parseNumberArray(c)?
+    if arr.len() != 3 {
+        fail GroomError { message: "expected [x,y,z]" }
+    }
+    V3 { x: arr[0], y: arr[1], z: arr[2] }
+}
+
+priv fn parsePoints(c: std.json.Cursor) -> Vec<V3> fails { std.json.Bad, GroomError } {
+    let out = Vec.new<V3>()
+    let mut_it = c
+    while (mut_it.next_elem()?) is .Some(elem) {
+        if out.len() >= 64 {
+            fail GroomError { message: "too many points" }
+        }
+        out.push(parsePoint(elem)?)
+    }
+    out
+}
+
+priv fn parseEdgeRows(c: std.json.Cursor) -> Vec<EdgeRow> fails { std.json.Bad, GroomError } {
+    let out = Vec.new<EdgeRow>()
+    let mut_it = c
+    while (mut_it.next_elem()?) is .Some(elem) {
+        if out.len() >= 32 {
+            fail GroomError { message: "too many rows" }
+        }
+        let arr = parseNumberArray(elem)?
+        if arr.len() != 3 {
+            fail GroomError { message: "row requires 3 numbers" }
+        }
+        out.push(EdgeRow { y: arr[0], left: arr[1], right: arr[2] })
+    }
+    out
+}
+
+priv fn parseCurlCursor(c: std.json.Cursor) -> CurlInput fails { std.json.Bad, GroomError } {
+    let mut_curl = curlInputEmpty()
+    let mut_it = c
+    while (mut_it.next_field()?) is .Some(field) {
+        let key = field.key_str()?
+        let v = field.value
+        if key == "preset" { mut_curl.preset = .Some(v.as_str()?) }
+        else if key == "radius" { mut_curl.radius = .Some(v.as_f64()?) }
+        else if key == "pitch" { mut_curl.pitch = .Some(v.as_f64()?) }
+        else if key == "start" { mut_curl.start = .Some(v.as_f64()?) }
+        else if key == "phase" { mut_curl.phase = .Some(v.as_f64()?) }
+        else if key == "direction" { mut_curl.direction = .Some(v.as_str()?) }
+        else if key == "flatness" { mut_curl.flatness = .Some(v.as_f64()?) }
+        else if key == "roll" { mut_curl.roll = .Some(v.as_f64()?) }
+        else if key == "tip" { mut_curl.tip = .Some(v.as_f64()?) }
+        else if key == "variation" { mut_curl.variation = .Some(v.as_f64()?) }
+        else if key == "keepLength" { mut_curl.keep_length = .Some(v.as_bool()?) }
+        else if key == "groups" { mut_curl.groups = .Some(parseStringArray(v)?) }
+        else { fail GroomError { message: "unknown field $key".clone() } }
+    }
+    mut_curl
+}
+
+priv fn parseLockCursor(c: std.json.Cursor) -> LockInput fails { std.json.Bad, GroomError } {
+    let mut_name = ""
+    let mut_has_name = false
+    let mut_points = Vec.new<V3>()
+    let mut_has_points = false
+    let mut_width: f64 = 0.0
+    let mut_has_width = false
+    let mut_depth: f64 = 0.0
+    let mut_has_depth = false
+    let mut_curled: Option<bool> = .None
+    let mut_variation: Option<f64> = .None
+    let mut_weight: Option<f64> = .None
+    let mut_root_length: Option<f64> = .None
+    let mut_stagger: Option<f64> = .None
+    let mut_tint: Option<f64> = .None
+    let mut_pin: Option<f64> = .None
+    let mut_it = c
+    while (mut_it.next_field()?) is .Some(field) {
+        let key = field.key_str()?
+        let v = field.value
+        if key == "name" {
+            mut_name = v.as_str()?
+            mut_has_name = true
+        } else if key == "points" {
+            mut_points = parsePoints(v)?
+            mut_has_points = true
+        } else if key == "width" {
+            mut_width = v.as_f64()?
+            mut_has_width = true
+        } else if key == "depth" {
+            mut_depth = v.as_f64()?
+            mut_has_depth = true
+        } else if key == "curled" { mut_curled = .Some(v.as_bool()?) }
+        else if key == "variation" { mut_variation = .Some(v.as_f64()?) }
+        else if key == "weight" { mut_weight = .Some(v.as_f64()?) }
+        else if key == "rootLength" { mut_root_length = .Some(v.as_f64()?) }
+        else if key == "stagger" { mut_stagger = .Some(v.as_f64()?) }
+        else if key == "tint" { mut_tint = .Some(v.as_f64()?) }
+        else if key == "pin" { mut_pin = .Some(v.as_f64()?) }
+        else { fail GroomError { message: "unknown field $key".clone() } }
+    }
+    if !mut_has_name || !mut_has_points || !mut_has_width || !mut_has_depth {
+        fail GroomError { message: "lock requires name, points, width and depth" }
+    }
+    LockInput {
+        curled: mut_curled,
+        variation: mut_variation,
+        name: mut_name,
+        points: mut_points,
+        width: mut_width,
+        depth: mut_depth,
+        weight: mut_weight,
+        root_length: mut_root_length,
+        stagger: mut_stagger,
+        tint: mut_tint,
+        pin: mut_pin,
+    }
+}
+
+priv fn parseLocksCursor(c: std.json.Cursor) -> Vec<LockInput> fails { std.json.Bad, GroomError } {
+    let out = Vec.new<LockInput>()
+    let mut_it = c
+    while (mut_it.next_elem()?) is .Some(elem) {
+        if out.len() >= 128 {
+            fail GroomError { message: "too many locks" }
+        }
+        out.push(parseLockCursor(elem)?)
+    }
+    out
+}
+
+priv fn parseDesignCursor(c: std.json.Cursor) -> DesignSpec fails { std.json.Bad, GroomError } {
+    let mut_spec = designSpecDefault("")
+    let mut_has_family = false
+    let mut_it = c
+    while (mut_it.next_field()?) is .Some(field) {
+        let key = field.key_str()?
+        let v = field.value
+        if key == "family" {
+            mut_spec.family = v.as_str()?
+            mut_has_family = true
+        } else if key == "name" { mut_spec.name = .Some(v.as_str()?) }
+        else if key == "seed" { mut_spec.seed = .Some(v.as_u64()?) }
+        else if key == "variation" { mut_spec.variation = .Some(v.as_f64()?) }
+        else if key == "part" { mut_spec.part = .Some(v.as_f64()?) }
+        else if key == "fringe" { mut_spec.fringe = .Some(v.as_str()?) }
+        else if key == "tuck" { mut_spec.tuck = .Some(v.as_str()?) }
+        else if key == "ends" {
+            let arr = parseNumberArray(v)?
+            if arr.len() != 2 { fail GroomError { message: "ends requires 2 numbers" } }
+            mut_spec.ends = .Some(Ends { left: arr[0], right: arr[1] })
+        } else if key == "backEnd" { mut_spec.back_end = .Some(v.as_f64()?) }
+        else if key == "lift" { mut_spec.lift = .Some(v.as_f64()?) }
+        else if key == "wave" { mut_spec.wave = .Some(v.as_f64()?) }
+        else if key == "period" { mut_spec.period = .Some(v.as_f64()?) }
+        else if key == "spread" { mut_spec.spread = .Some(v.as_f64()?) }
+        else if key == "forward" { mut_spec.forward = .Some(v.as_f64()?) }
+        else if key == "color" { mut_spec.color = .Some(v.as_str()?) }
+        else if key == "rootColor" { mut_spec.root_color = .Some(v.as_str()?) }
+        else if key == "accent" { mut_spec.accent = .Some(v.as_str()?) }
+        else if key == "rootLength" { mut_spec.root_length = .Some(v.as_f64()?) }
+        else if key == "gloss" { mut_spec.gloss = .Some(v.as_f64()?) }
+        else if key == "front" { mut_spec.front = parseEdgeRows(v)? }
+        else if key == "profile" { mut_spec.profile = parseEdgeRows(v)? }
+        else if key == "cheek" { mut_spec.cheek = .Some(v.as_f64()?) }
+        else if key == "opening" { mut_spec.opening = .Some(v.as_f64()?) }
+        else if key == "turnIn" { mut_spec.turn_in = .Some(v.as_f64()?) }
+        else if key == "tipFullness" { mut_spec.tip_fullness = .Some(v.as_f64()?) }
+        else if key == "width" { mut_spec.width = .Some(v.as_f64()?) }
+        else if key == "strandDepth" { mut_spec.strand_depth = .Some(v.as_f64()?) }
+        else if key == "frizz" { mut_spec.frizz = .Some(v.as_f64()?) }
+        else if key == "locks" { mut_spec.locks = parseLocksCursor(v)? }
+        else if key == "omit" { mut_spec.omit = parseStringArray(v)? }
+        else if key == "curl" { mut_spec.curl = .Some(parseCurlCursor(v)?) }
+        else { fail GroomError { message: "unknown field $key".clone() } }
+    }
+    if !mut_has_family {
+        fail GroomError { message: "missing family" }
+    }
+    mut_spec
+}
+
+priv fn parseAuthorLockCursor(c: std.json.Cursor) -> AuthorLock fails { std.json.Bad, GroomError } {
+    let mut_lock = AuthorLock {
+        name: "",
+        mirror: .None,
+        points: [],
+        width: .None,
+        depth: .None,
+        weight: .None,
+        stagger: .None,
+        root_length: .None,
+        tint: .None,
+        pin: .None,
+        variation: .None,
+        curled: .None,
+    }
+    let mut_has_name = false
+    let mut_has_points = false
+    let mut_it = c
+    while (mut_it.next_field()?) is .Some(field) {
+        let key = field.key_str()?
+        let v = field.value
+        if key == "name" {
+            mut_lock.name = v.as_str()?
+            mut_has_name = true
+        } else if key == "mirror" { mut_lock.mirror = .Some(v.as_str()?) }
+        else if key == "points" {
+            mut_lock.points = parsePoints(v)?
+            mut_has_points = true
+        } else if key == "width" { mut_lock.width = .Some(v.as_f64()?) }
+        else if key == "depth" { mut_lock.depth = .Some(v.as_f64()?) }
+        else if key == "weight" { mut_lock.weight = .Some(v.as_f64()?) }
+        else if key == "stagger" { mut_lock.stagger = .Some(v.as_f64()?) }
+        else if key == "rootLength" { mut_lock.root_length = .Some(v.as_f64()?) }
+        else if key == "tint" { mut_lock.tint = .Some(v.as_f64()?) }
+        else if key == "pin" { mut_lock.pin = .Some(v.as_f64()?) }
+        else if key == "variation" { mut_lock.variation = .Some(v.as_f64()?) }
+        else if key == "curled" { mut_lock.curled = .Some(v.as_bool()?) }
+        else { fail GroomError { message: "unknown field $key".clone() } }
+    }
+    if !mut_has_name || !mut_has_points {
+        fail GroomError { message: "lock requires name and points" }
+    }
+    mut_lock
+}
+
+priv fn parseAuthorCursor(c: std.json.Cursor) -> AuthorRecipe fails { std.json.Bad, GroomError } {
+    let mut_version: u64 = 0
+    let mut_has_version = false
+    let mut_name = ""
+    let mut_has_name = false
+    let mut_seed: Option<u64> = .None
+    let mut_color: Option<str> = .None
+    let mut_root_color: Option<str> = .None
+    let mut_accent: Option<str> = .None
+    let mut_locks = Vec.new<AuthorLock>()
+    let mut_has_locks = false
+    let mut_it = c
+    while (mut_it.next_field()?) is .Some(field) {
+        let key = field.key_str()?
+        let v = field.value
+        if key == "version" {
+            mut_version = v.as_u64()?
+            mut_has_version = true
+        } else if key == "name" {
+            mut_name = v.as_str()?
+            mut_has_name = true
+        } else if key == "seed" { mut_seed = .Some(v.as_u64()?) }
+        else if key == "color" { mut_color = .Some(v.as_str()?) }
+        else if key == "rootColor" { mut_root_color = .Some(v.as_str()?) }
+        else if key == "accent" { mut_accent = .Some(v.as_str()?) }
+        else if key == "locks" {
+            mut_locks = Vec.new<AuthorLock>()
+            let mut_arr = v
+            while (mut_arr.next_elem()?) is .Some(elem) {
+                if mut_locks.len() >= 128 {
+                    fail GroomError { message: "too many locks" }
+                }
+                mut_locks.push(parseAuthorLockCursor(elem)?)
+            }
+            mut_has_locks = true
+        } else { fail GroomError { message: "unknown field $key".clone() } }
+    }
+    if !mut_has_version || !mut_has_name || !mut_has_locks {
+        fail GroomError { message: "recipe requires version, name and locks" }
+    }
+    AuthorRecipe { version: mut_version, name: mut_name, seed: mut_seed, color: mut_color, root_color: mut_root_color, accent: mut_accent, locks: mut_locks }
+}
+
+priv fn runDesign(input: [u8]) -> Result<str, GroomError> {
+    let spec = parseDesignTop(input)?
+    validateDesignSpec(spec.clone())?
+    match designHair(spec) {
+        .Ok(result) => .Ok(std.json.encode(result)),
+        .Err(err) => .Err(err),
+    }
+}
+
+priv fn runLibrary(input: [u8]) -> Result<str, GroomError> {
+    let spec = parseDesignTop(input)?
+    validateDesignSpec(spec.clone())?
+    let resolved = designLocks(spec)?
+    .Ok(std.json.encode(LibraryResponse { locks: resolved.locks }))
+}
+
+priv fn runAuthor(input: [u8]) -> Result<str, GroomError> {
+    let recipe = parseAuthorTop(input)?
+    match authorHair(recipe) {
+        .Ok(result) => {
+            let first = Vec.with_capacity<f64>(hair_stride)
+            for i in 0..hair_stride {
+                if i < result.data.src.len() {
+                    first.push(result.data.src[i])
+                }
+            }
+            .Ok(std.json.encode(AuthorSummary {
+                groom: result.groom,
+                color: result.color,
+                name: result.name,
+                src_len: result.data.src.len(),
+                fibers_len: result.data.fibers.len(),
+                links_len: result.data.links.len(),
+                first_guide: first,
+            }))
+        }
+        .Err(err) => .Err(err),
+    }
+}
+
+priv fn runExample(input: [u8]) -> Result<str, GroomError> {
+    if input.len() > 0 {
+        let cursor = std.json.Cursor.new(input)
+        let .Some(doc) = cursor.next_doc() ?? .None else {
+            return .Err(reqBad("invalid json"))
+        }
+        if !cursor.at_end() {
+            return .Err(reqBad("invalid json"))
+        }
+        let kind = doc.kind() catch {
+            std.json.Bad { .. } => { return .Err(reqBad("invalid json")) },
+        }
+        if !(kind is .Object) {
+            return .Err(reqBad("invalid json"))
+        }
+        let mut_it = doc
+        let first = mut_it.next_field() catch {
+            std.json.Bad { .. } => { return .Err(reqBad("invalid json")) },
+        }
+        if first.is_some() {
+            return .Err(reqBad("unexpected field"))
+        }
+    }
+    let mesh = example()
+    let first_pos = Vec.with_capacity<f64>(9)
+    for i in 0..9 {
+        if i < mesh.positions.len() {
+            first_pos.push(mesh.positions[i])
+        }
+    }
+    let first_idx = Vec.with_capacity<u64>(12)
+    for i in 0..12 {
+        if i < mesh.indices.len() {
+            first_idx.push(mesh.indices[i])
+        }
+    }
+    .Ok(std.json.encode(ExampleSummary {
+        vertex_count: mesh.positions.len() / 3,
+        index_count: mesh.indices.len(),
+        first_positions: first_pos,
+        first_indices: first_idx,
+    }))
+}
+
+priv fn runBalance(input: [u8]) -> Result<str, GroomError> {
+    let req: ReqBalance = decodeRequest<ReqBalance>(input)?
+    if req.holds.len() > hair_guides || req.out.len() != req.holds.len() * hair_stride || req.out.len() > hair_guides * hair_stride || req.section > 3 {
+        return .Err(reqBad("invalid balance input"))
+    }
+    let zones = if req.zones.len() == 0 {
+        Vec.filled<u64>(req.holds.len(), 0)
+    } else if req.zones.len() == req.holds.len() {
+        req.zones
+    } else {
+        return .Err(reqBad("invalid zones length"))
+    }
+    let fitted = StyledOut { out: req.out, holds: req.holds, zones }
+    let stroke = balancePins(fitted, req.section)
+    .Ok(std.json.encode(BalanceResponse { stroke }))
+}
+
+priv fn runInspect(input: [u8]) -> Result<str, GroomError> {
+    let req: ReqInspect = decodeRequest<ReqInspect>(input)?
+    let len = req.base_src.len()
+    if len != req.styled_out.len() || len % hair_stride != 0 || len > hair_guides * hair_stride || req.groups.len() > 128 {
+        return .Err(reqBad("invalid inspect input"))
+    }
+    let count = len / hair_stride
+    for group in req.groups {
+        if group.guides.len() == 0 || group.guides.len() > hair_guides {
+            return .Err(reqBad("invalid guides"))
+        }
+        for id in group.guides {
+            if id >= count {
+                return .Err(reqBad("guide out of range"))
+            }
+        }
+    }
+    let base = emptyStrandData(true)
+    let mut_base = base
+    mut_base.src = req.base_src
+    let styled = StyledOut { out: req.styled_out, holds: Vec.filled<f64>(count, 0.0), zones: Vec.filled<u64>(count, 0) }
+    let groups = inspectLocks(mut_base, styled, req.groups)
+    .Ok(std.json.encode(InspectResponse { groups }))
+}
+
+priv fn runResearch(input: [u8]) -> Result<str, GroomError> {
+    let req: ReqResearch = decodeRequest<ReqResearch>(input)?
+    let groom = Groom {
+        cut: req.cut.clone(),
+        source: req.source.clone(),
+        title: "",
+        library_id: "",
+        recent_id: "",
+        strand_only: req.strand_only,
+        pending: false,
+        density: 12000,
+        width: 100.0,
+        length: 100.0,
+        volume: 0.0,
+        part: 0.0,
+        curl: 0.0,
+        clump: 35.0,
+        frizz: 14.0,
+        gloss: 45.0,
+        roots: 32.0,
+        tips: 15.0,
+        stiffness: 53.0,
+        damping: 16.0,
+        friction: 100.0,
+        wind: 0.0,
+        hold: 20.0,
+        coverage: 100.0,
+        render_mode: "hybrid",
+        strand_detail: .None,
+        adaptive_strands: .None,
+        root_color: "",
+        accent: "",
+        root_length: .None,
+        root_offsets: [],
+        guide_widths: .None,
+        lock_groups: [],
+        curl_guides: [],
+        edits: [],
+        zones: [],
+        fit: .None,
+        end_height: .None,
+        edge_height: .None,
+        tip_variation: .None,
+        root_feather: .None,
+        strand_depth: .None,
+        strand_chroma: .None,
+        tip_fullness: .None,
+        root_fade: .None,
+    }
+    let flags = AssetFlags { strand_only: req.asset_strand_only, follicle_ids: req.asset_follicle_ids }
+    let research = researchHair(.Some(groom), flags, req.asset_id)
+    .Ok(std.json.encode(ResearchResponse { research }))
+}
+
+priv fn runConfirm(input: [u8]) -> Result<str, GroomError> {
+    let req: ReqConfirm = decodeRequest<ReqConfirm>(input)?
+    let groom = Groom {
+        cut: req.cut.clone(),
+        source: req.source.clone(),
+        title: "",
+        library_id: "",
+        recent_id: "",
+        strand_only: req.strand_only,
+        pending: false,
+        density: 12000,
+        width: 100.0,
+        length: 100.0,
+        volume: 0.0,
+        part: 0.0,
+        curl: 0.0,
+        clump: 35.0,
+        frizz: 14.0,
+        gloss: 45.0,
+        roots: 32.0,
+        tips: 15.0,
+        stiffness: 53.0,
+        damping: 16.0,
+        friction: 100.0,
+        wind: 0.0,
+        hold: 20.0,
+        coverage: 100.0,
+        render_mode: "hybrid",
+        strand_detail: .None,
+        adaptive_strands: .None,
+        root_color: "",
+        accent: "",
+        root_length: .None,
+        root_offsets: [],
+        guide_widths: .None,
+        lock_groups: [],
+        curl_guides: [],
+        edits: [],
+        zones: [],
+        fit: .None,
+        end_height: .None,
+        edge_height: .None,
+        tip_variation: .None,
+        root_feather: .None,
+        strand_depth: .None,
+        strand_chroma: .None,
+        tip_fullness: .None,
+        root_fade: .None,
+    }
+    let flags = AssetFlags { strand_only: req.asset_strand_only, follicle_ids: req.asset_follicle_ids }
+    match confirmHairExport(.Some(groom), flags, req.asset_id, req.hide_research_hair, req.accepted) {
+        .Ok(ok) => .Ok(std.json.encode(ConfirmResponse { accepted: ok, error: .None })),
+        .Err(err) => .Ok(std.json.encode(ConfirmResponse { accepted: false, error: .Some(err.message) })),
+    }
+}
+
+priv fn runWeights(input: [u8]) -> Result<str, GroomError> {
+    let req: ReqWeights = decodeRequest<ReqWeights>(input)?
+    let selected = groupWeights(req.groom, req.weights)?
+    .Ok(std.json.encode(selected))
+}
+
+priv fn dispatchRequest(operation: str, input: [u8]) -> Result<str, GroomError> {
+    if operation == "designHair" { return runDesign(input) }
+    if operation == "library" { return runLibrary(input) }
+    if operation == "authorHair" { return runAuthor(input) }
+    if operation == "example" { return runExample(input) }
+    if operation == "balancePins" { return runBalance(input) }
+    if operation == "inspectLocks" { return runInspect(input) }
+    if operation == "researchHair" { return runResearch(input) }
+    if operation == "confirmHairExport" { return runConfirm(input) }
+    if operation == "groupWeights" { return runWeights(input) }
+    .Err(reqBad("unknown operation"))
+}
+
+pub fn request(operation: str, input: [u8]) -> Option<str> {
+    if operation != "example" {
+        let cursor = std.json.Cursor.new(input)
+        let root = cursor.next_doc() ?? .None
+        if root.is_none() || !cursor.at_end() {
+            return .None
+        }
+    }
+    match dispatchRequest(operation, input) {
+        .Ok(text) => .Some(text),
+        .Err(_) => .None,
+    }
+}

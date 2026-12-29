@@ -1,0 +1,266 @@
+// Port of src/motion/sitting-hair.js tests
+namespace humanoit.seated
+
+priv fn hair_test_support(delta: Vec<f32>) -> Vec<u8> {
+    let bytes = Vec.with_capacity<u8>(1)
+    let index = delta[2].to_i64()
+    let modulo = index - (index / 256) * 256
+    let value: u8 = modulo.to_u8()
+    bytes.push(value)
+    bytes
+}
+
+priv fn hair_test_output(delta: Vec<f32>) -> HairWorkspaceOutput {
+    HairWorkspaceOutput {
+        delta: delta.clone(),
+        support: hair_test_support(delta),
+        has_fan: false,
+        fan: Vec.new(),
+    }
+}
+
+priv fn hair_test_advance(mut delta: Vec<f32>, cmd: HairCommand) {
+    assert cmd.frame.positions.len() == 3
+    if cmd.layers.len() > 0 {
+        assert cmd.layers[0].positions[0] == cmd.frame.positions[0] + 20.0
+        assert cmd.layers[0].index.len() == 3
+    }
+    delta[0] += cmd.frame.positions[0]
+    delta[1] = cmd.time.to_f32()
+    delta[2] += 1.0
+    delta[3] += 0.01
+}
+
+priv fn hair_test_execute(mut delta: Vec<f32>, plan: HairPlan) -> HairExecution {
+    if plan.restore_state is .Some(state) {
+        for i in 0..delta.len() {
+            delta[i] = state[i]
+        }
+    }
+    let before = hair_test_output(delta)
+    let steps = Vec.with_capacity<HairWorkspaceOutput>(plan.commands.len())
+    for c in 0..plan.commands.len() {
+        let cmd = plan.commands[c]
+        if !(cmd.kind is .Prime) {
+            hair_test_advance(mut delta, plan.commands[c].clone())
+        }
+        steps.push(hair_test_output(delta))
+    }
+    HairExecution { before, steps, final_snapshot: delta.clone() }
+}
+
+priv fn hair_test_layouts() -> Vec<HairLayout> {
+    let meshes = Vec.with_capacity<HairLayoutMesh>(1)
+    let index = Vec.with_capacity<u32>(3)
+    index.push(0)
+    index.push(1)
+    index.push(2)
+    meshes.push(HairLayoutMesh { index })
+    let layouts = Vec.with_capacity<HairLayout>(1)
+    layouts.push(HairLayout { meshes })
+    layouts
+}
+
+priv fn hair_test_page(start: u64, end: u64) -> Vec<HairSample> {
+    let samples = Vec.with_capacity<HairSample>(end - start + 1)
+    for i in start..end + 1 {
+        let positions = Vec.with_capacity<Vec<f32>>(7)
+        let p0 = Vec.with_capacity<f32>(6)
+        p0.push(i.to_f64().to_f32())
+        p0.push(0.0)
+        p0.push(0.0)
+        p0.push(0.0)
+        p0.push(0.0)
+        p0.push(0.0)
+        positions.push(p0)
+        let head = Vec.with_capacity<f32>(3)
+        head.push(1.0)
+        head.push(0.0)
+        head.push(0.0)
+        positions.push(head)
+        for _ in 2..6 {
+            let zero = Vec.with_capacity<f32>(3)
+            zero.push(0.0)
+            zero.push(0.0)
+            zero.push(0.0)
+            positions.push(zero)
+        }
+        let layer = Vec.with_capacity<f32>(3)
+        layer.push((i + 20).to_f64().to_f32())
+        layer.push(0.0)
+        layer.push(0.0)
+        positions.push(layer)
+        samples.push(HairSample {
+            id: 0,
+            positions,
+            joints: Vec.new(),
+            motion: Vec.new(),
+            support: Vec.new(),
+            has_fan: false,
+            fan: Vec.new(),
+        })
+    }
+    samples
+}
+
+priv fn hair_test_fit(mut session: HairSession, mut workspace: Vec<f32>, samples: Vec<HairSample>,
+                      layouts: Vec<HairLayout>, start: u64, prior: Option<HairCheckpoint>) -> HairCheckpoint fails { Error } {
+    let working = samples.clone()
+    let plan = hair_begin(mut session, working, layouts.view_of(), start, prior, 3)?
+    let execution = hair_test_execute(mut workspace, plan)
+    let checkpoint = hair_commit(mut session, plan, execution, mut working)?
+    checkpoint
+}
+
+priv fn hair_test_fit_samples(mut session: HairSession, mut workspace: Vec<f32>, samples: Vec<HairSample>,
+                              layouts: Vec<HairLayout>, start: u64, prior: Option<HairCheckpoint>) -> (HairCheckpoint, Vec<HairSample>) fails { Error } {
+    let working = samples.clone()
+    let plan = hair_begin(mut session, working, layouts.view_of(), start, prior, 3)?
+    let execution = hair_test_execute(mut workspace, plan)
+    let checkpoint = hair_commit(mut session, plan, execution, mut working)?
+    (checkpoint, working)
+}
+
+priv fn hair_eq_f32(a: [f32], b: [f32]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a[i] != b[i] { return false } }
+    true
+}
+
+priv fn hair_eq_u8(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a[i] != b[i] { return false } }
+    true
+}
+
+priv fn hair_test_run(span: u64) -> () fails { Error } {
+    let layouts = hair_test_layouts()
+    let length = (span.to_f64() * 2.0 - 0.6) / 10.0
+    let initial = Vec.filled<f32>(4, 0.0)
+    let session = hair_session(10.0, length, initial.view_of(), false, false)
+    let workspace = Vec.filled<f32>(4, 0.0)
+    let all_in = hair_test_page(0, 2 * span)
+    let all_cp = hair_test_fit(mut session, mut workspace, all_in, layouts, 0, .None)?
+    let _ = all_cp
+    let all = hair_test_fit_samples(mut session, mut workspace, all_in, layouts, 0, .None)?.1
+    let (cp_a, a) = hair_test_fit_samples(mut session, mut workspace, hair_test_page(0, span), layouts, 0, .None)?
+    assert cp_a.anchored == true
+    assert cp_a.index == span
+
+    let (cp_cold, _cold) = hair_test_fit_samples(mut session, mut workspace, hair_test_page(span + 1, span + 2), layouts, span + 1, .None)?
+    assert cp_cold.anchored == false
+
+    let b_in = hair_test_page(span, 2 * span)
+    let resumed_prior = hair_clone_checkpoint(cp_a)
+    let (cp_end, b) = hair_test_fit_samples(mut session, mut workspace, b_in, layouts, span, .Some(resumed_prior.clone()))?
+    assert cp_end.anchored == true
+    assert hair_eq_f32(a[a.len() - 1].motion.view_of(), b[0].motion.view_of())
+    for i in 0..b.len() {
+        assert hair_eq_f32(b[i].motion.view_of(), all[span + i].motion.view_of())
+        assert hair_eq_u8(b[i].support.view_of(), all[span + i].support.view_of())
+    }
+    assert b[b.len() - 1].motion[1] == length.to_f32()
+
+    match try hair_test_fit_samples(mut session, mut workspace, b_in, layouts, span, .Some(cp_cold)) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e == Error.CheckpointMismatch,
+    }
+
+    let (cp_replay, replay) = hair_test_fit_samples(mut session, mut workspace, hair_test_page(span, span * 2), layouts, span, .Some(resumed_prior))?
+    assert cp_replay.anchored == true
+    for i in 0..replay.len() {
+        assert hair_eq_f32(replay[i].motion.view_of(), b[i].motion.view_of())
+        assert hair_eq_u8(replay[i].support.view_of(), b[i].support.view_of())
+    }
+}
+
+test "hair stream: resume exactly from shared key after seek, reorder and restart" {
+    hair_test_run(10)?
+    hair_test_run(15)?
+}
+
+test "hair stream: mismatched boundary checkpoint rejects" {
+    let layouts = hair_test_layouts()
+    let initial = Vec.filled<f32>(4, 0.0)
+    let session = hair_session(10.0, 3.0, initial.view_of(), false, false)
+    let samples = hair_test_page(10, 20)
+    let cp = HairCheckpoint { index: 12, anchored: false, support: Vec.new(), state: initial.clone(), token: 0 }
+    match try hair_begin(mut session, samples, layouts.view_of(), 10, .Some(cp), 3) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e == Error.CheckpointMismatch,
+    }
+    let plan = hair_begin(mut session, samples, layouts.view_of(), 10, .None, 3)?
+    assert plan.commands.len() == 13
+}
+
+test "hair stream: reverse joins smooth tail without mutating persisted run" {
+    let layouts = hair_test_layouts()
+    let initial = Vec.filled<f32>(4, 0.0)
+    let fit_session = hair_session(10.0, 3.0, initial.view_of(), false, false)
+    let workspace = Vec.filled<f32>(4, 0.0)
+    let (_, b) = hair_test_fit_samples(mut fit_session, mut workspace, hair_test_page(10, 20), layouts, 10, .None)?
+    let session_a = hair_session(10.0, 3.0, initial.view_of(), false, false)
+    let workspace_a = Vec.filled<f32>(4, 0.0)
+    let _ = hair_test_fit_samples(mut session_a, mut workspace_a, hair_test_page(10, 20), layouts, 10, .None)?
+    let (_, a) = hair_test_fit_samples(mut fit_session, mut workspace, hair_test_page(0, 10), layouts, 0, .None)?
+    let saved = a.clone()
+    let view = a.clone()
+    join_stream_hair(mut view, b, 10.0)?
+    assert hair_eq_f32(view[view.len() - 1].motion.view_of(), b[0].motion.view_of())
+    assert hair_eq_u8(view[view.len() - 1].support.view_of(), b[0].support.view_of())
+    assert !hair_eq_f32(view[view.len() - 2].motion.view_of(), saved[saved.len() - 2].motion.view_of())
+    for i in 0..view.len() - 3 {
+        assert hair_eq_f32(view[i].motion.view_of(), saved[i].motion.view_of())
+    }
+    for i in 0..saved.len() {
+        assert hair_eq_f32(a[i].motion.view_of(), saved[i].motion.view_of())
+    }
+    let once = view.clone()
+    join_stream_hair(mut view, b, 10.0)?
+    for i in 0..view.len() {
+        assert hair_eq_f32(view[i].motion.view_of(), once[i].motion.view_of())
+    }
+}
+
+test "hair stream: step kinds, yield points and clone identity" {
+    let layouts = hair_test_layouts()
+    let initial = Vec.filled<f32>(4, 0.25)
+    let session = hair_session(10.0, 3.0, initial.view_of(), true, true)
+    let samples = hair_test_page(5, 7)
+    let prior = HairCheckpoint { index: 5, anchored: true, support: Vec.with_capacity<u8>(0), state: initial.clone(), token: 0 }
+    let plan = hair_begin(mut session, samples, layouts.view_of(), 5, .Some(prior.clone()), 3)?
+    assert plan.prior_present && !plan.prior_same
+    assert plan.commands.len() == 3
+    assert plan.commands[0].kind is .Prime && plan.commands[0].time == 0.0
+    assert plan.commands[1].kind is .Sample && plan.commands[1].time == 0.6
+    assert plan.commands[2].kind is .Sample && plan.commands[2].time == 0.7
+    assert plan.yield_points.len() == 1 && plan.yield_points[0] == 1
+    assert hair_should_yield(true, 9.0) && !hair_should_yield(false, 9.0) && !hair_should_yield(true, 8.0)
+    assert hair_clone_checkpoint(prior).token == 0
+}
+
+test "hair stream: prior identical to current workspace skips restore and prime" {
+    let layouts = hair_test_layouts()
+    let initial = Vec.filled<f32>(4, 0.0)
+    let session = hair_session(10.0, 3.0, initial.view_of(), true, false)
+    let workspace = Vec.filled<f32>(4, 0.0)
+    let (cp_first, _first_samples) = hair_test_fit_samples(mut session, mut workspace, hair_test_page(0, 3), layouts, 0, .None) catch { _ => { assert false; (HairCheckpoint { index: 0, anchored: false, support: Vec.new(), state: Vec.new(), token: 0 }, Vec.with_capacity<HairSample>(0)) } }
+    assert cp_first.anchored && cp_first.token != 0
+    // Passing the exact returned checkpoint matches the current workspace identity.
+    let next_samples = hair_test_page(3, 4)
+    let plan = hair_begin(mut session, next_samples, layouts.view_of(), 3, .Some(cp_first.clone()), 3) catch { _ => { assert false; HairPlan { token: 0, start: 0, sample_count: 0, prior_present: false, prior_same: false, prior_anchored: false, prior_support: Vec.new(), restore_state: .None, commands: Vec.new(), yield_points: Vec.new() } } }
+    assert plan.prior_present && plan.prior_same
+    assert plan.restore_state.is_none()
+    assert plan.commands.len() == 1
+    assert plan.commands[0].kind is .Sample
+    let execution = hair_test_execute(mut workspace, plan)
+    let committed = hair_commit(mut session, plan, execution, mut next_samples) catch { _ => { assert false; HairCheckpoint { index: 0, anchored: false, support: Vec.new(), state: Vec.new(), token: 0 } } }
+    assert committed.token != 0
+    // A cloned checkpoint loses identity and restores/primes instead.
+    let cloned = hair_clone_checkpoint(cp_first)
+    let plan2 = hair_begin(mut session, hair_test_page(3, 4), layouts.view_of(), 3, .Some(cloned), 3) catch { _ => { assert false; HairPlan { token: 0, start: 0, sample_count: 0, prior_present: false, prior_same: false, prior_anchored: false, prior_support: Vec.new(), restore_state: .None, commands: Vec.new(), yield_points: Vec.new() } } }
+    assert plan2.prior_present && !plan2.prior_same
+    assert plan2.restore_state.is_some()
+    assert plan2.commands.len() == 2
+    assert plan2.commands[0].kind is .Prime
+}

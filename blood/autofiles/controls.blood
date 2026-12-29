@@ -1,0 +1,501 @@
+// Port of src/automation/controls.js
+// Pure capture planning, projection keys, motion checks and face brush
+// transitions. Canvas, Three.js, pickers and editor edits stay in the host.
+namespace humanoit.autofiles
+
+@derive(Eq, Show)
+pub struct ControlsError {
+    pub message: str
+}
+
+pub fn controls_fail(message: str) fails { ControlsError } {
+    fail ControlsError { message: message.clone() }
+}
+
+@derive(Eq, Copy, Show)
+pub enum ControlsOp {
+    GetPreview
+    SetPreview
+    ListControls
+    SetControls
+    SetPose
+    Measurements
+    MeasureExtremity
+    SmoothFace
+    CheckGarmentMotion
+    Capture
+}
+
+pub fn controls_operation(name: str) -> Option<ControlsOp> {
+    match name {
+        "humanoit_get_preview" => .Some(.GetPreview),
+        "humanoit_set_preview" => .Some(.SetPreview),
+        "humanoit_list_controls" => .Some(.ListControls),
+        "humanoit_set_controls" => .Some(.SetControls),
+        "humanoit_set_pose" => .Some(.SetPose),
+        "humanoit_measurements" => .Some(.Measurements),
+        "humanoit_measure_extremity" => .Some(.MeasureExtremity),
+        "humanoit_smooth_face" => .Some(.SmoothFace),
+        "humanoit_check_garment_motion" => .Some(.CheckGarmentMotion),
+        "humanoit_capture" => .Some(.Capture),
+        _ => .None,
+    }
+}
+
+pub fn require_controls_operation(name: str) -> ControlsOp fails { ControlsError } {
+    match controls_operation(name) {
+        .Some(op) => op,
+        .None => fail ControlsError { message: "Unknown control operation." },
+    }
+}
+
+@derive(Eq, Show)
+pub struct CaptureArgs {
+    pub width: u64
+    pub height: u64
+    pub angle: str
+    pub focus: str
+    pub side: str
+}
+
+pub fn capture_views_precheck(angle: str, references_active: bool, spin: bool,
+    motion_active: bool) fails { ControlsError } {
+    if references_active {
+        fail ControlsError { message: "Exit the reference board before capturing the character." }
+    }
+    let current = angle == "current"
+    if current && (spin || motion_active) {
+        fail ControlsError { message: "Pause motion and turntable before capturing the current camera." }
+    }
+}
+
+@derive(Eq, Show)
+pub struct CaptureTile {
+    pub direction: str
+    pub focus_direction: str
+    pub rotate_45: bool
+    pub x: u64
+}
+
+@derive(Eq, Show)
+pub struct CapturePlan {
+    pub current: bool
+    pub angle_count: u64
+    pub tile_width: u64
+    pub aspect: f64
+    pub tiles: Vec<CaptureTile>
+    pub save_view: bool
+    pub restore_view: bool
+    pub turntable_after: bool
+}
+
+pub fn capture_directions(angle: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    if angle == "triptych" {
+        out.push("front")
+        out.push("threeQuarter")
+        out.push("left")
+    } else {
+        out.push(angle.clone())
+    }
+    out
+}
+
+pub fn capture_plan(args: CaptureArgs) -> CapturePlan {
+    let current = args.angle == "current"
+    let directions = capture_directions(args.angle)
+    let count = directions.len()
+    let tile = args.width / count
+    let aspect = tile.to_f64() / args.height.to_f64()
+    let tiles = Vec.new<CaptureTile>()
+    for i in 0..count {
+        let direction = directions[i].clone()
+        let focus_direction = if direction == "45" { "front" } else { direction.clone() }
+        let rotate_45 = direction == "45"
+        tiles.push(CaptureTile {
+            direction,
+            focus_direction,
+            rotate_45,
+            x: i * tile,
+        })
+    }
+    CapturePlan {
+        current,
+        angle_count: count,
+        tile_width: tile,
+        aspect,
+        tiles,
+        save_view: !current,
+        restore_view: !current,
+        turntable_after: !current && false,
+    }
+}
+
+pub fn capture_plan_with_spin(args: CaptureArgs, spin: bool) -> CapturePlan {
+    let base = capture_plan(args)
+    CapturePlan {
+        current: base.current,
+        angle_count: base.angle_count,
+        tile_width: base.tile_width,
+        aspect: base.aspect,
+        tiles: base.tiles,
+        save_view: base.save_view,
+        restore_view: base.restore_view,
+        turntable_after: !base.current && spin,
+    }
+}
+
+pub fn capture_restores_drawing_buffer() -> bool { true }
+pub fn capture_current_renders_after() -> bool { true }
+
+@derive(Eq, Copy, Show)
+pub struct CamVec3 {
+    pub x: f64
+    pub y: f64
+    pub z: f64
+}
+
+pub fn rotate_about_up(position: CamVec3, target: CamVec3, angle: f64) -> CamVec3 {
+    let dx = position.x - target.x
+    let dz = position.z - target.z
+    let c = angle.cos()
+    let s = angle.sin()
+    CamVec3 {
+        x: target.x + dx * c + dz * s,
+        y: position.y,
+        z: target.z - dx * s + dz * c,
+    }
+}
+
+pub const QUARTER_TURN: f64 = 0.7853981633974483
+
+pub fn rotate_direction_45(position: CamVec3, target: CamVec3) -> CamVec3 {
+    rotate_about_up(position, target, QUARTER_TURN)
+}
+
+pub fn js_round(value: f64) -> f64 { (value + 0.5).floor() }
+
+pub fn triptych_tile_span(index: u64, count: u64, width: u64) -> (u64, u64) {
+    let start = js_round(index.to_f64() * width.to_f64() / count.to_f64()).to_u64()
+    let end = js_round((index + 1).to_f64() * width.to_f64() / count.to_f64()).to_u64()
+    (start, end)
+}
+
+pub fn needs_face_brush(args: CaptureArgs, engine_epic: bool, face_fidelity: bool,
+    model_has_head: bool, verify_present: bool) -> bool {
+    let n = capture_directions(args.angle).len()
+    if verify_present || n != 1 || !engine_epic || !face_fidelity || !model_has_head { return false }
+    args.angle == "current" || args.focus == "head" || args.focus == "eyes" || args.focus == "mouth"
+}
+
+pub fn png_payload(data_url: str) -> Option<str> {
+    let comma = data_url.find(",") ?? return .None
+    if comma + 1 >= data_url.len() { return .None }
+    let payload = data_url[comma + 1..].clone()
+    if payload.is_empty() { .None } else { .Some(payload) }
+}
+
+pub fn capture_failed_png() fails { ControlsError } {
+    fail ControlsError { message: "PNG capture failed. Try a smaller size." }
+}
+
+priv fn round_significant(value: f64, digits: i64) -> f64 {
+    if value == 0.0 || !value.is_finite() { return value }
+    let abs = value.abs()
+    let exponent = (abs.ln() / 10.0f64.ln()).floor()
+    let power = digits.to_f64() - 1.0 - exponent
+    let scale = 10.0f64.pow(power)
+    let scaled = value * scale
+    // JS Math.round ties toward +Infinity.
+    let rounded = (scaled + 0.5).floor()
+    rounded / scale
+}
+
+priv fn number_text(value: f64) -> str {
+    if value.is_nan() { return "NaN" }
+    if value == std.f64.INFINITY { return "Infinity" }
+    if value == -std.f64.INFINITY { return "-Infinity" }
+    if value == 0.0 { return "0" }
+    if value == value.trunc() && value.abs() < 1000000000000000000.0 {
+        if value < 0.0 {
+            let mag = (value * -1.0).to_u64()
+            return "-${mag}"
+        }
+        return "${value.to_u64()}"
+    }
+    "${value}"
+}
+
+pub fn projection_key(camera_world: [f64], projection: [f64], width: u64, height: u64) -> str {
+    let out: str = "${width},${height}"
+    for i in 0..camera_world.len() {
+        out.push(",")
+        out.push(number_text(round_significant(camera_world[i], 10)))
+    }
+    for i in 0..projection.len() {
+        out.push(",")
+        out.push(number_text(round_significant(projection[i], 10)))
+    }
+    out
+}
+
+@derive(Eq, Show)
+pub struct GarmentEdge {
+    pub pin: bool
+}
+
+@derive(Eq, Show)
+pub struct GarmentPanel {
+    pub points: Vec<GarmentEdge>
+}
+
+@derive(Eq, Show)
+pub struct GarmentItem {
+    pub id: str
+    pub visible: bool
+    pub pattern: bool
+    pub project_garment: bool
+    pub panels: Vec<GarmentPanel>
+    pub pins: u64
+}
+
+@derive(Eq, Show)
+pub struct MotionLayer {
+    pub id: str
+    pub surface: bool
+    pub edges: u64
+    pub pinned_edges: u64
+    pub point_pins: u64
+}
+
+pub struct MotionFlags {
+    pub engine_epic: bool
+    pub clothing_visible: bool
+    pub pattern_open: bool
+    pub foot_lift: bool
+    pub references_active: bool
+    pub motion_active: bool
+    pub motion_dynamic: bool
+    pub motion_loading: bool
+    pub motion_baking: bool
+    pub tab: str
+}
+
+pub fn garment_motion_precheck(flags: MotionFlags, items: Vec<GarmentItem>) -> Vec<GarmentItem> fails { ControlsError } {
+    let selected = Vec.new<GarmentItem>()
+    for i in 0..items.len() {
+        let item = items[i].clone()
+        if item.visible && (item.pattern || item.project_garment) { selected.push(item) }
+    }
+    if !flags.engine_epic || !flags.clothing_visible || selected.is_empty() {
+        fail ControlsError { message: "Show a sewn garment or projectGarment before testing motion." }
+    }
+    let tab_ok = flags.tab == "Body" || flags.tab == "Clothing"
+    if flags.pattern_open || flags.foot_lift || flags.references_active ||
+        flags.motion_active || flags.motion_dynamic || flags.motion_loading ||
+        flags.motion_baking || !tab_ok {
+        fail ControlsError { message: "Stop playback, leave Pattern and References, then open Body or Clothing." }
+    }
+    selected
+}
+
+pub fn garment_motion_layers(items: Vec<GarmentItem>) -> Vec<MotionLayer> {
+    let layers = Vec.new<MotionLayer>()
+    for i in 0..items.len() {
+        let item = items[i].clone()
+        if !item.pattern {
+            layers.push(MotionLayer { id: item.id, surface: true, edges: 0, pinned_edges: 0, point_pins: 0 })
+            continue
+        }
+        let edges: u64 = 0
+        let pinned: u64 = 0
+        for p in 0..item.panels.len() {
+            let points = item.panels[p].points.clone()
+            for q in 0..points.len() {
+                edges += 1
+                if points[q].pin { pinned += 1 }
+            }
+        }
+        layers.push(MotionLayer { id: item.id, surface: false, edges, pinned_edges: pinned, point_pins: item.pins })
+    }
+    layers
+}
+
+pub fn garment_motion_times() -> [f64; 3] { [0.0, 1.4, 3.6] }
+
+pub fn garment_motion_backend(items: Vec<GarmentItem>, result_backend: Option<str>) -> Option<str> {
+    let any_pattern = false
+    for i in 0..items.len() { if items[i].pattern { any_pattern = true } }
+    if any_pattern { result_backend } else { .Some("surface") }
+}
+
+pub fn garment_motion_result_ok(result_present: bool, backend: Option<str>,
+    captured: Vec<bool>, count: u64) -> bool {
+    if !result_present || backend is .None { return false }
+    if (backend ?? "").is_empty() || captured.len() != count { return false }
+    for i in 0..count {
+        if !captured[i] { return false }
+    }
+    true
+}
+
+pub fn garment_motion_failed() fails { ControlsError } {
+    fail ControlsError { message: "Dynamic review interrupted or unavailable. Check the editor and local garment solver." }
+}
+
+pub fn motion_character_valid(same_state: bool) fails { ControlsError } {
+    if !same_state { fail ControlsError { message: "The character changed. Check the current fit again." } }
+}
+
+pub fn motion_outfit_valid(version_matches: bool) fails { ControlsError } {
+    if !version_matches { fail ControlsError { message: "Outfit changed. Read humanoit_list_outfit again." } }
+}
+
+@derive(Eq, Show)
+pub struct ExtremityOverall {
+    pub id: str
+    pub label: str
+    pub mm: Option<f64>
+    pub control_id: Option<str>
+}
+
+@derive(Eq, Show)
+pub struct ExtremityMetrics {
+    pub length_mm: f64
+    pub width_mm: f64
+    pub depth_mm: f64
+    pub pip_width_mm: Option<f64>
+    pub mid_shaft_width_mm: Option<f64>
+}
+
+@derive(Eq, Show)
+pub struct ExtremityDigit {
+    pub id: str
+    pub label: str
+    pub segments_mm: Vec<f64>
+    pub metrics: ExtremityMetrics
+    pub pip_to_shaft: Option<f64>
+}
+
+pub struct ExtremityReport {
+    pub area: str
+    pub side: str
+    pub overall: Vec<ExtremityOverall>
+    pub digits: Vec<ExtremityDigit>
+}
+
+pub fn extremity_report_json(report: ExtremityReport, engine_epic: bool,
+    has_rest_positions: bool, has_rest_joints: bool, has_rest_rotations: bool) -> std.json.Value fails { ControlsError } {
+    if !engine_epic || !has_rest_positions || !has_rest_joints || !has_rest_rotations {
+        fail ControlsError { message: "Hand and foot measurements require a loaded MetaHuman body." }
+    }
+    let out = Vec.new<(str, std.json.Value)>()
+    out.push(("area", std.json.Value.Str(report.area.clone())))
+    out.push(("side", std.json.Value.Str(report.side.clone())))
+    out.push(("space", std.json.Value.Str("rest")))
+    out.push(("unit", std.json.Value.Str("mm")))
+    let overall = std.buf.new<std.json.Value>()
+    for i in 0..report.overall.len() {
+        let row = report.overall[i].clone()
+        let e = Vec.new<(str, std.json.Value)>()
+        e.push(("id", std.json.Value.Str(row.id.clone())))
+        e.push(("label", std.json.Value.Str(row.label.clone())))
+        if row.mm is .Some(mm) {
+            e.push(("mm", std.json.Value.from_f64(mm)))
+        } else {
+            e.push(("mm", std.json.Value.Null))
+        }
+        if row.control_id is .Some(control) {
+            e.push(("controlId", std.json.Value.Str("digits.${report.side}.${control}")))
+        } else {
+            e.push(("controlId", std.json.Value.Null))
+        }
+        overall.push(af_json_object_from(e))
+    }
+    out.push(("overall", std.json.Value.List(overall)))
+    let digits = std.buf.new<std.json.Value>()
+    for i in 0..report.digits.len() {
+        let row = report.digits[i].clone()
+        let d = Vec.new<(str, std.json.Value)>()
+        d.push(("id", std.json.Value.Str(row.id.clone())))
+        d.push(("label", std.json.Value.Str(row.label.clone())))
+        let segs = std.buf.new<std.json.Value>()
+        for j in 0..row.segments_mm.len() {
+            segs.push(std.json.Value.from_f64(row.segments_mm[j]))
+        }
+        d.push(("segmentsMm", std.json.Value.List(segs)))
+        d.push(("lengthMm", std.json.Value.from_f64(row.metrics.length_mm)))
+        d.push(("widthMm", std.json.Value.from_f64(row.metrics.width_mm)))
+        d.push(("depthMm", std.json.Value.from_f64(row.metrics.depth_mm)))
+        if row.metrics.pip_width_mm is .Some(v) {
+            d.push(("pipWidthMm", std.json.Value.from_f64(v)))
+        } else { d.push(("pipWidthMm", std.json.Value.Null)) }
+        if row.metrics.mid_shaft_width_mm is .Some(v) {
+            d.push(("midShaftWidthMm", std.json.Value.from_f64(v)))
+        } else { d.push(("midShaftWidthMm", std.json.Value.Null)) }
+        if row.pip_to_shaft is .Some(v) {
+            d.push(("pipToShaft", std.json.Value.from_f64(v)))
+        } else { d.push(("pipToShaft", std.json.Value.Null)) }
+        digits.push(af_json_object_from(d))
+    }
+    out.push(("digits", std.json.Value.List(digits)))
+    af_json_object_from(out)
+}
+
+pub fn check_face_available(engine_epic: bool, has_body_head: bool, has_model_head: bool,
+    rigged: bool, motion_active: bool, references_active: bool, full_image: bool) fails { ControlsError } {
+    if !engine_epic || !has_body_head || !has_model_head {
+        fail ControlsError { message: "Choose a character with a fitted face." }
+    }
+    if rigged { fail ControlsError { message: "Remove the animation rig before smoothing the face." } }
+    if motion_active { fail ControlsError { message: "Stop motion playback before smoothing the face." } }
+    if references_active || full_image { fail ControlsError { message: "Return to the character view before smoothing the face." } }
+}
+
+pub fn picked_face_vertex(pick: Option<u64>, expected: Option<u64>) -> u64 fails { ControlsError } {
+    let vertex = match pick {
+        .Some(v) => v,
+        .None => fail ControlsError { message: "Choose a visible point on exposed skin in a head, mouth or eyes capture." },
+    }
+    if expected is .Some(exp) {
+        if vertex != exp {
+            fail ControlsError { message: "The point no longer picks the expected vertex. Capture and preview the face again." }
+        }
+    }
+    vertex
+}
+
+pub fn face_stroke_available(can_dab: bool) fails { ControlsError } {
+    if !can_dab { fail ControlsError { message: "Choose an editable face vertex away from protected areas." } }
+}
+
+@derive(Eq, Copy, Show)
+pub struct StrokeResult {
+    pub count: u64
+    pub peak_mm: f64
+}
+
+@derive(Eq, Copy, Show)
+pub struct SmoothReport {
+    pub vertex: u64
+    pub count: u64
+    pub peak_mm: f64
+    pub applied: bool
+}
+
+pub fn smooth_report(vertex: u64, result: Option<StrokeResult>) -> SmoothReport {
+    match result {
+        .Some(r) => SmoothReport { vertex, count: r.count, peak_mm: r.peak_mm, applied: false },
+        .None => SmoothReport { vertex, count: 0, peak_mm: 0.0, applied: false },
+    }
+}
+
+pub fn smooth_edit_rejected(same_state: bool, smoothing_changed: bool) fails { ControlsError } {
+    if !same_state || !smoothing_changed {
+        fail ControlsError { message: "The editor rejected this brush edit. Check the face and active constraints." }
+    }
+}
+
+pub fn should_apply_smooth(preview: bool, result: Option<StrokeResult>) -> bool {
+    !preview && result is .Some(_)
+}

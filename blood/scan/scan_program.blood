@@ -1,0 +1,663 @@
+// Port of src/character/scan-program.js
+namespace humanoit.scan
+
+@derive(Copy, std.Json)
+pub struct ScanProgram {
+    pub version: f64
+    pub height: f64
+    pub face: f64
+    pub digits: f64
+    pub body: f64
+}
+
+@derive(std.Json)
+pub struct ScanStage {
+    pub kind: f64
+    pub name: str
+    pub active: str = ""
+    pub mask: f64
+    pub lock_scale: Option<bool> = .None
+    pub settings: Option<Map<str, f64>> = .None
+    pub seam_iterations: Option<f64> = .None
+    pub seam_laplacian: Option<f64> = .None
+    pub seam_rings: Option<f64> = .None
+}
+
+@derive(std.Json)
+pub struct ScanPipelines {
+    pub combined: Vec<ScanStage>
+    pub body: Vec<ScanStage>
+    pub head_body: Vec<ScanStage>
+    pub head: Vec<ScanStage>
+}
+
+@derive(std.Json)
+pub struct ScanProgramInput {
+    pub program: Option<ScanProgram> = .None
+    pub has_pipelines: bool = false
+    pub has_mask_names: bool = false
+    pub control_groups: Map<str, Vec<f64>> = Map.new()
+}
+
+@derive(std.Json)
+pub struct ScanProgramResult {
+    pub had_program: bool
+    pub program: Option<ScanProgram>
+    pub pipelines: Option<ScanPipelines>
+    pub mask_names: Vec<str>
+}
+
+@derive(std.Json)
+pub struct ScanPassBody {
+    pub vertex_count: f64 = 0.0
+    pub base: Vec<f64> = []
+    pub triangles: Vec<f64> = []
+    pub regions_hand: Vec<f64> = []
+    pub regions_foot: Vec<f64> = []
+    pub joint_names: Vec<str> = []
+    pub joint_ids: Vec<f64> = []
+    pub weights: Vec<f64> = []
+    pub offsets: Vec<f64> = []
+}
+
+@derive(std.Json)
+pub struct TemplateSurface {
+    pub vertex_count: f64 = 0.0
+    pub base: Vec<f64> = []
+}
+
+struct SampleTask {
+    points: Vec<u64>
+    leaves: u64
+}
+
+pub fn scan_program_fields() -> Vec<str> {
+    let fields = Vec.with_capacity<str>(6)
+    fields.push("wholeSurface")
+    fields.push("bodySurface")
+    fields.push("handsAndFeet")
+    fields.push("digits")
+    fields.push("withoutDigits")
+    fields.push("bodyWithoutDigits")
+    fields
+}
+
+priv fn prog_field(name: str) -> f64 {
+    if name == "wholeSurface" { return 0.0 }
+    if name == "bodySurface" { return 1.0 }
+    if name == "handsAndFeet" { return 2.0 }
+    if name == "digits" { return 3.0 }
+    if name == "withoutDigits" { return 4.0 }
+    if name == "bodyWithoutDigits" { return 5.0 }
+    -1.0
+}
+
+priv fn prog_step(a: f64, b: f64) -> f64 {
+    let ratio = a / b
+    if !(ratio > 1.0) { return 1.0 }
+    let k: u64 = 1
+    let power: f64 = 2.0
+    while k < 12 && ratio > power {
+        power *= 2.0
+        k += 1
+    }
+    k.to_f64()
+}
+
+priv fn prog_group_ok(groups: Map<str, Vec<f64>>, active: str) -> bool {
+    let group = match groups.lookup(active) {
+        .Some(g) => g,
+        .None => return false,
+    }
+    if group.len() == 0 { return false }
+    let seen = Vec.new<f64>()
+    for value in group {
+        let ok = value.is_finite() && value == value.trunc() && value >= 0.0 && value < 580.0
+        if !ok { return false }
+        for old in seen.view_of() {
+            if old == value { return false }
+        }
+        seen.push(value)
+    }
+    true
+}
+
+priv fn prog_solve(groups: Map<str, Vec<f64>>, name: str, active: str, area: str,
+                   settings: Map<str, f64>, lock_scale: bool) -> ScanStage fails { Error } {
+    if !prog_group_ok(groups, active) {
+        fail Error { message: "Invalid scan control group" }
+    }
+    ScanStage {
+        kind: 0.0,
+        name: name.clone(),
+        active: active.clone(),
+        mask: prog_field(area),
+        lock_scale: .Some(lock_scale),
+        settings: .Some(settings.clone()),
+    }
+}
+
+priv fn prog_trunk(groups: Map<str, Vec<f64>>, cut: bool, alignment: f64,
+                   detail: f64, broad: f64, local: f64, digits: f64) -> Vec<ScanStage> fails { Error } {
+    let stages = Vec.with_capacity<ScanStage>(3)
+    let area = if cut { "bodyWithoutDigits" } else { "withoutDigits" }
+
+    let place = Map.new<str, f64>()
+    place.insert("iterations", alignment)
+    place.insert("poseChain", 2.0)
+    place.insert("icp", 48.0)
+    place.insert("icpEnd", 96.0)
+    place.insert("icpCurve", 1.0)
+    place.insert("icpTol", broad)
+    place.insert("icpTolEnd", local)
+    place.insert("icpTolCurve", 3.0)
+    place.insert("normalCompat", 0.42)
+    place.insert("normalCompatEnd", 0.72)
+    place.insert("normalCompatCurve", 1.0)
+    place.insert("keypoint", 3.0)
+    place.insert("keypointEnd", 1.0)
+    place.insert("keypointCurve", 1.0)
+    place.insert("regGlobal", 0.8)
+    place.insert("regLocal", 1.0)
+    place.insert("regProportions", 1.0)
+    place.insert("regPose", 2.4)
+    place.insert("regPoseEnd", 1.2)
+    place.insert("regPoseCurve", 1.0)
+    place.insert("landmark2D", 0.6)
+    place.insert("landmark2DEnd", 0.2)
+    place.insert("landmark2DCurve", 1.0)
+    stages.push(prog_solve(groups, "Align proportions",
+        if cut { "trunk" } else { "frame" }, area, place, false)?)
+
+    let fit = Map.new<str, f64>()
+    fit.insert("iterations", alignment + detail)
+    fit.insert("poseChain", 2.0)
+    fit.insert("icp", 96.0)
+    fit.insert("icpEnd", 128.0)
+    fit.insert("icpCurve", 1.0)
+    fit.insert("icpTol", local * 2.0)
+    fit.insert("icpTolEnd", local)
+    fit.insert("icpTolCurve", 1.0)
+    fit.insert("normalCompat", 0.7)
+    fit.insert("normalCompatEnd", 0.84)
+    fit.insert("normalCompatCurve", 1.0)
+    fit.insert("keypoint", 1.0)
+    fit.insert("regGlobal", 0.65)
+    fit.insert("regLocal", 1.0)
+    fit.insert("regProportions", 0.95)
+    fit.insert("regPose", 1.25)
+    fit.insert("regPoseEnd", 0.9)
+    fit.insert("regPoseCurve", 2.0)
+    fit.insert("landmark2D", 0.36)
+    fit.insert("landmark2DEnd", 0.06)
+    fit.insert("landmark2DCurve", 1.0)
+    stages.push(prog_solve(groups, "Fit shape", if cut { "bodyOnly" } else { "full" },
+        area, fit, false)?)
+
+    let ends = Map.new<str, f64>()
+    ends.insert("iterations", detail + 2.0)
+    ends.insert("poseChain", 1.0)
+    ends.insert("icp", 52.0)
+    ends.insert("icpEnd", 92.0)
+    ends.insert("icpCurve", 1.0)
+    ends.insert("icpTol", local)
+    ends.insert("icpTolEnd", 9.0 * digits)
+    ends.insert("icpTolCurve", 1.0)
+    ends.insert("normalCompat", 0.58)
+    ends.insert("normalCompatEnd", 0.82)
+    ends.insert("normalCompatCurve", 1.0)
+    ends.insert("keypoint", 1.5)
+    ends.insert("regGlobal", 1.0)
+    ends.insert("regLocal", 0.9)
+    ends.insert("regProportions", 0.9)
+    ends.insert("regPose", 1.1)
+    ends.insert("regPoseEnd", 0.6)
+    ends.insert("regPoseCurve", 1.0)
+    stages.push(prog_solve(groups, "Fit hands and feet", "extremities",
+        "handsAndFeet", ends, true)?)
+    stages
+}
+
+priv fn prog_skull(groups: Map<str, Vec<f64>>, local: f64, face: f64,
+                   detail: f64) -> ScanStage fails { Error } {
+    let skull = Map.new<str, f64>()
+    skull.insert("iterations", detail + 1.0)
+    skull.insert("poseChain", 1.0)
+    skull.insert("icp", 64.0)
+    skull.insert("icpTol", local)
+    skull.insert("icpTolEnd", 10.0 * face)
+    skull.insert("icpTolCurve", 1.0)
+    skull.insert("normalCompat", 0.59)
+    skull.insert("normalCompatEnd", 0.8)
+    skull.insert("normalCompatCurve", 1.0)
+    skull.insert("keypoint", 2.0)
+    skull.insert("regGlobal", 0.9)
+    skull.insert("regLocal", 1.0)
+    skull.insert("regProportions", 1.0)
+    skull.insert("regPose", 1.5)
+    skull.insert("landmark2D", 0.45)
+    prog_solve(groups, "Place head", "head", "wholeSurface", skull, false)?
+}
+
+priv fn prog_portrait(isolated: bool, local: f64, face: f64, detail: f64) -> ScanStage {
+    let settings = Map.new<str, f64>()
+    settings.insert("iterations", detail + if isolated { 5.0 } else { 2.0 })
+    settings.insert("icp", 32.0)
+    settings.insert("icpEnd", 48.0)
+    settings.insert("icpCurve", 1.0)
+    settings.insert("icpTol", local)
+    settings.insert("icpTolEnd", 10.0 * face)
+    settings.insert("icpTolCurve", 1.0)
+    settings.insert("normalCompat", 0.64)
+    settings.insert("normalCompatEnd", 0.83)
+    settings.insert("normalCompatCurve", 1.0)
+    settings.insert("keypoint", 8.0)
+    settings.insert("modelRegularization", 12.0)
+    settings.insert("modelRegularizationEnd", 6.0)
+    settings.insert("modelRegularizationCurve", 1.0)
+    settings.insert("patchSmoothness", 1.25)
+    settings.insert("lmDamping", 0.015)
+    settings.insert("landmark2D", 0.24)
+    ScanStage {
+        kind: 1.0, name: "Face", mask: -1.0, settings: .Some(settings.clone()),
+    }
+}
+
+priv fn prog_seam(local: f64, body: f64) -> ScanStage {
+    let rings = (2.0 * local / body).ceil()
+    let capped = if rings < 30.0 { rings } else { 30.0 }
+    ScanStage {
+        kind: 3.0,
+        name: "Blend neck",
+        mask: -1.0,
+        seam_iterations: .Some(4.0),
+        seam_laplacian: .Some(1.2),
+        seam_rings: .Some(capped),
+    }
+}
+
+priv fn prog_surface(cut: bool, isolated: bool, local: f64, face: f64,
+                     detail: f64) -> ScanStage {
+    let settings = Map.new<str, f64>()
+    settings.insert("iterations", detail + 1.0)
+    settings.insert("vertexWeight", 0.72)
+    settings.insert("keypoint", 0.45)
+    settings.insert("laplacian", 0.68)
+    settings.insert("strain", 0.18)
+    settings.insert("vertexReg", 0.004)
+    settings.insert("icpTol", if isolated { 12.0 * face } else { local })
+    settings.insert("bending", 0.0)
+    settings.insert("landmark2D", 0.08)
+    ScanStage {
+        kind: 4.0,
+        name: "Fit surface",
+        mask: prog_field(if cut { "bodySurface" } else { "wholeSurface" }),
+        settings: .Some(settings.clone()),
+    }
+}
+
+pub fn scan_program(scan: ScanProgramInput) -> ScanProgramResult fails { Error } {
+    let program = match scan.program {
+        .Some(p) => p,
+        .None => {
+            return ScanProgramResult {
+                had_program: false,
+                program: .None,
+                pipelines: .None,
+                mask_names: Vec.new<str>(),
+            }
+        }
+    }
+    let h = program.height
+    let values_ok = program.face.is_finite() && program.face > 0.0 && program.face < h &&
+        program.digits.is_finite() && program.digits > 0.0 && program.digits < h &&
+        program.body.is_finite() && program.body > 0.0 && program.body < h
+    let valid = program.version == 1.0 && h.is_finite() && h > 0.0 && h < 1000.0 &&
+        values_ok && !scan.has_pipelines && !scan.has_mask_names
+    if !valid {
+        fail Error { message: "Invalid fitted scan program" }
+    }
+    let face = program.face
+    let digits = program.digits
+    let body = program.body
+    let broad = h / 9.0
+    let local_raw = h / 32.0
+    let local_body = 4.0 * body
+    let local = if local_raw > local_body { local_raw } else { local_body }
+    let alignment = prog_step(broad, body)
+    let detail = prog_step(local, face)
+
+    let trunk_full = prog_trunk(scan.control_groups, false, alignment, detail, broad, local, digits)?
+    let trunk_cut = prog_trunk(scan.control_groups, true, alignment, detail, broad, local, digits)?
+    let skull = prog_skull(scan.control_groups, local, face, detail)?
+
+    let combined = Vec.with_capacity<ScanStage>(6)
+    for stage in trunk_full.view_of() { combined.push(stage.clone()) }
+    combined.push(prog_portrait(false, local, face, detail))
+    combined.push(prog_seam(local, body))
+    combined.push(prog_surface(false, false, local, face, detail))
+
+    let body_stages = Vec.with_capacity<ScanStage>(5)
+    for stage in trunk_cut.view_of() { body_stages.push(stage.clone()) }
+    body_stages.push(prog_surface(true, false, local, face, detail))
+    body_stages.push(prog_seam(local, body))
+
+    let head_body = Vec.with_capacity<ScanStage>(6)
+    for stage in trunk_full.view_of() { head_body.push(stage.clone()) }
+    head_body.push(prog_portrait(true, local, face, detail))
+    head_body.push(prog_seam(local, body))
+    head_body.push(prog_surface(false, false, local, face, detail))
+
+    let head = Vec.with_capacity<ScanStage>(4)
+    head.push(skull)
+    head.push(prog_portrait(true, local, face, detail))
+    head.push(prog_surface(false, true, local, face, detail))
+    head.push(prog_seam(local, body))
+
+    let names = scan_program_fields()
+    ScanProgramResult {
+        had_program: true,
+        program: .Some(program),
+        pipelines: .Some(ScanPipelines {
+            combined: combined, body: body_stages, head_body: head_body, head: head,
+        }),
+        mask_names: names,
+    }
+}
+
+pub fn scan_confidence(base: [f64], triangles: [f64], vertex_count: f64) -> Vec<f32> fails { Error } {
+    let n = vertex_count
+    let n_ok = n.is_finite() && n == n.trunc() && n >= 0.0 && n <= 9007199254740991.0
+    let t = triangles
+    let p = base
+    let bad = !n_ok || p.len().to_f64() != 3.0 * n || t.len() == 0 || t.len() % 3 != 0
+    if !bad {
+        for tv in t {
+            if !tv.is_finite() || tv != tv.trunc() || tv < 0.0 || tv >= n {
+                bad = true
+                break
+            }
+        }
+    }
+    if bad {
+        fail Error { message: "Invalid scan triangle surface" }
+    }
+    let n_u = n.to_u64()
+    let fan = Vec.filled<f64>(4 * n_u, 0.0)
+    let i: u64 = 0
+    while i < t.len() {
+        let ia = 3 * t[i].to_u64()
+        let ib = 3 * t[i + 1].to_u64()
+        let ic = 3 * t[i + 2].to_u64()
+        let u = p[ib] - p[ia]
+        let v = p[ib + 1] - p[ia + 1]
+        let w = p[ib + 2] - p[ia + 2]
+        let d = p[ic] - p[ia]
+        let e = p[ic + 1] - p[ia + 1]
+        let f = p[ic + 2] - p[ia + 2]
+        let x = v * f - w * e
+        let y = w * d - u * f
+        let z = u * e - v * d
+        let length = geom_hypot3(x, y, z)
+        for j in 0..3 {
+            let k = 4 * t[i + j].to_u64()
+            fan[k] += x
+            fan[k + 1] += y
+            fan[k + 2] += z
+            fan[k + 3] += length
+        }
+        i += 3
+    }
+    let out = Vec.with_capacity<f32>(n_u)
+    let idx: u64 = 0
+    while idx < n_u {
+        let k = 4 * idx
+        let area = fan[k + 3]
+        if !(area > 0.0 && area.is_finite()) {
+            fail Error { message: "Missing scan surface support" }
+        }
+        let ratio = geom_hypot3(fan[k], fan[k + 1], fan[k + 2]) / area
+        let scaled = ratio / 0.92
+        let capped = if scaled < 1.0 { scaled } else { 1.0 }
+        out.push((capped * capped).to_f32())
+        idx += 1
+    }
+    out
+}
+
+priv fn prog_word(c: u8) -> bool {
+    (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95
+}
+
+priv fn prog_starts(name: str, prefix: str) -> bool {
+    if name.len() < prefix.len() { return false }
+    for i in 0..prefix.len() {
+        if name.byte(i) != prefix.byte(i) { return false }
+    }
+    true
+}
+
+priv fn prog_toe_prefix(name: str) -> bool {
+    if name.len() < 5 { return false }
+    let prefix_word = prog_word(name.byte(0))
+    if !prefix_word { return false }
+    let pos: u64 = 1
+    while pos + 4 <= name.len() {
+        if name.byte(pos) == 116 && name.byte(pos + 1) == 111 &&
+           name.byte(pos + 2) == 101 && name.byte(pos + 3) == 95 {
+            return true
+        }
+        if !prog_word(name.byte(pos)) { return false }
+        pos += 1
+    }
+    false
+}
+
+priv fn prog_skin_group(name: str) -> f64 {
+    let fine = prog_starts(name, "index_") || prog_starts(name, "middle_") ||
+        prog_starts(name, "ring_") || prog_starts(name, "pinky_") ||
+        prog_starts(name, "thumb_") || prog_starts(name, "ball_") || prog_toe_prefix(name)
+    if fine { return 2.0 }
+    if prog_starts(name, "hand_") || prog_starts(name, "foot_") ||
+       prog_starts(name, "wrist_") || prog_starts(name, "ankle_") {
+        return 1.0
+    }
+    0.0
+}
+
+pub fn scan_build_passes(body: ScanPassBody, head_count: f64, names: [str]) -> Vec<u8> fails { Error } {
+    let n = body.vertex_count
+    let head_ok = head_count.is_finite() && head_count == head_count.trunc() &&
+        head_count >= 3.0 && head_count < n
+    let n_ok = n.is_finite() && n == n.trunc() && n > 3.0 && n <= 9007199254740991.0
+    let fields = scan_program_fields()
+    let input_ok = head_ok && n_ok &&
+        body.regions_hand.len().to_f64() == n && body.regions_foot.len().to_f64() == n &&
+        body.joint_names.len() > 0 && body.offsets.len().to_f64() == n + 1.0 &&
+        body.offsets.len() > 0 && body.offsets[0] == 0.0 &&
+        body.offsets[n.to_u64()] == body.joint_ids.len().to_f64() &&
+        body.joint_ids.len() == body.weights.len()
+    if !input_ok || names.len() != 6 {
+        fail Error { message: "Invalid scan weights or fields" }
+    }
+    for key in fields.view_of() {
+        let present = false
+        for candidate in names {
+            if candidate == key { present = true }
+        }
+        if !present {
+            fail Error { message: "Invalid scan weights or fields" }
+        }
+    }
+    let n_u = n.to_u64()
+    let bounds_ok = true
+    for ov in body.offsets.view_of() {
+        if !ov.is_finite() || ov != ov.trunc() || ov < 0.0 ||
+           ov > body.joint_ids.len().to_f64() {
+            bounds_ok = false
+        }
+    }
+    let k: u64 = 1
+    while k <= n_u {
+        if body.offsets[k] < body.offsets[k - 1] { bounds_ok = false }
+        k += 1
+    }
+    if !bounds_ok {
+        fail Error { message: "Invalid scan weights or fields" }
+    }
+    let slot_of = Map.new<str, u64>()
+    for idx in 0..names.len() {
+        slot_of.insert(names[idx].clone(), idx * n_u)
+    }
+    let quality = scan_confidence(body.base.view_of(), body.triangles.view_of(), n)?
+    let skin = Vec.with_capacity<f64>(body.joint_names.len())
+    for name in body.joint_names.view_of() {
+        skin.push(prog_skin_group(name))
+    }
+    let data = Vec.filled<f32>(n_u * 6, 0.0)
+    let i: u64 = 0
+    while i < n_u {
+        let total: f64 = 0.0
+        let end: f64 = 0.0
+        let fine: f64 = 0.0
+        let start = body.offsets[i].to_u64()
+        let stop = body.offsets[i + 1].to_u64()
+        let j = start
+        while j < stop {
+            let v = body.weights[j]
+            let jid = body.joint_ids[j]
+            let id_ok = jid.is_finite() && jid == jid.trunc() && jid >= 0.0
+            let group = if id_ok && jid < skin.len().to_f64() {
+                skin[jid.to_u64()]
+            } else {
+                -1.0
+            }
+            if group < 0.0 || !(v >= 0.0 && v <= 1.0) {
+                fail Error { message: "Invalid scan joint influence" }
+            }
+            total += v
+            if group != 0.0 { end += v }
+            if group == 2.0 { fine += v }
+            j += 1
+        }
+        if !(total > 0.0) {
+            fail Error { message: "Unbound scan point" }
+        }
+        let support = if i < head_count.to_u64() { 0.0 } else { quality[i].to_f64() }
+        let anatomical_raw = body.regions_hand[i] + body.regions_foot[i]
+        let anatomical = if anatomical_raw < 1.0 { anatomical_raw } else { 1.0 }
+        let fingers = if i < head_count.to_u64() { 0.0 } else { fine / total }
+        let whole = slot_of.lookup("wholeSurface") ?? 0
+        let body_surface = slot_of.lookup("bodySurface") ?? 0
+        let hands_feet = slot_of.lookup("handsAndFeet") ?? 0
+        let digits = slot_of.lookup("digits") ?? 0
+        let without = slot_of.lookup("withoutDigits") ?? 0
+        let body_without = slot_of.lookup("bodyWithoutDigits") ?? 0
+        data[whole + i] = quality[i]
+        data[body_surface + i] = support.to_f32()
+        data[hands_feet + i] = (support * (anatomical + end / total) * 0.5).to_f32()
+        data[digits + i] = fingers.to_f32()
+        data[without + i] = (1.0 - fingers).to_f32()
+        data[body_without + i] = (support * (1.0 - fingers)).to_f32()
+        i += 1
+    }
+    for x in data.view_of() {
+        if !(x >= 0.0 && x <= 1.0) {
+            fail Error { message: "Invalid scan field" }
+        }
+    }
+    f32_to_le_bytes(data.view_of())
+}
+
+pub fn sample_template(surface: TemplateSurface, known: Vec<u8>) -> Vec<u8> fails { Error } {
+    let n = surface.vertex_count
+    let p = surface.base
+    let n_ok = n.is_finite() && n == n.trunc() && n >= 0.0 && n <= 9007199254740991.0
+    let valid = n_ok && known.len().to_f64() == n && p.len().to_f64() == n * 3.0
+    if valid {
+        for v in p.view_of() {
+            if !v.is_finite() {
+                fail Error { message: "Invalid sample surface" }
+            }
+        }
+    } else {
+        fail Error { message: "Invalid sample surface" }
+    }
+    let n_u = n.to_u64()
+    let ids = Vec.with_capacity<u64>(n_u)
+    let i: u64 = 0
+    while i < n_u {
+        if known[i] != 0 { ids.push(i) }
+        i += 1
+    }
+    if ids.len() < 3 {
+        fail Error { message: "Too few measured template points" }
+    }
+    if ids.len() < 64 {
+        return known.clone()
+    }
+    let selected = Vec.filled<u8>(n_u, 0)
+    let stack = Vec.with_capacity<SampleTask>(16)
+    stack.push(SampleTask { points: ids, leaves: (ids.len() + 9) / 10 })
+    while !stack.is_empty() {
+        let task = stack.pop() ?? SampleTask { points: Vec.new<u64>(), leaves: 1 }
+        if task.leaves == 1 {
+            let sx: f64 = 0.0
+            let sy: f64 = 0.0
+            let sz: f64 = 0.0
+            for id in task.points.view_of() {
+                let k = 3 * id
+                sx += p[k]
+                sy += p[k + 1]
+                sz += p[k + 2]
+            }
+            let count = task.points.len().to_f64()
+            sx /= count
+            sy /= count
+            sz /= count
+            let best: f64 = 1.0 / 0.0
+            let center: u64 = task.points[0]
+            for id in task.points.view_of() {
+                let k = 3 * id
+                let dx = p[k] - sx
+                let dy = p[k + 1] - sy
+                let dz = p[k + 2] - sz
+                let error = dx * dx + dy * dy + dz * dz
+                if error < best {
+                    best = error
+                    center = id
+                }
+            }
+            selected[center] = 1
+        } else {
+            let axis: u64 = 0
+            let span: f64 = 0.0
+            for k in 0..3 {
+                let low: f64 = 1.0 / 0.0
+                let high: f64 = -1.0 / 0.0
+                for id in task.points.view_of() {
+                    let v = p[3 * id + k]
+                    if v < low { low = v }
+                    if v > high { high = v }
+                }
+                if high - low > span {
+                    span = high - low
+                    axis = k
+                }
+            }
+            let points = task.points.clone()
+            points.sort_by { a, b =>
+                let va = p[3 * a + axis]
+                let vb = p[3 * b + axis]
+                if va < vb { .Less } else if va > vb { .Greater }
+                else if a < b { .Less } else if a > b { .Greater } else { .Equal }
+            }
+            let left = task.leaves >> 1
+            let split_f = (points.len().to_f64() * left.to_f64() / task.leaves.to_f64() + 0.5).floor()
+            let split = split_f.to_u64()
+            stack.push(SampleTask { points: points.slice(split, points.len()), leaves: task.leaves - left })
+            stack.push(SampleTask { points: points.slice(0, split), leaves: left })
+        }
+    }
+    selected
+}

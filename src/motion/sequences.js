@@ -1,3 +1,4 @@
+import {engine,input,invoke,output,receive,request,withText} from '../blood.js'
 import {clips as catalog,loadClip} from './clip.js'
 export const sequenceCatalog=catalog
 export const templateIds=Object.keys(catalog)
@@ -39,50 +40,37 @@ export async function sequencePair(bodyId,faceId,custom,get=loadClip){
 }
 export function faceCSV(text,names,file='Face curves'){
   if(text.length>40e6)throw Error('Choose a CSV under 40 MB.')
-  const rows=text.trim().replace(/^\uFEFF/,'').split(/\r?\n/)
-  if(rows.length<3||rows.length>100001)throw Error('Use 2 to 100,000 samples.')
-  const fields=line=>line.split(',').map(v=>v.trim().replace(/^"([^"]*)"$/,'$1'))
-  const [time,...columns]=fields(rows.shift())
-  if(!/^time$/i.test(time)||!columns.length)throw Error('First column must be time in seconds, followed by named facial channels.')
-  const ids=columns.map(n=>names.indexOf(n.replace(/^CTRL_expressions_/i,'')))
-  const bad=ids.indexOf(-1)
-  if(bad>=0)throw Error('Unknown face channel '+columns[bad].slice(0,60))
-  if(new Set(ids).size!==ids.length)throw Error('Each face channel can occur once.')
-  const n=rows.length,w=ids.length
-  const data=new Float32Array(w*n),times=new Float64Array(n)
-  for(let i=0;i<n;i++){
-    const row=fields(rows[i])
-    if(row.length!==w+1||row.some(x=>!x.length||!Number.isFinite(Number(x))))throw Error('Missing or invalid sample on row '+(i+2))
-    const t=times[i]=Number(row[0])
-    if(i===0?t!==0:t<=times[i-1]||t>86400)throw Error('Time must start at zero and increase with each sample.')
-    for(let j=0;j<w;j++){
-      const value=Number(row[j+1])
-      if(value<0||value>1)throw Error('Use raw facial values between 0 and 1.')
-      data[w*i+j]=value
-    }
-  }
-  const length=times[n-1],fps=(n-1)/length
-  if(!Number.isFinite(fps)||fps>1000)throw Error('The average sample rate exceeds 1,000 fps.')
-  const face={asset:file,length,fps,frames:n}
+  const bytes=withText(text,(source,len)=>withText(JSON.stringify(names),(channels,n)=>
+    receive(Math.max(1024,Math.min(16e6,len*2)),
+      (p,capacity)=>engine.humanoit_face_csv(source,len,channels,n,p,capacity),
+      out=>out.slice(),()=>Error('Choose a CSV under 40 MB.'))))
+  const {buffer}=bytes
+  const view=new DataView(buffer)
+  const frames=view.getUint32(0,true)
+  if(!frames)throw Error(new TextDecoder().decode(bytes.subarray(4)))
+  const width=view.getUint32(4,true)
+  const times=new Float64Array(buffer,8,frames)
+  const ids=new Uint32Array(buffer,8+frames*8,width)
+  const data=new Float32Array(buffer,ids.byteOffset+ids.byteLength)
+  const length=times[frames-1],fps=(frames-1)/length
+  const face={asset:file,length,fps,frames}
   return {face,clip:{face,sampler(){
     const raw=new Float32Array(263)
     return t=>{
-      let low=0,high=n-1
+      let low=0,high=frames-1
       while(high-low>1){
         const j=(low+high)>>>1
         if(times[j]>t)high=j
         else low=j
       }
-      const a=Math.max(0,Math.min(1,(t-times[low])/(times[high]-times[low])))
-      for(let j=0;j<w;j++)raw[ids[j]]=data[low*w+j]*(1-a)+data[high*w+j]*a
+      const rows=data.subarray(low*width,(high+1)*width)
+      invoke(engine.humanoit_face_blend,input(Float32Array,rows),input(Uint32Array,ids),
+        (t-times[low])/(times[high]-times[low]),output(Float32Array,raw))
       return {raw}
     }
   }}}
 }
+
 export function faceCSVTemplate(names){
-  const lines=['time,'+names.join(',')]
-  for(const [i,shape] of [{},{jawOpen:.32},{jawOpen:.1},{}].entries()){
-    lines.push([i*.4,...names.map(key=>shape[key]??0)].join(','))
-  }
-  return lines.join('\r\n')+'\r\n'
+  return request('motioncapture.sequences.face_csv_template',{names})
 }

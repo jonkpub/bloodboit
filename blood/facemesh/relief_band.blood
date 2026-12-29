@@ -1,0 +1,209 @@
+// Port of src/character/relief-band.js (and private detailPredictor from detail.js)
+namespace humanoit.facemesh
+
+pub struct DetailModel {
+    pub mean: Vec<f32>
+    pub axes: Vec<f32>
+    pub inputs: Vec<f32>
+    pub count: u64
+    pub rank: u64
+}
+
+pub struct ReliefBandRow {
+    pub dst: u64
+    pub norm: f64
+    pub neighbors: Vec<(i64, f64)>
+}
+
+pub struct ReliefModel {
+    pub count: u64
+    pub is_band: bool
+    pub detail: Option<DetailModel> = .None
+    pub ids: Vec<u16> = []
+    pub sources: Vec<i64> = []
+    pub rows: Vec<ReliefBandRow> = []
+}
+
+pub struct ReliefBandResult {
+    pub relief_ids: Vec<u16>
+    pub relief_mask: Vec<f32>
+    pub relief_fade: Vec<f32>
+    pub relief_model: ReliefModel
+}
+
+pub fn detail_model(mean: Vec<f32>, axes: Vec<f32>, inputs: Vec<f32>) -> DetailModel fails { Error } {
+    let n = mean.len()
+    if n == 0 { fail Error { message: "Invalid detail model" } }
+    if axes.len() % n != 0 { fail Error { message: "Invalid detail model" } }
+    let rank = axes.len() / n
+    if rank == 0 || inputs.len() % rank != 0 {
+        fail Error { message: "Invalid detail model" }
+    }
+    let count = inputs.len() / rank
+    if count == 0 { fail Error { message: "Invalid detail model" } }
+    for value in mean.view_of() {
+        if !value.to_f64().is_finite() { fail Error { message: "Invalid detail model" } }
+    }
+    for value in inputs.view_of() {
+        if !value.to_f64().is_finite() { fail Error { message: "Invalid detail model" } }
+    }
+    DetailModel { mean: mean.clone(), axes: axes.clone(), inputs: inputs.clone(), count: count, rank: rank }
+}
+
+pub fn detail_evaluate(model: DetailModel, index: f64) -> Vec<f32> fails { Error } {
+    if !is_integer(index) || index < 0.0 || index >= model.count.to_f64() {
+        fail Error { message: "Unknown detail option" }
+    }
+    let n = model.mean.len()
+    let out = Vec.with_capacity<f64>(n)
+    for value in model.mean.view_of() { out.push(value.to_f64()) }
+    let idx = index.to_u64()
+    for k in 0..model.rank {
+        let gain = model.inputs[idx * model.rank + k].to_f64()
+        let base = k * n
+        for j in 0..n {
+            out[j] += gain * model.axes[base + j].to_f64()
+        }
+    }
+    let rounded = Vec.with_capacity<f32>(n)
+    for value in out.view_of() { rounded.push(value.to_f32()) }
+    rounded
+}
+
+pub fn detail_as_relief(model: DetailModel) -> ReliefModel {
+    ReliefModel { count: model.count, is_band: false, detail: .Some(model.clone()) }
+}
+
+pub fn relief_evaluate(model: ReliefModel, index: f64) -> Vec<f32> fails { Error } {
+    let detail = match model.detail {
+        .Some(d) => d,
+        .None => fail Error { message: "Invalid detail model" },
+    }
+    let sample = detail_evaluate(detail, index)?
+    if !model.is_band {
+        return sample
+    }
+    let n_ids = model.ids.len()
+    let out = Vec.filled<f32>(3 * n_ids, 0.0)
+    let mut_i: u64 = 0
+    while mut_i < n_ids {
+        let v = model.ids[mut_i].to_u64()
+        let j = if v < model.sources.len() { model.sources[v] } else { -1 }
+        if j >= 0 {
+            let ju = j.to_u64()
+            for k in 0..3 {
+                if ju + k < sample.len() && 3 * mut_i + k < out.len() {
+                    out[3 * mut_i + k] = sample[ju + k]
+                }
+            }
+        }
+        mut_i += 1
+    }
+    for row in model.rows.view_of() {
+        for k in 0..3 {
+            let mut_sum: f64 = 0.0
+            for pair in row.neighbors.view_of() {
+                let ju = pair.0
+                if ju >= 0 && ju.to_u64() + k < sample.len() {
+                    mut_sum += sample[ju.to_u64() + k].to_f64() * pair.1
+                }
+            }
+            let dst = row.dst + k
+            if dst < out.len() {
+                out[dst] = (mut_sum / row.norm).to_f32()
+            }
+        }
+    }
+    out
+}
+
+priv fn rb_hypot3(x: f64, y: f64, z: f64) -> f64 {
+    (x * x + y * y + z * z).sqrt()
+}
+
+pub fn relief_band(skin: DetailModel, field: [f32], adjacent: [Vec<u64>],
+                   points: [f32], source_length: u64) -> ReliefBandResult fails { Error } {
+    let n = adjacent.len()
+    if n != field.len() || n > 65536 || points.len() < n * 3 {
+        fail Error { message: "Invalid relief field" }
+    }
+    for w in field {
+        let wf = w.to_f64()
+        if !(wf >= 0.0 && wf <= 1.0) { fail Error { message: "Invalid relief field" } }
+    }
+    let sources = Vec.filled<i64>(n, -1)
+    let mut_count: u64 = 0
+    for i in 0..n {
+        if field[i].to_f64() > 0.0 {
+            sources[i] = (3 * mut_count).to_i64()
+            mut_count += 1
+        }
+    }
+    if mut_count == 0 || 3 * mut_count != source_length {
+        fail Error { message: "Invalid relief support" }
+    }
+    let ids = Vec.new<u64>()
+    let gains = Vec.new<f64>()
+    let fade = Vec.new<f64>()
+    let rows = Vec.new<ReliefBandRow>()
+    let mut_i: u64 = 0
+    while mut_i < n {
+        let wf = field[mut_i].to_f64()
+        if wf > 0.0 {
+            ids.push(mut_i)
+            gains.push(wf)
+            fade.push(1.0)
+            mut_i += 1
+            continue
+        }
+        let neighbors = Vec.new<(i64, f64)>()
+        let mut_norm: f64 = 0.0
+        let mut_average: f64 = 0.0
+        for j in adjacent[mut_i].view_of() {
+            let ju = j
+            if ju >= n { continue }
+            if field[ju].to_f64() > 0.0 {
+                let a = 3 * mut_i
+                let b = 3 * ju
+                let d = rb_hypot3(points[a].to_f64() - points[b].to_f64(),
+                    points[a + 1].to_f64() - points[b + 1].to_f64(),
+                    points[a + 2].to_f64() - points[b + 2].to_f64())
+                if !(d > 0.0 && d.is_finite()) {
+                    fail Error { message: "Invalid relief border spacing" }
+                }
+                neighbors.push((sources[ju], 1.0 / d))
+                mut_norm += 1.0 / d
+                mut_average += field[ju].to_f64() / d
+            }
+        }
+        if neighbors.len() == 0 { mut_i += 1; continue }
+        let dst = 3 * ids.len()
+        let adj_len = if adjacent[mut_i].len() > 0 { adjacent[mut_i].len().to_f64() } else { 1.0 }
+        let neighbor_count = neighbors.len().to_f64()
+        rows.push(ReliefBandRow { dst: dst, norm: mut_norm, neighbors: neighbors })
+        ids.push(mut_i)
+        gains.push(mut_average / mut_norm)
+        fade.push((1.0 / 524288.0) * (neighbor_count / adj_len))
+        mut_i += 1
+    }
+    let relief_ids = Vec.with_capacity<u16>(ids.len())
+    for id in ids.view_of() { relief_ids.push((id % 65536).to_u16()) }
+    let relief_mask = Vec.with_capacity<f32>(gains.len())
+    for x in gains.view_of() { relief_mask.push(x.to_f32()) }
+    let relief_fade = Vec.with_capacity<f32>(fade.len())
+    for x in fade.view_of() { relief_fade.push(x.to_f32()) }
+    let model = ReliefModel {
+        count: skin.count,
+        is_band: true,
+        detail: .Some(skin.clone()),
+        ids: relief_ids.clone(),
+        sources: sources,
+        rows: rows,
+    }
+    ReliefBandResult {
+        relief_ids: relief_ids,
+        relief_mask: relief_mask,
+        relief_fade: relief_fade,
+        relief_model: model,
+    }
+}

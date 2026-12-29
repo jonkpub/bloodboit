@@ -1,0 +1,241 @@
+// Port of src/motion/sitting-stream.js tests
+namespace humanoit.seated
+
+priv fn stream_test_layout(id: u64) -> PreviewLayout {
+    let meshes = Vec.with_capacity<PreviewMesh>(1)
+    meshes.push(PreviewMesh {
+        render_order: 0.0,
+        cast_shadow: false,
+        dyed: Vec.new(),
+        id,
+        tear_ids: Vec.new(),
+        count: 0,
+        regions: Vec.new(),
+        index: Vec.new(),
+        has_wale: false,
+        wale_indices: Vec.new(),
+        groups: Vec.new(),
+        attributes: Vec.new(),
+    })
+    PreviewLayout { mask: Vec.new(), weights: Vec.new(), meshes }
+}
+
+priv fn stream_test_sizes(count: u64, span: u64, stride: u64) -> StreamSizes {
+    let unit = span * stride
+    let chunks = if count <= 1 || unit == 0 { 0 } else { ((count - 1).to_f64() / unit.to_f64()).ceil().to_u64() }
+    StreamSizes { stride, span, count, fps: 10.0, length: 6.0, chunks }
+}
+
+test "stream: sizes, locate, wrap, cursor, direction, lanes and coverage" {
+    let sitting = stream_sizes(false, .None, .None, .None, .None, .None)
+    assert sitting.stride == 3 && sitting.span == 10 && sitting.count == 4655
+    assert sitting.chunks == 156
+    let take = stream_sizes(true, .Some(3), .Some(15), .Some(49), .Some(30.0), .Some(1.6))
+    assert take.chunks == 2 && take.length == 1.6
+    assert stream_locate(0, sitting) == 0
+    assert stream_locate(29, sitting) == 0
+    assert stream_locate(30, sitting) == 1
+    assert stream_locate(1080, sitting) == 36
+    assert stream_locate(100000, sitting) == 155
+    assert stream_wrap(-1, 156) == 155
+    assert stream_wrap(-157, 156) == 155
+    assert stream_wrap(156, 156) == 0
+    assert stream_wrap(157, 156) == 1
+    assert stream_wrap(-5, 3) == 1
+    assert stream_initial_cursor(.None, sitting) == 0
+    assert stream_initial_cursor(.Some(0.0), sitting) == 0
+    assert stream_initial_cursor(.Some(-4.0), sitting) == 0
+    assert stream_initial_cursor(.Some(1.55), sitting) == 1
+    assert stream_initial_cursor(.Some(10000.0), sitting) == 155
+    assert stream_direction(.None) == 1
+    assert stream_direction(.Some(0)) == 1
+    assert stream_direction(.Some(-1)) == -1
+    assert stream_lanes(sitting, false, .None) == 2
+    assert stream_lanes(sitting, true, .Some(8)) == 4
+    assert stream_lanes(sitting, false, .Some(1)) == 1
+    assert stream_lanes(sitting, true, .Some(0)) == 2
+    assert stream_lanes(stream_test_sizes(31, 10, 3), true, .Some(8)) == 1
+
+    let empty = stream_coverage(Vec.new<StreamStored>(), 156, true)
+    assert empty.done == 0 && empty.bytes == 0 && empty.estimate == 0 && empty.full_take
+    let stored: [StreamStored] = [StreamStored { id: 0, bytes: 100 }, StreamStored { id: 1, bytes: 300 }]
+    let cov = stream_coverage(stored, 156, false)
+    assert cov.done == 2 && cov.bytes == 400 && cov.estimate == 31200
+    let one: [StreamStored] = [StreamStored { id: 0, bytes: 101 }]
+    assert stream_coverage(one, 3, false).estimate == 303
+}
+
+test "stream: fallback, digest order and cache key roles" {
+    assert stream_fallback_decision(false, false, false, true, 100, 10.0) is .NoFallback
+    assert stream_fallback_decision(true, false, false, true, 0, 10.0) is .Uncached
+    assert stream_fallback_decision(true, true, false, true, 0, 10.0) is .Error
+    assert stream_fallback_decision(true, true, true, true, 0, 10.0) is .Uncached
+    assert stream_fallback_decision(true, true, true, false, 20, 10.0) is .Uncached
+    assert stream_fallback_decision(true, true, true, false, 10, 10.0) is .NoFallback
+    let plan = stream_digest_plan(false)
+    assert plan.channels.len() == 5 && !plan.includes_feet
+    assert plan.channels[0] == "raw" && plan.channels[1] == "motion" && plan.channels[2] == "bytes"
+    assert plan.channels[3] == "sitting" && plan.channels[4] == "skinMatrices"
+    let plan_feet = stream_digest_plan(true)
+    assert plan_feet.channels.len() == 6 && plan_feet.channels[5] == "feet"
+    let rig_keys = stream_keys(true, "body", "preview", "hair")
+    assert rig_keys.key == "locks:body"
+    assert rig_keys.hair_key == .Some("L1-support:hair")
+    let plain_keys = stream_keys(false, "body", "preview", "hair")
+    assert plain_keys.key == "preview" && plain_keys.hair_key.is_none()
+    let layout_a = stream_test_layout(0)
+    let layout_b = stream_test_layout(1)
+    assert stream_layouts_compatible([layout_a.clone()], [layout_a.clone()])
+    assert !stream_layouts_compatible([layout_a.clone()], [layout_b])
+    assert !stream_layouts_compatible([layout_a.clone()], Vec.new<PreviewLayout>())
+}
+
+test "stream: schedule window, pruning, pending completion and publish gate" {
+    let sizes = stream_test_sizes(151, 10, 3) // 5 chunks
+    let header = [stream_test_layout(0)].to_vec()
+    let state = stream_state(sizes, false, false, false, false, false, false, 0, 1, .Some(8), Vec.new(), .Some(header))
+    assert state.lanes == 2 && state.busy.len() == 2
+    let window = stream_window(0, 1, 2, 5)
+    assert window.len() == 4
+    assert window[0] == 0 && window[1] == 1 && window[2] == 2 && window[3] == 3
+    let back = stream_window(0, -1, 2, 5)
+    assert back[0] == 0 && back[1] == 4 && back[2] == 3 && back[3] == 2
+
+    let small = stream_state(stream_test_sizes(91, 10, 3), false, false, false, false, false, false, 0, 1, .Some(4), Vec.new(), .None)
+    // lanes=min(3,2,2)=2; window [0,1,2].
+    assert small.lanes == 2
+    let assigned = stream_schedule(mut small)
+    assert assigned.len() == 2
+    assert assigned[0].0 == 0 && assigned[0].1 == 0
+    assert assigned[1].0 == 1 && assigned[1].1 == 1
+    assert small.pending.len() == 2 && small.busy[0] && small.busy[1]
+    stream_job_finished(mut small, 0, 0)
+    assert small.pending.len() == 1 && !small.busy[0]
+    small.ready.push(StreamReadyPage { id: 0, sample_count: 2, checkpoint: .None })
+    let assigned2 = stream_schedule(mut small)
+    assert assigned2.len() == 1 && assigned2[0].1 == 2
+
+    // Full-take chronological scan skips ready/stored/pending pages.
+    let full = stream_state(stream_test_sizes(91, 10, 3), false, false, true, false, true, false, 0, 1, .Some(4), [StreamStored { id: 0, bytes: 10 }].to_vec(), .None)
+    assert stream_next_job(full) == .Some(1)
+
+    // Prune keeps the window plus the reverse-behind neighbour.
+    let prune = stream_state(stream_test_sizes(181, 10, 3), false, false, false, false, false, false, 0, 1, .Some(4), Vec.new(), .None)
+    for id in 0..6 {
+        prune.ready.push(StreamReadyPage { id, sample_count: 2, checkpoint: .None })
+    }
+    stream_prune_ready(mut prune)
+    // chunks=6, lanes=2 -> window [0,1,2,3], inverse wrap(-1)=5, 4 dropped.
+    assert prune.ready.len() == 5
+    for page in prune.ready.clone() { assert page.id != 4 }
+
+    // Publish waits for the cursor page and full-take coverage, then closes workers.
+    let pubtest = stream_state(stream_test_sizes(91, 10, 3), false, false, false, false, false, false, 0, 1, .Some(4), Vec.new(), .None)
+    assert !stream_publish_allowed(pubtest)
+    pubtest.ready.push(StreamReadyPage { id: 0, sample_count: 11, checkpoint: .None })
+    assert stream_publish_allowed(pubtest)
+    let event = stream_publish(mut pubtest)
+    match event {
+        .Some(ev) => {
+            assert ev.ready && ev.streamed && ev.seated && !ev.footsie
+            assert ev.count == 91 && ev.fps == 10.0 && ev.length == 6.0
+            assert ev.coverage.total == 3
+        },
+        .None => assert false,
+    }
+    assert pubtest.active && pubtest.published
+}
+
+test "stream: decode requests distinguish queued, waiting, clamped final key and take boundary" {
+    let sizes = stream_test_sizes(61, 10, 3) // 2 chunks
+    let state = stream_state(sizes, false, false, false, false, false, false, 0, 1, .Some(4), Vec.new(), .None)
+    assert state.lanes == 2
+    let queued = stream_request_decode(mut state, 45)
+    assert queued.status is .Queued && !queued.waiting_posted
+    assert queued.id == 1 && queued.local == 15
+    assert state.request_index == .Some(45)
+
+    state.ready.push(StreamReadyPage { id: 1, sample_count: 11, checkpoint: .None })
+    let decoded = stream_request_decode(mut state, 45)
+    assert decoded.status is .Decoded
+    assert decoded.decode_index == .Some(15)
+    assert decoded.frame_index == .Some(45)
+    assert decoded.boundary_page.is_none()
+    assert state.started && state.request_index.is_none()
+
+    state.updater = true
+    let updated = stream_request_decode(mut state, 45)
+    assert updated.update_start == .Some(5) && updated.update_end == .Some(6)
+
+    // Final sitting key clamps to the end of the slot's sample list.
+    state.ready[0].sample_count = 2
+    let final_sit = stream_request_decode(mut state, 60)
+    assert final_sit.id == 1 && final_sit.local == 30
+    assert final_sit.decode_index == .Some(3)
+
+    // Take boundary points at the next ready interval only for take mode.
+    let take_sizes = stream_sizes(true, .Some(3), .Some(15), .Some(49), .Some(30.0), .Some(1.6))
+    let take_state = stream_state(take_sizes, true, true, true, false, false, false, 0, 1, .Some(4), Vec.new(), .None)
+    take_state.ready.push(StreamReadyPage { id: 0, sample_count: 2, checkpoint: .None })
+    take_state.ready.push(StreamReadyPage { id: 1, sample_count: 2, checkpoint: .None })
+    let take_out = stream_request_decode(mut take_state, 20)
+    assert take_out.decode_index == .Some(20)
+    assert take_out.boundary_page == .Some(1)
+    assert take_out.status is .Decoded
+    assert take_state.started
+    let face_cursor = stream_handle_face(mut take_state)
+    assert face_cursor == 0 && take_state.updater
+}
+
+test "stream: frame handling waits after a stall and load gate validates cache/rigness/prefix" {
+    let sizes = stream_test_sizes(91, 10, 3)
+    let state = stream_state(sizes, false, false, false, false, false, false, 0, 1, .Some(4), Vec.new(), .None)
+    let first = stream_handle_frame(mut state, 30, .Some(-1))
+    assert state.cursor == 1 && state.direction == -1
+    assert first.status is .Queued && !first.waiting_posted
+    assert state.pending.len() > 0
+    state.started = true
+    let stalled = stream_handle_frame(mut state, 30, .None)
+    assert stalled.status is .Waiting && stalled.waiting_posted
+    assert state.direction == -1
+
+    let layout = stream_test_layout(0)
+    let header = [layout.clone()].to_vec()
+    let sizes2 = stream_test_sizes(61, 10, 3)
+    let stored_one = [StreamStored { id: 0, bytes: 10 }].to_vec()
+    let base = stream_state(sizes2, false, false, false, false, false, false, 0, 1, .Some(4), stored_one, .Some(header.clone()))
+    let cached = stream_load_gate(base, 0, true, true, .Some(HairCheckpoint { index: 1, anchored: true, support: Vec.new(), state: Vec.new(), token: 0 }), .None, true)
+    assert cached.saved && cached.need_read && cached.cached
+    assert !cached.delete_id && !cached.require_bake && !cached.fit_hair && !cached.layout_error
+    assert !cached.header_set
+
+    let no_header = stream_state(sizes2, false, false, false, false, false, false, 0, 1, .Some(4), [StreamStored { id: 0, bytes: 10 }].to_vec(), .None)
+    let header_set = stream_load_gate(no_header, 0, true, true, .None, .None, true)
+    assert header_set.cached && header_set.header_set
+    let needs_bake = stream_load_gate(stream_state(sizes2, false, false, false, false, false, false, 0, 1, .Some(4), Vec.new(), .None), 0, true, true, .None, .None, true)
+    assert !needs_bake.saved && needs_bake.require_bake && needs_bake.header_set
+
+    // Saved body whose layout no longer matches is repaired by a bake; incompatible baked layout errors.
+    let saved_state = stream_state(sizes2, false, false, false, false, false, false, 0, 1, .Some(4), [StreamStored { id: 0, bytes: 10 }].to_vec(), .Some(header.clone()))
+    let repair = stream_load_gate(saved_state, 0, true, false, .None, .None, false)
+    assert repair.saved && repair.need_read && repair.repair && !repair.cached
+    assert repair.delete_id && repair.require_bake && repair.layout_error
+    let repair_ok = stream_load_gate(saved_state, 0, true, false, .None, .None, true)
+    assert repair_ok.require_bake && !repair_ok.layout_error && !repair_ok.header_set
+
+    // Rig full-take missing prefix is retried; offline converts to uncached or error.
+    let rig_sizes = stream_test_sizes(61, 10, 3)
+    let rig_state = stream_state(rig_sizes, false, true, true, false, true, false, 1, 1, .Some(4), Vec.new(), .None)
+    let retry = stream_load_gate(rig_state, 1, false, true, .None, .None, true)
+    assert retry.require_bake && retry.retry_prefix && retry.delete_before == .Some(0)
+    assert !retry.fit_hair
+    let offline_state = stream_state(rig_sizes, true, false, true, false, true, true, 1, 1, .Some(4), Vec.new(), .None)
+    let offline = stream_load_gate(offline_state, 1, false, true, .None, .None, true)
+    assert offline.fallback_error && !offline.fallback_uncached
+    let offline_sit = stream_state(rig_sizes, false, false, true, false, true, true, 1, 1, .Some(4), Vec.new(), .None)
+    let uncached = stream_load_gate(offline_sit, 1, false, true, .None, .None, true)
+    assert uncached.fallback_uncached && !uncached.fallback_error
+    let anchored_prior = HairCheckpoint { index: 1, anchored: true, support: Vec.new(), state: Vec.new(), token: 0 }
+    let fits = stream_load_gate(rig_state, 1, false, true, .None, .Some(anchored_prior), true)
+    assert fits.require_bake && fits.fit_hair && !fits.retry_prefix
+}

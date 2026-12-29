@@ -1,0 +1,479 @@
+// Port of src/dynamics/toe-spring.js
+namespace humanoit.footloads
+
+// The ordinary poser and captured clips share the same flexor, extensor
+// and pad response. Loads are relative, distances metres, angles radians
+// internally. Constants are animation parameters, not measured tissue.
+
+pub fn toe_name(i: u64) -> str {
+    if i == 0 { "bigtoe" } else if i == 1 { "indextoe" } else if i == 2 { "middletoe" } else if i == 3 { "ringtoe" } else { "littletoe" }
+}
+const rad: f64 = 0.017453292519943295
+const inertia: f64 = 1.55e-5
+const step: f64 = 1.0 / 240.0
+const fps: f64 = 24.0
+const substeps: u64 = 10
+const stride: u64 = 6
+
+pub fn bend_keys() -> Vec<str> {
+    let keys: Vec<str> = Vec.new()
+    keys.push("toeCurl")
+    keys.push("toeLift")
+    let i: u64 = 0
+    while i < 5 {
+        let name = toe_name(i)
+        keys.push("${name}Mtp")
+        keys.push("${name}Ip")
+        keys.push("${name}Dip")
+        i += 1
+    }
+    keys
+}
+
+pub fn spring_keys() -> Vec<str> {
+    let keys: Vec<str> = Vec.new()
+    keys.push("toeSpring")
+    keys.push("restCurl")
+    keys.push("springStiffness")
+    keys.push("springDamping")
+    keys.push("tipSoftness")
+    keys.push("soleFriction")
+    let i: u64 = 0
+    while i < 5 {
+        let name = toe_name(i)
+        keys.push("${name}RestCurl")
+        i += 1
+    }
+    keys
+}
+
+pub fn has_spring(digits: Digits, side: str) -> bool {
+    (digits.lookup(side, "toeSpring") ?? 0.0) > 0.0
+}
+
+priv fn finite_opt(v: Option<f64>) -> bool {
+    if v is .Some(x) { x.is_finite() } else { false }
+}
+
+// An explicit zero joint angle is a lock. Zero gesture amounts are neutral.
+pub fn toe_bend_locks(digits: Digits, side: str) -> Vec<bool> {
+    let all = (digits.lookup(side, "toeCurl") ?? 0.0) != 0.0 ||
+        (digits.lookup(side, "toeLift") ?? 0.0) != 0.0
+    let out: Vec<bool> = Vec.new()
+    let i: u64 = 0
+    while i < 5 {
+        let name = toe_name(i)
+        let locked = all ||
+            finite_opt(digits.lookup(side, "${name}Mtp")) ||
+            finite_opt(digits.lookup(side, "${name}Ip")) ||
+            finite_opt(digits.lookup(side, "${name}Dip"))
+        out.push(locked)
+        i += 1
+    }
+    out
+}
+
+@derive(Copy, std.Json)
+pub struct AdiposePreset {
+    pub adipose: f64 = 0.0
+}
+
+@derive(std.Json)
+pub struct SpringProfile {
+    pub strength: f64
+    pub k: f64
+    pub damping: f64
+    pub friction: f64
+    pub yield_m: f64
+    pub rest: Vec<f64>
+}
+
+priv fn spring_value(digits: Digits, side: str, key: str, initial: f64, max: f64) -> f64 {
+    clamp(digits.lookup(side, key) ?? initial, 0.0, max) * 0.01
+}
+
+pub fn spring_profile(
+    digits: Digits,
+    side: str,
+    preset: Option<AdiposePreset>
+) -> Option<SpringProfile> {
+    if !has_spring(digits, side) {
+        return .None
+    }
+    let strength = spring_value(digits, side, "toeSpring", 0.0, 100.0)
+    let rest = spring_value(digits, side, "restCurl", 40.0, 100.0) * 40.0
+    let stiffness = spring_value(digits, side, "springStiffness", 100.0, 200.0)
+    let bend = if stiffness <= 1.0 {
+        0.15 * stiffness
+    } else {
+        0.15 + 0.85 * (stiffness - 1.0)
+    }
+    let k = 0.014 + 0.174 * bend.pow(1.55)
+    let locks = toe_bend_locks(digits, side)
+    let adipose = if preset is .Some(p) { p.adipose } else { 0.0 }
+    let damping_value = spring_value(digits, side, "springDamping", 100.0, 200.0)
+    let tip_value = spring_value(digits, side, "tipSoftness", 100.0, 200.0)
+    let friction_value = spring_value(digits, side, "soleFriction", 100.0, 200.0)
+    let rests: Vec<f64> = Vec.new()
+    let i: u64 = 0
+    while i < 5 {
+        let name = toe_name(i)
+        let own = spring_value(digits, side, "${name}RestCurl", 100.0, 200.0)
+        let value = if locks[i] {
+            0.0
+        } else {
+            let scaled = rad * 35.0f64.min(rest * own)
+            if i == 0 { scaled * 0.2 } else { scaled }
+        }
+        rests.push(value)
+        i += 1
+    }
+    .Some(SpringProfile {
+        strength
+        k
+        damping: 2.0 * (inertia * k).sqrt() * (0.55 + 1.38 * 0.6 * damping_value)
+        friction: 0.32 * friction_value
+        yield_m: 0.00165 * (1.0 + 0.13 * adipose + 0.22 * (tip_value - 1.0))
+        rest: rests
+    })
+}
+
+priv fn toe_torque(
+    p: SpringProfile,
+    rest: f64,
+    a: f64,
+    v: f64,
+    load: f64,
+    gap: f64,
+    arm: f64,
+    depth: f64,
+    speed: f64,
+    extension: f64
+) -> f64 {
+    let sn = a.sin()
+    let cs = a.cos()
+    let lever = 0.0f64.max(arm * cs - depth * sn)
+    let gap_extra = (gap - 0.0004).max(0.0)
+    let approach = 0.0f64.max(arm * sn - depth * (1.0 - cs) - gap_extra)
+    let normal = 5.7 * load * approach / (p.yield_m + approach)
+    let slip = speed - v * (depth * cs + arm * sn)
+    let friction = p.friction * normal * (slip / 0.018).tanh()
+    let ext = 0.12 * rad * extension.max(0.0)
+    let tendon = 0.32 * p.k * ((rest - a).max(0.0) - (a - rest + ext).max(0.0))
+    p.k * (rest - a) + tendon - normal * lever + friction * depth
+}
+
+priv fn toe_travel(p: SpringProfile, d: u64, a: f64) -> f64 {
+    let degrees = a / rad
+    let limited = if d == 4 && degrees > 13.0 {
+        13.0 + 10.0 * ((degrees - 13.0) / 10.0).tanh()
+    } else {
+        degrees
+    }
+    limited * p.strength
+}
+
+// For an isolated static pose solve for zero net moment. Untracked swing
+// uses a release envelope parameterized by distance from the support plane.
+// This keeps a seek independent of which frames happened to be rendered.
+pub fn supported_curl(
+    p: SpringProfile,
+    d: u64,
+    load: f64,
+    gap: f64,
+    arm: f64,
+    depth: f64,
+    extension: f64,
+    moving: bool
+) -> f64 {
+    if d >= p.rest.len() {
+        return 0.0
+    }
+    let rest = p.rest[d]
+    if rest == 0.0 {
+        return 0.0
+    }
+    let lo: f64 = 0.0
+    let hi: f64 = rest
+    let n: u64 = 0
+    while n < 14 {
+        let a = (lo + hi) * 0.5
+        if toe_torque(p, rest, a, 0.0, load, gap, arm, depth, 0.0, extension) > 0.0 {
+            lo = a
+        } else {
+            hi = a
+        }
+        n += 1
+    }
+    let release = if moving {
+        smooth_range(0.0, 0.003 + p.damping / p.k * 0.12, gap)
+    } else {
+        1.0
+    }
+    toe_travel(p, d, hi * (0.65 + 0.35 * release))
+}
+
+@derive(std.Json)
+pub struct SupportEntry {
+    pub tag: str
+    pub offset: u64
+    pub length: u64
+}
+
+@derive(std.Json)
+pub struct SupportMeta {
+    pub version: u64
+    pub fps: u64
+    pub stride: u64
+    pub count: u64
+    pub length: u64
+    pub left: SupportEntry
+    pub right: SupportEntry
+    pub preset: Option<AdiposePreset> = .None
+}
+
+@derive(std.Json)
+pub struct ToeSupport {
+    pub count: u64
+    pub left: Vec<f64>
+    pub right: Vec<f64>
+    pub preset: AdiposePreset
+}
+
+pub enum ToeSupportError {
+    InvalidData
+}
+
+priv fn read_track(buffer: [u8], entry: SupportEntry, frames: u64) -> Vec<f64> fails { ToeSupportError } {
+    let expected = frames * 4 * stride
+    if entry.tag != "f4" || entry.length != expected ||
+        entry.offset % 4 != 0 || entry.offset > buffer.len() ||
+        entry.length > (buffer.len() - entry.offset) / 4 {
+        fail ToeSupportError.InvalidData
+    }
+    let out = Vec.filled<f64>(entry.length, 0.0)
+    let i: u64 = 0
+    while i < entry.length {
+        let bits = std.bytes.load_u32_le(buffer, entry.offset + 4 * i)
+        let value = std.f32.from_bits(bits).to_f64()
+        if !value.is_finite() {
+            fail ToeSupportError.InvalidData
+        }
+        out[i] = value
+        i += 1
+    }
+    out
+}
+
+// One six-channel sample per interval, with no duplicate closing key.
+// The motion loader verifies the take digest and matching interval count.
+pub fn load_toe_support(
+    meta: SupportMeta,
+    buffer: [u8]
+) -> ToeSupport fails { ToeSupportError } {
+    let frames = meta.count
+    if meta.version != 1 || meta.fps != 24 || frames < 1 || frames > 9007199254740991 ||
+        meta.stride != 6 || buffer.len() != meta.length {
+        fail ToeSupportError.InvalidData
+    }
+    let left = read_track(buffer, meta.left, frames)?
+    let right = read_track(buffer, meta.right, frames)?
+    let adipose = if meta.preset is .Some(p) && p.adipose.is_finite() {
+        clamp(p.adipose, -1.0, 1.0)
+    } else {
+        0.0
+    }
+    ToeSupport { count: frames, left, right, preset: AdiposePreset { adipose } }
+}
+
+priv fn periodic(
+    p: SpringProfile,
+    d: u64,
+    track: [f64],
+    offset: u64,
+    frames: u64
+) -> Vec<f64> {
+    let count = frames * substeps
+    let out = Vec.filled<f64>(count, 0.0)
+    let rest = p.rest[d]
+    let a = rest
+    let v: f64 = 0.0
+    let i: i64 = -count.to_i64()
+    let limit = count.to_i64()
+    while i < limit {
+        let j: u64 = if i < 0 {
+            (i + count.to_i64()).to_u64()
+        } else {
+            i.to_u64()
+        }
+        let f = j / substeps
+        let t = (j % substeps).to_f64() / substeps.to_f64()
+        let l = offset + f * stride
+        let h = offset + ((f + 1) % frames) * stride
+        let at0 = track[l] + t * (track[h] - track[l])
+        let at1 = track[l + 1] + t * (track[h + 1] - track[l + 1])
+        let at2 = track[l + 2] + t * (track[h + 2] - track[l + 2])
+        let at3 = track[l + 3] + t * (track[h + 3] - track[l + 3])
+        let at4 = track[l + 4] + t * (track[h + 4] - track[l + 4])
+        let at5 = track[l + 5] + t * (track[h + 5] - track[l + 5])
+        if i >= 0 {
+            out[i.to_u64()] = a
+        }
+        let moment = toe_torque(p, rest, a, v, at0, at1, at2, at3, at4, at5)
+        v = (inertia * v + step * moment) / (inertia + step * p.damping)
+        a += v * step
+        if a < 0.0 || a > 35.0 * rad {
+            a = clamp(a, 0.0, 35.0 * rad)
+            v = 0.0
+        }
+        i += 1
+    }
+    out
+}
+
+@derive(std.Json)
+pub struct SampleFrame {
+    pub left: Vec<f64>
+    pub right: Vec<f64>
+}
+
+pub struct SpringRay {
+    pub id: str
+    pub d: u64
+    pub track: Vec<f64>
+    pub offset: u64
+    pub p: SpringProfile
+    pub angles: Vec<f64>
+}
+
+pub struct FootsiePlayer {
+    pub frames: u64
+    pub left: Vec<Option<SpringRay>>
+    pub right: Vec<Option<SpringRay>>
+}
+
+priv fn sample_value(frame: SampleFrame, side: str, index: u64) -> f64 {
+    let q = if side == "left" { frame.left } else { frame.right }
+    if index < q.len() { q[index] } else { 0.0 }
+}
+
+priv fn make_track(
+    frames: u64,
+    sample_frames: [SampleFrame],
+    side: str,
+    d: u64
+) -> Vec<f64> {
+    let track = Vec.filled<f64>(frames * stride, 0.0)
+    let i: u64 = 0
+    while i < frames {
+        let frame = if i < sample_frames.len() { sample_frames[i] } else { SampleFrame { left: Vec.new(), right: Vec.new() } }
+        let q88 = sample_value(frame, side, 88)
+        let q89 = sample_value(frame, side, 89)
+        let qd = sample_value(frame, side, 64 + d)
+        let base = i * stride
+        track[base] = q88
+        track[base + 1] = q89
+        track[base + 2] = 0.021
+        track[base + 3] = 0.009
+        track[base + 4] = 0.0
+        track[base + 5] = qd
+        i += 1
+    }
+    track
+}
+
+priv fn build_side(
+    digits: Digits,
+    side: str,
+    support: Option<ToeSupport>,
+    sample_frames: [SampleFrame],
+    frames: u64
+) -> Vec<Option<SpringRay>> {
+    let p_opt = spring_profile(digits, side, if support is .Some(s) { Option.Some(s.preset) } else { Option.None })
+    let rays: Vec<Option<SpringRay>> = Vec.new()
+    if p_opt is .None {
+        return rays
+    }
+    let p = p_opt ?? SpringProfile {
+        strength: 0.0, k: 0.0, damping: 0.0, friction: 0.0, yield_m: 0.0, rest: Vec.new()
+    }
+    let d: u64 = 0
+    while d < 5 {
+        if d >= p.rest.len() || p.rest[d] == 0.0 {
+            rays.push(Option.None)
+        } else {
+            let id = toe_name(d)
+            let has_support_side = support is .Some(s) && (if side == "left" { s.left.len() > 0 } else { s.right.len() > 0 })
+            let track = if d != 0 && has_support_side {
+                let s = support ?? ToeSupport { count: 0, left: Vec.new(), right: Vec.new(), preset: AdiposePreset {} }
+                if side == "left" { s.left.clone() } else { s.right.clone() }
+            } else {
+                make_track(frames, sample_frames, side, d)
+            }
+            let offset = if d != 0 && has_support_side { (d - 1) * frames * stride } else { 0 }
+            let angles = if offset + frames * stride <= track.len() {
+                periodic(p, d, track, offset, frames)
+            } else {
+                Vec.new()
+            }
+            rays.push(Option.Some(SpringRay { id, d, track, offset, p: p.clone(), angles }))
+        }
+        d += 1
+    }
+    rays
+}
+
+pub fn build_footsie(
+    digits: Digits,
+    support: Option<ToeSupport>,
+    sample_frames: [SampleFrame]
+) -> FootsiePlayer {
+    let frames = if support is .Some(s) { s.count } else { 120 }
+    let left = build_side(digits, "left", support, sample_frames, frames)
+    let right = build_side(digits, "right", support, sample_frames, frames)
+    FootsiePlayer { frames, left, right }
+}
+
+@derive(std.Json)
+pub struct SpringAngle {
+    pub id: str
+    pub value: f64
+}
+
+pub fn footsie_at(player: FootsiePlayer, time: f64, side: str) -> Vec<SpringAngle> {
+    let count = player.frames * substeps
+    let count_f = count.to_f64()
+    let u = ((time * 240.0) % count_f + count_f) % count_f
+    let idx = u.floor().to_u64()
+    let next_idx = (idx + 1) % count
+    let rays = if side == "left" { player.left } else { player.right }
+    let out: Vec<SpringAngle> = Vec.new()
+    let ri: u64 = 0
+    while ri < rays.len() {
+        let maybe_ray = rays[ri].clone()
+        if maybe_ray is .Some(ray) {
+            let r = ray.clone()
+            if idx < r.angles.len() && next_idx < r.angles.len() {
+                let interpolated = r.angles[idx] + (u - idx.to_f64()) * (r.angles[next_idx] - r.angles[idx])
+                let ip = toe_travel(r.p, r.d, interpolated)
+                let frame = u.floor().to_u64() / substeps
+                let fraction = u / substeps.to_f64() - frame.to_f64()
+                let base_low = r.offset + frame * stride + 1
+                let base_next = r.offset + ((frame + 1) % player.frames) * stride + 1
+                if base_low < r.track.len() && base_next < r.track.len() {
+                    let low = r.track[base_low]
+                    let next = r.track[base_next]
+                    let gap = low + fraction * (next - low)
+                    let contact = smooth_range(0.003, 0.001, gap)
+                    out.push(SpringAngle { id: "${r.id}Ip", value: ip })
+                    out.push(SpringAngle { id: "${r.id}Mtp", value: ip * (if r.d != 0 { 0.42 } else { 0.48 }) * contact })
+                    if r.d != 0 {
+                        out.push(SpringAngle { id: "${r.id}Dip", value: ip * (0.06 - 0.34 * contact) })
+                    }
+                }
+            }
+        }
+        ri += 1
+    }
+    out
+}

@@ -1,0 +1,112 @@
+// Port of services/managed-python.mjs
+namespace humanoit.assets
+
+test "managed python targets and paths match published uv releases" {
+    assert managed_python_target_keys().len() == 5
+    let arm = managed_python_target("darwin-arm64") ?? ManagedPythonTarget { archive: "", size: 0, sha256: "", wheels: "" }
+    assert arm.archive == "uv-aarch64-apple-darwin.tar.gz" && arm.size == 17044217
+    assert arm.wheels == "macos-arm64"
+    assert arm.sha256.len() == 64
+    let plan = managed_python_download_plan(arm)
+    assert plan.url == "https://github.com/astral-sh/uv/releases/download/0.12.23/uv-aarch64-apple-darwin.tar.gz"
+    assert managed_python_uv_binary_name(arm, false) == "uv-aarch64-apple-darwin/uv"
+    let win = managed_python_target("win32-x64") ?? ManagedPythonTarget { archive: "", size: 0, sha256: "", wheels: "" }
+    assert managed_python_uv_binary_name(win, true) == "uv.exe"
+    assert managed_python_target("linux-x64") is .Some(_)
+    assert managed_python_target("win32-arm64") is .None
+    let home = "/tmp/Managed Hair"
+    assert managed_python(home, "darwin") == "/tmp/Managed Hair/env/.venv/bin/python"
+    assert managed_python(home, "win32") == "/tmp/Managed Hair/env/.venv/Scripts/python.exe"
+    assert managed_python_system_dir(false, .None) == "/usr/bin"
+    assert managed_python_system_dir(true, .Some("D:\\Win")) == "D:\\Win/System32"
+}
+
+test "managed python download size and digest validate before writing" {
+    let target = managed_python_target("darwin-arm64") ?? ManagedPythonTarget { archive: "", size: 0, sha256: "", wheels: "" }
+    assert managed_python_uv_http_error(true) is .None
+    assert managed_python_uv_http_error(false) == .Some("Could not download the Python installer. Check access to GitHub and try again.")
+    match managed_python_uv_chunk(0, 4, 4) {
+        .Accept { next } => assert next == 4,
+        .Overflow => assert false,
+    }
+    match managed_python_uv_chunk(3, 4, 2) {
+        .Accept { .. } => assert false,
+        .Overflow => assert true,
+    }
+    assert managed_python_uv_final_error(target.size, target, target.sha256) is .None
+    assert managed_python_uv_final_error(target.size - 1, target, target.sha256) == .Some("The Python installer failed its integrity check. Try setup again.")
+    assert managed_python_uv_final_error(target.size, target, "bad") == .Some("The Python installer failed its integrity check. Try setup again.")
+    assert managed_python_sha256_hex([]) == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    assert managed_python_sha256_hex([97, 98, 99]) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+}
+
+test "managed python env and commands isolate setup from user secrets" {
+    let target = managed_python_target("darwin-arm64") ?? ManagedPythonTarget { archive: "", size: 0, sha256: "", wheels: "" }
+    let env = managed_python_env("/w", "/r", false, .None)
+    assert env.len() == 11
+    assert env[0] == ("LANG", "en_US.UTF-8")
+    assert env[2] == ("TMPDIR", "/w")
+    assert env[3] == ("PATH", "/usr/bin")
+    assert env[6] == ("UV_CACHE_DIR", "/w/cache")
+    assert env[7] == ("UV_PYTHON_INSTALL_DIR", "/r/python")
+    assert env[8] == ("UV_HTTP_TIMEOUT", "240")
+    let win_env = managed_python_env("/w", "/r", true, .Some("C:\\Windows"))
+    assert win_env.len() == 17
+    assert win_env[11] == ("SystemRoot", "C:\\Windows")
+    assert win_env[16] == ("APPDATA", "/w")
+    let commands = managed_python_commands("/h", false, .None, "/w", target, "/req.txt")
+    assert commands.len() == 5
+    assert commands[0].program == "/usr/bin/tar"
+    assert commands[0].args[0] == "-xf"
+    assert commands[1].program == "/w/uv-aarch64-apple-darwin/uv"
+    assert commands[1].args[4] == "3.12.15"
+    assert commands[3].timeout_ms == 3600000
+    assert commands[3].args[3] == "/h/env/.venv/bin/python"
+    assert commands[4].args[0] == "pip" && commands[4].args[1] == "check" && commands[4].args[2] == "--python"
+    assert commands[4].args.len() == 4
+    assert managed_python_stage_messages()[1] == "Installing Python 3.12.15"
+}
+
+test "managed python catch advice preserves storage, checking and rethrow rules" {
+    let storage = managed_python_catch("Downloading", false, ManagedPythonFailure {
+        stderr: .Some("No SPACE left on device"), code: .Some("ENOSPC"),
+    })
+    let .Wrapped { message } = storage else { assert false; return }
+    assert message == "Downloading failed. Free up disk space and try setup again."
+    let vc = managed_python_catch("Checking things", true, ManagedPythonFailure {
+        stderr: .Some("missing dll"),
+    })
+    let .Wrapped { message: vcmsg } = vc else { assert false; return }
+    assert vcmsg == "Checking things failed. Check the Microsoft Visual C++ x64 runtime, then try again."
+    let generic = managed_python_catch("Installing Python 3.12.15", false, ManagedPythonFailure {
+        stderr: .Some("network reset"),
+    })
+    let .Wrapped { message: genmsg } = generic else { assert false; return }
+    assert genmsg == "Installing Python 3.12.15 failed. Check your connection and free disk space, then try setup again."
+    let type_err = managed_python_catch("Downloading", false, ManagedPythonFailure { is_type_error: true })
+    match type_err {
+        .Wrapped { .. } => assert true,
+        .Unwrapped => assert false,
+    }
+    assert managed_python_catch("Downloading", false, ManagedPythonFailure {}) is .Unwrapped
+    assert managed_python_catch("Downloading", false, ManagedPythonFailure { name: "AbortError", stderr: .Some("x") }) is .Unwrapped
+    assert managed_python_catch("Downloading", false, ManagedPythonFailure { signal_aborted: true, stderr: .Some("x") }) is .Unwrapped
+    assert managed_python_storage_error("disk FULL") && !managed_python_storage_error("offline")
+}
+
+test "managed python request JSON works and rejects malformed input" {
+    let targets = request("targets", "{}") ?? ""
+    let cursor = std.json.Cursor.new(targets)
+    assert cursor.field("version")?.as_str()? == "0.12.23"
+    assert cursor.field("targets")?.index(0)?.field("wheels")?.as_str()? == "macos-arm64"
+    let plan = request("download_plan", "{\"platform\":\"linux\",\"arch\":\"arm64\"}") ?? ""
+    assert std.json.Cursor.new(plan).field("archive")?.as_str()? == "uv-aarch64-unknown-linux-gnu.tar.gz"
+    let paths = request("paths", "{\"home\":\"/tmp/h\",\"platform\":\"win32\"}") ?? ""
+    assert std.json.Cursor.new(paths).field("python")?.as_str()? == "/tmp/h/env/.venv/Scripts/python.exe"
+    let failure = request("failure", "{\"action\":\"Checking\",\"windows\":true,\"stderr\":\"x\"}") ?? ""
+    assert std.json.Cursor.new(failure).field("wrapped")?.as_bool()?
+    assert request("unknown", "{}").is_none()
+    assert request("targets", "{} {}").is_none()
+    assert request("paths", "{\"home\":\"\",\"platform\":\"darwin\"}").is_none()
+    assert request("download_plan", "{\"platform\":\"win32\",\"arch\":\"arm64\"}").is_none()
+}

@@ -1,0 +1,327 @@
+// Port of src/platform/web/companion.js
+namespace humanoit.webcompanion
+
+priv fn rqp_call(operation: str, input: str) -> str {
+    request(operation, std.bytes.of_str(input)) ?? ""
+}
+
+priv fn rqp_token() -> str {
+    "abcdefghijklmnopqrstuvwxyz0123456789_-ABCDE"
+}
+
+priv fn rqp_manifest_json() -> str {
+    "{\"protocol\":1,\"downloads\":[{\"platform\":\"cli\",\"arch\":\"any\",\"file\":\"humanoit-companion-cli-0123456789abcdef.zip\",\"sha256\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\",\"size\":15000}]}"
+}
+
+test "request exposes compatibility access and grant operations" {
+    let rule = std.json.decode<RqRuleOutput>(rqp_call("compatibility.requires_update", "{\"key\":\"packages\",\"service\":{\"api\":1,\"security\":0}}"))?
+    assert rule.requires_update
+    let ok_rule = std.json.decode<RqRuleOutput>(rqp_call("compatibility.requires_update", "{\"key\":\"packages\",\"service\":null}"))?
+    assert !ok_rule.requires_update
+    let bad_api = std.json.decode<RqRuleOutput>(rqp_call("compatibility.requires_update", "{\"key\":\"wizard\",\"service\":{\"api\":\"one\"}}"))?
+    assert bad_api.requires_update
+
+    let local = std.json.decode<RqLocalOutput>(rqp_call("access.local_hostname", "{\"hostname\":\"editor.localhost\"}"))?
+    assert local.local
+    let remote = std.json.decode<RqLocalOutput>(rqp_call("access.local_hostname", "{\"hostname\":\"example.com\"}"))?
+    assert !remote.local
+    let no_location = std.json.decode<RqLocalOutput>(rqp_call("access.location", "{\"has_location\":false,\"hostname\":\"example.com\"}"))?
+    assert no_location.local
+    let state = std.json.decode<RqAccessStateOutput>(rqp_call("access.apply_status", "{\"local\":false,\"has_status\":true,\"checking\":false,\"state\":\"prompt\",\"next\":\"denied\"}"))?
+    assert state.state == .Some("denied")
+    assert state.needed
+    assert state.denied
+    assert !state.unknown
+    assert state.changed
+    let same = std.json.decode<RqAccessStateOutput>(rqp_call("access.apply_status", "{\"local\":false,\"has_status\":true,\"checking\":false,\"state\":\"prompt\",\"next\":\"prompt\"}"))?
+    assert !same.changed
+    let plan = std.json.decode<RqAccessRequestOutput>(rqp_call("access.request_plan", "{\"local\":false,\"has_status\":true,\"checking\":false,\"state\":\"prompt\"}"))?
+    assert plan.probe
+    assert plan.timeout_ms == .Some(60_000)
+    assert plan.refresh_after
+
+    let good_token = std.json.decode<RqTokenOutput>(rqp_call("grant.valid_token", "{\"token\":\"${rqp_token()}\"}"))?
+    assert good_token.valid
+    let bad_token = std.json.decode<RqTokenOutput>(rqp_call("grant.valid_token", "{\"token\":\"bad\"}"))?
+    assert !bad_token.valid
+    let created = std.json.decode<RqGrantOutput>(rqp_call("grant.new", "{\"token\":\"${rqp_token()}\",\"id\":\"id-1\",\"permanent\":false,\"now_ms\":1000}"))?
+    assert created.id == "id-1"
+    assert created.expires == .Some(43_201_000)
+    let valid = std.json.decode<RqGrantValidOutput>(rqp_call("grant.valid", "{\"grant\":{\"token\":\"${rqp_token()}\",\"id\":\"id-1\",\"expires\":null},\"now_ms\":1000}"))?
+    assert valid.valid
+    let data = std.json.decode<RqGrantDataOutput>(rqp_call("grant.additional_data", "{\"origin\":\"https://editor.test\",\"id\":\"id-1\",\"expires\":100}"))?
+    assert data.additional_data == "[\"https://editor.test\",\"id-1\",100]"
+    assert data.algorithm == "AES-GCM"
+    assert data.iv_bytes == 12
+    assert data.key_bits == 256
+
+    let remembered = std.json.decode<RqRememberOutput>(rqp_call("grant.remember", "{\"value\":null,\"storage_available\":true,\"current\":\"no\"}"))?
+    assert !remembered.remember
+    assert remembered.write.is_none()
+    assert remembered.available
+    let remembered_off = std.json.decode<RqRememberOutput>(rqp_call("grant.remember", "{\"value\":false,\"storage_available\":true,\"current\":null}"))?
+    assert !remembered_off.remember
+    assert remembered_off.write == .Some(false)
+
+    let loaded = std.json.decode<RqLoadGrantOutput>(rqp_call("grant.load", "{\"id\":\"id-1\",\"expires\":5000,\"key_extractable\":false,\"decrypt_ok\":true,\"token\":\"${rqp_token()}\",\"now_ms\":1000}"))?
+    assert loaded.loaded
+    assert loaded.expires == .Some(5000)
+    assert !loaded.forget
+    let failed_load = std.json.decode<RqLoadGrantOutput>(rqp_call("grant.load", "{\"id\":\"id-1\",\"expires\":5000,\"key_extractable\":true,\"decrypt_ok\":true,\"token\":\"bad\",\"now_ms\":1000}"))?
+    assert !failed_load.loaded
+    assert failed_load.forget
+    let delete_stale = std.json.decode<RqDeleteOutput>(rqp_call("grant.delete", "{\"id\":\"old\",\"current_id\":\"new\"}"))?
+    assert !delete_stale.delete
+    let delete_any = std.json.decode<RqDeleteOutput>(rqp_call("grant.delete", "{\"id\":null,\"current_id\":\"new\"}"))?
+    assert delete_any.delete
+    let policy = std.json.decode<RqSavePolicyOutput>(rqp_call("grant.save_policy", "{\"remember\":true}"))?
+    assert policy.store
+}
+
+test "rq project requests basic" {
+    let encoded = std.json.decode<RqEncodedOutput>(rqp_call("projects.encode_component", "{\"text\":\"a b!*'()~\"}"))?
+    assert encoded.encoded == "a%20b!*'()~"
+    let list = std.json.decode<RqProjectRequestOutput>(rqp_call("projects.request", "{\"kind\":\"list\"}"))?
+    assert list.ok
+    assert list.method == "GET"
+    assert list.path == "/api/humanoit/projects"
+    assert list.headers.len() == 1
+    let read = std.json.decode<RqProjectRequestOutput>(rqp_call("projects.request", "{\"kind\":\"read\",\"file\":\"A B.humanoit\",\"has_signal\":true}"))?
+    assert read.ok
+    assert read.path == "/api/humanoit/projects?file=A%20B.humanoit"
+    assert read.has_signal
+    let save = std.json.decode<RqProjectRequestOutput>(rqp_call("projects.request", "{\"kind\":\"save\",\"file\":\"A.humanoit\",\"version\":\"v1\",\"byte_length\":10}"))?
+    assert save.ok
+    assert save.method == "POST"
+    assert save.body_len == 10
+    assert save.headers.len() == 3
+    let mesh = std.json.decode<RqProjectRequestOutput>(rqp_call("projects.request", "{\"kind\":\"read_mesh\",\"file\":\"a b.glb\"}"))?
+    assert mesh.path == "/api/humanoit/projects?file=a%20b.glb&mesh=1"
+}
+
+test "rq project request errors" {
+    let too_big = std.json.decode<RqProjectRequestOutput>(rqp_call("projects.request", "{\"kind\":\"save\",\"file\":\"A.humanoit\",\"byte_length\":256000001}"))?
+    assert !too_big.ok
+    assert too_big.error_status == .Some(413)
+    assert too_big.error_message == .Some(PROJECT_TOO_LARGE_ERROR)
+    let bad_hair = std.json.decode<RqProjectRequestOutput>(rqp_call("projects.request", "{\"kind\":\"read_hairstyle\",\"file\":\"../x.hair\",\"version\":\"v1\"}"))?
+    assert !bad_hair.ok
+    assert bad_hair.error_message == .Some(HAIRSTYLE_CHOICE_ERROR)
+    let response_error = std.json.decode<RqProjectResponseErrorOutput>(rqp_call("projects.response_error", "{\"status\":404,\"ok\":false,\"body\":\"{\\\"error\\\":\\\"missing\\\"}\"}"))?
+    assert response_error.has_error
+    assert response_error.status == .Some(404)
+    assert response_error.message == .Some("missing")
+    let no_error = std.json.decode<RqProjectResponseErrorOutput>(rqp_call("projects.response_error", "{\"status\":200,\"ok\":true,\"body\":null}"))?
+    assert !no_error.has_error
+}
+
+test "rq project read and hairstyle bytes" {
+    let read_ok = std.json.decode<RqProjectReadOutput>(rqp_call("projects.read_result", "{\"version\":\"v1\",\"updated\":\"10\",\"byte_length\":3}"))?
+    assert read_ok.ok
+    assert read_ok.version == .Some("v1")
+    assert read_ok.updated == .Some(10.0)
+    let read_bad = std.json.decode<RqProjectReadOutput>(rqp_call("projects.read_result", "{\"version\":null,\"updated\":null,\"byte_length\":0}"))?
+    assert !read_bad.ok
+    assert read_bad.error_message == .Some(PROJECT_VERSION_ERROR)
+    let valid_hair = std.json.decode<RqHairValidOutput>(rqp_call("projects.valid_hairstyle", "{\"file\":\"Style.hair\"}"))?
+    assert valid_hair.valid
+    let invalid_hair = std.json.decode<RqHairValidOutput>(rqp_call("projects.valid_hairstyle", "{\"file\":\"../x.hair\"}"))?
+    assert !invalid_hair.valid
+    let preview_ok = std.json.decode<RqHairBytesOutput>(rqp_call("projects.hairstyle_bytes", "{\"bytes\":[255,216],\"preview\":true}"))?
+    assert preview_ok.ok
+    let archive_ok = std.json.decode<RqHairBytesOutput>(rqp_call("projects.hairstyle_bytes", "{\"bytes\":[80,75,3,4],\"preview\":false}"))?
+    assert archive_ok.ok
+    let archive_bad = std.json.decode<RqHairBytesOutput>(rqp_call("projects.hairstyle_bytes", "{\"bytes\":[1,2],\"preview\":false}"))?
+    assert !archive_bad.ok
+    assert archive_bad.error_status == .Some(400)
+    assert archive_bad.error_message == .Some(HAIRSTYLE_ARCHIVE_ERROR)
+}
+
+test "rq project rows and folder ids" {
+    let rows = std.json.decode<RqProjectRowsOutput>(rqp_call("projects.parse_rows", "{\"kind\":\"projects\",\"body\":\"{\\\"projects\\\":[{\\\"file\\\":\\\"A.humanoit\\\"}]}\"}"))?
+    assert rows.has_rows
+    assert rows.rows.len() == 1
+    let merged = std.json.decode<RqProjectRowOutput>(rqp_call("projects.folder_row", "{\"row\":\"{\\\"file\\\":\\\"x.hair\\\",\\\"folderId\\\":\\\"old\\\"}\",\"folder_id\":\"f1\"}"))?
+    assert merged.has_row
+    if merged.row is .Some(text) {
+        assert text.contains("\"folderId\":\"f1\"")
+        assert !text.contains("\"old\"")
+    }
+}
+
+test "request exposes install companion and instructions operations" {
+    let good_origin = std.json.decode<RqLocalOutput>(rqp_call("install.origin_valid", "{\"origin\":\"https://editor.test\"}"))?
+    assert good_origin.local
+    let bad_origin = std.json.decode<RqLocalOutput>(rqp_call("install.origin_valid", "{\"origin\":\"http://editor.example\"}"))?
+    assert !bad_origin.local
+    let manifest = rqp_manifest_json()
+    let repository_command_input = "{\"origin\":\"https://editor.test\",\"platform\":\"windows\",\"manifest\":${manifest}}"
+    let command = std.json.decode<RqInstallCommandOutput>(rqp_call("install.command", repository_command_input))?
+    assert command.ok
+    assert command.terminal == .Some("PowerShell")
+    assert command.size == .Some(15_000)
+    if command.command is .Some(text) {
+        assert text.contains("https://editor.test/companion/humanoit-companion-cli-0123456789abcdef.zip")
+        assert text.contains("curl.exe")
+        assert text.contains("--max-filesize 20000000")
+    }
+    let bad_origin_command = std.json.decode<RqInstallCommandOutput>(rqp_call("install.command", "{\"origin\":\"https://example.org/path\",\"platform\":\"macos\",\"manifest\":${manifest}}"))?
+    assert !bad_origin_command.ok
+    assert bad_origin_command.error == .Some("Untrusted editor address.")
+    let bad_package = std.json.decode<RqInstallCommandOutput>(rqp_call("install.command", "{\"origin\":\"https://editor.test\",\"platform\":\"macos\",\"manifest\":{\"protocol\":1,\"downloads\":[{\"platform\":\"cli\",\"arch\":\"any\",\"file\":\"bad.zip\",\"sha256\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\",\"size\":15000}]}}"))?
+    assert !bad_package.ok
+    assert bad_package.error == .Some("Invalid Companion package.")
+    let bad_manifest = std.json.decode<RqInstallCommandOutput>(rqp_call("install.command", "{\"origin\":\"https://editor.test\",\"platform\":\"macos\",\"manifest\":{\"protocol\":2,\"downloads\":[]}}"))?
+    assert !bad_manifest.ok
+    assert bad_manifest.error == .Some("Invalid Companion manifest.")
+
+    let instructions = std.json.decode<RqInstructionsOutput>(rqp_call("install.instructions", "{\"terminal\":\"Terminal\",\"command\":\"echo hi\",\"origin\":\"https://editor.test\"}"))?
+    assert instructions.text.contains("Run this exact Terminal command")
+    assert instructions.text.contains("```sh\necho hi\n```")
+    assert instructions.text.contains("https://editor.test")
+}
+
+test "request exposes companion helpers and status transitions" {
+    let platform = std.json.decode<RqPlatformOutput>(rqp_call("companion.platform", "{\"user_agent_data\":\"macOS\",\"navigator_platform\":null}"))?
+    assert platform.platform == "macos"
+    let platform_fallback = std.json.decode<RqPlatformOutput>(rqp_call("companion.platform", "{\"user_agent_data\":null,\"navigator_platform\":\"Win32\"}"))?
+    assert platform_fallback.platform == "windows"
+    let path = std.json.decode<RqPathOutput>(rqp_call("companion.path", "{\"url\":\"./api/clothing/bake\"}"))?
+    assert path.path == "/api/clothing/bake"
+    let metal = std.json.decode<RqPathOutput>(rqp_call("companion.path", "{\"url\":\"/api/clothing/nedo/metal\"}"))?
+    assert metal.path == "/api/clothing/nedo/garment"
+    let allowed = std.json.decode<RqAllowedOutput>(rqp_call("companion.route_allowed", "{\"key\":\"projects\",\"path\":\"/api/humanoit/projects?file=A.humanoit\"}"))?
+    assert allowed.allowed
+    let denied = std.json.decode<RqAllowedOutput>(rqp_call("companion.route_allowed", "{\"key\":\"cloth\",\"path\":\"/api/other\"}"))?
+    assert !denied.allowed
+    let timeout = std.json.decode<RqTimeoutOutput>(rqp_call("companion.status_timeout", "{\"key\":\"cloth\",\"has_grant\":true}"))?
+    assert timeout.timeout_ms == 45_000
+    let fetch = std.json.decode<RqFetchOutput>(rqp_call("companion.build_fetch", "{\"path\":\"/v1/status?feature=cloth\",\"token\":\"abc\",\"method\":\"GET\",\"headers\":[{\"name\":\"X-Test\",\"value\":\"1\"}],\"keepalive\":true,\"timeout_ms\":100,\"has_signal\":true}"))?
+    assert fetch.url == "http://127.0.0.1:5868/v1/status?feature=cloth"
+    assert fetch.method == "GET"
+    assert fetch.timeout_ms == .Some(100)
+    assert fetch.keepalive
+    assert fetch.credentials == "omit"
+    assert fetch.mode == "cors"
+    assert fetch.headers.len() == 2
+    assert fetch.headers[1].name == "Authorization"
+    assert fetch.headers[1].value == "Bearer abc"
+    let backend = std.json.decode<RqBackendOutput>(rqp_call("companion.last_backend", "{\"stored\":\"metal\"}"))?
+    assert backend.backend == .Some("metal")
+    let no_backend = std.json.decode<RqBackendOutput>(rqp_call("companion.last_backend", "{\"stored\":\"other\"}"))?
+    assert no_backend.backend.is_none()
+    let connect_url = std.json.decode<RqUrlOutput>(rqp_call("companion.approval_connect_url", "{\"origin\":\"https://editor.test\",\"nonce\":\"n\",\"permanent\":true}"))?
+    assert connect_url.url == .Some("http://127.0.0.1:5868/connect?origin=https%3A%2F%2Feditor.test&nonce=n&remember=1")
+    let status_url = std.json.decode<RqUrlOutput>(rqp_call("companion.approval_status_url", "{\"origin\":\"https://editor.test\",\"nonce\":\"n\",\"remember\":true,\"service_ok\":true,\"protocol_is_one\":true,\"supports_remember\":true}"))?
+    assert status_url.url.is_some()
+    let message_ok = std.json.decode<RqMessageValidOutput>(rqp_call("companion.approval_message", "{\"event_origin\":\"http://127.0.0.1:5868\",\"source_matches_popup\":true,\"kind\":\"humanoit-connected\",\"event_nonce\":\"n\",\"expected_nonce\":\"n\",\"token\":\"${rqp_token()}\"}"))?
+    assert message_ok.valid
+    let manifest = rqp_manifest_json()
+    let installer = std.json.decode<RqInstallerOutput>(rqp_call("companion.installer", "{\"platform\":\"macos\",\"origin\":\"https://editor.test\",\"response_ok\":true,\"manifest_json_valid\":true,\"manifest\":${manifest}}"))?
+    assert installer.platform == "macos"
+    assert installer.has_install
+    assert installer.terminal == .Some("Terminal")
+    assert installer.sha256 == .Some("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+
+    let transition_input = "{\"local\":false,\"remember\":false,\"grant\":{\"token\":\"${rqp_token()}\",\"id\":\"g1\",\"expires\":null,\"fresh\":false},\"access\":null,\"services\":null,\"key\":\"cloth\",\"probe\":false,\"now_ms\":1000,\"grant_changed\":false,\"signal_aborted\":false,\"reply\":{\"ok\":true,\"status\":200,\"json_valid\":true,\"data\":{\"service\":\"humanoit-companion\",\"protocol\":1,\"supports_remember\":true,\"paired\":true,\"capabilities\":{\"cloth\":{\"available\":true,\"backend\":\"cuda\",\"api\":1}}}}}"
+    let connected = std.json.decode<RqStatusTransitionOutput>(rqp_call("companion.status_transition", transition_input))?
+    assert connected.kind == "connected"
+    assert connected.running
+    assert connected.connected
+    assert connected.available
+    assert connected.backend == .Some("cuda")
+    assert connected.changed
+    assert connected.save_backend_key == .Some("humanoit.last-backend.cloth")
+    assert connected.checked_key == .Some("cloth")
+    assert connected.grant_id == .Some("g1")
+    assert connected.enabled_connection
+
+    let unauthorized_input = "{\"local\":false,\"remember\":false,\"grant\":{\"token\":\"${rqp_token()}\",\"id\":\"g1\",\"expires\":null,\"fresh\":false},\"access\":null,\"services\":null,\"key\":\"cloth\",\"probe\":false,\"now_ms\":1000,\"grant_changed\":false,\"signal_aborted\":false,\"reply\":{\"ok\":false,\"status\":401,\"json_valid\":false,\"data\":null}}"
+    let unauthorized = std.json.decode<RqStatusTransitionOutput>(rqp_call("companion.status_transition", unauthorized_input))?
+    assert unauthorized.kind == "disconnected"
+    assert unauthorized.forget_id == .Some("g1")
+    assert unauthorized.cleared
+    assert unauthorized.grant_id.is_none()
+
+    let prompt_input = "{\"local\":false,\"remember\":false,\"grant\":{\"token\":\"${rqp_token()}\",\"id\":\"g1\",\"expires\":null,\"fresh\":false},\"access\":\"prompt\",\"services\":null,\"key\":\"cloth\",\"probe\":false,\"now_ms\":1000,\"grant_changed\":false,\"signal_aborted\":false,\"reply\":null}"
+    let quiet = std.json.decode<RqStatusTransitionOutput>(rqp_call("companion.status_transition", prompt_input))?
+    assert quiet.kind == "quiet"
+    assert quiet.grant_id == .Some("g1")
+    assert !quiet.changed
+
+    let failed_input = "{\"local\":false,\"remember\":false,\"grant\":{\"token\":\"${rqp_token()}\",\"id\":\"g1\",\"expires\":null,\"fresh\":false},\"access\":null,\"services\":{\"connection\":{\"available\":true}},\"key\":\"cloth\",\"probe\":false,\"now_ms\":1000,\"grant_changed\":false,\"signal_aborted\":false,\"reply\":{\"ok\":true,\"status\":200,\"json_valid\":true,\"data\":{\"service\":\"other\",\"protocol\":1,\"paired\":false}}}"
+    let failed = std.json.decode<RqStatusTransitionOutput>(rqp_call("companion.status_transition", failed_input))?
+    assert failed.kind == "failed"
+    assert failed.reason == .Some(COMPANION_OFFLINE_UNKNOWN)
+    assert failed.cleared
+    assert failed.cleared_offline
+    assert failed.grant_id == .Some("g1")
+    assert !failed.has_connection_service
+
+    let fresh_input = "{\"local\":false,\"remember\":true,\"grant\":{\"token\":\"${rqp_token()}\",\"id\":\"g2\",\"expires\":null,\"fresh\":true},\"access\":null,\"services\":null,\"key\":\"connection\",\"probe\":false,\"now_ms\":1000,\"grant_changed\":false,\"signal_aborted\":false,\"reply\":{\"ok\":true,\"status\":200,\"json_valid\":true,\"data\":{\"service\":\"humanoit-companion\",\"protocol\":1,\"supports_remember\":true,\"paired\":true,\"capabilities\":{\"connection\":{\"available\":true,\"api\":1,\"motion\":2,\"projects\":\"companion-0123456789abcdef\"}}}}}"
+    let fresh = std.json.decode<RqStatusTransitionOutput>(rqp_call("companion.status_transition", fresh_input))?
+    assert fresh.kind == "connected"
+    assert fresh.persist
+    assert !fresh.grant_fresh
+    assert fresh.has_projects_service
+    assert fresh.enabled_connection
+}
+
+test "request rejects unknown operations and invalid inputs" {
+    assert request("nope", std.bytes.of_str("{}")).is_none()
+    assert request("access.local_hostname", std.bytes.of_str("{")).is_none()
+    assert request("access.local_hostname", std.bytes.of_str("[]")).is_none()
+    assert request("access.local_hostname", std.bytes.of_str("{}")).is_none()
+    assert request("access.local_hostname", std.bytes.of_str("{\"hostname\":123}")).is_none()
+    assert request("access.local_hostname", std.bytes.of_str("{\"hostname\":\"a\"}{\"hostname\":\"b\"}")).is_none()
+    assert request("grant.remember", std.bytes.of_str("{\"value\":\"yes\",\"storage_available\":true}")).is_none()
+    assert request("projects.request", std.bytes.of_str("{\"kind\":\"unknown\"}")).is_none()
+    assert request("install.command", std.bytes.of_str("{\"origin\":\"https://editor.test\",\"platform\":\"macos\"}")).is_none()
+    assert request("companion.status_transition", std.bytes.of_str("{\"local\":false}")).is_none()
+    assert request("projects.hairstyle_bytes", std.bytes.of_str("{\"bytes\":[999],\"preview\":true}")).is_none()
+}
+
+test "web companion distinguishes invalid service revisions from omitted legacy revisions" {
+    for data in [
+        r#"{"key":"packages","service":{"api":null}}"#,
+        r#"{"key":"packages","service":{"security":null}}"#,
+        r#"{"key":"wizard","service":{"api":1.5}}"#,
+        r#"{"key":"wizard","service":{"api":9007199254740992}}"#,
+    ] {
+        let rule = std.json.decode<RqRuleOutput>(rqp_call("compatibility.requires_update", data))?
+        assert rule.requires_update
+    }
+    let old = std.json.decode<RqRuleOutput>(rqp_call("compatibility.requires_update",
+        r#"{"key":"packages","service":{}}"#))?
+    assert !old.requires_update
+}
+
+test "project metadata handles large byte counts without allocating empty bodies" {
+    let glb = std.json.decode<RqProjectRequestOutput>(rqp_call("projects.request",
+        r#"{"kind":"save_glb","file":"large.glb","byte_length":4294967297}"#))?
+    assert glb.ok && glb.body_len == 4294967297 && glb.method == "POST"
+    let empty = std.json.decode<RqProjectRequestOutput>(rqp_call("projects.request",
+        r#"{"kind":"save","file":"empty.humanoit","byte_length":0}"#))?
+    assert empty.ok && empty.body_len == 0 && empty.method == "POST"
+    let file = std.json.decode<RqProjectReadOutput>(rqp_call("projects.read_result",
+        r#"{"version":"v1","updated":"0xabcdef0123456789abcdef","byte_length":4294967297}"#))?
+    assert file.ok && file.updated.is_none() && file.byte_length == 4294967297
+    let alias = rqp_call("companion.route", r#"{"key":"garment","url":"./api/clothing/nedo/metal"}"#)
+    let route = std.json.decode<CompanionRoute>(alias)?
+    assert route.allowed && route.path == "/api/clothing/nedo/garment"
+    let prompt = rqp_call("companion.probe", r#"{"key":"motion","has_grant":true}"#)
+    let probe = std.json.decode<CompanionProbe>(prompt)?
+    assert probe.feature == "connection" && probe.timeout_ms == 2500
+}
+
+test "an approval clock needs no credential and distinguishes permanent and missing expiry" {
+    let created = std.json.decode<GrantTiming>(rqp_call("grant.timing", r#"{"now_ms":1500}"#))?
+    assert created.deadline == 43201500 && !created.restorable && !created.active
+    let open = std.json.decode<GrantTiming>(rqp_call("grant.timing", r#"{"now_ms":1500,"permanent":true}"#))?
+    assert open.active && open.restorable
+    let late = std.json.decode<GrantTiming>(rqp_call("grant.timing", r#"{"now_ms":1500,"expires":43201501}"#))?
+    assert late.active && !late.restorable
+    assert request("grant.timing", r#"{"now_ms":9223372036854775807}"#).is_none()
+    assert grant_deadline(std.i64.MAX) == std.i64.MAX
+    assert !stored_expiry_in_range(.Integer(std.i64.MAX), std.i64.MAX)
+}

@@ -1,0 +1,332 @@
+// Port of src/dynamics/calf-mechanics.js
+namespace humanoit.calf
+
+@derive(Copy, std.Json)
+pub struct MechanicsQuality {
+    pub sides: u64 = 16
+    pub rows: u64 = 16
+    pub sliding: bool = false
+}
+
+pub struct CalfMechanicsLab {
+    pub index: u64
+    pub leg: LowerLeg
+    pub units: Vec<FibreUnit>
+    pub system: AnkleSystem
+    pub volume: CalfVolume
+    pub skin_triangles: Vec<u64>
+}
+
+pub struct MechanicsPrior {
+    pub has: bool
+    pub balance: LegBalanceState
+    pub ankle: AnkleState
+    pub tissue: TissueSolution
+}
+
+pub fn empty_ankle_state() -> AnkleState {
+    AnkleState {
+        time: 0.0, angle: 0.0, knee: 0.0, input: 0.0, torque: 0.0,
+        moment: 0.0, residual: 0.0, achilles: 0.0, knee_moment: 0.0,
+        energy: 0.0, fibres: [], omega: 0.0, stop: 0.0, net: 0.0,
+    }
+}
+
+pub fn empty_tissue_solution() -> TissueSolution {
+    TissueSolution {
+        displacement: [], velocity: [], positions: [], contact: empty_contact_report(),
+        steps: 0, residual: 0.0, min_j: 0.0, max_j: 0.0, volume: 1.0, energy: 0.0,
+        interface: .None,
+    }
+}
+
+pub fn empty_mechanics_prior() -> MechanicsPrior {
+    MechanicsPrior {
+        has: false, balance: empty_balance_state(),
+        ankle: empty_ankle_state(), tissue: empty_tissue_solution(),
+    }
+}
+
+pub struct MechanicsSolveInput {
+    pub frame_positions: Vec<f64>
+    pub frame_joints: Vec<f64>
+    pub frame_rotations: Vec<f64>
+    pub has_rotations: bool = false
+    pub has_loads: bool = false
+    pub load_left: f64 = 0.0
+    pub load_right: f64 = 0.0
+    pub has_pressure: bool = false
+    pub pressure: Vec<f64> = []
+    pub seated: bool = false
+    pub digits: Digits = Digits {}
+    pub mass: f64 = 70.0
+    pub gravity: f64 = 9.81
+    pub time: f64 = 0.0
+    pub has_vertical: bool = false
+    pub vertical: f64 = 0.0
+    pub horizontal: f64 = 0.0
+    pub has_cop: bool = false
+    pub cop: f64 = 0.0
+    pub has_contacts: bool = false
+    pub contacts: Vec<PlanarContact> = []
+    pub brace: f64 = 0.0
+    pub has_command: bool = false
+    pub command: f64 = 0.0
+    pub has_probe: bool = false
+    pub probe: VolumeProbe = VolumeProbe {}
+    pub obstacles: Vec<Obstacle> = []
+    pub iterations: u64 = 0
+    pub has_acceleration: bool = false
+    pub acceleration: Vec3 = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    pub has_prior: bool = false
+    pub prior: MechanicsPrior
+    pub has_actuator: bool = false
+    pub actuator: AnkleState
+}
+
+pub fn default_mechanics_input() -> MechanicsSolveInput {
+    MechanicsSolveInput {
+        frame_positions: [], frame_joints: [], frame_rotations: [],
+        has_rotations: false, has_loads: false, load_left: 0.0, load_right: 0.0,
+        has_pressure: false, pressure: [], seated: false, digits: Digits {},
+        mass: 70.0, gravity: 9.81, time: 0.0, has_vertical: false, vertical: 0.0,
+        horizontal: 0.0, has_cop: false, cop: 0.0, has_contacts: false, contacts: [],
+        brace: 0.0, has_command: false, command: 0.0, has_probe: false,
+        probe: VolumeProbe {}, obstacles: [], iterations: 0,
+        has_acceleration: false, acceleration: Vec3 { x: 0.0, y: 0.0, z: 0.0 },
+        has_prior: false, prior: empty_mechanics_prior(),
+        has_actuator: false, actuator: empty_ankle_state(),
+    }
+}
+
+pub struct MechanicsResult {
+    pub reference: Vec<f64>
+    pub positions: Vec<f64>
+    pub ankle: AnkleState
+    pub balance: LegBalanceState
+    pub tissue: TissueSolution
+    pub space: LegBasis
+    pub has_tool: bool
+    pub tool: Vec3
+    pub arm: f64
+    pub force: f64
+}
+
+pub fn calf_mechanics_lab(
+    body_anchor: [f64],
+    body_triangles: [u64],
+    body_joint_names: [str],
+    rest_positions: [f64],
+    rest_joints: [f64],
+    rest_rotations: [f64],
+    has_rotations: bool,
+    side: u64,
+    padding: f64,
+    quality: MechanicsQuality
+) -> Option<CalfMechanicsLab> {
+    let leg = lower_leg(
+        body_anchor, body_triangles, body_joint_names,
+        rest_positions, rest_joints, rest_rotations, has_rotations,
+        side, padding,
+    )?
+    let system = ankle_system(
+        body_anchor, body_triangles, rest_joints,
+        leg.ids.2, leg.ids.3, leg.map, leg.basis.length,
+        leg.section_rows, AnkleOffsets {},
+    )
+    let volume_input = CageInput {
+        length: leg.basis.length,
+        core: leg.section_rows.clone(),
+        rigid: leg.section_rows.clone(),
+        offsets: .None,
+        padding,
+        sides: quality.sides,
+        rows: quality.rows,
+        sliding: quality.sliding,
+    }
+    let volume = calf_volume_new(volume_input, leg.points)?
+    let skin: Map<u64, bool> = Map.new()
+    for p in leg.points {
+        skin.insert(p.k / 3, true)
+    }
+    let skin_triangles: Vec<u64> = []
+    let i: u64 = 0
+    while i + 2 < body_triangles.len() {
+        let a = body_triangles[i]
+        let b = body_triangles[i + 1]
+        let c = body_triangles[i + 2]
+        if skin.contains(a) && skin.contains(b) && skin.contains(c) {
+            skin_triangles.push(3 * a)
+            skin_triangles.push(3 * b)
+            skin_triangles.push(3 * c)
+        }
+        i += 3
+    }
+    let units = system.units.clone()
+    .Some(CalfMechanicsLab {
+        index: side, leg, units, system, volume, skin_triangles,
+    })
+}
+
+pub fn mechanics_prior_from(result: MechanicsResult) -> MechanicsPrior {
+    MechanicsPrior {
+        has: true, balance: result.balance,
+        ankle: result.ankle.clone(), tissue: result.tissue.clone(),
+    }
+}
+
+priv fn mech_forward(basis: LegBasis, x: f64, z: f64) -> f64 {
+    let scale = (basis.front.x * basis.front.x + basis.front.z * basis.front.z).sqrt()
+    (basis.front.x * x + basis.front.z * z) / scale
+}
+
+priv fn mech_point(basis: LegBasis, v: Vec3) -> (f64, f64) {
+    (mech_forward(basis, v.x, v.z), v.y)
+}
+
+/// Solve the full fitted volume once. Input controls are transient; prior
+/// carries all per-leg history.
+pub fn mechanics_solve(
+    mut lab: CalfMechanicsLab,
+    input: MechanicsSolveInput
+) -> MechanicsResult fails { ContactError, AnkleError, SystemError } {
+    let basis = lab.leg.basis
+    let sample = lower_leg_sample(
+        lab.leg, input.frame_positions, input.frame_joints,
+        input.frame_rotations, input.has_rotations,
+        input.has_loads, input.load_left, input.load_right,
+        input.has_pressure, input.pressure.clone(), input.seated, false, 0.0,
+    )
+    let space = sample.space
+    let load = sample.load
+    let ankle2 = mech_point(basis, space.ankle)
+    let knee2 = mech_point(basis, space.knee)
+    let foot = 3 * lab.leg.ids.3
+    let foot_joint = Vec3 { x: input.frame_joints[foot], y: input.frame_joints[foot + 1], z: input.frame_joints[foot + 2] }
+    let ball_point = mech_point(basis, foot_joint)
+    let ball2 = (ball_point.0, foot_joint.y)
+    let angle = space.pitch - basis.pitch
+    let flexion = space.flexion - basis.flexion
+    let links = ankle_segments(input.mass, lab.system.length, basis.length)
+    let support: Option<(f64, f64, f64)> = if input.has_pressure {
+        sole_sample(lab.system.sole, input.frame_positions, true, input.pressure, false)
+    } else { Option.None }
+    let arm = if input.has_cop {
+        input.cop
+    } else if support is .Some(s) {
+        mech_forward(basis, s.0, s.2) - ankle2.0
+    } else {
+        (if angle > 0.05 { 1.0 } else { 0.34 }) * (ball2.0 - ankle2.0)
+    }
+    let force = if input.has_vertical { input.vertical } else { load * input.mass * input.gravity * 0.5 }
+    let contacts: Vec<PlanarContact> = if input.has_contacts {
+        input.contacts.clone()
+    } else {
+        [PlanarContact { p: (ankle2.0 + arm, 0.0), x: input.horizontal, y: force, shank: false }]
+    }
+    let has_last = input.has_prior && input.prior.has
+    let dt = if has_last { input.time - input.prior.ankle.time } else { 0.0 }
+    let continuous = dt > 0.0 && dt <= 0.12
+    let bal_input = LegBalanceInput {
+        ankle: ankle2, knee: knee2, ball: ball2,
+        contacts: contacts.clone(), gravity: input.gravity, time: input.time,
+    }
+    let balance = leg_balance(links, bal_input.clone(), has_last, input.prior.balance)
+    let last_ankle = if has_last {
+        AnkleLast { has: true, time: input.prior.ankle.time, fibres: input.prior.ankle.fibres.clone() }
+    } else { no_ankle_last() }
+    let muscle = if input.has_actuator {
+        input.actuator.clone()
+    } else {
+        solve_ankle(
+            lab.units, angle, flexion, balance.ankle_load.moment,
+            input.time, input.brace, input.has_command, input.command,
+            has_last, last_ankle,
+        )?
+    }
+    let reference = input.frame_positions.clone()
+    let positions = input.frame_positions.clone()
+    let acceleration = if input.has_acceleration {
+        input.acceleration
+    } else {
+        let vx = -balance.proximal.x / links.shank.mass
+        let vy = -balance.proximal.y / links.shank.mass
+        Vec3 {
+            x: vx * mech_forward(basis, space.out.x, space.out.z) + vy * space.out.y - input.gravity * basis.out.y,
+            y: vx * mech_forward(basis, space.up.x, space.up.z) + vy * space.up.y - input.gravity * basis.up.y,
+            z: vx * mech_forward(basis, space.front.x, space.front.z) + vy * space.front.y - input.gravity * basis.front.y,
+        }
+    }
+    let stiffness = calf_stiffness_value(leg_value_stiffness(input.digits, lab.index))
+    let fibres = muscle_activities(muscle)
+    let previous = if continuous && has_last {
+        VolumePrevious {
+            displacement: input.prior.tissue.displacement.clone(),
+            velocity: input.prior.tissue.velocity.clone(),
+            contact: input.prior.tissue.contact.clone(),
+        }
+    } else {
+        empty_volume_previous()
+    }
+    let vol_input = VolumeInput {
+        stiffness,
+        has_previous: continuous && has_last,
+        previous,
+        dt: if continuous { dt } else { 0.0 },
+        has_probe: input.has_probe,
+        probe: input.probe,
+        obstacles: input.obstacles.clone(),
+        acceleration,
+        iterations: if input.iterations == 0 { 45 } else { input.iterations },
+    }
+    let vol_space = VolumeSpace {
+        up: space.up, front: space.front, out: space.out,
+        ankle: space.ankle, length: space.length,
+    }
+    let positions_mut = positions
+    let vol_result = volume_simulate(mut lab.volume, mut positions_mut, vol_space, fibres, vol_input)?
+    let tissue = vol_result.tissue
+    if tissue.contact.reactions.len() > 0 {
+        let all_contacts = contacts.clone()
+        for c in tissue.contact.reactions {
+            let fw = Vec3 {
+                x: space.out.x * c.force.x + space.up.x * c.force.y + space.front.x * c.force.z,
+                y: space.out.y * c.force.x + space.up.y * c.force.y + space.front.y * c.force.z,
+                z: space.out.z * c.force.x + space.up.z * c.force.y + space.front.z * c.force.z,
+            }
+            let fx = mech_forward(basis, fw.x, fw.z)
+            let fy = fw.y
+            let cx = space.out.x * c.center.x + space.up.x * c.center.y + space.front.x * c.center.z
+            let cy = space.out.y * c.center.x + space.up.y * c.center.y + space.front.y * c.center.z
+            let cz = space.out.z * c.center.x + space.up.z * c.center.y + space.front.z * c.center.z
+            let cw = Vec3 { x: cx + space.ankle.x, y: cy + space.ankle.y, z: cz + space.ankle.z }
+            let cp = mech_point(basis, cw)
+            all_contacts.push(PlanarContact { p: cp, x: fx, y: fy, shank: true })
+        }
+        balance = leg_balance(links, LegBalanceInput {
+            ankle: ankle2, knee: knee2, ball: ball2,
+            contacts: all_contacts, gravity: input.gravity, time: input.time,
+        }, has_last, input.prior.balance)
+    }
+    let has_tool = false
+    let tool = v3_zero()
+    if tissue.contact.center is .Some(center) {
+        has_tool = true
+        tool = Vec3 {
+            x: space.out.x * center.x + space.up.x * center.y + space.front.x * center.z + space.ankle.x,
+            y: space.out.y * center.x + space.up.y * center.y + space.front.y * center.z + space.ankle.y,
+            z: space.out.z * center.x + space.up.z * center.y + space.front.z * center.z + space.ankle.z,
+        }
+        let radius = if input.has_probe { input.probe.radius } else { 0.027 }
+        if lab.skin_triangles.len() > 0 {
+            let probe_result = seat_probe(
+                mut positions_mut, lab.skin_triangles, (tool.x, tool.y, tool.z), radius,
+            )
+            tissue.interface = .Some(ProbeInterface { max: probe_result.0, remaining: probe_result.1 })
+        }
+    }
+    MechanicsResult {
+        reference, positions: positions_mut, ankle: muscle, balance, tissue,
+        space, has_tool, tool, arm, force,
+    }
+}

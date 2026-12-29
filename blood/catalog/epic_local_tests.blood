@@ -1,0 +1,109 @@
+// Port of services/epic-local.mjs
+namespace humanoit.catalog
+
+priv fn elt_request(url: str, method: str, host: str, origin: Option<str>, remote: str, site: Option<str>) -> EpicRequest {
+    EpicRequest {
+        url: url.clone(), method: method.clone(), host: .Some(host.clone()), origin: origin.clone(),
+        sec_fetch_site: site.clone(), remote_address: .Some(remote.clone()), encrypted: false,
+    }
+}
+
+priv fn elt_find_header(headers: Vec<HeaderPair>, name: str) -> Option<str> {
+    for header in headers {
+        if header.name == name { return .Some(header.value.clone()) }
+    }
+    .None
+}
+
+test "epic runtime paths, texture indices and mime types" {
+    assert epic_runtime_keys().len() == 20
+    assert epic_allowed_path("/epic/form-v1.bin")
+    assert !epic_allowed_path("/epic/unlisted.bin")
+    assert !epic_allowed_path("/epic/../Tables/rig/mapping.json")
+    assert epic_texture_index("/api/humanoit/body-detail") is .Some(2)
+    let zero = epic_texture_index("/api/humanoit/body-detail/0") ?? 99
+    assert zero == 0
+    let eight = epic_texture_index("/api/humanoit/body-detail/8") ?? 99
+    assert eight == 8
+    assert epic_texture_index("/api/humanoit/body-detail/9").is_none()
+    assert epic_texture_index("/api/humanoit/body-detail/x").is_none()
+    assert epic_texture_index("/api/humanoit/body-detail/").is_none()
+    assert epic_mime("/stockings/a.png") == "image/png"
+    assert epic_mime("/stockings/a.jpg") == "image/jpeg"
+    assert epic_mime("/studio/a.webp") == "image/webp"
+    assert epic_mime("/body/momentum.fmr") == "application/octet-stream"
+}
+
+test "epic request enforces loopback security and passes unrelated routes" {
+    let urls = ["/api/humanoit/epic-tables", "/epic/form-v1.bin", "/api/humanoit/body-detail",
+        "/body/momentum.fmr", "/stockings/stocking-folds.png", "/api/humanoit/athletic-body",
+        "/api/humanoit/body-detail/0"]
+    for url in urls {
+        let profile = Option.Some(EpicProfileView {})
+        let bad_origin = epic_request(elt_request(url, "GET", "127.0.0.1:5848", .Some("https://example.org"), "127.0.0.1", Option.None), profile)
+        assert bad_origin.status == 403 && bad_origin.body.is_none()
+        let bad_host = epic_request(elt_request(url, "GET", "example.org", Option.Some("http://example.org"), "127.0.0.1", Option.None), profile)
+        assert bad_host.status == 403
+        let bad_site = epic_request(elt_request(url, "GET", "127.0.0.1:5848", Option.Some("http://127.0.0.1:5848"), "127.0.0.1", Option.Some("cross-site")), profile)
+        assert bad_site.status == 403
+        let bad_ip = epic_request(elt_request(url, "GET", "127.0.0.1:5848", Option.Some("http://127.0.0.1:5848"), "192.0.2.1", Option.None), profile)
+        assert bad_ip.status == 403
+        let bad_method = epic_request(elt_request(url, "POST", "127.0.0.1:5848", Option.Some("http://127.0.0.1:5848"), "127.0.0.1", Option.None), profile)
+        assert bad_method.status == 403
+        let head = epic_request(elt_request(url, "HEAD", "127.0.0.1:5848", Option.Some("http://127.0.0.1:5848"), "127.0.0.1", Option.None), profile)
+        assert (head.status == 200 || head.status == 404) && head.body.is_none()
+    }
+    for url in ["/epic/../Tables/rig/mapping.json", "/epic/not-listed.bin", "/epic/",
+        "/stockings/anything.png", "/api/humanoit/body-detail/../Skin/000.bin",
+        "/Skin/surface-2-2048.bin", "/api/humanoit/body-sources", "/BodySources/Athletic.body",
+        "/api/humanoit/body-detail/9"] {
+        let response = epic_request(elt_request(url, "GET", "127.0.0.1:5848", Option.None, "127.0.0.1", Option.None), Option.Some(EpicProfileView {}))
+        assert response.pass
+    }
+}
+
+test "epic request serves profile-only assets, components, manifests and add-ons" {
+    let profile = Option.Some(EpicProfileView {
+        profile_only: true,
+        addons: [VirtualBlob { name: "Runtime/epic/form-v1.bin", bytes: std.bytes.of_str("abc") }],
+    })
+    let head = epic_request(elt_request("/epic/form-v1.bin", "HEAD", "127.0.0.1:5848", Option.Some("http://127.0.0.1:5848"), "127.0.0.1", Option.None), profile)
+    assert head.status == 200 && head.body.is_none()
+    assert elt_find_header(head.headers, "Content-Length") is .Some(v) && v == "3"
+    assert elt_find_header(head.headers, "Content-Type") is .Some(v) && v == "application/octet-stream"
+    let get = epic_request(elt_request("/epic/form-v1.bin", "GET", "127.0.0.1:5848", Option.Some("http://127.0.0.1:5848"), "127.0.0.1", Option.None), profile)
+    assert get.status == 200 && get.body is .Some(b) && std.text.from_utf8(b)? == "abc"
+    let empty_only = Option.Some(EpicProfileView { profile_only: true })
+    let missing = epic_request(elt_request("/epic/form-v1.bin", "HEAD", "127.0.0.1:5848", Option.Some("http://127.0.0.1:5848"), "127.0.0.1", Option.None), empty_only)
+    assert missing.status == 404 && missing.body.is_none() && missing.headers.len() == 3
+    let component_profile = Option.Some(EpicProfileView {
+        assets: [VirtualBlob { name: "body.v8", bytes: std.bytes.of_str("mesh") }],
+    })
+    let component = epic_request(elt_request("/api/humanoit/character-runtime/body.v8", "GET", "127.0.0.1:5848", Option.Some("http://127.0.0.1:5848"), "127.0.0.1", Option.None), component_profile)
+    assert component.status == 200 && component.body is .Some(b) && b.len() == 4
+    assert elt_find_header(component.headers, "X-Humanoit-Character") is .Some(v) && v == "direct"
+    let manifest_profile = Option.Some(EpicProfileView { manifest_bytes: .Some(std.bytes.of_str("{}")) })
+    let manifest = epic_request(elt_request(EPIC_MANIFEST_ROUTE, "GET", "127.0.0.1:5848", Option.Some("http://127.0.0.1:5848"), "127.0.0.1", Option.None), manifest_profile)
+    assert manifest.status == 200 && elt_find_header(manifest.headers, "Content-Type") is .Some(v) && v == "application/json"
+    let texture_profile = Option.Some(EpicProfileView {
+        textures: [DetailTexture { index: 0, bytes: .Some(std.bytes.of_str("tile")) }],
+    })
+    let texture = epic_request(elt_request("/api/humanoit/body-detail/0", "GET", "127.0.0.1:5848", Option.Some("http://127.0.0.1:5848"), "127.0.0.1", Option.None), texture_profile)
+    assert texture.status == 200 && texture.body is .Some(b) && b.len() == 4
+    let detail = epic_request(elt_request(EPIC_DETAIL_ROUTE, "GET", "127.0.0.1:5848", Option.Some("http://127.0.0.1:5848"), "127.0.0.1", Option.None), texture_profile)
+    assert detail.status == 404
+    let athletic_profile = Option.Some(EpicProfileView { athletic_body: .Some(std.bytes.of_str("wrong")) })
+    let athletic = epic_request(elt_request(EPIC_ATHLETIC_ROUTE, "GET", "127.0.0.1:5848", Option.Some("http://127.0.0.1:5848"), "127.0.0.1", Option.None), athletic_profile)
+    assert athletic.status == 404
+    let addon_profile = Option.Some(EpicProfileView {
+        mounted_files: [VirtualBlob { name: "Addons/stockings/stocking-folds.png", bytes: std.bytes.of_str("png") }],
+    })
+    let addon = epic_request(elt_request("/stockings/stocking-folds.png", "GET", "127.0.0.1:5848", Option.Some("http://127.0.0.1:5848"), "127.0.0.1", Option.None), addon_profile)
+    assert addon.status == 200 && elt_find_header(addon.headers, "Content-Type") is .Some(v) && v == "image/png"
+    let replaced_profile = Option.Some(EpicProfileView {
+        profile_keys: ["Addons/stockings/stocking-folds.png"],
+        mounted_files: [VirtualBlob { name: "Addons/stockings/stocking-folds.png", bytes: std.bytes.of_str("png") }],
+    })
+    let replaced = epic_request(elt_request("/stockings/stocking-folds.png", "GET", "127.0.0.1:5848", Option.Some("http://127.0.0.1:5848"), "127.0.0.1", Option.None), replaced_profile)
+    assert replaced.status == 404 && replaced.body is .Some(b) && std.text.from_utf8(b)? == "Private character data unavailable"
+}

@@ -1,0 +1,137 @@
+// The gallery owns the canvas and WebGL resources. Blood selects camera
+// framing, thumbnail policy, diagnostics and viewport playback transitions.
+namespace humanoit.digitpanel
+
+@derive(std.Json)
+priv struct PreviewSettings {
+    width: u64
+    height: u64
+    cache_limit: u64
+    idle_ms: u64
+    release_ms: u64
+    unavailable: str
+    character_error: str
+    palette_size: u64
+    palette_limit: u64
+}
+
+@derive(std.Json)
+priv struct NailStatusInput {
+    shade: str = ""
+    hits: Option<Vec<str>> = .None
+}
+
+@derive(std.Json)
+priv struct PreviewBounds {
+    position: Vec3
+    rotation: Quat
+    low: Vec3
+    high: Vec3
+    near: f64
+    far: f64
+}
+
+@derive(std.Json)
+priv struct PointerInput {
+    x: f64
+    y: f64
+    left: f64
+    top: f64
+    width: f64
+    height: f64
+    buttons: bool
+    primary: bool
+}
+
+priv fn panel_eye_request(op: str, doc: std.json.Cursor) -> Option<str> fails { std.json.Bad } {
+    if op == "eye.modes" { return .Some(std.json.encode(eye_playback_modes())) }
+    if op == "eye.init" {
+        return .Some(std.json.encode(eye_playback_initial(doc.field("hidden")?.as_bool()?)))
+    }
+    let state = doc.field("state")?.decode<EyePlaybackState>()?
+    if !eye_playback_valid_mode(state.mode) || !eye_playback_valid_mode(state.last_mode) ||
+        state.paused > 1_000_000 || state.seed > 0xffffffff { return .None }
+    match op {
+        "eye.set" => {
+            let value = doc.field("value")?.as_str()?
+            let random = doc.field("random")?.as_f64()?
+            if !random.is_finite() || random < 0.0 || random >= 1.0 { return .None }
+            .Some(std.json.encode(eye_playback_set(state, value, eye_playback_seed(random))))
+        },
+        "eye.tick" => {
+            let now = doc.field("now")?.as_f64()?
+            if !now.is_finite() || now < 0.0 { return .None }
+            .Some(std.json.encode(eye_playback_tick(state, now)))
+        },
+        "eye.move" => {
+            let p = doc.field("pointer")?.decode<PointerInput>()?
+            .Some(std.json.encode(eye_playback_pointer_move(state, p.x, p.y, p.left, p.top,
+                p.width, p.height, p.buttons, p.primary)))
+        },
+        "eye.leave" => .Some(std.json.encode(eye_playback_leave(state))),
+        "eye.still_begin" => .Some(std.json.encode(eye_playback_begin_still(state))),
+        "eye.still_end" => .Some(std.json.encode(eye_playback_end_still(state))),
+        "eye.visibility" => {
+            let hidden = doc.field("hidden")?.as_bool()?
+            .Some(std.json.encode(eye_playback_visibility(state, hidden)))
+        },
+        _ => .None,
+    }
+}
+
+priv fn panel_dispatch(op: str, doc: std.json.Cursor) -> Option<str> fails { std.json.Bad } {
+    if !(doc.kind()? is .Object) { return .None }
+    if op.starts_with("eye.") { return panel_eye_request(op, doc)? }
+    match op {
+        "settings" => .Some(std.json.encode(PreviewSettings {
+            width: DIGIT_THUMB_WIDTH, height: DIGIT_THUMB_HEIGHT, cache_limit: DIGIT_THUMB_CACHE_LIMIT,
+            idle_ms: 750, release_ms: 3000, unavailable: digit_thumbnail_unavailable_text(),
+            character_error: digit_thumbnail_character_error(), palette_size: lash_palette_size(),
+            palette_limit: LASH_PALETTE_LIMIT,
+        })),
+        "thumbnail.key" => {
+            let part = doc.field("part")?.as_str()?
+            let side = doc.field("side")?.as_str()?
+            let identity = doc.field("identity")?.as_str()?
+            .Some(std.json.encode(digit_thumbnail_key(part, side, identity)))
+        },
+        "thumbnail.draw" => {
+            let connected = doc.field("connected")?.as_bool()?
+            let body = doc.field("body")?.as_bool()?
+            let renderer = doc.field("renderer")?.as_bool()?
+            .Some(std.json.encode(digit_thumbnail_draw_mode(connected, body, renderer)))
+        },
+        "thumbnail.fit" => {
+            let bounds = doc.decode<PreviewBounds>()?
+            let box = Box3 { min: bounds.low, max: bounds.high }
+            let camera = ortho_camera_new(-1.0, 1.0, 1.0, -1.0, bounds.near, bounds.far)
+            camera.position = bounds.position
+            camera.quaternion = bounds.rotation
+            let fit = digit_thumbnail_fit(camera, box)
+            if !valid_preview(fit) { return .None }
+            .Some(std.json.encode(fit))
+        },
+        "nail.status" => {
+            let input = doc.decode<NailStatusInput>()?
+            .Some(std.json.encode(finger_nail_status(input.shade, input.hits)))
+        },
+        "lash.color" => {
+            let melanin = doc.field("melanin")?.as_f64()?
+            let red = doc.field("redness")?.as_f64()?
+            let dye = doc.field("dye")?.decode<Vec<f64>>()?
+            if dye.len() < 3 { return .None }
+            let c = lash_color(melanin, red, vec3_from_slice(dye, 0))
+            let rgb: Vec<f64> = [c.x, c.y, c.z]
+            .Some(std.json.encode(rgb))
+        },
+        _ => .None,
+    }
+}
+
+pub fn request(operation: str, input: [u8]) -> Option<str> {
+    let cursor = std.json.Cursor.new(input)
+    let doc = cursor.next_doc() ?? return .None
+    let item = doc ?? return .None
+    if (cursor.next_doc() ?? return .None).is_some() { return .None }
+    panel_dispatch(operation, item) ?? .None
+}

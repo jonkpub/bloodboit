@@ -1,0 +1,411 @@
+// Port of src/character/isolated.js (legacyProfile and motionNetwork; private port of src/character/anatomy.js twistJoints)
+namespace humanoit.scan
+
+pub const PUBLISHED_REVISION: str = "72b4b9adf080895dcb8b07009205c661cd8893851a5a854e90a6ea7fc4b6527f"
+
+@derive(std.Json)
+pub struct LegacyGeometry {
+    pub keys: Vec<str> = []
+    pub triangles: Option<ArrayRef> = .None
+    pub bind: Option<ArrayRef> = .None
+    pub blocks: Option<Vec<f64>> = .None
+}
+
+@derive(Copy, std.Json)
+pub struct LegacyFace {
+    pub has_petite_frame: bool = false
+    pub native_present: bool = false
+    pub mean_present: bool = false
+}
+
+@derive(Copy, std.Json)
+pub struct LegacyBody {
+    pub surface_flow_present: bool = false
+    pub surface_fit_present: bool = false
+}
+
+@derive(std.Json)
+pub struct TwistRule {
+    pub ids: Vec<f64> = []
+    pub weights: Vec<f64> = []
+}
+
+@derive(std.Json)
+pub struct TwistEntry {
+    pub joint: f64
+    pub swing: Option<TwistRule> = .None
+    pub twist: Option<TwistRule> = .None
+}
+
+@derive(std.Json)
+pub struct TwistDistribution {
+    pub version: f64 = 0.0
+    pub weights: Option<Map<str, f64>> = .None
+}
+
+@derive(std.Json)
+pub struct MotionBodySpec {
+    pub joint_names: Vec<str> = []
+    pub vertex_count: f64 = 0.0
+}
+
+@derive(std.Json)
+pub struct MotionLayerSpec {
+    pub starts: ArrayRef = ArrayRef { kind: "u4", start: 0.0, count: 0.0 }
+    pub inputs: ArrayRef = ArrayRef { kind: "u2", start: 0.0, count: 0.0 }
+    pub student: Vec<StudentBlock> = []
+    pub distribution: Option<TwistDistribution> = .None
+}
+
+@derive(std.Json)
+pub struct MotionDriver {
+    pub joint: f64 = 0.0
+    pub radius: f64 = 0.0
+    pub cut: f64 = 0.0
+    pub norm: f64 = 0.0
+    pub axis: f64 = 0.0
+    pub poses: Vec<f64> = []
+    pub quats: Vec<f64> = []
+}
+
+@derive(std.Json)
+pub struct MotionSpec {
+    pub body: MotionBodySpec = MotionBodySpec {}
+    pub pose: MotionLayerSpec = MotionLayerSpec {}
+    pub skinning: MotionLayerSpec = MotionLayerSpec {}
+    pub drivers: Vec<MotionDriver> = []
+}
+
+@derive(std.Json)
+pub struct MotionNetwork {
+    pub pose: bool
+    pub count: f64 = 0.0
+    pub columns: Vec<u16> = []
+    pub rows: Vec<u16> = []
+    pub offsets: Vec<u32> = []
+    pub joint_ids: Vec<u16> = []
+    pub predictor: Option<StudentLayer> = .None
+    pub basis: Vec<f32> = []
+    pub drivers: Vec<MotionDriver> = []
+    pub twists: Vec<TwistEntry> = []
+}
+
+priv fn iso_key_allowed(keys: [str], allowed: [str]) -> bool {
+    for key in keys {
+        let ok = false
+        for name in allowed {
+            if key == name { ok = true }
+        }
+        if !ok { return false }
+    }
+    true
+}
+
+pub fn legacy_profile(geometry: LegacyGeometry, face: LegacyFace, body: LegacyBody,
+                      revision: str) -> bool fails { Error } {
+    if !face.has_petite_frame {
+        let keys_ok = iso_key_allowed(geometry.keys.view_of(),
+            ["triangles", "bind", "bindJoints", "identity"])
+        let shape_ok = match geometry.triangles {
+            .Some(tri) => match geometry.bind {
+                .Some(bind) => tri.kind == "u4" && tri.start == 0.0 &&
+                    bind.start == 4.0 * tri.count,
+                .None => false,
+            }
+            .None => false,
+        }
+        if revision != PUBLISHED_REVISION || !face.native_present || !face.mean_present ||
+           body.surface_flow_present || body.surface_fit_present || !keys_ok || !shape_ok {
+            fail Error { message: "This editor requires the Petite facial calibration. Update the character manifest." }
+        }
+        return true
+    }
+    let keys_ok = iso_key_allowed(geometry.keys.view_of(),
+        ["blocks", "bind", "bindJoints", "identity"])
+    let bind_ok = match geometry.bind {
+        .Some(bind) => bind.start == 0.0,
+        .None => false,
+    }
+    if geometry.blocks.is_none() || !bind_ok || !keys_ok {
+        fail Error { message: "This editor requires the point-only Petite profile. Update the character manifest." }
+    }
+    false
+}
+
+priv fn iso_f32_round(x: f64) -> f64 {
+    x.to_f32().to_f64()
+}
+
+priv fn iso_entry_set(move entries: Vec<TwistEntry>, joint: f64,
+                      swing: Option<TwistRule>, twist: Option<TwistRule>) -> Vec<TwistEntry> {
+    let found = false
+    for i in 0..entries.len() {
+        if entries[i].joint == joint {
+            entries[i].swing = swing.clone()
+            entries[i].twist = twist.clone()
+            found = true
+        }
+    }
+    if !found {
+        entries.push(TwistEntry { joint: joint, swing: swing.clone(), twist: twist.clone() })
+    }
+    entries
+}
+
+priv fn iso_rule_has_missing(rule: TwistRule) -> bool {
+    for id in rule.ids.view_of() {
+        if id == -1.0 { return true }
+    }
+    false
+}
+
+priv fn iso_joint_index(names: [str], name: str, side: str) -> f64 {
+    for i in 0..names.len() {
+        let expected = "$name$side"
+        if names[i] == expected { return i.to_f64() }
+    }
+    -1.0
+}
+
+priv fn iso_ids1(a: f64) -> Vec<f64> {
+    let v = Vec.with_capacity<f64>(1)
+    v.push(a)
+    v
+}
+
+priv fn iso_ids2(a: f64, b: f64) -> Vec<f64> {
+    let v = Vec.with_capacity<f64>(2)
+    v.push(a)
+    v.push(b)
+    v
+}
+
+priv fn iso_weights1(a: f64) -> Vec<f64> {
+    let v = Vec.with_capacity<f64>(1)
+    v.push(a)
+    v
+}
+
+priv fn iso_pair_weights(near: f64, far: f64) -> Vec<f64> {
+    let v = Vec.with_capacity<f64>(2)
+    v.push(iso_f32_round(near))
+    v.push(iso_f32_round(far))
+    v
+}
+
+/// Port of twistJoints from src/character/anatomy.js.
+pub fn twist_joints(joint_names: [str], distribution: Option<TwistDistribution>) -> Vec<TwistEntry> fails { Error } {
+    let entries = Vec.new<TwistEntry>()
+    let sides = ["_l", "_r"]
+    for side in sides {
+        for li in 0..2 {
+            let upper = if li == 0 { "upperarm" } else { "thigh" }
+            let lower = if li == 0 { "lowerarm" } else { "calf" }
+            let tail = if li == 0 { "hand" } else { "foot" }
+            let near = if li == 0 { 0.2 } else { 0.0 }
+            let far = if li == 0 { 0.8 } else { 0.5 }
+            let upper_id = iso_joint_index(joint_names, upper, side)
+            let lower_id = iso_joint_index(joint_names, lower, side)
+            let end_id = iso_joint_index(joint_names, tail, side)
+            let swing_upper = TwistRule {
+                ids: iso_ids1(iso_joint_index(joint_names, "${upper}_correctiveRoot", side)),
+                weights: iso_weights1(0.5),
+            }
+            let twist_upper = TwistRule {
+                ids: iso_ids2(iso_joint_index(joint_names, "${upper}_twist_01", side),
+                              iso_joint_index(joint_names, "${upper}_twist_02", side)),
+                weights: iso_pair_weights(near, far),
+            }
+            let swing_lower = TwistRule {
+                ids: iso_ids1(iso_joint_index(joint_names, "${lower}_correctiveRoot", side)),
+                weights: iso_weights1(0.5),
+            }
+            let twist_lower = TwistRule {
+                ids: iso_ids2(iso_joint_index(joint_names, "${lower}_twist_01", side),
+                              iso_joint_index(joint_names, "${lower}_twist_02", side)),
+                weights: iso_pair_weights(near, far),
+            }
+            entries = iso_entry_set(move entries, upper_id, .Some(swing_upper), .Some(twist_upper))
+            entries = iso_entry_set(move entries, lower_id, .Some(swing_lower), .None)
+            entries = iso_entry_set(move entries, end_id, .None, .Some(twist_lower))
+        }
+    }
+    for entry in entries.view_of() {
+        if entry.joint == -1.0 { fail Error { message: "Missing twist joint" } }
+        match entry.swing {
+            .Some(rule) => if iso_rule_has_missing(rule) { fail Error { message: "Missing twist joint" } },
+            .None => {}
+        }
+        match entry.twist {
+            .Some(rule) => if iso_rule_has_missing(rule) { fail Error { message: "Missing twist joint" } },
+            .None => {}
+        }
+    }
+    entries.sort_by { a, b =>
+        if a.joint < b.joint { .Less } else if a.joint > b.joint { .Greater } else { .Equal }
+    }
+    match distribution {
+        .None => entries,
+        .Some(dist) => iso_apply_twist_distribution(joint_names, move entries, dist)?,
+    }
+}
+
+priv fn iso_apply_twist_distribution(joint_names: [str], move entries: Vec<TwistEntry>,
+                                     dist: TwistDistribution) -> Vec<TwistEntry> fails { Error } {
+    let weights = match dist.weights.clone() {
+        .Some(w) => w,
+        .None => fail Error { message: "Invalid twist distribution" },
+    }
+    if dist.version != 1.0 {
+        fail Error { message: "Invalid twist distribution" }
+    }
+    let count: u64 = 0
+    for ei in 0..entries.len() {
+        let swing_opt = entries[ei].swing.clone()
+        match swing_opt {
+            .Some(rule) => {
+                let updated = iso_apply_rule(joint_names, move rule, weights, mut count)?
+                entries[ei].swing = .Some(updated)
+            }
+            .None => {}
+        }
+        let twist_opt = entries[ei].twist.clone()
+        match twist_opt {
+            .Some(rule) => {
+                let updated = iso_apply_rule(joint_names, move rule, weights, mut count)?
+                entries[ei].twist = .Some(updated)
+            }
+            .None => {}
+        }
+    }
+    if weights.len() != count {
+        fail Error { message: "Unknown twist weight" }
+    }
+    entries
+}
+
+priv fn iso_apply_rule(joint_names: [str], move rule_in: TwistRule, weights: Map<str, f64>,
+                       mut count: u64) -> TwistRule fails { Error } {
+    let rule = rule_in
+    for i in 0..rule.ids.len() {
+        let idv = rule.ids[i]
+        if !idv.is_finite() || idv != idv.trunc() || idv < 0.0 ||
+           idv >= joint_names.len().to_f64() {
+            fail Error { message: "Invalid twist weight" }
+        }
+        let name = joint_names[idv.to_u64()]
+        if !weights.contains(name) {
+            fail Error { message: "Invalid twist weight" }
+        }
+        let value = match weights.lookup(name) {
+            .Some(v) => v,
+            .None => fail Error { message: "Invalid twist weight" },
+        }
+        let order_ok = i == 0 || value > rule.weights[i - 1]
+        if !value.is_finite() || value < 0.0 || value > 1.0 || !order_ok {
+            fail Error { message: "Invalid twist weight" }
+        }
+        rule.weights[i] = value
+        count += 1
+    }
+    rule
+}
+
+priv fn iso_u32_value(x: f64) -> Option<u32> {
+    if x.is_finite() && x == x.trunc() && x >= 0.0 && x <= 4294967295.0 {
+        .Some(x.to_u32())
+    } else {
+        .None
+    }
+}
+
+priv fn iso_u16_value(x: f64) -> Option<u16> {
+    if x.is_finite() && x == x.trunc() && x >= 0.0 && x <= 65535.0 {
+        .Some(x.to_u16())
+    } else {
+        .None
+    }
+}
+
+pub fn motion_network(id: str, spec: MotionSpec, calibration: [u8],
+                      bytes: [u8]) -> MotionNetwork fails { Error } {
+    let pose = id == "pose"
+    if !pose && id != "skinning" {
+        fail Error { message: "Unexpected student model" }
+    }
+    let joint_names = spec.body.joint_names
+    let layer_spec = if pose { spec.pose.clone() } else { spec.skinning.clone() }
+    let starts = read_numeric_array(calibration, layer_spec.starts)?
+    let inputs = read_numeric_array(calibration, layer_spec.inputs)?
+    let offsets_raw = starts.values
+    let ids_raw = inputs.values
+    let expected = if pose {
+        9.0 * joint_names.len().to_f64() + 1.0
+    } else {
+        spec.body.vertex_count + 1.0
+    }
+    if offsets_raw.len().to_f64() != expected || offsets_raw.len() == 0 ||
+       offsets_raw[0] != 0.0 ||
+       offsets_raw[offsets_raw.len() - 1] != ids_raw.len().to_f64() {
+        fail Error { message: "Invalid motion dimensions" }
+    }
+    let offsets = Vec.with_capacity<u32>(offsets_raw.len())
+    for i in 0..offsets_raw.len() {
+        let ov = offsets_raw[i]
+        let converted = match iso_u32_value(ov) {
+            .Some(v) => v,
+            .None => fail Error { message: "Invalid motion dimensions" },
+        }
+        if i > 0 && ov < offsets_raw[i - 1] {
+            fail Error { message: "Invalid motion dimensions" }
+        }
+        offsets.push(converted)
+    }
+    let max_id = if pose { 215.0 } else { joint_names.len().to_f64() }
+    let ids = Vec.with_capacity<u16>(ids_raw.len())
+    for iv in ids_raw {
+        let converted = match iso_u16_value(iv) {
+            .Some(v) => v,
+            .None => fail Error { message: "Invalid motion dimensions" },
+        }
+        if iv >= max_id {
+            fail Error { message: "Invalid motion dimensions" }
+        }
+        ids.push(converted)
+    }
+    let model = StudentModel {}
+    let result = MotionNetwork { pose: pose }
+    if pose {
+        model.count = ids.len().to_f64()
+        let rows = Vec.filled<u16>(ids.len(), 0)
+        for i in 1..offsets.len() {
+            let start = offsets[i - 1].to_u64()
+            let stop = offsets[i].to_u64()
+            if stop > ids.len() || start > stop {
+                fail Error { message: "Invalid motion dimensions" }
+            }
+            let value = ((i - 1) % 65536).to_u16()
+            for j in start..stop {
+                rows[j] = value
+            }
+        }
+        bind_student("pose", mut model, bytes, layer_spec.student.view_of())?
+        result.count = ids.len().to_f64()
+        result.columns = ids.clone()
+        result.rows = rows
+        result.predictor = model.predictor.clone()
+        result.basis = model.basis.clone()
+        result.drivers = spec.drivers.clone()
+        result.twists = twist_joints(joint_names.view_of(), layer_spec.distribution)?
+        result
+    } else {
+        let joint_ids_f = Vec.with_capacity<f64>(ids.len())
+        for idv in ids.view_of() { joint_ids_f.push(idv.to_f64()) }
+        model.joint_ids = joint_ids_f
+        bind_student("skinning", mut model, bytes, layer_spec.student.view_of())?
+        result.offsets = offsets
+        result.joint_ids = ids
+        result.predictor = model.predictor.clone()
+        result
+    }
+}

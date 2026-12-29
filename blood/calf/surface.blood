@@ -1,0 +1,277 @@
+// Port of src/dynamics/calf-surface.js
+namespace humanoit.calf
+
+pub struct SurfacePoint {
+    pub k: u64
+    pub t: f64
+    pub a: f64
+    pub b: f64
+    pub nx: f64
+    pub ny: f64
+    pub nz: f64
+    pub fade: f64
+    pub balance: f64
+    pub flux: f64
+    pub lift: f64
+    pub mark: f64 = 0.0
+    pub dx: f64 = 0.0
+    pub dy: f64 = 0.0
+    pub dz: f64 = 0.0
+    pub belly: f64 = 0.0
+    pub fill: f64 = 0.0
+    pub margin: f64 = 0.0
+    pub size: f64 = 0.0
+    pub weights: Vec<f64> = []
+    pub base_lift: f64 = 0.0
+    pub active_modes: ActiveModes
+}
+
+pub struct SurfaceSite {
+    pub ids: Vec<u64>
+    pub w: Vec<f64>
+}
+
+pub struct SurfacePatch {
+    pub load: Vec<f64>
+    pub center: Option<Vec<f64>>
+}
+
+pub struct CalfSurface {
+    pub basis_length: f64
+    pub n: u64
+    pub points: Vec<SurfacePoint>
+    pub sites: Vec<SurfaceSite>
+    pub field: Vec<f64>
+    pub flux: Vec<f64>
+    pub residual: Vec<f64>
+    pub den: Vec<f64>
+    pub sum: Vec<f64>
+    pub area: Vec<f64>
+    pub slope: f64
+    pub map: Map<u64, u64>
+}
+
+pub fn calf_surface_new(
+    points: Vec<SurfacePoint>,
+    basis_length: f64,
+    cage: Cage,
+    fit: CalfFit
+) -> Option<CalfSurface> {
+    let grid = cage_grid(cage.sides, cage.rows, cage.rings)
+    let n = fit.n
+    let free_len = fit.free.len()
+    let field = Vec.filled<f64>(3 * n * points.len(), 0.0)
+    let flux = Vec.filled<f64>(n, 0.0)
+    let map: Map<u64, u64> = Map.new()
+    let sites: Vec<SurfaceSite> = []
+    let den = Vec.filled<f64>(3 * free_len, 0.0)
+    let sum = Vec.filled<f64>(3 * free_len, 0.0)
+    let area = Vec.filled<f64>(points.len(), 0.0)
+    let slope = 0.0
+    let i: u64 = 0
+    while i < points.len() {
+        let p = points[i]
+        let embedded = cage_embed(grid, p.t, p.a, p.b)
+        let ids = embedded.0
+        let w = embedded.1
+        let k = 3 * n * i
+        map.insert(p.k / 3, i)
+        area[i] = (p.nx * p.nx + p.ny * p.ny + p.nz * p.nz).sqrt() / 6.0
+        slope += (p.nx * p.a + p.nz * p.b) * p.balance
+        let a: u64 = 0
+        while a < 4 {
+            den[ids[a]] += area[i] * w[a]
+            let node = ids[a] / 3
+            let l = fit.free[node]
+            if l >= 0 {
+                let lu = l.to_u64()
+                let j: u64 = 0
+                while j < n {
+                    let d: u64 = 0
+                    while d < 3 {
+                        field[k + 3 * j + d] += p.fade * w[a] * fit.modes[j][lu + d]
+                        d += 1
+                    }
+                    j += 1
+                }
+            }
+            a += 1
+        }
+        let j: u64 = 0
+        while j < n {
+            let r = k + 3 * j
+            flux[j] += field[r] * p.nx + field[r + 1] * p.ny + field[r + 2] * p.nz
+            j += 1
+        }
+        sites.push(SurfaceSite { ids, w })
+        i += 1
+    }
+    if slope.abs() < 1e-10 { return .None }
+    let residual = Vec.filled<f64>(n, 0.0)
+    i = 0
+    while i < points.len() {
+        let p = points[i]
+        let j: u64 = 0
+        while j < n {
+            let r = 3 * (n * i + j)
+            let d = p.balance * flux[j] / slope
+            field[r] -= p.a * d
+            field[r + 2] -= p.b * d
+            residual[j] += (field[r] * p.nx + field[r + 1] * p.ny + field[r + 2] * p.nz) / 6.0
+            j += 1
+        }
+        i += 1
+    }
+    return .Some(CalfSurface {
+        basis_length, n, points: points.clone(), sites, field, flux, residual, den, sum, area, slope, map,
+    })
+}
+
+pub fn surface_displace(mut s: CalfSurface, q: [f64], gain: f64) {
+    for v in mut s.sum { v = 0.0 }
+    let i: u64 = 0
+    while i < s.points.len() {
+        let point = s.points[i].clone()
+        let v = s.area[i] * (point.lift - point.mark)
+        let j: u64 = 0
+        while j < 4 {
+            let id = s.sites[i].ids[j]
+            s.sum[id] += v * s.sites[i].w[j]
+            j += 1
+        }
+        i += 1
+    }
+    let j: u64 = 0
+    while j < s.den.len() {
+        if s.den[j] != 0.0 {
+            s.sum[j] /= s.den[j]
+        }
+        j += 1
+    }
+    let change = 0.0
+    let k: u64 = 0
+    i = 0
+    while i < s.points.len() {
+        let low = 0.0
+        let a: u64 = 0
+        while a < 4 {
+            low += s.sites[i].w[a] * s.sum[s.sites[i].ids[a]]
+            a += 1
+        }
+        let p = s.points[i].clone()
+        p.lift -= gain * p.fade * low
+        change += p.lift * (p.a * p.nx + p.b * p.nz)
+        let x = p.dx
+        let y = p.dy
+        let z = p.dz
+        let jj: u64 = 0
+        while jj < s.n {
+            let v = q[jj]
+            x += v * s.field[k]
+            y += v * s.field[k + 1]
+            z += v * s.field[k + 2]
+            k += 3
+            jj += 1
+        }
+        p.dx = x
+        p.dy = y
+        p.dz = z
+        s.points[i] = p
+        i += 1
+    }
+    for p in mut s.points {
+        p.lift -= change * p.balance / s.slope
+    }
+}
+
+pub fn surface_volume(s: CalfSurface, q: [f64]) -> f64 {
+    let result = 0.0
+    let j: u64 = 0
+    while j < s.n {
+        result += q[j] * s.residual[j]
+        j += 1
+    }
+    result
+}
+
+pub fn surface_has(s: CalfSurface, vertex: u64) -> bool {
+    s.map.contains(vertex)
+}
+
+pub fn surface_patch(
+    s: CalfSurface,
+    vertex: Option<u64>,
+    t: f64,
+    angle: f64,
+    radius: f64
+) -> Option<SurfacePatch> {
+    let index: u64 = 0
+    let has_pt = false
+    if vertex is .Some(v) {
+        let found = s.map.lookup(v)
+        if found is .Some(i) {
+            index = i
+            has_pt = true
+        } else {
+            return .None
+        }
+    }
+    let a = angle.sin()
+    let b = -angle.cos()
+    let at = t
+    let pt = if has_pt { s.points[index].clone() } else { s.points[0].clone() }
+    if has_pt {
+        a = pt.a
+        b = pt.b
+        at = pt.t
+    }
+    let span0 = 0.55 * radius
+    let span = if span0 > 0.004 { span0 } else { 0.004 }
+    let load = Vec.filled<f64>(s.n, 0.0)
+    let weight = 0.0
+    let h: u64 = 0
+    while h < s.points.len() {
+        let p = s.points[h]
+        let dy = (p.t - at) * s.basis_length
+        let cross = 2.0 - 2.0 * (a * p.a + b * p.b)
+        let wscale = 0.115 * s.basis_length
+        let r2 = dy * dy + cross * wscale * wscale
+        if r2 <= 9.0 * span * span {
+            let d = s.area[h] * (-0.5 * r2 / (span * span)).exp()
+            weight += d
+            let j: u64 = 0
+            let k = 3 * h * s.n
+            while j < s.n {
+                load[j] -= d * (s.field[k] * a + s.field[k + 2] * b)
+                j += 1
+                k += 3
+            }
+        }
+        h += 1
+    }
+    if weight < 1e-10 { return .None }
+    let j: u64 = 0
+    while j < s.n {
+        load[j] /= weight
+        j += 1
+    }
+    let center: Option<Vec<f64>> = .None
+    if has_pt {
+        let length = (pt.nx * pt.nx + pt.ny * pt.ny + pt.nz * pt.nz).sqrt()
+        let sign = sign_of(pt.nx * a + pt.nz * b)
+        let normal = if length != 0.0 { sign / length } else { 0.0 }
+        let c = Vec.filled<f64>(s.n, 0.0)
+        let jj: u64 = 0
+        while jj < s.n {
+            let k = 3 * (index * s.n + jj)
+            if normal != 0.0 {
+                c[jj] = -normal * (pt.nx * s.field[k] + pt.ny * s.field[k + 1] + pt.nz * s.field[k + 2])
+            } else {
+                c[jj] = -(a * s.field[k] + b * s.field[k + 2])
+            }
+            jj += 1
+        }
+        center = .Some(c)
+    }
+    return .Some(SurfacePatch { load, center })
+}

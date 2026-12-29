@@ -1,0 +1,298 @@
+// Port of src/motion/sitting-section.js
+namespace humanoit.seated
+
+pub const HAIR_STRIDE_LEGACY: u64 = 5
+pub const HAIR_N: u64 = 24
+
+priv fn section_js_round(x: f64) -> f64 {
+    if !x.is_finite() { x } else { (x + 0.5).floor() }
+}
+
+@derive(std.Json)
+pub struct SectionItem {
+    pub id: str
+    pub pattern: bool
+    pub has_cloth: bool
+}
+
+@derive(std.Json, Eq, Copy)
+pub enum SectionDynamicsMode {
+    Cached
+    Physics
+    Garments
+}
+
+@derive(std.Json, Eq, Copy)
+pub enum SectionSampleSource {
+    CachedPose
+    DynamicsSample
+    Pose
+}
+
+@derive(std.Json)
+pub struct SectionPlanInput {
+    pub clip_length: f64
+    pub clip_fps: f64
+    pub take: bool
+    pub stride: u64
+    pub start: u64
+    pub end: u64
+    pub has_groom: bool
+    pub groom_has_rig: bool
+    pub has_fibers: bool
+    pub fiber_ids_len: u64
+    pub cached: bool
+    pub take_physics: bool
+    pub take_has_bytes: bool
+    pub take_has_raw: bool
+    pub sitting_body_only: bool
+    pub items: Vec<SectionItem>
+}
+
+@derive(std.Json)
+pub struct SectionPlan {
+    pub fps: f64
+    pub hair_stride: u64
+    pub legacy_hair: bool
+    pub legacy_hair_fps: f64
+    pub first: i64
+    pub iterations: u64
+    pub samples_count: u64
+    pub contact_size: u64
+    pub dynamics_mode: SectionDynamicsMode
+    pub sample_source: SectionSampleSource
+    pub bake_face: bool
+    pub garments_reversed: Vec<SectionItem>
+    pub has_bands: bool
+}
+
+pub fn section_hair_stride(take: bool, fps: f64) -> u64 {
+    if !take { return HAIR_STRIDE_LEGACY }
+    let value = section_js_round(fps / 5.0)
+    let n = if value.is_finite() && value >= 1.0 { value.to_u64() } else { 1 }
+    if n < 1 { 1 } else { n }
+}
+
+pub fn section_first(start: u64, take: bool) -> i64 {
+    let offset: i64 = if take { 2 } else { 1 }
+    start.to_i64() - offset
+}
+
+pub fn section_time(clip_length: f64, i: i64, take: bool, fps: f64) -> f64 {
+    let t = if i < 0 {
+        if take { 0.0 } else { clip_length + i.to_f64() / fps }
+    } else {
+        i.to_f64() / fps
+    }
+    std.num.min(clip_length, t)
+}
+
+pub fn section_progress(i: u64, start: u64, end: u64) -> f64 {
+    if end < start { return 0.0 }
+    (i - start + 1).to_f64() / (end - start + 1).to_f64()
+}
+
+pub fn section_key_due(i: u64, start: u64, end: u64, hair_stride: u64) -> bool {
+    if hair_stride == 0 { return false }
+    i >= start && (((i - start) % hair_stride == 0) || i == end)
+}
+
+pub fn section_contact_size(fiber_ids_len: u64) -> u64 {
+    let total = fiber_ids_len * HAIR_N
+    let blocks = (total + 1023) / 1024
+    blocks * 4096
+}
+
+pub fn section_dress_mode(cached: bool, take_physics: bool) -> SectionDynamicsMode {
+    if cached { .Cached } else if take_physics { .Physics } else { .Garments }
+}
+
+pub fn section_sample_source(cached: bool, take_physics: bool) -> SectionSampleSource {
+    if take_physics && !cached { .DynamicsSample } else { .Pose }
+}
+
+pub fn section_actor_cached(take_has_bytes: bool, open_bake_ok: bool) -> bool {
+    take_has_bytes && open_bake_ok
+}
+
+pub fn section_bake_face(take: bool, has_raw: bool, stride: u64) -> bool {
+    take && has_raw && stride != 1
+}
+
+pub fn section_garments(items: [SectionItem]) -> Vec<SectionItem> {
+    let out = Vec.with_capacity<SectionItem>(items.len())
+    let i = items.len()
+    while i > 0 {
+        i -= 1
+        out.push(items[i].clone())
+    }
+    out
+}
+
+pub fn section_update_step(reset: bool, fps: f64) -> f64 {
+    if reset { 0.0 } else { 1.0 / fps }
+}
+
+pub fn section_contact_time(time: f64) -> f64 {
+    time * 1000.0
+}
+
+pub fn section_dynamics_loads(dynamics: Option<[f64; 2]>, foot_loads: Option<[f64; 2]>) -> [f64; 2] {
+    match dynamics {
+        .Some(v) => v,
+        .None => foot_loads ?? [0.0, 0.0],
+    }
+}
+
+pub fn section_plan(input: SectionPlanInput) -> SectionPlan {
+    let fps = input.clip_fps / input.stride.to_f64()
+    let hair_stride = section_hair_stride(input.take, fps)
+    let legacy_hair = input.has_groom && !input.groom_has_rig
+    let legacy_hair_fps = fps / hair_stride.to_f64()
+    let first = section_first(input.start, input.take)
+    let iterations = if input.end.to_i64() >= first { input.end.to_i64() - first + 1 } else { 0 }
+    let contact_size = if input.has_fibers { section_contact_size(input.fiber_ids_len) } else { 0 }
+    let has_bands = {
+        let found = false
+        for item in input.items.clone() {
+            if item.pattern { found = true }
+        }
+        found
+    }
+    SectionPlan {
+        fps,
+        hair_stride,
+        legacy_hair,
+        legacy_hair_fps,
+        first,
+        iterations: if iterations < 0 { 0 } else { iterations.to_u64() },
+        samples_count: if input.end >= input.start { input.end - input.start + 1 } else { 0 },
+        contact_size,
+        dynamics_mode: section_dress_mode(input.cached, input.take_physics),
+        sample_source: section_sample_source(input.cached, input.take_physics),
+        bake_face: section_bake_face(input.take, input.take_has_raw, input.stride),
+        garments_reversed: section_garments(input.items.view_of()),
+        has_bands,
+    }
+}
+
+@derive(std.Json)
+pub struct SectionHairKey {
+    pub motion: Vec<f32>
+    pub contact: Vec<u8>
+    pub has_contact: bool
+    pub contact_size: u64
+}
+
+@derive(std.Json)
+pub struct SectionHairBlend {
+    pub sample_index: u64
+    pub f: f64
+    pub motion: Vec<f32>
+    pub contact: Vec<u8>
+    pub has_contact: bool
+    pub contact_size: u64
+}
+
+/// The gap between two hair keys interpolates a linear motion blend and selects
+/// the earlier contact buffer before the halfway point, keeping its sample size.
+pub fn section_interpolate_gap(previous_key: u64, current_key: u64, start: u64,
+                               previous: SectionHairKey, current: SectionHairKey) -> Vec<SectionHairBlend> fails { Error } {
+    let out = Vec.new<SectionHairBlend>()
+    if current_key <= previous_key { return out }
+    if previous.motion.len() != current.motion.len() { fail Error.InvalidMotion }
+    let k = previous_key + 1
+    while k < current_key {
+        if k < start { fail Error.InvalidTrack }
+        let f = (k - previous_key).to_f64() / (current_key - previous_key).to_f64()
+        let motion = Vec.with_capacity<f32>(previous.motion.len())
+        for j in 0..previous.motion.len() {
+            let a = previous.motion[j].to_f64()
+            let b = current.motion[j].to_f64()
+            motion.push((a + (b - a) * f).to_f32())
+        }
+        let use_previous = f < 0.5
+        out.push(SectionHairBlend {
+            sample_index: k - start,
+            f,
+            motion,
+            contact: if use_previous { previous.contact.clone() } else { current.contact.clone() },
+            has_contact: if use_previous { previous.has_contact } else { current.has_contact },
+            contact_size: current.contact_size,
+        })
+        k += 1
+    }
+    out
+}
+
+@derive(std.Json)
+pub struct SectionDressRequest {
+    pub time: f64
+    pub reset: bool
+    pub dynamics: SectionDynamicsMode
+    pub contact_time_ms: f64
+    pub update_step: f64
+    pub loads: Vec<f64>
+    pub items: Vec<SectionItem>
+}
+
+pub fn section_dress_requests(input: SectionPlanInput, dynamics: Option<[f64; 2]>, foot_loads: Option<[f64; 2]>) -> Vec<SectionDressRequest> {
+    let plan = section_plan(input)
+    let fps = plan.fps
+    let loads = section_dynamics_loads(dynamics, foot_loads)
+    let out = Vec.with_capacity<SectionDressRequest>(plan.iterations)
+    let last = input.end.to_i64()
+    let i = plan.first
+    while i <= last {
+        let t = section_time(input.clip_length, i, input.take, fps)
+        out.push(SectionDressRequest {
+            time: t,
+            reset: i == plan.first,
+            dynamics: plan.dynamics_mode,
+            contact_time_ms: section_contact_time(t),
+            update_step: section_update_step(i == plan.first, fps),
+            loads: loads.to_vec(),
+            items: plan.garments_reversed.clone(),
+        })
+        i += 1
+    }
+    out
+}
+
+@derive(std.Json, Copy)
+pub enum CageField {
+    Root
+    Normal
+    Rest
+    Upright
+}
+
+/// Cage vectors restored to Vector3 across breastCages and gluteCages.
+pub fn section_cage_fields() -> Vec<CageField> {
+    let fields = Vec.with_capacity<CageField>(4)
+    fields.push(.Root)
+    fields.push(.Normal)
+    fields.push(.Rest)
+    fields.push(.Upright)
+    fields
+}
+
+pub fn section_cage_restore_count(cages: u64, rest_vector_count: u64, upright_vector_count: u64) -> u64 {
+    cages * (2 + rest_vector_count + upright_vector_count)
+}
+
+/// Transfer buffer order for a finished section: baked face expressions, then
+/// hair contact/each motion packet, gap blends, and final field streams.
+pub fn section_transfer_plan(expression_buffers: u64, has_contact: bool, motion_keys: u64,
+                             gap_keys: u64, position_streams: u64, strain_streams: u64,
+                             has_knit: bool) -> Vec<str> {
+    let out = Vec.new<str>()
+    for _ in 0..expression_buffers { out.push("expression") }
+    if has_contact { out.push("contact") }
+    for _ in 0..motion_keys { out.push("motion") }
+    for _ in 0..gap_keys { out.push("gap_motion") }
+    for _ in 0..position_streams { out.push("position") }
+    for _ in 0..strain_streams { out.push("strain") }
+    if has_knit { out.push("knit") }
+    out
+}

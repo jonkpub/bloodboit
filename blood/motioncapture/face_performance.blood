@@ -1,0 +1,541 @@
+// Port of src/motion/face-performance.js
+namespace humanoit.motioncapture
+
+pub const FACE_CHANNELS: u64 = 263
+
+@derive(Eq, Show)
+pub enum FaceError {
+    InvalidCalibration
+    NoExpressions
+    NonMonotonicTime
+}
+
+@derive(Copy)
+pub struct FacePoint3 {
+    pub x: f64
+    pub y: f64
+    pub z: f64
+}
+
+pub struct FaceWeight {
+    pub control: str
+    pub weight: f64
+}
+
+pub struct FacePose {
+    pub name: str
+    pub channels: Vec<FaceWeight>
+}
+
+@derive(std.Json)
+pub struct FaceMeasures {
+    pub opening: f64
+    pub chin: f64
+    pub jaw: f64
+    pub depth: f64
+    pub lip_depth: f64
+    pub mouth_width: f64
+    pub mouth: f64
+    pub lid_left: f64
+    pub lid_right: f64
+    pub brow_left: f64
+    pub brow_right: f64
+    pub inner_left: f64
+    pub inner_right: f64
+    pub lip_left: f64
+    pub lip_right: f64
+    pub cheek_left: f64
+    pub cheek_right: f64
+    pub gaze_left: Option<f64>
+    pub gaze_right: Option<f64>
+    pub height_left: Option<f64>
+    pub height_right: Option<f64>
+}
+
+pub struct FaceBindRow {
+    pub name: str
+    pub indices: Vec<u64>
+    pub weights: Vec<f64>
+}
+
+pub struct FaceBind {
+    pub rows: Vec<FaceBindRow>
+    pub has_lip_closure: bool
+}
+
+pub struct TrackerOptions {
+    pub smoothing: f64
+    pub gain: f64
+    pub calibration: f64
+}
+
+pub enum TrackerInput {
+    Missing
+    Depth { scores: Map<str, f64> }
+    Landmarks { measures: Map<str, f64>, scores: Map<str, f64> }
+}
+
+pub struct FaceTracker {
+    pub bind: FaceBind
+    pub smoothing: f64
+    pub gain: f64
+    pub calibration: f64
+    pub first: Option<f64>
+    pub last: Option<f64>
+    pub seen: Option<f64>
+    pub count: u64
+    pub reference: Map<str, f64>
+    pub baseline: Map<str, f64>
+    pub state: Map<str, f64>
+}
+
+priv fn face_clamp(x: f64) -> f64 {
+    if x.is_nan() { return std.f64.NAN }
+    std.f64.max(0.0, std.f64.min(1.0, x))
+}
+
+priv fn face_max(a: f64, b: f64) -> f64 {
+    if a.is_nan() || b.is_nan() { return std.f64.NAN }
+    if a > b { a } else { b }
+}
+
+priv fn face_min(a: f64, b: f64) -> f64 {
+    if a.is_nan() || b.is_nan() { return std.f64.NAN }
+    if a < b { a } else { b }
+}
+
+priv fn face_f32_clamp(x: f64) -> f32 {
+    std.num.clamp(x, -3.402823466e38, 3.402823466e38).to_f32()
+}
+
+priv fn face_xyz(points: [FacePoint3], i: u64, aspect: f64) -> FacePoint3 {
+    let p = points[i]
+    FacePoint3 { x: p.x, y: p.y / aspect, z: p.z }
+}
+
+priv fn face_sub(a: FacePoint3, b: FacePoint3) -> FacePoint3 {
+    FacePoint3 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z }
+}
+
+priv fn face_dot(a: FacePoint3, b: FacePoint3) -> f64 {
+    a.x * b.x + a.y * b.y + a.z * b.z
+}
+
+priv fn face_unit(a: FacePoint3) -> FacePoint3 {
+    let length = (a.x * a.x + a.y * a.y + a.z * a.z).sqrt()
+    FacePoint3 { x: a.x / length, y: a.y / length, z: a.z / length }
+}
+
+priv fn face_cross(a: FacePoint3, b: FacePoint3) -> FacePoint3 {
+    FacePoint3 {
+        x: a.y * b.z - a.z * b.y,
+        y: a.z * b.x - a.x * b.z,
+        z: a.x * b.y - a.y * b.x,
+    }
+}
+
+priv fn face_local(points: [FacePoint3], i: u64, aspect: f64, origin: FacePoint3,
+    x_axis: FacePoint3, y_axis: FacePoint3, z_axis: FacePoint3, width: f64) -> FacePoint3 {
+    let d = face_sub(face_xyz(points, i, aspect), origin)
+    FacePoint3 {
+        x: face_dot(d, x_axis) / width,
+        y: face_dot(d, y_axis) / width,
+        z: face_dot(d, z_axis) / width,
+    }
+}
+
+pub fn face_measures(points: [FacePoint3], aspect: f64) -> Option<FaceMeasures> {
+    if points.len() != 468 && points.len() != 478 { return .None }
+    let a = face_xyz(points, 33, aspect)
+    let b = face_xyz(points, 263, aspect)
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    let dz = b.z - a.z
+    let width = (dx * dx + dy * dy + dz * dz).sqrt()
+    if !(width > 1e-6) { return .None }
+    let origin = FacePoint3 { x: (a.x + b.x) / 2.0, y: (a.y + b.y) / 2.0, z: (a.z + b.z) / 2.0 }
+    let x_axis = face_unit(face_sub(b, a))
+    let p2 = face_xyz(points, 2, aspect)
+    let p10 = face_xyz(points, 10, aspect)
+    let z_axis = face_unit(face_cross(x_axis, face_sub(p2, p10)))
+    let y_axis = face_cross(z_axis, x_axis)
+    let chin = face_local(points, 152, aspect, origin, x_axis, y_axis, z_axis, width)
+    let upper = face_local(points, 13, aspect, origin, x_axis, y_axis, z_axis, width)
+    let lower = face_local(points, 14, aspect, origin, x_axis, y_axis, z_axis, width)
+    let p291 = face_local(points, 291, aspect, origin, x_axis, y_axis, z_axis, width)
+    let p61 = face_local(points, 61, aspect, origin, x_axis, y_axis, z_axis, width)
+    let lid_left = face_local(points, 374, aspect, origin, x_axis, y_axis, z_axis, width).y -
+        face_local(points, 386, aspect, origin, x_axis, y_axis, z_axis, width).y
+    let lid_right = face_local(points, 145, aspect, origin, x_axis, y_axis, z_axis, width).y -
+        face_local(points, 159, aspect, origin, x_axis, y_axis, z_axis, width).y
+    let brow_left = face_local(points, 334, aspect, origin, x_axis, y_axis, z_axis, width).y
+    let brow_right = face_local(points, 105, aspect, origin, x_axis, y_axis, z_axis, width).y
+    let inner_left = face_local(points, 336, aspect, origin, x_axis, y_axis, z_axis, width).y
+    let inner_right = face_local(points, 107, aspect, origin, x_axis, y_axis, z_axis, width).y
+    let lip_left = p291.y
+    let lip_right = p61.y
+    let cheek_left = face_local(points, 374, aspect, origin, x_axis, y_axis, z_axis, width).y
+    let cheek_right = face_local(points, 145, aspect, origin, x_axis, y_axis, z_axis, width).y
+    let gaze_left: Option<f64> = .None
+    let gaze_right: Option<f64> = .None
+    let height_left: Option<f64> = .None
+    let height_right: Option<f64> = .None
+    if points.len() == 478 {
+        let o_left = face_local(points, 263, aspect, origin, x_axis, y_axis, z_axis, width)
+        let p_left = face_local(points, 362, aspect, origin, x_axis, y_axis, z_axis, width)
+        let eye_left = face_local(points, 473, aspect, origin, x_axis, y_axis, z_axis, width)
+        gaze_left = .Some((eye_left.x - p_left.x) / (o_left.x - p_left.x))
+        height_left = .Some(eye_left.y - (o_left.y + p_left.y) / 2.0)
+        let o_right = face_local(points, 33, aspect, origin, x_axis, y_axis, z_axis, width)
+        let p_right = face_local(points, 133, aspect, origin, x_axis, y_axis, z_axis, width)
+        let eye_right = face_local(points, 468, aspect, origin, x_axis, y_axis, z_axis, width)
+        gaze_right = .Some((eye_right.x - p_right.x) / (o_right.x - p_right.x))
+        height_right = .Some(eye_right.y - (o_right.y + p_right.y) / 2.0)
+    }
+    let result = FaceMeasures {
+        opening: lower.y - upper.y,
+        chin: chin.y,
+        jaw: chin.x,
+        depth: chin.z,
+        lip_depth: (upper.z + lower.z) / 2.0,
+        mouth_width: p291.x - p61.x,
+        mouth: (p291.x + p61.x) / 2.0,
+        lid_left, lid_right, brow_left, brow_right, inner_left, inner_right,
+        lip_left, lip_right, cheek_left, cheek_right,
+        gaze_left, gaze_right, height_left, height_right,
+    }
+    let finite = result.opening.is_finite() && result.chin.is_finite() &&
+        result.jaw.is_finite() && result.depth.is_finite() &&
+        result.lip_depth.is_finite() && result.mouth_width.is_finite() &&
+        result.mouth.is_finite() && result.lid_left.is_finite() &&
+        result.lid_right.is_finite() && result.brow_left.is_finite() &&
+        result.brow_right.is_finite() && result.inner_left.is_finite() &&
+        result.inner_right.is_finite() && result.lip_left.is_finite() &&
+        result.lip_right.is_finite() && result.cheek_left.is_finite() &&
+        result.cheek_right.is_finite()
+    if result.gaze_left is .Some(v) && !v.is_finite() { return .None }
+    if result.gaze_right is .Some(v) && !v.is_finite() { return .None }
+    if result.height_left is .Some(v) && !v.is_finite() { return .None }
+    if result.height_right is .Some(v) && !v.is_finite() { return .None }
+    if !finite { return .None }
+    .Some(result)
+}
+
+pub fn face_measure_map(f: FaceMeasures) -> Map<str, f64> {
+    let m: Map<str, f64> = Map.new()
+    m.insert("opening", f.opening)
+    m.insert("chin", f.chin)
+    m.insert("jaw", f.jaw)
+    m.insert("depth", f.depth)
+    m.insert("lipDepth", f.lip_depth)
+    m.insert("mouthWidth", f.mouth_width)
+    m.insert("mouth", f.mouth)
+    m.insert("lidLeft", f.lid_left)
+    m.insert("lidRight", f.lid_right)
+    m.insert("browLeft", f.brow_left)
+    m.insert("browRight", f.brow_right)
+    m.insert("innerLeft", f.inner_left)
+    m.insert("innerRight", f.inner_right)
+    m.insert("lipLeft", f.lip_left)
+    m.insert("lipRight", f.lip_right)
+    m.insert("cheekLeft", f.cheek_left)
+    m.insert("cheekRight", f.cheek_right)
+    if f.gaze_left is .Some(v) { m.insert("gazeLeft", v) }
+    if f.gaze_right is .Some(v) { m.insert("gazeRight", v) }
+    if f.height_left is .Some(v) { m.insert("heightLeft", v) }
+    if f.height_right is .Some(v) { m.insert("heightRight", v) }
+    m
+}
+
+priv fn face_delta(f: Map<str, f64>, r: Map<str, f64>, key: str) -> f64 {
+    (f.lookup(key) ?? std.f64.NAN) - (r.lookup(key) ?? std.f64.NAN)
+}
+
+priv fn face_excursions(f: Map<str, f64>, r: Map<str, f64>) -> Map<str, f64> {
+    let s: Map<str, f64> = Map.new()
+    let open = face_delta(f, r, "opening")
+    let drop = face_delta(f, r, "chin")
+    let shift = face_delta(f, r, "jaw")
+    let round = -face_delta(f, r, "mouthWidth") / 0.12
+    let advance = -face_delta(f, r, "lipDepth") / 0.065
+    s.insert("jawOpen", face_max(open / 0.37, drop / 0.32))
+    s.insert("jawLeft", shift / 0.09)
+    s.insert("jawRight", -shift / 0.09)
+    s.insert("jawForward", -face_delta(f, r, "depth") / 0.1)
+    s.insert("mouthLeft", face_delta(f, r, "mouth") / 0.1)
+    s.insert("mouthRight", -face_delta(f, r, "mouth") / 0.1)
+    s.insert("mouthPucker", face_min(round, advance))
+    s.insert("mouthFunnel", face_min(round, open / 0.09))
+    s.insert("browInnerUp", -(face_delta(f, r, "innerLeft") + face_delta(f, r, "innerRight")) / 0.18)
+    let sides = ["Left", "Right"]
+    for side in sides {
+        let lid = face_delta(f, r, "lid$side")
+        let raise = -face_delta(f, r, "brow$side")
+        let lift = -face_delta(f, r, "lip$side")
+        let smile = if lift < 0.0 {
+            face_min(0.0, lift + 0.22 * face_max(0.0, drop))
+        } else { lift }
+        s.insert("eyeBlink$side", -lid / face_max(0.028, 0.88 * (r.lookup("lid$side") ?? std.f64.NAN)))
+        s.insert("eyeWide$side", lid / 0.045)
+        s.insert("browDown$side", -raise / 0.07)
+        s.insert("browOuterUp$side", raise / 0.1)
+        s.insert("mouthSmile$side", smile / 0.09)
+        s.insert("mouthFrown$side", -smile / 0.085)
+        s.insert("cheekSquint$side", -face_delta(f, r, "cheek$side") / 0.045)
+        if f.contains("gaze$side") && r.contains("gaze$side") {
+            let out = face_delta(f, r, "gaze$side") / 0.23
+            let down = face_delta(f, r, "height$side") / 0.058
+            s.insert("eyeLookIn$side", -out)
+            s.insert("eyeLookOut$side", out)
+            s.insert("eyeLookDown$side", down)
+            s.insert("eyeLookUp$side", -down)
+        }
+    }
+    s
+}
+
+pub fn bind_face_performance(names: [str], poses: [FacePose]) -> FaceBind fails { FaceError } {
+    let rows: Vec<FaceBindRow> = []
+    for pose in poses {
+        if pose.channels.len() == 0 { fail .InvalidCalibration }
+        let indices: Vec<u64> = []
+        let weights: Vec<f64> = []
+        for channel in pose.channels {
+            let index: i64 = -1
+            for j in 0..names.len() {
+                if names[j] == channel.control { index = j.to_i64(); break }
+            }
+            if index < 0 || index >= FACE_CHANNELS.to_i64() ||
+               !channel.weight.is_finite() || channel.weight < 0.0 {
+                fail .InvalidCalibration
+            }
+            indices.push(index.to_u64())
+            weights.push(channel.weight)
+        }
+        rows.push(FaceBindRow { name: pose.name.clone(), indices, weights })
+    }
+    if rows.len() == 0 { fail .NoExpressions }
+    let has_close = false
+    for row in rows { if row.name == "mouthClose" { has_close = true } }
+    if !has_close {
+        let closure_names = ["mouthLipsTogetherUL", "mouthLipsTogetherDL",
+            "mouthLipsTogetherUR", "mouthLipsTogetherDR"]
+        let closure_indices: Vec<u64> = []
+        let all = true
+        for key in closure_names {
+            let index: i64 = -1
+            for j in 0..names.len() {
+                if names[j] == key { index = j.to_i64(); break }
+            }
+            if index < 0 || index >= FACE_CHANNELS.to_i64() { all = false } else {
+                closure_indices.push(index.to_u64())
+            }
+        }
+        if all {
+            let weights: Vec<f64> = []
+            for _ in 0..4 { weights.push(1.0) }
+            rows.push(FaceBindRow { name: "mouthClose", indices: closure_indices, weights })
+            has_close = true
+        }
+    }
+    FaceBind { rows, has_lip_closure: has_close }
+}
+
+priv fn face_or_zero(value: Option<f64>) -> f64 {
+    match value {
+        .Some(v) => if v == 0.0 || v.is_nan() { 0.0 } else { v }
+        .None => 0.0,
+    }
+}
+
+pub fn bind_values(bind: FaceBind, values: Map<str, f64>) -> Vec<f32> {
+    let raw = Vec.filled<f32>(FACE_CHANNELS, 0.0)
+    for row in bind.rows {
+        let value = face_clamp(face_or_zero(values.lookup(row.name)))
+        if !(value != 0.0) { continue }
+        for i in 0..row.indices.len() {
+            let index = row.indices[i]
+            let next = face_min(1.0, raw[index].to_f64() + row.weights[i] * value)
+            raw[index] = face_f32_clamp(next)
+        }
+    }
+    raw
+}
+
+priv fn face_average(mut mean: Map<str, f64>, data: Map<str, f64>, n: u64) {
+    for key in data.keys_view() {
+        let value = data.lookup(key) ?? std.f64.NAN
+        if !value.is_finite() { continue }
+        match mean.lookup(key) {
+            .Some(previous) => mean.insert(key.clone(), previous + (value - previous) / n.to_f64()),
+            .None => mean.insert(key.clone(), value),
+        }
+    }
+}
+
+priv fn face_combine(key: str, score: f64, measured: f64) -> f64 {
+    if key.starts_with("eyeBlink") {
+        let closure = face_clamp((measured - 0.12) / 0.58)
+        return face_max(score, closure * face_clamp(score * 3.5))
+    }
+    if key.starts_with("browOuterUp") { return face_max(score, 0.8 * measured) }
+    if key.starts_with("mouthSmile") { return 0.35 * score + 0.65 * measured }
+    if key == "jawOpen" { return face_max(score, 0.9 * measured) }
+    if key.starts_with("eyeLook") { return 0.55 * score + 0.45 * measured }
+    score
+}
+
+pub fn performance_tracker(bind: FaceBind, options: TrackerOptions) -> FaceTracker {
+    FaceTracker {
+        bind: bind.clone(),
+        smoothing: options.smoothing,
+        gain: options.gain,
+        calibration: options.calibration,
+        first: .None,
+        last: .None,
+        seen: .None,
+        count: 0,
+        reference: Map.new(),
+        baseline: Map.new(),
+        state: Map.new(),
+    }
+}
+
+pub fn FaceTracker.sample(mut tracker: FaceTracker, t: f64, input: TrackerInput) -> Vec<f32> fails { FaceError } {
+    let calibration_on = tracker.calibration != 0.0 && !tracker.calibration.is_nan()
+    match tracker.last {
+        .Some(previous) => {
+            if !t.is_finite() || t < 0.0 || t < previous { fail .NonMonotonicTime }
+        },
+        .None => {
+            if !t.is_finite() || t < 0.0 { fail .NonMonotonicTime }
+        },
+    }
+    let dt = match tracker.last {
+        .Some(previous) => t - previous,
+        .None => 0.0,
+    }
+    tracker.last = .Some(t)
+    let targets: Map<str, f64> = Map.new()
+    let input_present = match input { .Missing => false, _ => true }
+    match input {
+        .Missing => {
+            let hold = match tracker.seen {
+                .None => true,
+                .Some(seen_time) => t - seen_time < 0.12,
+            }
+            if hold { return bind_values(tracker.bind, tracker.state) }
+        },
+        .Depth { scores } => {
+            if tracker.first is .None { tracker.first = .Some(t) }
+            tracker.seen = .Some(t)
+            tracker.count += 1
+            for key in scores.keys_view() {
+                targets.insert(key.clone(), scores.lookup(key) ?? std.f64.NAN)
+            }
+        },
+        .Landmarks { measures, scores } => {
+            if tracker.first is .None { tracker.first = .Some(t) }
+            tracker.seen = .Some(t)
+            let first_time = match tracker.first { .Some(v) => v, .None => t }
+            if tracker.count == 0 || t - first_time < tracker.calibration {
+                tracker.count += 1
+                face_average(mut tracker.reference, measures, tracker.count)
+                if calibration_on {
+                    face_average(mut tracker.baseline, scores, tracker.count)
+                    return bind_values(tracker.bind, tracker.state)
+                }
+            }
+            let geometry = face_excursions(measures, tracker.reference)
+            for key in geometry.keys_view() {
+                targets.insert(key.clone(), face_clamp(geometry.lookup(key) ?? std.f64.NAN))
+            }
+            for key in scores.keys_view() {
+                let value = scores.lookup(key) ?? std.f64.NAN
+                if !value.is_finite() { continue }
+                let base = face_or_zero(tracker.baseline.lookup(key))
+                let response = face_clamp((value - base) / face_max(0.2, 1.0 - base))
+                if calibration_on && targets.contains(key) {
+                    let measured = targets.lookup(key) ?? std.f64.NAN
+                    targets.insert(key.clone(), face_combine(key, response, measured))
+                } else {
+                    targets.insert(key.clone(), response)
+                }
+            }
+            let drop = (measures.lookup("chin") ?? std.f64.NAN) -
+                (tracker.reference.lookup("chin") ?? std.f64.NAN)
+            if tracker.bind.has_lip_closure && calibration_on && !targets.contains("mouthClose") {
+                let opening = measures.lookup("opening") ?? std.f64.NAN
+                let ref_opening = tracker.reference.lookup("opening") ?? std.f64.NAN
+                let gap = face_max(opening - 0.008, opening - ref_opening)
+                targets.insert("mouthClose",
+                    face_clamp((drop - 0.012) / 0.022) * face_clamp((0.014 - gap) / 0.010))
+            }
+            let close = face_clamp(face_or_zero(targets.lookup("mouthClose")))
+            let chin = if tracker.bind.has_lip_closure {
+                let jaw_raw = match targets.lookup("jawOpen") {
+                    .Some(v) => v,
+                    .None => std.f64.NAN,
+                }
+                face_min(face_min(0.18, jaw_raw), face_clamp(drop / 0.32))
+            } else { 0.0 }
+            let jaw_cur = match targets.lookup("jawOpen") {
+                .Some(v) => v,
+                .None => std.f64.NAN,
+            }
+            targets.insert("jawOpen", jaw_cur + (chin - jaw_cur) * close)
+            let sides = ["Left", "Right"]
+            for side in sides {
+                let blink = match targets.lookup("eyeBlink$side") {
+                    .Some(v) => v,
+                    .None => std.f64.NAN,
+                }
+                let open = 1.0 - blink
+                let keys = ["eyeWide", "eyeLookIn", "eyeLookOut", "eyeLookDown", "eyeLookUp"]
+                for key in keys {
+                    let name = "$key$side"
+                    let existing = face_or_zero(targets.lookup(name))
+                    targets.insert(name, existing * open)
+                }
+            }
+        },
+    }
+    let keys: Vec<str> = []
+    let seen_keys: Set<str> = Set.new()
+    for key in tracker.state.keys_view() {
+        if seen_keys.insert(key.clone()) { keys.push(key.clone()) }
+    }
+    for key in targets.keys_view() {
+        if seen_keys.insert(key.clone()) { keys.push(key.clone()) }
+    }
+    for key in keys {
+        let target = face_or_zero(targets.lookup(key))
+        let v = face_clamp(((target - 0.018) * tracker.gain) / 0.982)
+        let previous = face_or_zero(tracker.state.lookup(key))
+        let fast = key.starts_with("eyeBlink") || key == "mouthClose"
+        let tau = if input_present {
+            tracker.smoothing * (if fast { 0.32 } else { 1.0 })
+        } else { 0.12 }
+        let alpha = if dt != 0.0 && tau != 0.0 {
+            1.0 - (-dt / tau).exp()
+        } else { 1.0 }
+        let filtered = previous + (v - previous) * alpha
+        let next = if filtered < 0.001 { 0.0 } else { filtered }
+        match tracker.state.lookup(key) {
+            .Some(_) => tracker.state.insert(key.clone(), next),
+            .None => tracker.state.insert(key.clone(), next),
+        }
+    }
+    bind_values(tracker.bind, tracker.state)
+}
+
+pub fn FaceTracker.calibrated(tracker: FaceTracker) -> bool {
+    if tracker.count == 0 { return false }
+    match tracker.seen {
+        .Some(seen_time) => match tracker.first {
+            .Some(first_time) => seen_time - first_time >= tracker.calibration,
+            .None => false,
+        },
+        .None => false,
+    }
+}

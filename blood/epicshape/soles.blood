@@ -1,0 +1,246 @@
+// Port of src/epic/soles.js
+namespace humanoit.epicshape
+
+@derive(std.Json)
+pub struct SoleBody {
+    pub anchor: Vec<f64>
+    pub joint_names: Vec<str>
+    pub triangles: Vec<u32>
+}
+
+@derive(std.Json)
+pub struct SoleSkin {
+    pub joint_ids: Vec<u32>
+    pub offsets: Vec<u32>
+}
+
+@derive(std.Json)
+pub struct SoleRegions {
+    pub bigtoe: Vec<u64>
+    pub indextoe: Vec<u64>
+    pub middletoe: Vec<u64>
+    pub ringtoe: Vec<u64>
+    pub littletoe: Vec<u64>
+    pub heel: Vec<u64>
+    pub arch: Vec<u64>
+    pub ball: Vec<u64>
+}
+
+@derive(std.Json)
+pub struct Sole {
+    pub anchor: Vec<f64>
+    pub triangles: Vec<u32>
+    pub side: str
+    pub revision: str
+    pub regions: SoleRegions
+    pub rest: Vec<f64>
+    pub indices: Vec<u32>
+    pub freedom: Vec<f64>
+    pub heel_weight: Vec<f64>
+}
+
+@derive(std.Json)
+pub struct SoleMap {
+    pub left: Option<Sole>
+    pub right: Option<Sole>
+}
+
+@derive(std.Json)
+pub struct AttachedSoles {
+    pub left: Option<Sole>
+    pub right: Option<Sole>
+    pub motion: bool
+    pub display_left: Option<Sole>
+    pub display_right: Option<Sole>
+}
+
+priv fn toe_index(name: str) -> i64 {
+    let list = ["bigtoe", "indextoe", "middletoe", "ringtoe", "littletoe"]
+    for i in 0..5 {
+        if list[i] == name { return i.to_i64() }
+    }
+    -1
+}
+
+priv fn safe_f64(xs: [f64], i: u64) -> f64 {
+    if i < xs.len() { xs[i] } else { 0.0 }
+}
+
+priv fn safe_u32(xs: [u32], i: u64) -> Option<u32> {
+    if i < xs.len() { .Some(xs[i]) } else { .None }
+}
+
+priv fn safe_str(xs: [str], i: u64) -> Option<str> {
+    if i < xs.len() { .Some(xs[i].clone()) } else { .None }
+}
+
+priv fn joint_prefix(joint: str) -> str {
+    let parts = joint.split("_")
+    if parts.len() > 0 { parts[0].clone() } else { joint.clone() }
+}
+
+priv fn plantar_binding(body: SoleBody, skin: SoleSkin, side: str) -> Option<Sole> {
+    let anchor = body.anchor
+    let joint_names = body.joint_names
+    let sign = if side == "right" { -1.0 } else { 1.0 }
+    let groups = Vec.new<Vec<u64>>()
+    for _ in 0..8 { groups.push(Vec.new<u64>()) }
+    if anchor.len() % 3 != 0 { return .None }
+    for i in 0..anchor.len() / 3 {
+        let k = 3 * i
+        if anchor[k] * sign > 0.0 && !(anchor[k + 1] > 0.117) {
+            if i >= skin.offsets.len() { return .None }
+            let offset = skin.offsets[i].to_u64()
+            let joint_id = match safe_u32(skin.joint_ids, offset) {
+                .Some(v) => v.to_u64(),
+                .None => return .None,
+            }
+            let joint = match safe_str(joint_names, joint_id) {
+                .Some(v) => v,
+                .None => return .None,
+            }
+            let head = joint_prefix(joint)
+            let d = toe_index(head)
+            let g: u64 = if d < 0 {
+                let z = safe_f64(anchor, k + 2)
+                if z < 0.019 { 5 } else if z < 0.074 { 6 } else { 7 }
+            } else {
+                d.to_u64()
+            }
+            groups[g].push(k)
+        }
+    }
+    let vertex_count = anchor.len() / 3
+    let freedom = Vec.filled<f64>(vertex_count, 0.0)
+    for d in 0..5 {
+        for kk in groups[d] {
+            let kq = kk
+            let nearest = 0.006 * 0.006
+            for dj in [-1i64, 1] {
+                let j = d.to_i64() + dj
+                if j < 0 || j >= 5 { continue }
+                let ju = j.to_u64()
+                for m in groups[ju] {
+                    let mu = m
+                    let x = safe_f64(anchor, kq) - safe_f64(anchor, mu)
+                    let y = safe_f64(anchor, kq + 1) - safe_f64(anchor, mu + 1)
+                    let z = safe_f64(anchor, kq + 2) - safe_f64(anchor, mu + 2)
+                    let dist = x * x + y * y + z * z
+                    if dist < nearest { nearest = dist }
+                }
+            }
+            let vi = kq / 3
+            if vi < freedom.len() {
+                freedom[vi] = epicshape_f32(epicshape_smooth(0.003, 0.006, nearest.sqrt()))
+            }
+        }
+    }
+    let region_lists = [groups[0].clone(), groups[1].clone(), groups[2].clone(), groups[3].clone(),
+        groups[4].clone(), groups[5].clone(), groups[6].clone(), groups[7].clone()]
+    let ids = Vec.new<u64>()
+    let regions = Vec.new<Vec<u64>>()
+    for _ in 0..8 { regions.push(Vec.new<u64>()) }
+    for p in 0..8 {
+        let list = region_lists[p]
+        for kk in list {
+            let offset = ids.len() * 3
+            ids.push(kk / 3)
+            regions[p].push(offset)
+        }
+    }
+    let rest = Vec.filled<f64>(ids.len() * 3, 0.0)
+    let indices = Vec.filled<u32>(ids.len(), 0)
+    let sole_freedom = Vec.filled<f64>(ids.len(), 0.0)
+    let n = 0
+    while n < ids.len() {
+        let vertex = ids[n]
+        let src = 3 * vertex
+        for c in 0..3 {
+            rest[3 * n + c] = epicshape_f32(safe_f64(anchor, src + c))
+        }
+        indices[n] = (3 * n).to_u32()
+        sole_freedom[n] = if vertex < freedom.len() { freedom[vertex] } else { 0.0 }
+        n += 1
+    }
+    let heel_weight = Vec.filled<f64>(sole_freedom.len(), 0.0)
+    for q in 0..heel_weight.len() {
+        let z = rest[3 * q + 2]
+        heel_weight[q] = epicshape_smooth(0.093, 0.019, z)
+    }
+    .Some(Sole {
+        anchor: anchor.clone(),
+        triangles: body.triangles.clone(),
+        side: if side == "right" { "right" } else { "left" },
+        revision: "humanoit-sole-1",
+        regions: SoleRegions {
+            bigtoe: regions[0].clone(),
+            indextoe: regions[1].clone(),
+            middletoe: regions[2].clone(),
+            ringtoe: regions[3].clone(),
+            littletoe: regions[4].clone(),
+            heel: regions[5].clone(),
+            arch: regions[6].clone(),
+            ball: regions[7].clone(),
+        },
+        rest,
+        indices,
+        freedom: sole_freedom,
+        heel_weight,
+    })
+}
+
+pub fn sole_map(body: SoleBody, skin: SoleSkin) -> SoleMap {
+    let left = plantar_binding(body, skin, "left")
+    let right = plantar_binding(body, skin, "right")
+    SoleMap { left, right }
+}
+
+priv fn sole_valid(sole: Option<Sole>) -> bool {
+    if sole is .Some(s) {
+        if s.regions.heel.len() == 0 || s.regions.ball.len() == 0 { return false }
+        s.regions.bigtoe.len() > 0 || s.regions.indextoe.len() > 0 ||
+            s.regions.middletoe.len() > 0 || s.regions.ringtoe.len() > 0 ||
+            s.regions.littletoe.len() > 0
+    } else { false }
+}
+
+pub fn fitted_soles(body: SoleBody, skin: SoleSkin) -> SoleMap {
+    let map = sole_map(body, skin)
+    if !sole_valid(map.left) || !sole_valid(map.right) {
+        return SoleMap { left: .None, right: .None }
+    }
+    map
+}
+
+pub fn attach_soles(body: SoleBody, skin: SoleSkin, display_triangles: Option<Vec<u32>>) -> Option<AttachedSoles> {
+    let map = fitted_soles(body, skin)
+    let .Some(left) = map.left else { return .None }
+    let .Some(right) = map.right else { return .None }
+    let display_left: Option<Sole> = .None
+    let display_right: Option<Sole> = .None
+    if display_triangles is .Some(tris) {
+        display_left = .Some(Sole {
+            anchor: left.anchor.clone(),
+            triangles: tris.clone(),
+            side: left.side.clone(),
+            revision: left.revision.clone(),
+            regions: left.regions.clone(),
+            rest: left.rest.clone(),
+            indices: left.indices.clone(),
+            freedom: left.freedom.clone(),
+            heel_weight: left.heel_weight.clone(),
+        })
+        display_right = .Some(Sole {
+            anchor: right.anchor.clone(),
+            triangles: tris.clone(),
+            side: right.side.clone(),
+            revision: right.revision.clone(),
+            regions: right.regions.clone(),
+            rest: right.rest.clone(),
+            indices: right.indices.clone(),
+            freedom: right.freedom.clone(),
+            heel_weight: right.heel_weight.clone(),
+        })
+    }
+    .Some(AttachedSoles { left: .Some(left), right: .Some(right), motion: true, display_left, display_right })
+}

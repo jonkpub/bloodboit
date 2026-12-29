@@ -1,0 +1,263 @@
+// Port of services/package-download.mjs
+namespace humanoit.catalog
+
+pub struct ParsedUrl {
+    pub protocol: str
+    pub username: str
+    pub password: str
+    pub host: str
+    pub port: str
+    pub pathname: str
+}
+
+pub enum RequestDecision {
+    Redirect { url: ParsedUrl, remaining: u64 }
+    Deliver
+    Fail { error: Error }
+}
+
+pub struct DownloadOutcome {
+    pub progress: Vec<u64>
+    pub error: Option<Error>
+    pub renamed: bool
+    pub temp_removed: bool
+    pub files: Vec<VirtualBlob>
+}
+
+pub fn pd_parse_url(raw: str) -> Option<ParsedUrl> {
+    let scheme_end = raw.find("://") catch { NotFound { .. } => return .None }
+    if scheme_end == 0 { return .None }
+    let scheme = raw[0..scheme_end].clone()
+    let protocol = "$scheme:"
+    let rest = raw[scheme_end + 3..raw.len()]
+    let authority_end = rest.len()
+    for i in 0..rest.len() {
+        let b = rest.byte(i)
+        if b == '/' || b == '?' || b == '#' {
+            if i < authority_end { authority_end = i }
+        }
+    }
+    let authority = rest[0..authority_end].clone()
+    let pathname = if authority_end < rest.len() && rest.byte(authority_end) == '/' {
+        let tail = rest[authority_end..rest.len()]
+        let end = tail.len()
+        for i in 0..tail.len() {
+            let b = tail.byte(i)
+            if b == '?' || b == '#' { if i < end { end = i } }
+        }
+        tail[0..end].clone()
+    } else { "/" }
+    if pathname.is_empty() { pathname = "/" }
+    let username = ""
+    let password = ""
+    let at = authority.find("@") catch { NotFound { .. } => authority.len() }
+    let hostport = authority.clone()
+    if at < authority.len() {
+        let userinfo = authority[0..at]
+        let colon = userinfo.find(":") catch { NotFound { .. } => userinfo.len() }
+        if colon < userinfo.len() {
+            username = userinfo[0..colon].clone()
+            password = userinfo[colon + 1..userinfo.len()].clone()
+        } else {
+            username = userinfo.clone()
+        }
+        hostport = authority[at + 1..authority.len()].clone()
+    }
+    let host = hostport.clone()
+    let port = ""
+    if hostport.starts_with("[") {
+        let close = hostport.find("]") catch { NotFound { .. } => hostport.len() }
+        if close < hostport.len() && close + 1 < hostport.len() && hostport.byte(close + 1) == ':' {
+            port = hostport[close + 2..hostport.len()].clone()
+            host = hostport[0..close + 1].clone()
+        }
+    } else {
+        let colon = hostport.find(":") catch { NotFound { .. } => hostport.len() }
+        if colon < hostport.len() {
+            host = hostport[0..colon].clone()
+            port = hostport[colon + 1..hostport.len()].clone()
+        }
+    }
+    host = host.lower()
+    let proto_lower = protocol.lower()
+    if (proto_lower == "https:" && port == "443") || (proto_lower == "http:" && port == "80") {
+        port = ""
+    }
+    .Some(ParsedUrl { protocol: proto_lower, username, password, host, port, pathname })
+}
+
+pub fn pd_resolve_url(base: ParsedUrl, location: str) -> Option<ParsedUrl> {
+    if location.contains("://") { return pd_parse_url(location) }
+    if location.starts_with("//") {
+        let prefix = if base.protocol == "https:" { "https:" } else { "http:" }
+        return pd_parse_url("$prefix$location")
+    }
+    let port_suffix = if base.port.is_empty() { "" } else { ":${base.port}" }
+    let origin = "${base.protocol}//${base.host}${port_suffix}"
+    if location.starts_with("/") {
+        return pd_parse_url("${origin}${location}")
+    }
+    let base_path = base.pathname
+    let slash = base_path.rfind("/") catch { NotFound { .. } => 0 }
+    let directory = base_path[0..slash + 1]
+    let resolved_text = "${directory}${location}"
+    let resolved = pd_normalize_path(resolved_text)
+    pd_parse_url("${origin}${resolved}")
+}
+
+priv fn pd_normalize_path(path: str) -> str {
+    let parts = path.split("/")
+    let stack: Vec<str> = []
+    for part in parts {
+        if part.is_empty() || part == "." { continue }
+        if part == ".." {
+            if !stack.is_empty() { let _ = stack.try_pop() }
+        } else {
+            stack.push(part.clone())
+        }
+    }
+    let joined = std.text.join(stack, "/")
+    if path.ends_with("/") && !joined.is_empty() { return "/$joined/" }
+    "/$joined"
+}
+
+priv fn pd_is_companion_archive(pathname: str) -> bool {
+    let prefix = "/companion/humanoit-companion-cli-"
+    let suffix = ".zip"
+    if !pathname.starts_with(prefix) || !pathname.ends_with(suffix) { return false }
+    if pathname.len() != prefix.len() + 16 + suffix.len() { return false }
+    for i in prefix.len()..prefix.len() + 16 {
+        let b = pathname.byte(i)
+        if !((b >= 'a' && b <= 'f') || (b >= '0' && b <= '9')) { return false }
+    }
+    true
+}
+
+pub fn allowed_redirect(original: ParsedUrl, url: ParsedUrl) -> bool {
+    if url.protocol != "https:" || !url.username.is_empty() || !url.password.is_empty() || !url.port.is_empty() {
+        return false
+    }
+    if url.host == original.host { return true }
+    if original.host == "humanoit.dev" && pd_is_companion_archive(original.pathname) {
+        return url.host == "t3.storageapi.dev" || url.host.ends_with(".t3.storageapi.dev")
+    }
+    if original.host == "www.dropbox.com" {
+        return url.host == "dl.dropboxusercontent.com" || url.host.ends_with(".dl.dropboxusercontent.com")
+    }
+    original.host == "huggingface.co" && url.host.ends_with(".hf.co")
+}
+
+pub fn transfer_size(asset: TransferAsset) -> u64 {
+    asset.compressed ?? asset.bytes
+}
+
+pub fn download_range(asset: TransferAsset) -> Option<str> {
+    if asset.compressed is .Some(length) {
+        let archive = asset.archive_bytes ?? return .None
+        if length > 0 && asset.start < archive && length <= archive - asset.start {
+            return .Some("${asset.start}-${asset.start + (length - 1)}")
+        }
+    }
+    .None
+}
+
+priv fn pd_parse_length(text: str) -> Option<u64> {
+    let trimmed = text.trim()
+    if trimmed.is_empty() { return .None }
+    for i in 0..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b < '0' || b > '9' { return .None }
+    }
+    let value = std.num.parse_u64(trimmed) ?? return .None
+    .Some(value)
+}
+
+pub fn classify_download_response(origin: ParsedUrl, current: ParsedUrl, asset: TransferAsset,
+        status: u64, location: Option<str>, content_length: Option<str>, content_range: Option<str>,
+        remaining: u64) -> RequestDecision {
+    if (status == 301 || status == 302 || status == 303 || status == 307 || status == 308) && location is .Some(target) {
+        if remaining <= 1 { return .Fail { error: .TooManyPublisherRedirects } }
+        let .Some(next) = pd_resolve_url(current, target) else {
+            return .Fail { error: .Setup { text: "Invalid redirect URL." } }
+        }
+        if !allowed_redirect(origin, next) { return .Fail { error: .UnexpectedRedirect } }
+        return .Redirect { url: next, remaining: remaining - 1 }
+    }
+    let range = download_range(asset)
+    if asset.compressed.is_some() && range.is_none() {
+        return .Fail { error: .UnexpectedDownloadResponse { status } }
+    }
+    let expected_transfer = transfer_size(asset)
+    let valid = false
+    if range is .Some(spec) {
+        let archive = asset.archive_bytes ?? 0
+        let expected_range = "bytes $spec/$archive"
+        valid = status == 206 && content_range is .Some(value) && value == expected_range
+    } else {
+        valid = status == 200
+    }
+    let length_ok = true
+    if content_length is .Some(text) {
+        if pd_parse_length(text) is .Some(value) {
+            length_ok = value == expected_transfer
+        } else {
+            length_ok = false
+        }
+    }
+    if !valid || !length_ok {
+        if status >= 500 { return .Fail { error: .PublisherUnavailable } }
+        return .Fail { error: .UnexpectedDownloadResponse { status } }
+    }
+    .Deliver
+}
+
+pub fn download_verified_sim(path: str, asset: TransferAsset, chunks: Vec<Vec<u8>>,
+        existing: Vec<VirtualBlob>, _part_label: str, aborted_before_open: bool,
+        aborted_after_update: bool) -> DownloadOutcome {
+    let progress: Vec<u64> = []
+    if aborted_before_open {
+        return DownloadOutcome {
+            progress, error: .Some(.Aborted), renamed: false, temp_removed: false, files: existing.clone(),
+        }
+    }
+    let max = transfer_size(asset)
+    let transferred: u64 = 0
+    let raw = std.bytes.Bytes.new()
+    for chunk in chunks {
+        transferred += chunk.len()
+        if transferred > max {
+            return DownloadOutcome {
+                progress, error: .Some(.TransferExceeded), renamed: false, temp_removed: true, files: existing.clone(),
+            }
+        }
+        progress.push(transferred)
+        raw.push_bytes(chunk)
+    }
+    let encoded = std.bytes.Bytes.into_vec(move raw)
+    let decoded: Vec<u8> = if asset.compressed is .Some(_) {
+        let limit = asset.bytes + 1
+        let inflated = std.compress.deflate.inflate_raw(encoded, limit) ?? return DownloadOutcome {
+            progress, error: .Some(.FileExceeded), renamed: false, temp_removed: true, files: existing.clone(),
+        }
+        inflated
+    } else {
+        encoded
+    }
+    if decoded.len() > asset.bytes {
+        return DownloadOutcome {
+            progress, error: .Some(.FileExceeded), renamed: false, temp_removed: true, files: existing.clone(),
+        }
+    }
+    if transferred != max || decoded.len() != asset.bytes || sha256_hex(decoded) != asset.sha256 {
+        return DownloadOutcome {
+            progress, error: .Some(.DownloadMismatch), renamed: false, temp_removed: true, files: existing.clone(),
+        }
+    }
+    if aborted_after_update {
+        return DownloadOutcome {
+            progress, error: .Some(.Aborted), renamed: false, temp_removed: true, files: existing.clone(),
+        }
+    }
+    let files = cs_write_virtual(existing, path, decoded)
+    DownloadOutcome { progress, error: .None, renamed: true, temp_removed: true, files }
+}

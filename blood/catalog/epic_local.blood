@@ -1,0 +1,227 @@
+// Port of services/epic-local.mjs
+namespace humanoit.catalog
+
+pub const COMPONENT_ROUTE: str = "/api/humanoit/character-runtime/"
+pub const EPIC_MANIFEST_ROUTE: str = "/api/humanoit/epic-tables"
+pub const EPIC_DETAIL_ROUTE: str = "/api/humanoit/body-detail"
+pub const EPIC_ATHLETIC_ROUTE: str = "/api/humanoit/athletic-body"
+pub const ATHLETIC_SHA256: str = "098cb8c4289ad04e9223c00d62f57deae6674b6cd47e92f00386efc889983910"
+pub const EPIC_TEXTURE_COUNT: u64 = 9
+
+pub struct DetailTexture {
+    pub index: u64
+    pub bytes: Option<Vec<u8>>
+}
+
+pub struct EpicProfileView {
+    pub profile_only: bool = false,
+    pub profile_keys: Vec<str> = []
+    pub assets: Vec<VirtualBlob> = []
+    pub addons: Vec<VirtualBlob> = []
+    pub manifest_bytes: Option<Vec<u8>> = .None
+    pub athletic_body: Option<Vec<u8>> = .None
+    pub textures: Vec<DetailTexture> = []
+    pub mounted_files: Vec<VirtualBlob> = []
+}
+
+pub struct EpicRequest {
+    pub url: str
+    pub method: str
+    pub host: Option<str>
+    pub origin: Option<str>
+    pub sec_fetch_site: Option<str>
+    pub remote_address: Option<str>
+    pub encrypted: bool
+}
+
+pub struct EpicResponse {
+    pub pass: bool
+    pub status: u64
+    pub headers: Vec<HeaderPair>
+    pub body: Option<Vec<u8>>
+}
+
+pub fn epic_runtime_keys() -> Vec<str> {
+    [
+        "dna/assembly-v1.bin", "dna/face-v1.bin", "epic/custom-masks.bin",
+        "epic/form-v1.bin", "epic/state-lods.bin", "head/conform-v1.bin",
+        "head/model-v1.bin", "posing/skin-v1.bin", "presets/regions-v1.bin",
+        "studio/epic.ao", "studio/epic.skin", "thumbs/epic-asian.jpg",
+        "thumbs/head-ari.jpg", "thumbs/head-iris.jpg", "thumbs/head-kai.jpg",
+        "thumbs/head-lena.jpg", "thumbs/head-mira.jpg", "thumbs/head-neutral.jpg",
+        "thumbs/head-noa.jpg", "thumbs/head-orion.jpg",
+    ]
+}
+
+pub fn epic_allowed_path(path: str) -> bool {
+    if !path.starts_with("/") { return false }
+    let key = path[1..path.len()]
+    for item in epic_runtime_keys() {
+        if item == key { return true }
+    }
+    false
+}
+
+pub fn epic_texture_index(path: str) -> Option<u64> {
+    let prefix = "/api/humanoit/body-detail/"
+    if path == EPIC_DETAIL_ROUTE { return .Some(2) }
+    if path.starts_with(prefix) {
+        let suffix = path[prefix.len()..path.len()]
+        if suffix.is_empty() { return .None }
+        for i in 0..suffix.len() {
+            let b = suffix.byte(i)
+            if b < '0' || b > '9' { return .None }
+        }
+        let index = std.num.parse_u64(suffix) ?? return .None
+        if index < EPIC_TEXTURE_COUNT { return .Some(index) }
+    }
+    .None
+}
+
+pub fn epic_mime(path: str) -> str {
+    let last_slash = path.rfind("/") catch { NotFound { .. } => 0 }
+    let base = if last_slash < path.len() { path[last_slash + 1..path.len()] } else { path }
+    if base.ends_with(".png") { "image/png" }
+    else if base.ends_with(".jpg") { "image/jpeg" }
+    else if base.ends_with(".webp") { "image/webp" }
+    else { "application/octet-stream" }
+}
+
+priv fn el_find(blobs: Vec<VirtualBlob>, name: str) -> Option<Vec<u8>> {
+    for blob in blobs {
+        if blob.name == name { return .Some(blob.bytes.clone()) }
+    }
+    .None
+}
+
+priv fn el_local_head(host: Option<str>) -> bool {
+    if host is .Some(value) {
+        let h = value.clone()
+        let colon = h.find(":") catch { NotFound { .. } => h.len() }
+        let name = h[0..colon]
+        if name == "127.0.0.1" || name == "localhost" || name == "[::1]" {
+            if colon == h.len() { return true }
+            let port = h[colon + 1..h.len()]
+            if port.is_empty() { return false }
+            for i in 0..port.len() {
+                let b = port.byte(i)
+                if b < '0' || b > '9' { return false }
+            }
+            return true
+        }
+    }
+    false
+}
+
+priv fn el_security_headers() -> Vec<HeaderPair> {
+    [
+        HeaderPair { name: "Cache-Control", value: "private, no-store" },
+        HeaderPair { name: "Cross-Origin-Resource-Policy", value: "same-origin" },
+        HeaderPair { name: "X-Content-Type-Options", value: "nosniff" },
+    ]
+}
+
+pub fn epic_request(req: EpicRequest, profile: Option<EpicProfileView>) -> EpicResponse {
+    let no_headers: Vec<HeaderPair> = []
+    let url = req.url
+    let query = url.find("?") catch { NotFound { .. } => url.len() }
+    let path = url[0..query].clone()
+    let has_profile = profile is .Some(_)
+    let component = has_profile && path.starts_with(COMPONENT_ROUTE)
+    let texture = epic_texture_index(path)
+    let addon_route = path.starts_with("/") && addon_path_key(path[1..path.len()]).is_some()
+    if !component && path != EPIC_MANIFEST_ROUTE && path != EPIC_ATHLETIC_ROUTE &&
+        texture is .None && !epic_allowed_path(path) && !addon_route {
+        return EpicResponse { pass: true, status: 0, headers: no_headers, body: .None }
+    }
+    let security = el_security_headers()
+    let expected_origin = if req.encrypted { "https://" } else { "http://" }
+    let expected_origin_full = "${expected_origin}${req.host ?? ""}"
+    let local_address = if req.remote_address is .Some(address) {
+        address == "127.0.0.1" || address == "::1" || address == "::ffff:127.0.0.1"
+    } else { false }
+    let origin_ok = if req.origin is .Some(origin) {
+        origin.is_empty() || origin == expected_origin_full
+    } else { true }
+    let site_ok = if req.sec_fetch_site is .Some(site) {
+        site.is_empty() || site == "same-origin"
+    } else { true }
+    let method_ok = req.method == "GET" || req.method == "HEAD"
+    if !method_ok || !local_address || !el_local_head(req.host) || !origin_ok || !site_ok {
+        return EpicResponse { pass: false, status: 403, headers: security, body: .None }
+    }
+    let is_head = req.method == "HEAD"
+    let .Some(prof) = profile else {
+        return EpicResponse { pass: false, status: 403, headers: security, body: .None }
+    }
+    let mut_headers = security.clone()
+    let mut_bytes: Option<Vec<u8>> = .None
+    if component {
+        let key = path[COMPONENT_ROUTE.len()..path.len()]
+        let found = el_find(prof.assets, key)
+        if found is .None {
+            return el_not_found(security, is_head)
+        }
+        mut_headers.push(HeaderPair { name: "X-Humanoit-Character", value: "direct" })
+        mut_bytes = found
+        mut_headers.push(HeaderPair { name: "Content-Type", value: "application/octet-stream" })
+    } else if prof.profile_only {
+        let key = "Runtime/${path[1..path.len()]}"
+        let found = el_find(prof.addons, key)
+        if found is .None {
+            return el_not_found(security, is_head)
+        }
+        mut_bytes = found
+        mut_headers.push(HeaderPair { name: "Content-Type", value: "application/octet-stream" })
+    } else if path == EPIC_MANIFEST_ROUTE {
+        let .Some(bytes) = prof.manifest_bytes.clone() else {
+            return el_not_found(security, is_head)
+        }
+        mut_bytes = .Some(bytes)
+        mut_headers.push(HeaderPair { name: "Content-Type", value: "application/json" })
+    } else if path == EPIC_ATHLETIC_ROUTE {
+        let .Some(bytes) = prof.athletic_body.clone() else {
+            return el_not_found(security, is_head)
+        }
+        if sha256_hex(bytes.clone()) != ATHLETIC_SHA256 {
+            return el_not_found(security, is_head)
+        }
+        mut_bytes = .Some(bytes)
+        mut_headers.push(HeaderPair { name: "Content-Type", value: "application/octet-stream" })
+    } else if texture is .Some(index) {
+        let selected: Option<Vec<u8>> = .None
+        for item in prof.textures.clone() {
+            if item.index == index {
+                if item.bytes is .Some(bytes) { selected = .Some(bytes.clone()) }
+            }
+        }
+        let .Some(bytes) = selected else {
+            return el_not_found(security, is_head)
+        }
+        mut_bytes = .Some(bytes)
+        mut_headers.push(HeaderPair { name: "Content-Type", value: "application/octet-stream" })
+    } else {
+        let key = addon_path_key(path[1..path.len()]) ?? "Runtime/${path[1..path.len()]}"
+        for profile_key in prof.profile_keys.clone() {
+            if profile_key == key { return el_not_found(security, is_head) }
+        }
+        let bytes = el_find(prof.addons, key)
+        let selected = if bytes is .Some(data) { bytes } else { el_find(prof.mounted_files, key) }
+        let .Some(data) = selected else {
+            return el_not_found(security, is_head)
+        }
+        mut_bytes = .Some(data)
+        mut_headers.push(HeaderPair { name: "Content-Type", value: epic_mime(path) })
+    }
+    let .Some(bytes) = mut_bytes else {
+        return el_not_found(security, is_head)
+    }
+    mut_headers.push(HeaderPair { name: "Content-Length", value: "${bytes.len()}" })
+    let body: Option<Vec<u8>> = if is_head { .None } else { .Some(bytes) }
+    EpicResponse { pass: false, status: 200, headers: mut_headers, body }
+}
+
+priv fn el_not_found(security: Vec<HeaderPair>, is_head: bool) -> EpicResponse {
+    let body: Option<Vec<u8>> = if is_head { .None } else { .Some(std.bytes.of_str("Private character data unavailable")) }
+    EpicResponse { pass: false, status: 404, headers: security.clone(), body }
+}

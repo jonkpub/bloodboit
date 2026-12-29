@@ -1,0 +1,386 @@
+// Port of src/character/migrate-paint.js
+// Canvas, image decode, PNG encoding and filesystem save are modelled as
+// typed host events in the MigrateFlow state machine below.
+namespace humanoit.facemesh
+
+pub struct PaintChartSource {
+    pub triangles: Vec<u32>
+    pub indices: Vec<u32>
+}
+
+pub struct PaintBody {
+    pub base: Vec<f32>
+    pub head_end: i64
+    pub uv: Vec<f32>
+    pub chart_source: Option<PaintChartSource> = .None
+    pub triangles: Vec<u32>
+    pub indices: Vec<u32>
+}
+
+pub fn paint_transfer_plan(body: PaintBody, template: PaintTemplate, tile: u64, size: u64) -> TransferPlan fails { Error } {
+    let tri_source = match body.chart_source {
+        .Some(cs) => cs.triangles.clone(),
+        .None => body.triangles.clone(),
+    }
+    let idx_source = match body.chart_source {
+        .Some(cs) => cs.indices.clone(),
+        .None => body.indices.clone(),
+    }
+    let start: i64 = if tile != 0 { body.head_end } else { 0 }
+    let end: i64 = if tile != 0 { tri_source.len().to_i64() } else { body.head_end }
+    if start < 0 || end < 0 || start > end || end > idx_source.len().to_i64() ||
+        end > tri_source.len().to_i64() {
+        fail Error { message: "Invalid transfer dimensions" }
+    }
+    let source = paint_chart(template, tri_source.view_of(), start, end, tile.to_f64())?
+    let su = start.to_u64()
+    let eu = end.to_u64()
+    let target_indices = Vec.with_capacity<u32>(eu - su)
+    for k in su..eu { target_indices.push(idx_source[k]) }
+    let tile_f = tile.to_f64()
+    let target_uv = Vec.with_capacity<f32>(body.uv.len())
+    for i in 0..body.uv.len() {
+        let x = body.uv[i].to_f64()
+        target_uv.push(if i % 2 == 1 { x.to_f32() } else { (2.0 * x - tile_f).to_f32() })
+    }
+    let target = TransferChart { indices: target_indices, uv: target_uv }
+    let geom_tris = Vec.with_capacity<u32>(eu - su)
+    for k in su..eu { geom_tris.push(tri_source[k]) }
+    let positions = Vec.with_capacity<f64>(body.base.len())
+    for x in body.base.view_of() { positions.push(x.to_f64()) }
+    let geometry = TransferGeometry { triangles: geom_tris, positions: positions }
+    transfer_plan(TransferChart { indices: source.indices, uv: source.uv }, target, size, 4, .Some(geometry))?
+}
+
+// Texture slots in the same order as studio overrides and texture layers.
+pub fn texture_slots() -> Vec<str> {
+    let slots = Vec.with_capacity<str>(18)
+    slots.push("mapFaceBaseColor")
+    slots.push("mapFaceNormal")
+    slots.push("mapFaceRoughness")
+    slots.push("mapFaceCavity")
+    slots.push("mapFaceOcclusion")
+    slots.push("mapBodyBaseColor")
+    slots.push("mapBodyNormal")
+    slots.push("mapBodyRoughness")
+    slots.push("mapBodyCavity")
+    slots.push("mapBodyOcclusion")
+    slots.push("mapChestBaseColor")
+    slots.push("mapChestNormal")
+    slots.push("mapChestCavity")
+    slots.push("mapBodyUnderwearBaseColor")
+    slots.push("mapBodyUnderwearNormal")
+    slots.push("mapBodyUnderwearMask")
+    slots.push("mapChestUnderwearBaseColor")
+    slots.push("mapChestUnderwearNormal")
+    slots
+}
+
+pub struct TextureAttachment {
+    pub id: str
+    pub name: str = ""
+    pub chart: Option<str> = .None
+    pub width: u64 = 0
+    pub height: u64 = 0
+    pub collar: bool = false
+}
+
+pub struct TextureLook {
+    pub texture_direct_x: bool = false
+}
+
+pub struct TextureMigrationState {
+    pub attachments: Map<str, TextureAttachment>
+    pub look: TextureLook
+    pub native_templates: bool = false
+}
+
+pub struct SavedTexture {
+    pub id: str
+    pub name: str
+    pub width: u64
+    pub height: u64
+    pub chart: str
+    pub collar: bool
+}
+
+@derive(Eq, Copy)
+pub enum MigrateStage {
+    NeedTemplate
+    NeedRead
+    NeedImage
+    NeedEncode
+    NeedSave
+    Done
+}
+
+pub struct MigrateCurrent {
+    pub slot: str
+    pub file_id: str
+    pub file_name: str
+    pub tile: u64
+    pub collar: bool
+    pub normal: bool
+    pub width: u64 = 0
+    pub height: u64 = 0
+}
+
+pub struct MigrateEncoded {
+    pub slot: str
+    pub name: str
+    pub width: u64
+    pub height: u64
+    pub data: Vec<u8>
+    pub collar: bool
+}
+
+pub struct MigrateFlow {
+    pub body: PaintBody
+    pub state: TextureMigrationState
+    pub order: Vec<str>
+    pub cursor: u64
+    pub template: Option<PaintTemplate> = .None
+    pub tile: Option<u64> = .None
+    pub previous: Option<u64> = .None
+    pub plan: Option<TransferPlan> = .None
+    pub updates: Map<str, SavedTexture> = Map.new()
+    pub current: Option<MigrateCurrent> = .None
+    pub encoded: Option<MigrateEncoded> = .None
+    pub stage: MigrateStage = .NeedTemplate
+}
+
+pub fn migrate_start(body: PaintBody, state: TextureMigrationState, native_templates: bool) -> Option<MigrateFlow> {
+    let pending = Vec.new<str>()
+    for slot in texture_slots().view_of() {
+        match state.attachments.lookup(slot) {
+            .Some(att) => {
+                let no_chart = match att.chart {
+                    .Some(c) => c.is_empty(),
+                    .None => true,
+                }
+                if no_chart { pending.push(slot.clone()) }
+            }
+            .None => {}
+        }
+    }
+    if pending.len() == 0 { return .None }
+    let order = Vec.new<str>()
+    // JS processes tile 0 first, then tile 1, preserving slot order.
+    for pass in 0..2 {
+        for slot in pending.view_of() {
+            let tile: u64 = if slot.starts_with("mapBody") { 1 } else { 0 }
+            if tile == pass { order.push(slot.clone()) }
+        }
+    }
+    return .Some(MigrateFlow {
+        body: body.clone(),
+        state: state.clone(),
+        order: order,
+        cursor: 0,
+        template: .None,
+        tile: .None,
+        previous: .None,
+        plan: .None,
+        updates: Map.new<str, SavedTexture>(),
+        current: .None,
+        encoded: .None,
+        stage: .NeedTemplate,
+    })
+}
+
+priv fn mp_set_current(move flow: MigrateFlow) -> MigrateFlow fails { Error } {
+    if flow.cursor >= flow.order.len() { fail Error { message: "Invalid texture migration cursor" } }
+    let slot = flow.order[flow.cursor].clone()
+    let att = match flow.state.attachments.lookup(slot) {
+        .Some(a) => a,
+        .None => fail Error { message: "Missing texture attachment $slot" },
+    }
+    let tile: u64 = if slot.starts_with("mapBody") { 1 } else { 0 }
+    if flow.tile.is_some() {
+        let prior = flow.tile ?? 0
+        if prior != tile {
+            flow.previous = .None
+            flow.plan = .None
+        }
+    }
+    flow.tile = .Some(tile)
+    flow.current = .Some(MigrateCurrent {
+        slot: slot.clone(),
+        file_id: att.id.clone(),
+        file_name: att.name.clone(),
+        tile: tile,
+        collar: slot.starts_with("mapChest"),
+        normal: slot.ends_with("Normal"),
+        width: 0,
+        height: 0,
+    })
+    flow.encoded = .None
+    flow.stage = .NeedRead
+    flow
+}
+
+pub fn migrate_apply_template(flow: MigrateFlow, template: PaintTemplate) -> MigrateFlow fails { Error } {
+    if !(flow.stage == MigrateStage.NeedTemplate) {
+        fail Error { message: "Invalid migration stage" }
+    }
+    let next = flow.clone()
+    next.template = .Some(template.clone())
+    next.stage = .NeedRead
+    return mp_set_current(move next)?
+}
+
+pub fn migrate_stage(flow: MigrateFlow) -> MigrateStage {
+    flow.stage
+}
+
+priv fn mp_valid_image_header(bytes: [u8]) -> bool {
+    let png = bytes.len() >= 8 &&
+        bytes[0] == 137 && bytes[1] == 80 && bytes[2] == 78 && bytes[3] == 71 &&
+        bytes[4] == 13 && bytes[5] == 10 && bytes[6] == 26 && bytes[7] == 10
+    let jpeg = bytes.len() >= 3 && bytes[0] == 255 && bytes[1] == 216 && bytes[2] == 255
+    let webp = bytes.len() >= 12 &&
+        bytes[0] == 82 && bytes[1] == 73 && bytes[2] == 70 && bytes[3] == 70 &&
+        bytes[8] == 87 && bytes[9] == 69 && bytes[10] == 66 && bytes[11] == 80
+    png || jpeg || webp
+}
+
+pub fn migrate_file_loaded(flow: MigrateFlow, bytes: [u8]) -> MigrateFlow fails { Error } {
+    if !(flow.stage == MigrateStage.NeedRead) { fail Error { message: "Invalid migration stage" } }
+    if !mp_valid_image_header(bytes) { fail Error { message: "Choose a PNG, JPEG or WebP texture." } }
+    if bytes.len() > 40000000 { fail Error { message: "Choose a texture under 40 MB." } }
+    let next = flow.clone()
+    next.stage = .NeedImage
+    next
+}
+
+pub fn migrate_image_loaded(flow: MigrateFlow, width: u64, height: u64, pixels: [u8]) -> MigrateFlow fails { Error } {
+    if !(flow.stage == MigrateStage.NeedImage) { fail Error { message: "Invalid migration stage" } }
+    if width < 32 || height < 32 || width > 8192 || height > 8192 ||
+        width.to_f64() * height.to_f64() > 33554432.0 {
+        fail Error { message: "Use a texture from 32 px to 8K, up to 32 megapixels." }
+    }
+    if pixels.len().to_f64() != width.to_f64() * height.to_f64() * 4.0 {
+        fail Error { message: "Invalid texture pixels" }
+    }
+    let current = match flow.current.clone() {
+        .Some(c) => c,
+        .None => fail Error { message: "Invalid migration stage" },
+    }
+    let template = match flow.template.clone() {
+        .Some(t) => t,
+        .None => fail Error { message: "Invalid migration stage" },
+    }
+    let largest = if width > height { width } else { height }
+    let size = if largest < 512 { 512 } else if largest > 4096 { 4096 } else { largest }
+    let the_tile = match flow.tile { .Some(t) => t, .None => 0 }
+    let next = flow.clone()
+    if next.previous != .Some(size) {
+        next.plan = .Some(paint_transfer_plan(next.body.clone(), template, the_tile, size)?)
+        next.previous = .Some(size)
+    }
+    let plan = match next.plan.clone() {
+        .Some(p) => p,
+        .None => fail Error { message: "Invalid migration stage" },
+    }
+    let out = transfer(plan, pixels, width, height, 4, current.normal, flow.state.look.texture_direct_x,
+        current.collar, 0)?
+    let mut_cur = current.clone()
+    mut_cur.width = size
+    mut_cur.height = size
+    next.current = .Some(mut_cur)
+    next.encoded = .Some(MigrateEncoded {
+        slot: current.slot.clone(),
+        name: mp_png_name(current.file_name.clone(), current.slot.clone()),
+        width: size,
+        height: size,
+        data: out.data,
+        collar: current.collar,
+    })
+    next.stage = .NeedEncode
+    return next
+}
+
+priv fn mp_png_name(file_name: str, slot: str) -> str {
+    let base = if !file_name.is_empty() { file_name } else { slot }
+    let mut_last: Option<u64> = .None
+    for i in 0..base.len() {
+        if base.byte(i) == 46 { mut_last = .Some(i) }
+    }
+    let prefix = match mut_last {
+        .Some(index) => base[0..index],
+        .None => base,
+    }
+    "${prefix}.png"
+}
+
+pub fn migrate_encoded(flow: MigrateFlow, blob: Option<Vec<u8>>) -> MigrateFlow fails { Error } {
+    if !(flow.stage == MigrateStage.NeedEncode) { fail Error { message: "Invalid migration stage" } }
+    let current = match flow.current.clone() {
+        .Some(c) => c,
+        .None => fail Error { message: "Invalid migration stage" },
+    }
+    let bytes = match blob.clone() {
+        .Some(b) => {
+            if b.len() > 40000000 {
+                fail Error { message: "Cannot save converted texture ${current.slot}" }
+            }
+            b
+        }
+        .None => fail Error { message: "Cannot save converted texture ${current.slot}" },
+    }
+    let next = flow.clone()
+    let prior = match flow.encoded.clone() {
+        .Some(e) => e,
+        .None => fail Error { message: "Invalid migration stage" },
+    }
+    next.encoded = .Some(MigrateEncoded {
+        slot: prior.slot,
+        name: prior.name,
+        width: prior.width,
+        height: prior.height,
+        data: bytes,
+        collar: prior.collar,
+    })
+    next.stage = .NeedSave
+    return next
+}
+
+pub fn migrate_saved(flow: MigrateFlow, saved: Option<SavedTexture>) -> MigrateFlow fails { Error } {
+    if !(flow.stage == MigrateStage.NeedSave) { fail Error { message: "Invalid migration stage" } }
+    let current = match flow.current.clone() {
+        .Some(c) => c,
+        .None => fail Error { message: "Invalid migration stage" },
+    }
+    let result = match saved.clone() {
+        .Some(s) => s,
+        .None => fail Error { message: "Cannot save converted texture ${current.slot}" },
+    }
+    let next = flow.clone()
+    next.updates.insert(current.slot.clone(), result)
+    next.cursor += 1
+    next.encoded = .None
+    if next.cursor >= next.order.len() {
+        for key in next.updates.keys_view() {
+            match next.updates.lookup(key) {
+                .Some(value) => {
+                    next.state.attachments.insert(key.clone(), TextureAttachment {
+                        id: value.id.clone(),
+                        name: value.name.clone(),
+                        chart: .Some(value.chart.clone()),
+                        width: value.width,
+                        height: value.height,
+                        collar: value.collar,
+                    })
+                }
+                .None => {}
+            }
+        }
+        next.stage = .Done
+        return next
+    }
+    return mp_set_current(move next)?
+}
+
+pub fn migrate_result_name(file_name: str, slot: str) -> str {
+    mp_png_name(file_name, slot)
+}

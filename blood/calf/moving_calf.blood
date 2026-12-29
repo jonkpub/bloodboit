@@ -1,0 +1,267 @@
+// Port of src/dynamics/moving-calf.js
+namespace humanoit.calf
+
+@derive(Copy, std.Json)
+pub struct CalfMotionSettings {
+    pub gravity: Option<f64> = .None
+    pub inertia: Option<f64> = .None
+    pub legs: Option<f64> = .None
+    pub softness: Option<f64> = .None
+    pub elasticity: Option<f64> = .None
+    pub damping: Option<f64> = .None
+    pub calf_volume: bool = false
+    pub has_calf_volume: bool = false
+    pub calf_probe: Option<SolidProbe> = .None
+}
+
+pub fn default_motion_settings() -> CalfMotionSettings {
+    CalfMotionSettings {}
+}
+
+pub struct CalfDrive {
+    pub gastro: f64 = 0.0
+    pub soleus: f64 = 0.0
+    pub achilles: f64 = 0.0
+    pub anterior: f64 = 0.0
+    pub lateral: f64 = 0.0
+    pub slide: f64 = 0.0
+    pub medial: Option<f64> = .None
+    pub lateral_head: Option<f64> = .None
+    pub longus: Option<f64> = .None
+    pub brevis: Option<f64> = .None
+    pub medial_travel: f64 = 0.0
+    pub lateral_travel: f64 = 0.0
+    pub soleus_travel: f64 = 0.0
+    pub free: f64 = 1.0
+    pub taut: Option<f64> = .None
+    pub reach: f64 = 0.0
+    pub lift: f64 = 0.0
+    pub out: f64 = 0.0
+    pub front: f64 = 0.0
+    pub solid: Vec<f64> = []
+}
+
+pub fn empty_calf_drive() -> CalfDrive {
+    CalfDrive {}
+}
+
+pub struct CalfFrameVolume {
+    pub time: f64
+    pub dt: f64
+    pub center: Vec3
+    pub velocity_com: Option<Vec3>
+    pub drive: Vec<f64>
+    pub velocity: Vec<f64>
+    pub cover: CoverReport
+    pub unpressed: Option<SolidPrevious>
+}
+
+pub struct CalfState {
+    pub drive: CalfDrive
+    pub glide: f64 = 0.0
+    pub volume: Option<CalfFrameVolume> = .None
+}
+
+pub fn empty_calf_state() -> CalfState {
+    CalfState { drive: empty_calf_drive(), glide: 0.0, volume: .None }
+}
+
+@derive(Copy, std.Json)
+pub struct CalfSpace {
+    pub knee: Vec3
+    pub ankle: Vec3
+    pub out: Vec3
+    pub up: Vec3
+    pub front: Vec3
+    pub basis_out: Vec3
+    pub basis_up: Vec3
+    pub basis_front: Vec3
+}
+
+pub struct CalfActivity {
+    pub activation: Vec<f64>
+    pub strain: Vec<f64>
+}
+
+/// Recruitment cues from a pose or a solved fibre state.
+pub fn calf_contraction(drive: CalfDrive, has_muscle: bool, muscle: [FibreActivity]) -> CalfActivity {
+    if has_muscle {
+        let state = tissue_activity(muscle)
+        let activation = state.1
+        let strain = state.0
+        activation[5] = drive.lateral
+        strain[5] = 0.24 * drive.lateral
+        return CalfActivity { activation, strain }
+    }
+    let activation = Vec.filled<f64>(8, 0.0)
+    activation[0] = drive.medial ?? drive.gastro
+    activation[1] = drive.lateral_head ?? drive.gastro
+    activation[2] = drive.soleus
+    activation[3] = drive.anterior
+    activation[4] = 0.0
+    activation[5] = drive.lateral
+    let strain = Vec.filled<f64>(8, 0.0)
+    let i: u64 = 0
+    while i < 8 {
+        strain[i] = 0.24 * activation[i]
+        i += 1
+    }
+    CalfActivity { activation, strain }
+}
+
+priv fn setting_or(value: Option<f64>, fallback: f64) -> f64 {
+    value ?? fallback
+}
+
+/// Acceleration at the shank mass centre, resolved in its current frame.
+pub fn advance_calf_volume(
+    mut field: CalfSolid,
+    mut state: CalfState,
+    space: CalfSpace,
+    time: f64,
+    settings: CalfMotionSettings,
+    last: Option<CalfFrameVolume>,
+    stiffness: f64
+) -> () fails { SystemError } {
+    let dt = 0.0
+    if last is .Some(prev) {
+        let elapsed = time - prev.time
+        if elapsed > 0.0 && elapsed <= 0.12 { dt = elapsed }
+    }
+    let center = Vec3 {
+        x: space.knee.x + (space.ankle.x - space.knee.x) * 0.433,
+        y: space.knee.y + (space.ankle.y - space.knee.y) * 0.433,
+        z: space.knee.z + (space.ankle.z - space.knee.z) * 0.433,
+    }
+    let velocity_com: Option<Vec3> = .None
+    if dt > 0.0 {
+        if last is .Some(prev) {
+            velocity_com = .Some(Vec3 {
+                x: (center.x - prev.center.x) / dt,
+                y: (center.y - prev.center.y) / dt,
+                z: (center.z - prev.center.z) / dt,
+            })
+        }
+    }
+    let accel_com: Option<Vec3> = .None
+    if velocity_com is .Some(v) {
+        if last is .Some(prev) {
+            if prev.velocity_com is .Some(prev_v) {
+                let scale = 2.0 / (dt + prev.dt)
+                accel_com = .Some(Vec3 {
+                    x: (v.x - prev_v.x) * scale,
+                    y: (v.y - prev_v.y) * scale,
+                    z: (v.z - prev_v.z) * scale,
+                })
+            }
+        }
+    }
+    let gravity = 0.0981 * setting_or(settings.gravity, 100.0)
+    let inertia = clamp(setting_or(settings.inertia, 65.0) / 65.0, 0.0, 1.6)
+        * setting_or(settings.legs, 100.0) * setting_or(settings.softness, 100.0) * 0.0001
+    let out_a = if accel_com is .Some(a) { a.x * space.out.x + a.y * space.out.y + a.z * space.out.z } else { 0.0 }
+    let up_a = if accel_com is .Some(a) { a.x * space.up.x + a.y * space.up.y + a.z * space.up.z } else { 0.0 }
+    let front_a = if accel_com is .Some(a) { a.x * space.front.x + a.y * space.front.y + a.z * space.front.z } else { 0.0 }
+    let acceleration = Vec3 {
+        x: inertia * (out_a + gravity * (space.out.y - space.basis_out.y)),
+        y: inertia * (up_a + gravity * (space.up.y - space.basis_up.y)),
+        z: inertia * (front_a + gravity * (space.front.y - space.basis_front.y)),
+    }
+    let elastic = stiffness * (0.5 + 0.005 * setting_or(settings.elasticity, 100.0))
+    let drag = 8.0 + 0.2 * setting_or(settings.damping, 70.0)
+    let activity = calf_contraction(state.drive, false, [])
+    let input = SolidAdvanceInput {
+        activation: activity.activation,
+        strain: activity.strain,
+        acceleration, dt,
+        has_previous: dt > 0.0 && last.is_some(),
+        previous_drive: [], previous_velocity: [],
+        has_unpressed: false, unpressed_drive: [], unpressed_velocity: [],
+        stiffness: elastic, damping: drag,
+        has_probe: settings.calf_probe.is_some(),
+        probe: settings.calf_probe ?? empty_solid_probe(),
+    }
+    if dt > 0.0 {
+        if last is .Some(prev) {
+            input.previous_drive = prev.drive.clone()
+            input.previous_velocity = prev.velocity.clone()
+            if prev.unpressed is .Some(unp) {
+                input.has_unpressed = true
+                input.unpressed_drive = unp.drive.clone()
+                input.unpressed_velocity = unp.velocity.clone()
+            }
+        }
+    }
+    let result = solid_advance(mut field, input)?
+    state.volume = .Some(CalfFrameVolume {
+        time, dt, center, velocity_com,
+        drive: result.drive.clone(), velocity: result.velocity.clone(),
+        cover: result.cover, unpressed: result.unpressed,
+    })
+    state.drive.solid = result.drive.clone()
+}
+
+pub struct CalfApplyMotion {
+    pub time: f64
+    pub settings: CalfMotionSettings
+    pub undo: bool = false
+    pub replay: bool = false
+    pub has_previous_index: bool = false
+    pub previous_volume: Option<CalfFrameVolume> = .None
+}
+
+/// Apply only the fitted vector field's difference to the positions.
+pub fn apply_calf_volume(
+    mut field: CalfSolid,
+    mut state: CalfState,
+    mut positions: [f64],
+    space: CalfSpace,
+    motion: CalfApplyMotion,
+    gain: f64,
+    stiffness: f64
+) -> () fails { SystemError } {
+    if !motion.undo && motion.settings.has_calf_volume && motion.settings.calf_volume
+        && (!motion.replay || !motion.has_previous_index) {
+        advance_calf_volume(
+            mut field, mut state, space, motion.time, motion.settings,
+            motion.previous_volume, stiffness,
+        )?
+    }
+    if state.drive.solid.len() == 0 { return }
+    if !motion.undo && !motion.replay {
+        match move state.volume {
+            .Some(vol) => {
+                let vol_copy = vol
+                if vol_copy.cover.contact is .Some(contact) {
+                    let contact_copy = contact
+                    contact_copy.seated = gain * contact_copy.center
+                    vol_copy.cover.contact = .Some(contact_copy)
+                }
+                state.volume = .Some(vol_copy)
+            },
+            .None => { state.volume = .None },
+        }
+    }
+    for q in mut field.skin.points {
+        q.base_lift = q.lift
+        q.dx = 0.0
+        q.dy = 0.0
+        q.dz = 0.0
+    }
+    surface_displace(mut field.skin, state.drive.solid, 1.0)
+    for q in mut field.skin.points {
+        let r = q.lift - q.base_lift
+        let x = q.dx + r * q.a
+        let y = q.dy - state.glide * q.belly
+        let z = q.dz + r * q.b
+        q.lift = q.base_lift
+        let k = q.k
+        positions[k] += gain * (space.out.x * x + space.up.x * y + space.front.x * z)
+        positions[k + 1] += gain * (space.out.y * x + space.up.y * y + space.front.y * z)
+        positions[k + 2] += gain * (space.out.z * x + space.up.z * y + space.front.z * z)
+    }
+}
+
+pub fn volume_field(input: CalfSolidInput) -> Option<CalfSolid> {
+    calf_solid_new(input)
+}

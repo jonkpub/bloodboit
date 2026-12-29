@@ -1,14 +1,14 @@
-import {sourceFootDetail} from '../extremities/foot-detail.js'
-import plates from './sitting-polish.json' with {type:'json'}
+import {request} from '../blood.js'
 
 export function setupSitting(s){
-  const {digits,...polish}=plates
-  Object.assign(s.look,polish,{footDetail:structuredClone(sourceFootDetail),shade:'studio'})
+  const defaults=request('seated.defaults')
+  const {look,pose,amount,correctives}=defaults,footDetail={}
   for(const side of ['left','right']){
-    s.digits[side]??={}
-    Object.assign(s.digits[side],digits,{padCompression:80,plantarFolds:85})
+    footDetail[side]=Object.fromEntries(look.foot_detail[side].map(({key,value})=>[key,value]))
+    Object.assign(s.digits[side]??={},defaults['digits_'+side])
   }
-  Object.assign(s,{pose:'sitting',angles:{},translations:{},amount:100,poseOffsets:null,correctives:true})
+  Object.assign(s.look,{nailColor:look.nail_color,nailTint:look.nail_tint,footDetail,shade:look.shade})
+  Object.assign(s,{pose,angles:{},translations:{},amount,poseOffsets:null,correctives})
   delete s.poseGround
   delete s.fittedArms
   delete s.keepRootHeight
@@ -16,7 +16,5 @@ export function setupSitting(s){
 }
 
 export function sittingView(camera,scale=1){
-  const distance=scale*.795/Math.tan((camera?.fov||20)*Math.PI/360)
-  return {position:[.359*distance,.635*scale+.09*distance,.16*scale+.929*distance],
-    target:[0,.635*scale,.16*scale],crop:'full',side:'both'}
+  return request('seated.sitting_view',{fov:camera?.fov||20,scale})
 }

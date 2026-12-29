@@ -1,0 +1,764 @@
+// Port of src/character/spatial.js
+namespace humanoit.scan
+
+@derive(std.Json)
+pub struct Polygon {
+    pub center: u64 = 0
+    pub corners: Vec<u64> = []
+    pub mids: Vec<u64> = []
+}
+
+struct NeighborSet {
+    sorted: Vec<u64>
+}
+
+struct SpatialEdge {
+    i: u64
+    j: u64
+    m: u64
+    score: f64
+    uses: Vec<u64>
+}
+
+struct SpatialLoop {
+    center: u64
+    corners: Vec<u64>
+    mids: Vec<u64>
+    edges: Vec<u64>
+    cost: f64
+    rejected: bool
+}
+
+struct SpatialEdges {
+    edges: Vec<SpatialEdge>
+    graph: Vec<Vec<u64>>
+    choices: Vec<Vec<u64>>
+    choice_order: Vec<u64>
+    choice_seen: Vec<u8>
+    vertex_order: Vec<u64>
+}
+
+struct SpatialFaces {
+    loops: Vec<SpatialLoop>
+    faces: Vec<Vec<u64>>
+    face_order: Vec<u64>
+    edges: Vec<SpatialEdge>
+    choices: Vec<Vec<u64>>
+    choice_order: Vec<u64>
+}
+
+struct SpatialRegion {
+    vertices: Vec<u64>
+    mids: Vec<u64>
+    centers: Vec<u64>
+}
+
+priv fn sp_dist2(p: [f64], i: u64, j: u64) -> f64 {
+    let a = 3 * i
+    let b = 3 * j
+    let dx = p[a] - p[b]
+    let dy = p[a + 1] - p[b + 1]
+    let dz = p[a + 2] - p[b + 2]
+    dx * dx + dy * dy + dz * dz
+}
+
+priv fn sp_neighbor_init(p: [f64], ids: [u64]) -> NeighborSet {
+    let sorted = ids.to_vec()
+    sorted.sort_by { a, b =>
+        let xa = p[3 * a]
+        let xb = p[3 * b]
+        if xa < xb { .Less } else if xa > xb { .Greater }
+        else if a < b { .Less } else if a > b { .Greater } else { .Equal }
+    }
+    NeighborSet { sorted: sorted }
+}
+
+priv fn sp_insert_candidate(mut found: Vec<u64>, mut distances: Vec<f64>, id: u64, d: f64,
+                            n: u64, limit: f64) -> f64 {
+    found.push(id)
+    distances.push(d)
+    let at = found.len() - 1
+    while at > 0 && distances[at - 1] > d {
+        found[at] = found[at - 1]
+        distances[at] = distances[at - 1]
+        at -= 1
+    }
+    found[at] = id
+    distances[at] = d
+    if found.len() > n {
+        let _ = found.pop() ?? 0
+        let _ = distances.pop() ?? 0.0
+    }
+    if found.len() == n {
+        distances[n - 1]
+    } else {
+        limit
+    }
+}
+
+priv fn sp_neighbor_find(p: [f64], near: NeighborSet, x: f64, y: f64, z: f64,
+                         n: u64) -> Vec<u64> {
+    let sorted = near.sorted
+    let lo: u64 = 0
+    let hi: u64 = sorted.len()
+    while lo < hi {
+        let mid = (lo + hi) >> 1
+        if p[3 * sorted[mid]] < x {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    let found = Vec.new<u64>()
+    let distances = Vec.new<f64>()
+    let limit: f64 = 1.0 / 0.0
+    if lo > 0 {
+        let i = lo
+        while i > 0 {
+            i -= 1
+            let id = sorted[i]
+            let k = 3 * id
+            let dx = p[k] - x
+            let dx2 = dx * dx
+            if dx2 > limit { break }
+            let dy = p[k + 1] - y
+            let dz = p[k + 2] - z
+            let d = dx2 + dy * dy + dz * dz
+            if d > limit { continue }
+            limit = sp_insert_candidate(mut found, mut distances, id, d, n, limit)
+        }
+    }
+    let i2 = lo
+    while i2 < sorted.len() {
+        let id = sorted[i2]
+        let k = 3 * id
+        let dx = p[k] - x
+        let dx2 = dx * dx
+        if dx2 > limit { break }
+        let dy = p[k + 1] - y
+        let dz = p[k + 2] - z
+        let d = dx2 + dy * dy + dz * dz
+        if d > limit { continue }
+        limit = sp_insert_candidate(mut found, mut distances, id, d, n, limit)
+        i2 += 1
+    }
+    found
+}
+
+priv fn sp_edge_choices(p: [f64], vertices: [u64], mids: [u64],
+                        body_start: u64) -> SpatialEdges {
+    let near = sp_neighbor_init(p, vertices)
+    let n_vertices = p.len() / 3
+    let graph = Vec.with_capacity<Vec<u64>>(n_vertices)
+    for _ in 0..n_vertices { graph.push(Vec.new<u64>()) }
+    let choices = Vec.with_capacity<Vec<u64>>(n_vertices)
+    for _ in 0..n_vertices { choices.push(Vec.new<u64>()) }
+    let choice_seen = Vec.filled<u8>(n_vertices, 0)
+    let choice_order = Vec.with_capacity<u64>(mids.len())
+    let vertex_order = vertices.to_vec()
+    let edges = Vec.new<SpatialEdge>()
+    for m in mids {
+        let local = sp_neighbor_find(p, near, p[3 * m], p[3 * m + 1], p[3 * m + 2], 14)
+        let pairs = Vec.new<u64>()
+        let best: f64 = 1.0 / 0.0
+        for i in local.view_of() {
+            for j in local.view_of() {
+                if i < j {
+                    let score = 0.036 * sp_dist2(p, i, j)
+                    for h in 0..3 {
+                        let diff = p[3 * i + h] + p[3 * j + h] - 2.0 * p[3 * m + h]
+                        score += diff * diff
+                    }
+                    if score < best { best = score }
+                    pairs.push(edges.len())
+                    edges.push(SpatialEdge {
+                        i: i, j: j, m: m, score: score, uses: Vec.new<u64>(),
+                    })
+                }
+            }
+        }
+        let tolerance = if m >= body_start { 2.2 } else { 1.9 }
+        let allowed = Vec.new<u64>()
+        for eid in pairs.view_of() {
+            if edges[eid].score <= tolerance * best {
+                allowed.push(eid)
+            }
+        }
+        if choice_seen[m] == 0 {
+            choice_seen[m] = 1
+            choice_order.push(m)
+        }
+        choices[m] = allowed.clone()
+        for eid in allowed.view_of() {
+            let i = edges[eid].i
+            let j = edges[eid].j
+            graph[i].push(eid)
+            graph[j].push(eid)
+        }
+    }
+    SpatialEdges {
+        edges: edges, graph: graph, choices: choices, choice_order: choice_order,
+        choice_seen: choice_seen, vertex_order: vertex_order,
+    }
+}
+
+priv fn sp_visit(p: [f64], near: NeighborSet, mut loops: Vec<SpatialLoop>,
+                 mut faces: Vec<Vec<u64>>, mut edges: Vec<SpatialEdge>,
+                 corners: [u64], edge_ids: [u64]) {
+    let mids = Vec.with_capacity<u64>(edge_ids.len())
+    for eid in edge_ids {
+        mids.push(edges[eid].m)
+    }
+    let unique = true
+    for i in 0..mids.len() {
+        for j in i + 1..mids.len() {
+            if mids[i] == mids[j] { unique = false }
+        }
+    }
+    if !unique { return }
+    let xyz = Vec.with_capacity<f64>(3)
+    for h in 0..3 {
+        let sum: f64 = 0.0
+        for m in mids.view_of() { sum += p[3 * m + h] }
+        xyz.push(sum / mids.len().to_f64())
+    }
+    let near_centers = sp_neighbor_find(p, near, xyz[0], xyz[1], xyz[2], 1)
+    if near_centers.len() == 0 { return }
+    let center = near_centers[0]
+    let error: f64 = 0.0
+    for h in 0..3 {
+        let diff = xyz[h] - p[3 * center + h]
+        error += diff * diff
+    }
+    let radius: f64 = 0.0
+    for m in mids.view_of() {
+        radius += sp_dist2(p, m, center)
+    }
+    if radius == 0.0 || radius.is_nan() ||
+       error * mids.len().to_f64() > 0.14 * radius { return }
+    let edge_sum: f64 = 0.0
+    for eid in edge_ids {
+        edge_sum += edges[eid].score
+    }
+    let cost = (16.0 * error * mids.len().to_f64() + edge_sum) / radius
+    let loop_id = loops.len()
+    loops.push(SpatialLoop {
+        center: center,
+        corners: corners.to_vec(),
+        mids: mids.clone(),
+        edges: edge_ids.to_vec(),
+        cost: cost,
+        rejected: false,
+    })
+    faces[center].push(loop_id)
+    for eid in edge_ids {
+        edges[eid].uses.push(loop_id)
+    }
+}
+
+priv fn sp_polygons(p: [f64], centers: [u64], state: SpatialEdges) -> SpatialFaces {
+    let near = sp_neighbor_init(p, centers)
+    let n_vertices = p.len() / 3
+    let faces = Vec.with_capacity<Vec<u64>>(n_vertices)
+    for _ in 0..n_vertices { faces.push(Vec.new<u64>()) }
+    let face_order = centers.to_vec()
+    let loops = Vec.new<SpatialLoop>()
+    let edges = state.edges.clone()
+    let graph = state.graph
+    for a in state.vertex_order.view_of() {
+        for ab in graph[a].view_of() {
+            let b = edges[ab].i + edges[ab].j - a
+            if b <= a { continue }
+            for bc in graph[b].view_of() {
+                let c = edges[bc].i + edges[bc].j - b
+                if c <= a { continue }
+                for cd in graph[c].view_of() {
+                    let d = edges[cd].i + edges[cd].j - c
+                    if d == a && c > b {
+                        let corners = Vec.with_capacity<u64>(3)
+                        corners.push(a)
+                        corners.push(b)
+                        corners.push(c)
+                        let eids = Vec.with_capacity<u64>(3)
+                        eids.push(ab)
+                        eids.push(bc)
+                        eids.push(cd)
+                        sp_visit(p, near, mut loops, mut faces, mut edges,
+                                 corners.view_of(), eids.view_of())
+                    }
+                    if d > b {
+                        for da in graph[d].view_of() {
+                            if edges[da].i + edges[da].j - d == a {
+                                let corners = Vec.with_capacity<u64>(4)
+                                corners.push(a)
+                                corners.push(b)
+                                corners.push(c)
+                                corners.push(d)
+                                let eids = Vec.with_capacity<u64>(4)
+                                eids.push(ab)
+                                eids.push(bc)
+                                eids.push(cd)
+                                eids.push(da)
+                                sp_visit(p, near, mut loops, mut faces, mut edges,
+                                         corners.view_of(), eids.view_of())
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    SpatialFaces {
+        loops: loops, faces: faces, face_order: face_order, edges: edges,
+        choices: state.choices.clone(), choice_order: state.choice_order.clone(),
+    }
+}
+
+priv fn sp_live(loops: [SpatialLoop], id: u64) -> bool {
+    !loops[id].rejected
+}
+
+priv fn sp_options(faces: [Vec<u64>], loops: [SpatialLoop], c: u64) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    for lid in faces[c].view_of() {
+        if !loops[lid].rejected {
+            out.push(lid)
+        }
+    }
+    out
+}
+
+priv fn sp_count_live(loops: [SpatialLoop]) -> u64 {
+    let count: u64 = 0
+    for lp in loops {
+        if !lp.rejected { count += 1 }
+    }
+    count
+}
+
+priv fn sp_index_of(xs: [u64], value: u64) -> Option<u64> {
+    for i in 0..xs.len() {
+        if xs[i] == value { return .Some(i) }
+    }
+    .None
+}
+
+priv fn sp_uses(faces: [Vec<u64>], loops: [SpatialLoop], choices: [Vec<u64>],
+                edges: [SpatialEdge], m: u64) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    for eid in choices[m].view_of() {
+        for lid in edges[eid].uses.view_of() {
+            if !loops[lid].rejected {
+                out.push(lid)
+            }
+        }
+    }
+    out
+}
+
+priv fn sp_constrain(p: [f64], mut state: SpatialFaces,
+                     regions: [SpatialRegion]) -> Vec<Polygon> fails { Error } {
+    let ordered = Vec.new<u64>()
+    for part in regions {
+        let seed = sp_options(state.faces.view_of(), state.loops.view_of(), part.centers[0])
+        if seed.len() != 1 {
+            fail Error { message: "Ambiguous first region polygon" }
+        }
+        let seed_mids = state.loops[seed[0]].mids
+        let low = part.mids[0]
+        let high = part.mids[part.mids.len() - 1]
+        let first: Option<u64> = .None
+        for m in seed_mids.view_of() {
+            if m >= low && m <= high {
+                match first {
+                    .None => first = .Some(m),
+                    .Some(cur) => if m < cur { first = .Some(m) },
+                }
+            }
+        }
+        match first {
+            .None => fail Error { message: "Missing first region edge" },
+            .Some(first_mid) => match sp_index_of(part.mids.view_of(), first_mid) {
+                .None => fail Error { message: "Missing first region edge" },
+                .Some(pos) => {
+                    for i in pos..part.mids.len() {
+                        ordered.push(part.mids[i])
+                    }
+                    for i in 0..pos {
+                        ordered.push(part.mids[i])
+                    }
+                }
+            }
+        }
+    }
+    let size = sp_count_live(state.loops.view_of())
+    loop {
+        for mid in state.choice_order.view_of() {
+            let pairs = state.choices[mid].clone()
+            if pairs.len() == 0 {
+                fail Error { message: "Empty scan edge candidates" }
+            }
+            for edge in pairs.view_of() {
+                let lids = Vec.new<u64>()
+                for lid in state.edges[edge].uses.view_of() {
+                    if sp_live(state.loops.view_of(), lid) { lids.push(lid) }
+                }
+                for a in lids.view_of() {
+                    let partner = false
+                    for b in lids.view_of() {
+                        if state.loops[a].center != state.loops[b].center {
+                            let shared: u64 = 0
+                            for x in state.loops[a].corners.view_of() {
+                                if state.loops[b].corners.contains(x) { shared += 1 }
+                            }
+                            if shared == 2 { partner = true }
+                        }
+                    }
+                    if !partner { state.loops[a].rejected = true }
+                }
+                let fixed = Vec.new<u64>()
+                for lid in lids.view_of() {
+                    if sp_live(state.loops.view_of(), lid) {
+                        let opts = sp_options(state.faces.view_of(), state.loops.view_of(),
+                                              state.loops[lid].center)
+                        let all = true
+                        for oid in opts.view_of() {
+                            if !state.loops[oid].edges.contains(edge) { all = false }
+                        }
+                        if all { fixed.push(lid) }
+                    }
+                }
+                if fixed.len() > 0 {
+                    for alt in pairs.view_of() {
+                        if alt != edge {
+                            for lid in state.edges[alt].uses.view_of() {
+                                state.loops[lid].rejected = true
+                            }
+                        }
+                    }
+                }
+                let fixed_centers = Set.new<u64>()
+                for lid in fixed.view_of() {
+                    fixed_centers.insert(state.loops[lid].center)
+                }
+                if fixed_centers.len() == 2 {
+                    for lid in lids.view_of() {
+                        if !fixed.contains(lid) { state.loops[lid].rejected = true }
+                    }
+                }
+            }
+            let m0 = state.edges[pairs[0]].m
+            let used = sp_uses(state.faces.view_of(), state.loops.view_of(),
+                               state.choices, state.edges.view_of(), m0)
+            let adjacent = Vec.new<u64>()
+            for lid in used.view_of() {
+                let c = state.loops[lid].center
+                if !adjacent.contains(c) { adjacent.push(c) }
+            }
+            if adjacent.len() == 2 {
+                for c in adjacent.view_of() {
+                    let opts = sp_options(state.faces.view_of(), state.loops.view_of(), c)
+                    for lid in opts.view_of() {
+                        if !state.loops[lid].mids.contains(m0) {
+                            state.loops[lid].rejected = true
+                        }
+                    }
+                }
+            }
+        }
+        let n_vertices = p.len() / 3
+        let earliest = Vec.filled<u64>(n_vertices, 0)
+        let latest = Vec.filled<u64>(n_vertices, 0)
+        let earliest_has = Vec.filled<u8>(n_vertices, 0)
+        let latest_has = Vec.filled<u8>(n_vertices, 0)
+        for c in state.face_order.view_of() {
+            let opts = sp_options(state.faces.view_of(), state.loops.view_of(), c)
+            if opts.len() == 0 {
+                fail Error { message: "No compatible polygon at $c" }
+            }
+            for lid in opts.view_of() {
+                for m in state.loops[lid].mids.view_of() {
+                    if m >= n_vertices {
+                        fail Error { message: "Invalid subdivision blocks" }
+                    }
+                    if earliest_has[m] == 0 {
+                        earliest[m] = c
+                        earliest_has[m] = 1
+                    }
+                    if latest_has[m] == 0 {
+                        let all = true
+                        for other in opts.view_of() {
+                            if !state.loops[other].mids.contains(m) { all = false }
+                        }
+                        if all {
+                            latest[m] = c
+                            latest_has[m] = 1
+                        }
+                    }
+                }
+            }
+        }
+        let low: u64 = 0
+        let high: Option<u64> = .None
+        for m in ordered.view_of() {
+            if earliest_has[m] == 0 {
+                fail Error { message: "No compatible edge at $m" }
+            }
+            if earliest[m] > low { low = earliest[m] }
+            let used = sp_uses(state.faces.view_of(), state.loops.view_of(),
+                               state.choices, state.edges.view_of(), m)
+            for lid in used.view_of() {
+                if state.loops[lid].center < low {
+                    state.loops[lid].rejected = true
+                }
+            }
+        }
+        let oi = ordered.len()
+        while oi > 0 {
+            oi -= 1
+            let m = ordered[oi]
+            if latest_has[m] == 0 {
+                continue
+            }
+            match high {
+                .None => high = .Some(latest[m]),
+                .Some(h) => if latest[m] < h { high = .Some(latest[m]) },
+            }
+            let used = sp_uses(state.faces.view_of(), state.loops.view_of(),
+                               state.choices, state.edges.view_of(), m)
+            let early = Vec.new<u64>()
+            for lid in used.view_of() {
+                let center = state.loops[lid].center
+                let within = match high {
+                    .None => true,
+                    .Some(h) => center <= h,
+                }
+                if within && !early.contains(center) { early.push(center) }
+            }
+            if early.len() == 1 {
+                let opts = sp_options(state.faces.view_of(), state.loops.view_of(), early[0])
+                for lid in opts.view_of() {
+                    if !state.loops[lid].mids.contains(m) {
+                        state.loops[lid].rejected = true
+                    }
+                }
+            }
+        }
+        let now = sp_count_live(state.loops.view_of())
+        if !(now < size) { break }
+        size = now
+    }
+    let result = Vec.with_capacity<Polygon>(state.face_order.len())
+    for c in state.face_order.view_of() {
+        let opts = sp_options(state.faces.view_of(), state.loops.view_of(), c)
+        if opts.len() == 0 {
+            fail Error { message: "Ambiguous solution at $c" }
+        }
+        let sorted = opts.clone()
+        sorted.sort_by { a, b =>
+            let ca = state.loops[a].cost
+            let cb = state.loops[b].cost
+            if ca < cb { .Less } else if ca > cb { .Greater } else { .Equal }
+        }
+        let first = sorted[0]
+        if sorted.len() > 1 && state.loops[first].cost == state.loops[sorted[1]].cost {
+            fail Error { message: "Ambiguous solution at $c" }
+        }
+        result.push(Polygon {
+            center: c,
+            corners: state.loops[first].corners.clone(),
+            mids: state.loops[first].mids.clone(),
+        })
+    }
+    result
+}
+
+priv fn sp_reverse_at(mut loops: Vec<Polygon>, idx: u64) {
+    let corners = loops[idx].corners.clone()
+    let reversed = Vec.with_capacity<u64>(corners.len())
+    if corners.len() > 0 {
+        reversed.push(corners[0])
+        let k = corners.len()
+        while k > 1 {
+            k -= 1
+            reversed.push(corners[k])
+        }
+    }
+    loops[idx].corners = reversed
+    let mids = loops[idx].mids.clone()
+    let n = mids.len()
+    let out = Vec.with_capacity<u64>(n)
+    let k: u64 = n
+    while k > 0 {
+        k -= 1
+        out.push(mids[k])
+    }
+    loops[idx].mids = out
+}
+
+pub fn orient(p: [f64], move loops: Vec<Polygon>) -> Vec<Polygon> fails { Error } {
+    if loops.len() == 0 {
+        fail Error { message: "Disconnected or empty subdivision" }
+    }
+    if p.len() % 3 != 0 {
+        fail Error { message: "Invalid subdivision blocks" }
+    }
+    let n_points = p.len() / 3
+    for poly in loops.view_of() {
+        if poly.corners.len() != poly.mids.len() || poly.corners.len() < 3 {
+            fail Error { message: "Invalid subdivision blocks" }
+        }
+        let corner_seen = Set.new<u64>()
+        for c in poly.corners.view_of() {
+            if c >= n_points || !corner_seen.insert(c) {
+                fail Error { message: "Invalid subdivision blocks" }
+            }
+        }
+        let mid_seen = Set.new<u64>()
+        for m in poly.mids.view_of() {
+            if !mid_seen.insert(m) {
+                fail Error { message: "Invalid subdivision blocks" }
+            }
+        }
+    }
+    let incident_keys = Vec.new<u64>()
+    let incident_lists = Vec.new<Vec<u64>>()
+    for li in 0..loops.len() {
+        let mids = loops[li].mids.clone()
+        for m in mids.view_of() {
+            let at: u64 = 0
+            let found = false
+            for ki in 0..incident_keys.len() {
+                if incident_keys[ki] == m { at = ki; found = true }
+            }
+            if !found {
+                at = incident_keys.len()
+                incident_keys.push(m)
+                incident_lists.push(Vec.new<u64>())
+            }
+            incident_lists[at].push(li)
+        }
+    }
+    let queue = Vec.with_capacity<u64>(loops.len())
+    queue.push(0)
+    let seen = Set.new<u64>()
+    seen.insert(0)
+    let volume: f64 = 0.0
+    let qi: u64 = 0
+    while qi < queue.len() {
+        let face = queue[qi]
+        qi += 1
+        let corners = loops[face].corners.clone()
+        let mids = loops[face].mids.clone()
+        for k in 0..mids.len() {
+            let m = mids[k]
+            let list_idx: u64 = 0
+            let found = false
+            for ki in 0..incident_keys.len() {
+                if incident_keys[ki] == m { list_idx = ki; found = true }
+            }
+            if !found || incident_lists[list_idx].len() != 2 {
+                fail Error { message: "Unpaired midpoint $m" }
+            }
+            let pair = incident_lists[list_idx]
+            let other = if pair[0] == face { pair[1] } else { pair[0] }
+            if !seen.contains(other) {
+                let j_opt = sp_index_of(loops[other].mids.view_of(), m)
+                match j_opt {
+                    .None => fail Error { message: "Unpaired midpoint $m" },
+                    .Some(j0) => {
+                        if loops[other].corners[j0] == corners[k] {
+                            sp_reverse_at(mut loops, other)
+                        }
+                    }
+                }
+                queue.push(other)
+                seen.insert(other)
+            }
+            let j = match sp_index_of(loops[other].mids.view_of(), m) {
+                .Some(j1) => j1,
+                .None => fail Error { message: "Unpaired midpoint $m" },
+            }
+            let next_k = (k + 1) % mids.len()
+            let next_j = (j + 1) % loops[other].mids.len()
+            if loops[other].corners[j] != corners[next_k] ||
+               loops[other].corners[next_j] != corners[k] {
+                fail Error { message: "Conflicting edge $m" }
+            }
+        }
+        let a = 3 * corners[0]
+        let k2: u64 = 2
+        while k2 < corners.len() {
+            let b = 3 * corners[k2 - 1]
+            let c = 3 * corners[k2]
+            volume += p[a] * (p[b + 1] * p[c + 2] - p[b + 2] * p[c + 1]) +
+                p[a + 1] * (p[b + 2] * p[c] - p[b] * p[c + 2]) +
+                p[a + 2] * (p[b] * p[c + 1] - p[b + 1] * p[c])
+            k2 += 1
+        }
+    }
+    if seen.len() != loops.len() || volume == 0.0 || volume.is_nan() {
+        fail Error { message: "Disconnected or empty subdivision" }
+    }
+    if volume < 0.0 {
+        for li in 0..loops.len() {
+            sp_reverse_at(mut loops, li)
+        }
+    }
+    loops
+}
+
+priv fn sp_concat(a: [u64], b: [u64]) -> Vec<u64> {
+    let out = Vec.with_capacity<u64>(a.len() + b.len())
+    for x in a { out.push(x) }
+    for x in b { out.push(x) }
+    out
+}
+
+pub fn spatial_parents(p: [f64], counts: [f64]) -> Vec<Polygon> fails { Error } {
+    let valid = counts.len() == 6
+    if valid {
+        let sum: f64 = 0.0
+        for c in counts {
+            if !c.is_finite() || c != c.trunc() || c <= 0.0 || c > 9007199254740991.0 {
+                valid = false
+            }
+            sum += c
+        }
+        if sum * 3.0 != p.len().to_f64() { valid = false }
+    }
+    if valid {
+        for v in p {
+            if !v.is_finite() { valid = false }
+        }
+    }
+    if !valid {
+        fail Error { message: "Invalid subdivision blocks" }
+    }
+    let groups = Vec.with_capacity<Vec<u64>>(6)
+    let cursor: u64 = 0
+    for c in counts {
+        let g = Vec.with_capacity<u64>(c.to_u64())
+        let n = c.to_u64()
+        for _ in 0..n {
+            g.push(cursor)
+            cursor += 1
+        }
+        groups.push(g)
+    }
+    let v = sp_concat(groups[0].view_of(), groups[3].view_of())
+    let e = sp_concat(groups[1].view_of(), groups[4].view_of())
+    let c = sp_concat(groups[2].view_of(), groups[5].view_of())
+    let body_start = groups[4][0]
+    let state = sp_edge_choices(p, v.view_of(), e.view_of(), body_start)
+    let faces = sp_polygons(p, c.view_of(), state)
+    let regions = Vec.with_capacity<SpatialRegion>(2)
+    regions.push(SpatialRegion {
+        vertices: groups[0].clone(), mids: groups[1].clone(), centers: groups[2].clone(),
+    })
+    regions.push(SpatialRegion {
+        vertices: groups[3].clone(), mids: groups[4].clone(), centers: groups[5].clone(),
+    })
+    let constrained = sp_constrain(p, mut faces, regions.view_of())?
+    orient(p, move constrained)?
+}

@@ -1,0 +1,70 @@
+// Port of src/motion/prompted.js
+namespace humanoit.motioncapture
+
+priv fn prompt_input() -> PromptStatusInput {
+    PromptStatusInput {
+        own: .Some(true), hostname: "localhost",
+        local_error: false,
+        local_response: .Some(PromptHttpResponse { status: 200, content_type: .Some("application/json"), body: .Some("{\"ready\":true,\"error\":null}") }),
+        ensure_error: false, ensure_result: true, remote_error: false,
+        remote_response: .None, companion_connection: true, companion_motion: true,
+    }
+}
+
+test "prompt status reads local and companion states without opening a connection" {
+    assert prompt_local_host("localhost") && prompt_local_host("127.0.0.1") && prompt_local_host("[::1]")
+    assert !prompt_local_host("example.com")
+    let ready = prompt_status(prompt_input())
+    assert ready.state == "ready" && ready.own == .Some(true)
+    let off = prompt_read_response(503, .None)
+    assert off == PromptRead.Off
+    let loading = prompt_read_response(504, .Some("{}"))
+    assert loading == PromptRead.Loading
+    let failed = prompt_read_response(500, .Some("{\"error\":\"busy\"}"))
+    assert failed == PromptRead.Failed { error: "busy" }
+    let invalid = prompt_read_response(500, .Some("{}"))
+    assert invalid == PromptRead.Invalid
+    let bad_ready = prompt_read_response(200, .Some("{\"ready\":\"yes\"}"))
+    assert bad_ready == PromptRead.Invalid
+    let bad_error = prompt_read_response(200, .Some("{\"ready\":true,\"error\":3}"))
+    assert bad_error == PromptRead.Invalid
+    let waiting = prompt_read_response(200, .Some("{\"ready\":false,\"error\":null}"))
+    assert waiting == PromptRead.Loading
+    let fallback = prompt_read_response(200, .Some("{\"ready\":false,\"error\":\"cold\"}"))
+    assert fallback == PromptRead.Failed { error: "cold" }
+    let detached = prompt_input()
+    detached.local_response = .Some(PromptHttpResponse { status: 404, content_type: .Some("text/html"), body: .None })
+    detached.ensure_result = true
+    detached.remote_response = .Some(PromptHttpResponse { status: 200, content_type: .Some("application/json"), body: .Some("{\"ready\":false}") })
+    let remote = prompt_status(detached)
+    assert remote.state == "loading"
+}
+
+test "prompt errors map to lost, connect, update and stopped states" {
+    let lost = prompt_input()
+    lost.local_error = true
+    let res = prompt_status(lost)
+    assert res.state == "lost"
+    let connect = PromptStatusInput {
+        own: .Some(false), hostname: "example.com", local_error: false, local_response: .None,
+        ensure_error: false, ensure_result: false, remote_error: false, remote_response: .None,
+        companion_connection: false, companion_motion: false,
+    }
+    assert prompt_status(connect).state == "connect"
+    let update = PromptStatusInput {
+        own: .Some(false), hostname: "example.com", local_error: false, local_response: .None,
+        ensure_error: false, ensure_result: false, remote_error: false, remote_response: .None,
+        companion_connection: true, companion_motion: false,
+    }
+    assert prompt_status(update).state == "update"
+    let request = prompt_motion_request("wave", 2.5)
+    assert request.contains("\"prompt\":\"wave\"") && request.contains("\"seconds\":2.5")
+    let payload = make_motion("wave", 2.5, 200, .None, .Some([103, 108, 84, 70, 0]), false)?
+    assert payload.bytes.len() == 5 && payload.request_json.contains("wave")
+    let provider_error = try { let _ = make_motion("wave", 2.5, 422, .Some("{\"error\":\"nope\"}"), .None, false)?; false } catch { err => { let _ = err; true } }
+    assert provider_error
+    let stopped = try { let _ = make_motion("wave", 2.5, 200, .None, .None, true)?; false } catch { err => { let _ = err; true } }
+    assert stopped
+    let not_glb = try { let _ = make_motion("wave", 2.5, 200, .None, .Some([1, 2, 3, 4]), false)?; false } catch { err => { let _ = err; true } }
+    assert not_glb
+}

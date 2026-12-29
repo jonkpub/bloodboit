@@ -1,0 +1,213 @@
+// Port of src/dynamics/calf-volume.js
+namespace humanoit.calf
+
+@derive(Copy, std.Json)
+pub struct VolumeProbe {
+    pub angle: f64 = 0.0
+    pub t: f64 = 0.63
+    pub radius: f64 = 0.027
+    pub force: Option<f64> = .None
+    pub depth: Option<f64> = .None
+}
+
+@derive(Copy, std.Json)
+pub struct VolumeSpace {
+    pub up: Vec3
+    pub front: Vec3
+    pub out: Vec3
+    pub ankle: Vec3
+    pub length: f64
+}
+
+pub struct VolumePrevious {
+    pub displacement: Vec<f64>
+    pub velocity: Vec<f64>
+    pub contact: ContactReport
+}
+
+pub struct VolumeInput {
+    pub stiffness: f64 = 1.0
+    pub has_previous: bool = false
+    pub previous: VolumePrevious
+    pub dt: f64 = 0.0
+    pub has_probe: bool = false
+    pub probe: VolumeProbe
+    pub obstacles: Vec<Obstacle> = []
+    pub acceleration: Vec3 = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    pub iterations: u64 = 45
+}
+
+pub fn empty_volume_previous() -> VolumePrevious {
+    VolumePrevious { displacement: [], velocity: [], contact: empty_contact_report() }
+}
+
+pub fn empty_volume_input() -> VolumeInput {
+    VolumeInput {
+        stiffness: 1.0, has_previous: false, previous: empty_volume_previous(),
+        dt: 0.0, has_probe: false, probe: VolumeProbe {}, obstacles: [],
+        acceleration: Vec3 { x: 0.0, y: 0.0, z: 0.0 }, iterations: 45,
+    }
+}
+
+pub struct VolumePoint {
+    pub k: u64
+    pub ids: Vec<u64>
+    pub w: Vec<f64>
+    pub area: f64
+    pub p: Vec3
+}
+
+pub struct CalfVolume {
+    pub core: Vec<Sec4>
+    pub cage: Cage
+    pub mesh: TissueMesh
+    pub points: Vec<VolumePoint>
+    pub sides: u64
+    pub rows: u64
+    pub rings: u64
+}
+
+pub struct VolumeSolution {
+    pub tissue: TissueSolution
+    pub peak: f64
+}
+
+pub fn calf_volume_new(
+    input: CageInput,
+    leg_points: [SurfacePoint]
+) -> Option<CalfVolume> {
+    let core = input.core.clone()
+    let shape = (try sample_cage(input)).ok() ?? return .None
+    let cage = build_cage(shape)
+    let grid = cage_grid(cage.sides, cage.rows, cage.rings)
+    let mesh = (try build_tissue_mesh(cage.nodes, cage.cells)).ok() ?? return .None
+    let points: Vec<VolumePoint> = []
+    let idx: u64 = 0
+    while idx < leg_points.len() {
+        let pt = leg_points[idx]
+        let embedded = cage_embed(grid, pt.t, pt.a, pt.b)
+        points.push(VolumePoint {
+            k: pt.k, ids: embedded.0, w: embedded.1,
+            area: pt.flux.abs() / 6.0,
+            p: Vec3 { x: 0.0, y: 0.0, z: 0.0 },
+        })
+        idx += 1
+    }
+    .Some(CalfVolume {
+        core, sides: cage.sides, rows: cage.rows, rings: cage.rings, cage, mesh, points,
+    })
+}
+
+priv fn volume_fixed(nodes: [CageNode]) -> Vec<bool> {
+    let out = Vec.filled<bool>(nodes.len(), false)
+    let i: u64 = 0
+    while i < nodes.len() {
+        out[i] = nodes[i].fixed
+        i += 1
+    }
+    out
+}
+
+pub fn volume_simulate(
+    mut volume: CalfVolume,
+    mut positions: [f64],
+    space: VolumeSpace,
+    fibres: [FibreActivity],
+    input: VolumeInput
+) -> VolumeSolution fails { ContactError } {
+    let pi: u64 = 0
+    while pi < volume.points.len() {
+        let k = volume.points[pi].k
+        let x = positions[k] - space.ankle.x
+        let y = positions[k + 1] - space.ankle.y
+        let z = positions[k + 2] - space.ankle.z
+        volume.points[pi].p = Vec3 {
+            x: x * space.out.x + y * space.out.y + z * space.out.z,
+            y: x * space.up.x + y * space.up.y + z * space.up.z,
+            z: x * space.front.x + y * space.front.y + z * space.front.z,
+        }
+        pi += 1
+    }
+    let activity = tissue_activity(fibres)
+    let weights: Vec<Vec<f64>> = []
+    for node in volume.cage.nodes {
+        weights.push(node.weights.clone())
+    }
+    let drive = regional_drive(weights, activity.0, activity.1)
+    let probe_input: Option<ProbeInput> = .None
+    if input.has_probe {
+        let p = input.probe
+        let sec = section_at(volume.core, p.t)
+        probe_input = .Some(ProbeInput {
+            origin: Vec3 { x: sec.cx, y: p.t * space.length, z: sec.cz },
+            axis: Vec3 { x: p.angle.sin(), y: 0.0, z: -p.angle.cos() },
+            radius: p.radius, force: p.force, depth: p.depth,
+        })
+    }
+    let contact_points: Vec<ContactPoint> = []
+    for point in volume.points {
+        contact_points.push(ContactPoint {
+            p: point.p, k: point.k, ids: point.ids.clone(),
+            w: point.w.clone(), area: point.area,
+        })
+    }
+    let has_contact = probe_input.is_some() || input.obstacles.len() > 0
+    let contact_model = empty_contact_model()
+    if has_contact {
+        let previous = if input.has_previous {
+            ContactPrevious {
+                has: true,
+                depth: input.previous.contact.depth,
+                patches: input.previous.contact.patches.clone(),
+            }
+        } else {
+            empty_contact_previous()
+        }
+        contact_model = bind_contact(contact_points, volume.mesh.rest.len(), probe_input, input.obstacles, previous)?
+    }
+    let fixed = volume_fixed(volume.cage.nodes)
+    let solution = tissue_solve(mut volume.mesh, fixed, TissueSolveInput {
+        strain: drive.0, activation: drive.1, stiffness: input.stiffness,
+        has_contact, contact: contact_model.clone(),
+        has_previous: input.has_previous,
+        previous: TissuePrevious {
+            displacement: input.previous.displacement.clone(),
+            velocity: input.previous.velocity.clone(),
+        },
+        dt: input.dt, iterations: input.iterations,
+        acceleration: (input.acceleration.x, input.acceleration.y, input.acceleration.z),
+    })
+    let disp = solution.displacement.clone()
+    let depth = solution.contact.depth
+    let peak = 0.0
+    let idx: u64 = 0
+    while idx < volume.points.len() {
+        let point = volume.points[idx].clone()
+        let a = 0.0
+        let b = 0.0
+        let c = 0.0
+        let i: u64 = 0
+        while i < 4 {
+            let l = point.ids[i]
+            let w = point.w[i]
+            a += w * disp[l]
+            b += w * disp[l + 1]
+            c += w * disp[l + 2]
+            i += 1
+        }
+        if has_contact {
+            let q = contact_surface(contact_model.clone(), point.p, a, b, c, depth)
+            a = q.0
+            b = q.1
+            c = q.2
+        }
+        let magnitude = (a * a + b * b + c * c).sqrt()
+        if magnitude > peak { peak = magnitude }
+        let k = point.k
+        positions[k] += space.out.x * a + space.up.x * b + space.front.x * c
+        positions[k + 1] += space.out.y * a + space.up.y * b + space.front.y * c
+        positions[k + 2] += space.out.z * a + space.up.z * b + space.front.z * c
+        idx += 1
+    }
+    VolumeSolution { tissue: solution, peak }
+}

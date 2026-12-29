@@ -1,0 +1,224 @@
+// Port of src/dynamics/calf-material.js
+namespace humanoit.calf
+
+pub struct MaterialPlane {
+    pub a: u64
+    pub b: u64
+    pub c: u64
+    pub d: u64
+    pub uv0: f64
+    pub uv1: f64
+}
+
+pub struct MaterialStep {
+    pub a: u64
+    pub b: u64
+    pub c: u64
+    pub d: u64
+    pub label: u64
+    pub volume: f64
+    pub inv: f64
+    pub bulk: f64
+    pub plane: i64
+}
+
+pub struct MaterialReport {
+    pub peak: f64
+    pub mean: f64
+    pub slip: f64
+    pub min_j: f64
+    pub max_j: f64
+    pub volume_ratio: (f64, f64, f64)
+    pub magnitude: f64
+    pub sliding: Vec<f64> = []
+    pub pressures: Vec<f64> = []
+    pub positions: Vec<f64> = []
+}
+
+pub struct CalfMaterial {
+    pub planes: Vec<MaterialPlane>
+    pub steps: Vec<MaterialStep>
+    pub rest: Vec<f64>
+    pub modes: Vec<Vec<f64>>
+    pub free: Vec<i64>
+    pub positions: Vec<f64>
+    pub offsets: Vec<f64>
+    pub uv: Vec<f64>
+    pub initial: (f64, f64, f64)
+    pub details: bool
+}
+
+priv fn chord_uv(p: [f64], a: u64, b: u64, c: u64, d: u64, mut uv: [f64]) {
+    let x = p[b] - p[a]
+    let y = p[b + 1] - p[a + 1]
+    let z = p[b + 2] - p[a + 2]
+    let u = p[c] - p[a]
+    let v = p[c + 1] - p[a + 1]
+    let w = p[c + 2] - p[a + 2]
+    let l = p[d] - p[a]
+    let m = p[d + 1] - p[a + 1]
+    let n = p[d + 2] - p[a + 2]
+    let r = x * x + y * y + z * z
+    let dot = (x * u + y * v + z * w) / r
+    u -= dot * x
+    v -= dot * y
+    w -= dot * z
+    uv[0] = (x * l + y * m + z * n) / r.sqrt()
+    uv[1] = (u * l + v * m + w * n) / (u * u + v * v + w * w).sqrt()
+}
+
+pub fn calf_material(cage: Cage, fit: CalfFit) -> CalfMaterial {
+    let grid = cage_grid(cage.sides, cage.rows, cage.rings)
+    let rest = fit.rest.clone()
+    let planes: Vec<MaterialPlane> = []
+    let uv = Vec.filled<f64>(2, 0.0)
+    let j: u64 = 0
+    while j < cage.rows {
+        let i: u64 = 0
+        while i < cage.sides {
+            let a = 3 * cage_node(grid, j, i, 2)
+            let b = 3 * cage_node(grid, j, i + 1, 2)
+            let c = 3 * cage_node(grid, j + 1, i, 2)
+            let d = 3 * cage_node(grid, j, i, 3)
+            chord_uv(rest, a, b, c, d, mut uv)
+            planes.push(MaterialPlane { a, b, c, d, uv0: uv[0], uv1: uv[1] })
+            i += 1
+        }
+        j += 1
+    }
+    let initial: (f64, f64, f64) = (0.0, 0.0, 0.0)
+    let steps: Vec<MaterialStep> = []
+    let plane: i64 = -1
+    let idx: u64 = 0
+    while idx < cage.cells.len() {
+        let cell = cage.cells[idx]
+        let a = 3 * cell.ids.0
+        let b = 3 * cell.ids.1
+        let c = 3 * cell.ids.2
+        let d = 3 * cell.ids.3
+        let label: u64 = if cell.glide { 1 } else if cell.cover { 2 } else { 0 }
+        if cell.glide && idx % 6 == 0 { plane += 1 }
+        let det = determinant(rest, a, b, c, d)
+        let volume = det.abs() / 6.0
+        let bulk = volume * (if cell.glide { 38000.0 } else if cell.cover { 62000.0 } else { 105000.0 })
+        if label == 0 { initial.0 += volume }
+        else if label == 1 { initial.1 += volume }
+        else { initial.2 += volume }
+        steps.push(MaterialStep {
+            a, b, c, d, label, volume, inv: 1.0 / det, bulk,
+            plane: if cell.glide { plane } else { -1 },
+        })
+        idx += 1
+    }
+    let p = rest.clone()
+    let offsets = if fit.modes.len() > 0 { Vec.filled<f64>(fit.modes[0].len(), 0.0) } else { [] }
+    CalfMaterial {
+        planes, steps, rest, modes: fit.modes.clone(), free: fit.free.clone(), positions: p,
+        offsets, uv, initial, details: false,
+    }
+}
+
+pub fn material_expand(mut m: CalfMaterial, q: [f64]) -> f64 {
+    for v in mut m.offsets { v = 0.0 }
+    let k: u64 = 0
+    while k < q.len() {
+        let a = m.modes[k]
+        let has_b = k + 1 < m.modes.len()
+        let b = if has_b { m.modes[k + 1] } else { a }
+        let u = q[k]
+        let v = if k + 1 < q.len() { q[k + 1] } else { 0.0 }
+        let j: u64 = 0
+        while j < m.offsets.len() {
+            m.offsets[j] = m.offsets[j] + u * a[j] + v * b[j]
+            j += 1
+        }
+        k += 2
+    }
+    let magnitude = 0.0
+    let nodes = m.free.len()
+    let i: u64 = 0
+    while i < nodes {
+        let j = m.free[i]
+        if j >= 0 {
+            let ju = j.to_u64()
+            let x = m.offsets[ju]
+            let y = m.offsets[ju + 1]
+            let z = m.offsets[ju + 2]
+            m.positions[3 * i] = m.rest[3 * i] + x
+            m.positions[3 * i + 1] = m.rest[3 * i + 1] + y
+            m.positions[3 * i + 2] = m.rest[3 * i + 2] + z
+            let sq = x * x + y * y + z * z
+            if sq > magnitude { magnitude = sq }
+        }
+        i += 1
+    }
+    magnitude.sqrt()
+}
+
+pub fn material_inspect(mut m: CalfMaterial, q: [f64], details: bool) -> MaterialReport {
+    let magnitude = material_expand(mut m, q)
+    let volumes: (f64, f64, f64) = (0.0, 0.0, 0.0)
+    let pressures = if details { Vec.filled<f64>(m.planes.len(), 0.0) } else { [] }
+    let sliding = if details { Vec.filled<f64>(m.planes.len(), 0.0) } else { [] }
+    let slip = 0.0
+    let peak = 0.0
+    let squeeze = 0.0
+    let min_j = std.f64.INFINITY
+    let max_j = 0.0
+    let pressure = 0.0
+    let size = 0.0
+    let i: u64 = 0
+    while i < m.steps.len() {
+        let step = m.steps[i]
+        let det = determinant(m.positions, step.a, step.b, step.c, step.d) * step.inv
+        if det < min_j { min_j = det }
+        if det > max_j { max_j = det }
+        if step.label == 0 { volumes.0 += step.volume * det }
+        else if step.label == 1 { volumes.1 += step.volume * det }
+        else { volumes.2 += step.volume * det }
+        if step.plane >= 0 {
+            let d = if det < 0.01 { 0.01 } else { det }
+            pressure -= 0.001 * step.bulk * d.ln() / d
+            size += step.volume
+            if i % 6 == 5 {
+                let plane = step.plane.to_u64()
+                let mean_pressure = pressure / size
+                if details { pressures[plane] = mean_pressure }
+                if mean_pressure > peak { peak = mean_pressure }
+                if pressure > 0.0 { squeeze += pressure }
+                pressure = 0.0
+                size = 0.0
+                let face = m.planes[plane]
+                chord_uv(m.positions, face.a, face.b, face.c, face.d, mut m.uv)
+                let x = m.uv[0] - face.uv0
+                let y = m.uv[1] - face.uv1
+                let sq = x * x + y * y
+                if sq > slip { slip = sq }
+                if details { sliding[plane] = sq.sqrt() }
+            }
+        }
+        i += 1
+    }
+    // A cage without a glide layer has no pressure or volume change there.
+    let r0 = if m.initial.0 > 0.0 { volumes.0 / m.initial.0 } else { 1.0 }
+    let r1 = if m.initial.1 > 0.0 { volumes.1 / m.initial.1 } else { 1.0 }
+    let r2 = if m.initial.2 > 0.0 { volumes.2 / m.initial.2 } else { 1.0 }
+    let report = MaterialReport {
+        peak,
+        mean: if m.initial.1 > 0.0 { squeeze / m.initial.1 } else { 0.0 },
+        slip: slip.sqrt(),
+        min_j,
+        max_j,
+        volume_ratio: (r0, r1, r2),
+        magnitude,
+        sliding: if details { sliding } else { [] },
+        pressures: if details { pressures } else { [] },
+        positions: if details { m.positions.clone() } else { [] },
+    }
+    if !details {
+        report.sliding = []
+        report.pressures = []
+        report.positions = []
+    }
+    report
+}

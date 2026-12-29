@@ -1,0 +1,243 @@
+// Port of src/posing/index.js
+namespace humanoit.ik
+
+priv fn poser_names() -> Vec<str> {
+    let names: Vec<str> = ["root", "pelvis", "thigh_l"]
+    for template in templates() {
+        for (name, _) in template_rotations(template) {
+            if !names.contains(name) { names.push(name.clone()) }
+        }
+    }
+    names
+}
+
+priv fn poser_parents() -> Vec<i64> {
+    let names = poser_names()
+    let parents: Vec<i64> = Vec.with_capacity<i64>(names.len())
+    for i in 0..names.len() {
+        if i == 0 { parents.push(-1) }
+        else if i == 1 { parents.push(0) }
+        else if i == 2 { parents.push(1) }
+        else { parents.push(0) }
+    }
+    parents
+}
+
+priv fn poser_data() -> PoserData {
+    let anchor: Vec<f64> = [0.1, 0.5, 0.0, 0.2, 0.5, 0.0]
+    let offsets: Vec<u32> = [0, 1, 2]
+    let ids: Vec<u16> = [1, 2]
+    let weights: Vec<f32> = [1.0, 1.0]
+    PoserData.new(poser_names(), poser_parents(), Vec.new(), anchor, offsets, ids, weights)
+}
+
+priv fn poser_rest() -> PoseRest {
+    let names = poser_names()
+    let n = names.len()
+    let joints: Vec<f64> = Vec.filled<f64>(3 * n, 0.0)
+    joints[4] = 1.0
+    joints[6] = 0.5
+    joints[7] = 1.0
+    let rotations: Vec<f64> = Vec.filled<f64>(4 * n, 0.0)
+    for i in 0..n { rotations[4 * i + 3] = 1.0 }
+    let positions: Vec<f64> = [0.1, 0.5, 0.0, 0.2, 0.5, 0.0]
+    PoseRest.new(joints, rotations, positions)
+}
+
+priv fn poser_close(a: f32, b: f64) -> bool {
+    (a.to_f64() - b).abs() < 1e-5
+}
+
+priv fn test_corrective(mut d: [f64], mut q: [Quat], globals: [f64], enabled: bool, balanced: bool) -> bool {
+    let _ = d
+    let _ = globals
+    if enabled {
+        q[0] = Quat.set_from_axis_angle(Vec3.new(0.0, 0.0, 1.0), 3.141592653589793 / 2.0)
+    }
+    balanced
+}
+
+priv fn test_place_arms(positions: [f32], joints: [f32], mut control: [f64]) -> bool {
+    let _ = positions
+    let _ = joints
+    if control.len() > 0 { control[0] += 0.0 }
+    false
+}
+
+priv fn test_relief(mut positions: [f32], palette: [f64], control: [f64]) {
+    let _ = palette
+    let _ = control
+    positions[1] = positions[1] + 0.5f32
+}
+
+test "poser: fast rest path copies buffers, grounds, and rejects unknown poses" {
+    let poser = create_poser(poser_data(), .None, .None)?
+    let rest = poser_rest()
+    let result = match poser.pose(rest, "a", PoserOptions.new()) {
+        .Ok(value) => value,
+        .Err(_) => { assert false; return },
+    }
+    assert result.skin_matrices.is_none() && result.local_trs.is_none()
+    for v in result.pose_euler { assert v == 0.0 }
+    assert result.positions.len() == 6 && result.joints.len() == 3 * poser_names().len() && result.rotations.len() == 4 * poser_names().len()
+    assert poser_close(result.positions[1], 0.0) && poser_close(result.positions[4], 0.0)
+    assert poser_close(result.joints[1], -0.5) && poser_close(result.joints[4], 0.5)
+    assert poser_close(result.joints[7], 0.5)
+    let skin = match result.skin {
+        .Some(value) => value,
+        .None => { assert false; return },
+    }
+    assert skin.offsets == [0u32, 1, 2] && skin.joint_ids == [1u16, 2]
+    assert skin.weights == [1.0f32, 1.0]
+    match poser.pose(rest, "mouse", PoserOptions.new()) {
+        .Err(.UnknownPose(name)) => assert name == "mouse",
+        _ => assert false,
+    }
+}
+
+test "poser: manual angle drives FK, grounding can be disabled and local TRS is captured" {
+    let poser = create_poser(poser_data(), .None, .None)?
+    let rest = poser_rest()
+    let options = PoserOptions.new()
+    options.angles = .Some([("pelvis", [0.0, 0.0, 90.0])])
+    options.ground = false
+    options.capture_local = true
+    let result = match poser.pose(rest, "a", options) {
+        .Ok(value) => value,
+        .Err(_) => { assert false; return },
+    }
+    assert poser_close(result.joints[3], 0.0)
+    assert poser_close(result.joints[4], 1.0)
+    assert (result.joints[6].to_f64()).abs() < 1e-5
+    assert poser_close(result.joints[7], 1.5)
+    let pole = 0.7071067811865476
+    assert (result.rotations[6].to_f64() - pole).abs() < 1e-5
+    assert (result.rotations[7].to_f64() - pole).abs() < 1e-5
+    assert (result.pose_euler[5] - 3.141592653589793 / 2.0).abs() < 1e-9
+    assert result.skin_matrices.is_some()
+    assert result.local_trs.is_some()
+    let local = result.local_trs ?? Vec.new()
+    assert local.len() == 10 * poser_names().len()
+}
+
+test "poser: pose skin coefficients follow globals, cache, truncate and reject bad globals" {
+    let data = poser_data()
+    let offsets: Vec<u32> = [0, 2, 3]
+    let ids: Vec<u16> = [0, 1, 2]
+    let coefficients: Vec<f32> = Vec.filled<f32>(48, 0.0)
+    coefficients[0] = 0.8
+    coefficients[1] = 0.1
+    coefficients[16] = 0.2
+    coefficients[17] = 0.05
+    coefficients[32] = 1.0
+    data.pose_skin = .Some(SkinTable { offsets, joint_ids: ids, coefficients, predictor: .None })
+    let poser = create_poser(data, .None, .None)?
+    let rest = poser_rest()
+    let zero_globals: Vec<f64> = Vec.filled<f64>(15, 0.0)
+    rest.globals = zero_globals.clone()
+    let options = PoserOptions.new()
+    let first = match poser.pose(rest, "a", options) {
+        .Ok(value) => value,
+        .Err(_) => { assert false; return },
+    }
+    let skin = first.skin ?? SkinWeights.empty(0)
+    assert skin.offsets == [0u32, 2, 3]
+    assert skin.joint_ids == [0u16, 1, 2]
+    assert (skin.weights[0].to_f64() - 0.8).abs() < 1e-5
+    assert (skin.weights[1].to_f64() - 0.2).abs() < 1e-5
+    assert skin.weights[2].to_f64() == 1.0
+
+    let cached = match poser.pose(rest, "a", PoserOptions.new()) {
+        .Ok(value) => value,
+        .Err(_) => { assert false; return },
+    }
+    let cached_skin = cached.skin ?? SkinWeights.empty(0)
+    assert cached_skin.weights[0] == skin.weights[0]
+
+    let changed = poser_rest()
+    let one_globals: Vec<f64> = Vec.filled<f64>(15, 0.0)
+    one_globals[0] = 1.0
+    changed.globals = one_globals
+    let next = match poser.pose(changed, "a", PoserOptions.new()) {
+        .Ok(value) => value,
+        .Err(_) => { assert false; return },
+    }
+    let next_skin = next.skin ?? SkinWeights.empty(0)
+    // j0 = 0.9, j1 = 0.25 -> normalized 0.7826087 and 0.2173913
+    assert (next_skin.weights[0].to_f64() - 0.7826087).abs() < 1e-5
+    assert (next_skin.weights[1].to_f64() - 0.2173913).abs() < 1e-5
+
+    let bad = poser_rest()
+    bad.globals = Vec.filled<f64>(14, 0.0)
+    match poser.pose(bad, "a", PoserOptions.new()) {
+        .Err(.GlobalsLength) => {}
+        _ => assert false,
+    }
+    let disabled = PoserOptions.new()
+    disabled.dynamic_skin = false
+    let fallback = match poser.pose(rest, "a", disabled) {
+        .Ok(value) => value,
+        .Err(_) => { assert false; return },
+    }
+    let fallback_skin = fallback.skin ?? SkinWeights.empty(0)
+    assert fallback_skin.weights == [1.0f32, 1.0]
+}
+
+test "poser: injected correctives and clearance hooks preserve error and retry transitions" {
+    let hook = CorrectivesHook { evaluate: test_corrective }
+    let poser = create_poser(poser_data(), .Some(hook), .None)?
+    let rest = poser_rest()
+    let options = PoserOptions.new()
+    options.detail_balanced_shoulders = false
+    match poser.pose(rest, "relaxed", options) {
+        .Err(.CorrectivesFailed) => {}
+        _ => assert false,
+    }
+    let balanced = PoserOptions.new()
+    balanced.detail_balanced_shoulders = true
+    balanced.ground = false
+    let out = match poser.pose(rest, "relaxed", balanced) {
+        .Ok(value) => value,
+        .Err(_) => { assert false; return },
+    }
+    // Corrective rotated the root by +90 degrees around Z.
+    // Root rotation moves thigh_l from [0.5, 1, 0] to [-1, 0.5, 0].
+    assert (out.joints[6].to_f64() + 1.0).abs() < 1e-5
+    assert (out.joints[7].to_f64() - 0.5).abs() < 1e-5
+
+    let clearance = ClearanceHook { place_arms: test_place_arms, relief: test_relief }
+    let relief_poser = create_poser(poser_data(), .None, .Some(clearance))?
+    let rel_options = PoserOptions.new()
+    rel_options.ground = false
+    let rel = match relief_poser.pose(rest, "relaxed", rel_options) {
+        .Ok(value) => value,
+        .Err(_) => { assert false; return },
+    }
+    assert (rel.positions[1].to_f64() - 1.0).abs() < 1e-5
+    let no_relief = PoserOptions.new()
+    no_relief.ground = false
+    no_relief.reference = true
+    let plain = match relief_poser.pose(rest, "relaxed", no_relief) {
+        .Ok(value) => value,
+        .Err(_) => { assert false; return },
+    }
+    assert (plain.positions[1].to_f64() - 0.5).abs() < 1e-5
+}
+
+test "poser: deform blends sparse affine weights" {
+    let skin = SkinWeights {
+        offsets: [0u32, 1],
+        joint_ids: [0u16],
+        weights: [1.0f32],
+    }
+    let matrices: [Mat4; 1] = [Mat4 { e: [
+        1.0, 0.0, 0.0, 0.0,
+        0.0, 1.0, 0.0, 0.0,
+        0.0, 0.0, 1.0, 0.0,
+        1.0, 2.0, 3.0, 1.0,
+    ] }]
+    let src: [f64; 3] = [0.5, -0.5, 2.0]
+    let out: Vec<f32> = Vec.filled<f32>(3, 0.0)
+    deform_skin(skin, matrices, src, mut out)
+    assert poser_close(out[0], 1.5) && poser_close(out[1], 1.5) && poser_close(out[2], 5.0)
+}

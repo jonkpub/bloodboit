@@ -1,0 +1,428 @@
+// Port of src/character/surface-flow.js tests
+namespace humanoit.facemesh
+
+priv fn sft_u32(xs: [f64]) -> Vec<u32> {
+    let v = Vec.with_capacity<u32>(xs.len())
+    for x in xs { v.push(x.to_u32()) }
+    v
+}
+
+priv fn sft_f32(xs: [f64]) -> Vec<f32> {
+    let v = Vec.with_capacity<f32>(xs.len())
+    for x in xs { v.push(x.to_f32()) }
+    v
+}
+
+priv fn sft_f64(xs: [f64]) -> Vec<f64> {
+    let v = Vec.with_capacity<f64>(xs.len())
+    for x in xs { v.push(x) }
+    v
+}
+
+priv fn sft_patch() -> SurfaceFlowInput {
+    let xy: [f64; 24] = [
+        0.0, 1.4, 0.85, 0.7, 0.85, -0.7, 0.0, -1.4, -0.85, -0.7, -0.85, 0.7,
+        0.0, 2.8, 1.7, 1.4, 1.7, -1.4, 0.0, -2.8, -1.7, -1.4, -1.7, 1.4,
+    ]
+    let origin = Vec.with_capacity<f32>(36)
+    for k in 0..12 {
+        origin.push((0.001 * xy[2 * k]).to_f32())
+        origin.push((0.001 * xy[2 * k + 1]).to_f32())
+        origin.push(0.0)
+    }
+    let base = Vec.with_capacity<f32>(36)
+    for v in origin.view_of() { base.push((v.to_f64() * 100.0).to_f32()) }
+    let quads = Vec.with_capacity<u32>(32)
+    for v in sft_u32([0.0, 1.0, 2.0, 3.0, 3.0, 4.0, 5.0, 0.0]).view_of() { quads.push(v) }
+    for k in 0..6 {
+        let kp = (k + 1) % 6
+        quads.push(kp.to_u32())
+        quads.push(k.to_u32())
+        quads.push((k + 6).to_u32())
+        quads.push((kp + 6).to_u32())
+    }
+    let diag = Vec.with_capacity<u8>(8)
+    diag.push(1)
+    diag.push(1)
+    for _ in 0..6 { diag.push(0) }
+    let triangles = match try triangulate(quads.view_of(), diag.view_of()) {
+        .Ok(v) => v,
+        .Err(_) => Vec.new<u32>(),
+    }
+    let base_index = Vec.with_capacity<u32>(12)
+    for i in 0..12 { base_index.push(i.to_u32()) }
+    let uv = Vec.with_capacity<f32>(24)
+    for k in 0..12 {
+        uv.push((0.25 + xy[2 * k] * 0.01).to_f32())
+        uv.push((0.5 + xy[2 * k + 1] * 0.02).to_f32())
+    }
+    let lining = Vec.with_capacity<u32>(6)
+    for v in sft_u32([4.0, 6.0, 8.0, 10.0, 12.0, 14.0]).view_of() { lining.push(v) }
+    SurfaceFlowInput {
+        surface_flow: .Some(1.0),
+        surface_fit: true,
+        origin_mesh: origin,
+        base: base,
+        quads: quads,
+        diagonal: diag,
+        triangles: triangles.clone(),
+        indices: triangles,
+        uv: uv,
+        vertex_count: 12,
+        head_end: 12,
+        base_index: base_index,
+        lining_faces: .Some(lining),
+    }
+}
+
+priv fn sft_valid_flow(data: SurfaceFlowInput) -> SurfaceFlowOutput fails { Error } {
+    let maybe = surface_flow(data)?
+    match maybe {
+        .Some(v) => v,
+        .None => fail Error { message: "Expected fitted surface flow" },
+    }
+}
+
+test "flow rotation replaces an interior edge while retaining chart addresses" {
+    let input = sft_patch()
+    let out = match try sft_valid_flow(input.clone()) {
+        .Ok(v) => v,
+        .Err(_) => { assert false; return },
+    }
+    assert out.quads.view_of()[0..8] == [1, 2, 3, 4, 4, 5, 0, 1]
+    assert out.triangles.view_of()[0..12] == [1, 2, 3, 1, 3, 4, 4, 5, 0, 4, 0, 1]
+    for i in 12..48 { assert out.triangles[i] == input.triangles[i] }
+    assert out.indices.len() == out.triangles.len()
+    for i in 0..out.triangles.len() {
+        assert input.base_index[out.indices[i].to_u64()] == out.triangles[i]
+    }
+    assert out.chart_source.triangles.view_of() == input.triangles.view_of()
+    assert out.chart_source.quads.view_of() == input.quads.view_of()
+    assert out.chart_source.indices.view_of() == input.indices.view_of()
+    let bad = sft_patch()
+    bad.has_chart_source = true
+    match try surface_flow(bad) {
+        .Ok(_) => assert false,
+        .Err(err) => assert err.message == "Invalid fitted surface flow",
+    }
+    let plain = sft_patch()
+    plain.surface_flow = .None
+    match try surface_flow(plain) {
+        .Ok(value) => assert value.is_none(),
+        .Err(_) => assert false,
+    }
+}
+
+priv fn sft_single_quad(flow: f64) -> SurfaceFlowInput {
+    let input = sft_patch()
+    let quads = sft_u32([0.0, 1.0, 3.0, 4.0])
+    let diag = Vec.with_capacity<u8>(1)
+    diag.push(0)
+    let triangles = match try triangulate(quads.view_of(), diag.view_of()) {
+        .Ok(v) => v,
+        .Err(_) => Vec.new<u32>(),
+    }
+    input.quads = quads
+    input.diagonal = diag
+    input.triangles = triangles.clone()
+    input.indices = triangles
+    input.head_end = 6
+    input.surface_flow = .Some(flow)
+    input.lining_faces = .Some(Vec.new<u32>())
+    input
+}
+
+test "fitted diagonal change exposes edge rotations and fit support pins them" {
+    let plain = sft_single_quad(1.0)
+    let out = match try sft_valid_flow(plain) {
+        .Ok(v) => v,
+        .Err(_) => { assert false; return },
+    }
+    assert out.quads.view_of() == [0, 1, 3, 4]
+    assert out.triangles.view_of() == [0, 1, 4, 1, 3, 4]
+    let fitted = sft_single_quad(2.0)
+    let rotated = match try sft_valid_flow(fitted) {
+        .Ok(v) => v,
+        .Err(_) => { assert false; return },
+    }
+    assert rotated.triangles.view_of() == [0, 1, 4, 1, 3, 4]
+    match rotated.edge_rotations {
+        .Some(r) => assert r.view_of() == [0, 3, 1, 4],
+        .None => assert false,
+    }
+    let pinned = sft_single_quad(2.0)
+    let anchor = sft_f64([0.0, 1.0, 3.0, 0.5, 0.25, 0.25])
+    let kp = Vec.with_capacity<FlowKeypoint>(1)
+    kp.push(FlowKeypoint { anchor: .Some(anchor) })
+    pinned.keypoints = kp
+    let protected = match try sft_valid_flow(pinned) {
+        .Ok(v) => v,
+        .Err(_) => { assert false; return },
+    }
+    assert protected.triangles.view_of() == [0, 1, 3, 0, 3, 4]
+    match protected.edge_rotations {
+        .Some(r) => assert r.len() == 0,
+        .None => assert false,
+    }
+}
+
+test "flow shading restores calibrated normals without mutating custom values" {
+    let input = sft_patch()
+    let out = match try sft_valid_flow(input.clone()) {
+        .Ok(v) => v,
+        .Err(_) => { assert false; return },
+    }
+    let pose = input.origin_mesh.clone()
+    for i in 0..12 { pose[3 * i + 2] = (0.0001 * i.to_f64()).to_f32() }
+    let shade = match flow_shading(12, out.triangles.view_of(), .Some(out.chart_source.clone())) {
+        .Some(v) => v,
+        .None => { assert false; return },
+    }
+    let calibrated = sf_mesh_normals(pose.view_of(), input.triangles.view_of())
+    let raw = sf_mesh_normals(pose.view_of(), out.triangles.view_of())
+    raw[30] = 0.5
+    let result = match try flow_shade(shade, pose.view_of(), raw.view_of()) {
+        .Ok(v) => v,
+        .Err(_) => { assert false; return },
+    }
+    assert result[30] == 0.5
+    for i in 0..18 {
+        assert (result[i].to_f64() - calibrated[i].to_f64()).abs() < 1e-5
+    }
+}
+
+
+test "flow shading includes old chart neighbors without overwriting them" {
+    let old_triangles = sft_u32([0.0, 1.0, 2.0, 0.0, 2.0, 3.0])
+    let new_triangles = sft_u32([0.0, 2.0, 1.0, 0.0, 2.0, 3.0])
+    let source_chart = SurfaceChartSource {
+        quads: Vec.new<u32>(),
+        triangles: old_triangles.clone(),
+        indices: Vec.new<u32>(),
+    }
+    let shade = match flow_shading(4, new_triangles.view_of(), .Some(source_chart)) {
+        .Some(v) => v,
+        .None => { assert false; return },
+    }
+    assert shade.affected == 3
+    assert shade.ids.view_of() == [0, 1, 2, 3]
+    let positions = sft_f32([
+        0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0,
+    ])
+    let source = Vec.filled<f32>(12, 0.25)
+    source[9] = 7.0
+    let result = match try flow_shade(shade, positions.view_of(), source.view_of()) {
+        .Ok(v) => v,
+        .Err(_) => { assert false; return },
+    }
+    let expected = sf_mesh_normals(positions.view_of(), old_triangles.view_of())
+    for i in 0..9 {
+        assert (result[i].to_f64() - expected[i].to_f64()).abs() < 1e-6
+    }
+    assert result[9] == 7.0 && result[10] == 0.25 && result[11] == 0.25
+    let alone = sf_mesh_normals(positions.view_of(), sft_u32([0.0, 1.0, 2.0]).view_of())
+    assert (result[0].to_f64() - alone[0].to_f64()).abs() > 1e-3
+}
+
+test "flow shading treats old triangles beyond a shortened chart as affected" {
+    let old_triangles = sft_u32([0.0, 1.0, 2.0, 0.0, 2.0, 3.0])
+    let new_triangles = sft_u32([0.0, 1.0, 2.0])
+    let source_chart = SurfaceChartSource {
+        quads: Vec.new<u32>(),
+        triangles: old_triangles.clone(),
+        indices: Vec.new<u32>(),
+    }
+    let shade = match flow_shading(4, new_triangles.view_of(), .Some(source_chart)) {
+        .Some(v) => v,
+        .None => { assert false; return },
+    }
+    assert shade.affected == 3
+    assert shade.ids.view_of() == [0, 2, 3, 1]
+    let positions = sft_f32([
+        0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0,
+    ])
+    let source = Vec.filled<f32>(12, 0.25)
+    source[4] = 9.0
+    let result = match try flow_shade(shade, positions.view_of(), source.view_of()) {
+        .Ok(v) => v,
+        .Err(_) => { assert false; return },
+    }
+    let expected = sf_mesh_normals(positions.view_of(), old_triangles.view_of())
+    for v in [0u64, 2, 3] {
+        for c in 0..3 {
+            let i = 3 * v + c
+            assert (result[i].to_f64() - expected[i].to_f64()).abs() < 1e-6
+        }
+    }
+    for i in 3..6 {
+        let want: f64 = if i == 4 { 9.0 } else { 0.25 }
+        assert result[i] == want.to_f32()
+    }
+}
+
+test "surface normals calibrate against body triangles while shading custom faces" {
+    let old_triangles = sft_u32([0.0, 1.0, 2.0, 0.0, 2.0, 3.0])
+    let new_triangles = sft_u32([0.0, 2.0, 1.0, 0.0, 2.0, 3.0])
+    let custom_faces = sft_u32([0.0, 1.0, 2.0, 0.0, 3.0, 2.0])
+    let body = SurfaceNormalsBody {
+        vertex_count: 4,
+        triangles: new_triangles,
+        chart_source: .Some(SurfaceChartSource {
+            quads: Vec.new<u32>(),
+            triangles: old_triangles,
+            indices: Vec.new<u32>(),
+        }),
+    }
+    let ctx = surface_normals(body, .Some(custom_faces))
+    let positions = sft_f32([
+        0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0,
+    ])
+    let out = Vec.filled<f32>(12, 0.0)
+    match try surface_normals_apply(ctx, positions.view_of(), mut out) {
+        .Ok(_) => {}
+        .Err(_) => { assert false; return },
+    }
+    let out_final = out
+    assert out_final[9].to_f64() < -0.99
+    assert out_final[0].to_f64() > 0.7
+}
+
+test "surface flow rejects malformed diagonal and length traps" {
+    let bad_diag = sft_single_quad(2.0)
+    bad_diag.diagonal[0] = 2
+    match try surface_flow(bad_diag) {
+        .Ok(_) => assert false,
+        .Err(err) => assert err.message == "Invalid fitted surface flow",
+    }
+    let huge = sft_patch()
+    huge.vertex_count = std.u64.MAX
+    match try surface_flow(huge) {
+        .Ok(_) => assert false,
+        .Err(err) => assert err.message == "Invalid fitted surface flow",
+    }
+    let huge_shade = FlowShading {
+        vertex_count: std.u64.MAX,
+        ids: Vec.new<u32>(),
+        local_triangles: Vec.new<u32>(),
+    }
+    let empty = Vec.new<f32>()
+    match try flow_shade(huge_shade, empty.view_of(), empty.view_of()) {
+        .Ok(_) => assert false,
+        .Err(err) => assert err.message == "Invalid surface flow shading",
+    }
+}
+
+test "oversized fit anchors and curve indices do not overflow edge keys" {
+    let pins = sft_single_quad(2.0)
+    let anchor = sft_f64([1e300, 0.0 / 0.0, 3.0, 0.5, 0.25, 0.25])
+    let kp = Vec.with_capacity<FlowKeypoint>(1)
+    kp.push(FlowKeypoint { anchor: .Some(anchor) })
+    pins.keypoints = kp
+    let pinned_out = match try sft_valid_flow(pins) {
+        .Ok(v) => v,
+        .Err(_) => { assert false; return },
+    }
+    assert pinned_out.triangles.len() == 6
+    let curve_input = sft_single_quad(2.0)
+    let idx = Vec.with_capacity<u64>(2)
+    idx.push(std.u64.MAX)
+    idx.push(1)
+    let curves = Vec.with_capacity<FlowScanCurve>(1)
+    curves.push(FlowScanCurve { indices: idx, is_loop: true })
+    curve_input.scan_supports = .Some(FlowScanSupports { custom_face_curves: curves })
+    let curve_out = match try sft_valid_flow(curve_input) {
+        .Ok(v) => v,
+        .Err(_) => { assert false; return },
+    }
+    assert curve_out.triangles.len() == 6
+}
+
+test "closed annulus regroups quads without changing the triangle set" {
+    let n: u64 = 8
+    let origin = Vec.with_capacity<f32>(3 * 2 * n)
+    for ring in 1..3 {
+        for i in 0..n {
+            let a = 2.0 * std.f64.PI * i.to_f64() / n.to_f64()
+            let r = ring.to_f64()
+            origin.push((0.01 * r * a.cos()).to_f32())
+            origin.push((0.01 * r * a.sin()).to_f32())
+            origin.push(0.0)
+        }
+    }
+    let quads = Vec.with_capacity<u32>(4 * n)
+    for i in 0..n {
+        let next = (i + 1) % n
+        quads.push(i.to_u32())
+        quads.push((i + n).to_u32())
+        quads.push((next + n).to_u32())
+        quads.push(next.to_u32())
+    }
+    let diag = Vec.filled<u8>(n, 0)
+    let triangles = match try triangulate(quads.view_of(), diag.view_of()) {
+        .Ok(v) => v,
+        .Err(_) => Vec.new<u32>(),
+    }
+    let base = Vec.with_capacity<f32>(origin.len())
+    for v in origin.view_of() { base.push((v.to_f64() * 100.0).to_f32()) }
+    let base_index = Vec.with_capacity<u32>(2 * n + 1)
+    for i in 0..2 * n { base_index.push(i.to_u32()) }
+    let uv = Vec.with_capacity<f32>(4 * n)
+    for i in 0..2 * n {
+        uv.push((0.25 + origin[3 * i].to_f64() * 5.0).to_f32())
+        uv.push((0.5 + origin[3 * i + 1].to_f64() * 10.0).to_f32())
+    }
+    let input = SurfaceFlowInput {
+        surface_flow: .Some(2.0),
+        surface_fit: true,
+        origin_mesh: origin,
+        base: base,
+        quads: quads.clone(),
+        diagonal: diag,
+        triangles: triangles.clone(),
+        indices: triangles.clone(),
+        uv: uv,
+        vertex_count: 2 * n,
+        head_end: 6 * n,
+        base_index: base_index,
+    }
+    let out = match try sft_valid_flow(input) {
+        .Ok(v) => v,
+        .Err(_) => { assert false; return },
+    }
+    // Every triangle remains represented on the same surface corners.
+    let old_tris = match try triangulate(quads.view_of(), Vec.filled<u8>(n, 0).view_of()) {
+        .Ok(v) => v,
+        .Err(_) => Vec.new<u32>(),
+    }
+    let new_tris = match try triangulate(out.quads.view_of(), out.diagonal.view_of()) {
+        .Ok(v) => v,
+        .Err(_) => Vec.new<u32>(),
+    }
+    assert new_tris.view_of() == out.triangles.view_of()
+    assert old_tris.len() == out.triangles.len()
+    let old_keys = Set.new<str>()
+    for f in 0..old_tris.len() / 3 {
+        let a = old_tris[3 * f]
+        let b = old_tris[3 * f + 1]
+        let c = old_tris[3 * f + 2]
+        let lo = a
+        let mid = b
+        let hi = c
+        if lo > mid { let t = lo; lo = mid; mid = t }
+        if mid > hi { let t = mid; mid = hi; hi = t }
+        if lo > mid { let t = lo; lo = mid; mid = t }
+        old_keys.insert("$lo,$mid,$hi")
+    }
+    for f in 0..out.triangles.len() / 3 {
+        let a = out.triangles[3 * f]
+        let b = out.triangles[3 * f + 1]
+        let c = out.triangles[3 * f + 2]
+        let lo = a
+        let mid = b
+        let hi = c
+        if lo > mid { let t = lo; lo = mid; mid = t }
+        if mid > hi { let t = mid; mid = hi; hi = t }
+        if lo > mid { let t = lo; lo = mid; mid = t }
+        assert old_keys.contains("$lo,$mid,$hi")
+    }
+}

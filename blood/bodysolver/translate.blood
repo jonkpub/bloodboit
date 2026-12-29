@@ -1,0 +1,122 @@
+// Port of src/posing/translate.js
+// Hand-placed offsets are metres in the parent's rotating frame. Applied after
+// automatic grounding and foot locks so those solvers cannot undo a move.
+// Translation is additive in linear skinning, including for nested edits.
+namespace humanoit.bodysolver
+
+pub struct PoseMove {
+    pub name: str
+    pub offset: [f64; 3]
+}
+
+priv fn move_for(moves: [PoseMove], name: str) -> Option<[f64; 3]> {
+    let found: Option<[f64; 3]> = .None
+    for i in 0..moves.len() {
+        if moves[i].name == name { found = .Some(moves[i].offset) }
+    }
+    found
+}
+
+priv fn apply_quaternion(vx: f64, vy: f64, vz: f64, qx: f64, qy: f64, qz: f64, qw: f64) -> [f64; 3] {
+    let ix = qw * vx + qy * vz - qz * vy
+    let iy = qw * vy + qz * vx - qx * vz
+    let iz = qw * vz + qx * vy - qy * vx
+    let iw = -qx * vx - qy * vy - qz * vz
+    [
+        ix * qw + iw * -qx + iy * -qz - iz * -qy,
+        iy * qw + iw * -qy + iz * -qx - ix * -qz,
+        iz * qw + iw * -qz + ix * -qy - iy * -qx,
+    ]
+}
+
+priv fn control_frame(parents: [i16], segment_drivers: [i16], index: u64) -> i64 {
+    if index < segment_drivers.len() {
+        return segment_drivers[index].to_i64()
+    }
+    parents[index].to_i64()
+}
+
+pub fn translate_pose(
+    joint_names: [str],
+    parents: [i16],
+    segment_drivers: [i16],
+    rotations: [f64],
+    mut joints: [f64],
+    mut positions: [f32],
+    weights: [f32],
+    joint_ids: [u8],
+    skin_offsets: [u32],
+    moves: [PoseMove],
+    scale: f64,
+    mut skin_matrices: [f64],
+) {
+    let delta = Vec.filled<f64>(joints.len(), 0.0)
+    let has_offsets = skin_offsets.len() > 0
+    for i in 0..joint_names.len() {
+        let parent = control_frame(parents, segment_drivers, i)
+        let offset = move_for(moves, joint_names[i])
+        let vx: f64 = 0.0
+        let vy: f64 = 0.0
+        let vz: f64 = 0.0
+        if offset is .Some(off) {
+            let inv_scale = 1.0 / scale
+            let px = off[0] * inv_scale
+            let py = off[1] * inv_scale
+            let pz = off[2] * inv_scale
+            if parent >= 0 && parent != i.to_i64() {
+                let p = parent.to_u64()
+                let qx0 = rotations[4 * p]
+                let qy0 = rotations[4 * p + 1]
+                let qz0 = rotations[4 * p + 2]
+                let qw0 = rotations[4 * p + 3]
+                let length = (qx0 * qx0 + qy0 * qy0 + qz0 * qz0 + qw0 * qw0).sqrt()
+                let qx = if length == 0.0 { 0.0 } else { qx0 / length }
+                let qy = if length == 0.0 { 0.0 } else { qy0 / length }
+                let qz = if length == 0.0 { 0.0 } else { qz0 / length }
+                let qw = if length == 0.0 { 1.0 } else { qw0 / length }
+                let rotated = apply_quaternion(px, py, pz, qx, qy, qz, qw)
+                vx = rotated[0]
+                vy = rotated[1]
+                vz = rotated[2]
+            } else {
+                vx = px
+                vy = py
+                vz = pz
+            }
+        }
+        for axis in 0..3 {
+            let k = i * 3 + axis
+            let base = if axis == 0 { vx } else if axis == 1 { vy } else { vz }
+            let d = base + (if parent < 0 { 0.0 } else { delta[parent.to_u64() * 3 + axis] })
+            delta[k] = d
+            joints[k] += d
+            if skin_matrices.len() > 0 {
+                skin_matrices[12 * i + axis * 4 + 3] += d
+            }
+        }
+    }
+    let k: u64 = 0
+    let i: u64 = 0
+    while k < positions.len() {
+        let x: f64 = 0.0
+        let y: f64 = 0.0
+        let z: f64 = 0.0
+        let start = if has_offsets { skin_offsets[i].to_u64() } else { 8 * i }
+        let end = if has_offsets { skin_offsets[i + 1].to_u64() } else { 8 * i + 8 }
+        let n = start
+        while n < end {
+            let w = weights[n].to_f64()
+            if !has_offsets && w <= 1e-5 { break }
+            let j = 3 * joint_ids[n].to_u64()
+            x += delta[j] * w
+            y += delta[j + 1] * w
+            z += delta[j + 2] * w
+            n += 1
+        }
+        positions[k] = (positions[k].to_f64() + x).to_f32()
+        positions[k + 1] = (positions[k + 1].to_f64() + y).to_f32()
+        positions[k + 2] = (positions[k + 2].to_f64() + z).to_f32()
+        i += 1
+        k += 3
+    }
+}

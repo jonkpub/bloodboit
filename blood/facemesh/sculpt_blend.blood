@@ -1,0 +1,212 @@
+// Port of src/character/sculpt-blend.js
+namespace humanoit.facemesh
+
+pub struct SculptPatchInput {
+    pub id: str
+    pub modes: f64
+    pub points: Option<Vec<u32>> = .None
+    pub gain: Option<Vec<f32>> = .None
+    pub border: Option<Vec<u32>> = .None
+}
+
+pub struct SculptBlend {
+    pub version: f64
+    pub leads: Option<Vec<u32>> = .None
+    pub others: Option<Vec<u32>> = .None
+    pub shares: Option<Vec<f32>> = .None
+}
+
+pub struct SculptFaceInput {
+    pub patches: Vec<SculptPatchInput>
+    pub blend: Option<SculptBlend> = .None
+}
+
+pub struct SculptPatch {
+    pub id: str
+    pub modes: f64
+    pub ids: Vec<u32>
+    pub weights: Vec<f32>
+    pub border: Option<Vec<u32>> = .None
+}
+
+pub fn sculpt_patches(face: SculptFaceInput, point_count: f64) -> Vec<SculptPatch> fails { Error } {
+    let blend = match face.blend {
+        .Some(b) => b,
+        .None => {
+            let out = Vec.with_capacity<SculptPatch>(face.patches.len())
+            for patch in face.patches.view_of() {
+                let ids = match patch.points {
+                    .Some(v) => v.clone(),
+                    .None => fail Error { message: "Invalid array description" },
+                }
+                let weights = match patch.gain {
+                    .Some(v) => v.clone(),
+                    .None => fail Error { message: "Invalid array description" },
+                }
+                out.push(SculptPatch { id: patch.id.clone(), modes: patch.modes, ids: ids, weights: weights })
+            }
+            return out
+        }
+    }
+    let version_ok = blend.version == 1.0 || blend.version == 2.0
+    if !version_ok || face.patches.len() == 0 || face.patches.len() > 31 ||
+        !is_safe_integer(point_count) || point_count < 1.0 {
+        fail Error { message: "Invalid sculpt partition" }
+    }
+    let leads = match blend.leads {
+        .Some(v) => v,
+        .None => fail Error { message: "Invalid sculpt rows" },
+    }
+    let others = match blend.others {
+        .Some(v) => v,
+        .None => fail Error { message: "Invalid sculpt rows" },
+    }
+    let shares = match blend.shares {
+        .Some(v) => v,
+        .None => fail Error { message: "Invalid sculpt rows" },
+    }
+    let points_n = point_count.to_u64()
+    if leads.len() != points_n || others.len() != points_n {
+        fail Error { message: "Invalid sculpt rows" }
+    }
+    let ids_all = Vec.with_capacity<Vec<u32>>(face.patches.len())
+    let weights_all = Vec.with_capacity<Vec<f64>>(face.patches.len())
+    let modes_all = Vec.with_capacity<f64>(face.patches.len())
+    let id_names = Vec.with_capacity<str>(face.patches.len())
+    for patch in face.patches.view_of() {
+        if patch.points.is_some() || patch.gain.is_some() {
+            fail Error { message: "Conflicting sculpt tables" }
+        }
+        ids_all.push(Vec.new<u32>())
+        weights_all.push(Vec.new<f64>())
+        modes_all.push(patch.modes)
+        id_names.push(patch.id.clone())
+    }
+    let mut_cursor: u64 = 0
+    let mut_v: u64 = 0
+    while mut_v < points_n {
+        let a = leads[mut_v]
+        let b = others[mut_v]
+        if a == 0 || (a & b) != 0 || ((a | b) >> face.patches.len().to_u32()) != 0 {
+            fail Error { message: "Invalid sculpt membership" }
+        }
+        let mut_sum: f64 = 0.0
+        let mut_highest: f64 = 0.0
+        let mut_bits = b
+        while mut_bits != 0 {
+            if mut_cursor >= shares.len() { fail Error { message: "Invalid sculpt share" } }
+            let w = shares[mut_cursor].to_f64()
+            mut_cursor += 1
+            if !(w > 0.0 && w < 1.0) { fail Error { message: "Invalid sculpt share" } }
+            mut_sum += w
+            if w > mut_highest { mut_highest = w }
+            let low = mut_bits & (mut_bits ^ (mut_bits - 1))
+            let reg = ctz32(low).to_u64()
+            ids_all[reg].push((mut_v * 3).to_u32())
+            weights_all[reg].push(w)
+            mut_bits = mut_bits & (mut_bits - 1)
+        }
+        let ties = popcount32(a)
+        let leading = f32_round((1.0 - mut_sum) / ties.to_f64())
+        if !(leading > mut_highest) { fail Error { message: "Invalid leading sculpt share" } }
+        let mut_leads = a
+        while mut_leads != 0 {
+            let low = mut_leads & (mut_leads ^ (mut_leads - 1))
+            let reg = ctz32(low).to_u64()
+            ids_all[reg].push((mut_v * 3).to_u32())
+            weights_all[reg].push(leading)
+            mut_leads = mut_leads & (mut_leads - 1)
+        }
+        mut_v += 1
+    }
+    if mut_cursor != shares.len() {
+        fail Error { message: "Unexpected trailing sculpt shares" }
+    }
+    let out = Vec.with_capacity<SculptPatch>(face.patches.len())
+    let mut_pi: u64 = 0
+    while mut_pi < face.patches.len() {
+        let ids_src = ids_all[mut_pi].clone()
+        let weights_src = weights_all[mut_pi].clone()
+        let weights = Vec.with_capacity<f32>(weights_src.len())
+        for w in weights_src.view_of() { weights.push(w.to_f32()) }
+        let mut_patch = SculptPatch {
+            id: id_names[mut_pi].clone(),
+            modes: modes_all[mut_pi],
+            ids: ids_src.clone(),
+            weights: weights,
+            border: .None,
+        }
+        if blend.version == 2.0 {
+            let pairs = match face.patches[mut_pi].border {
+                .Some(v) => v.clone(),
+                .None => fail Error { message: "Invalid sculpt border" },
+            }
+            if pairs.len() == 0 || pairs.len() % 2 != 0 || pairs.len() >= 2 * ids_src.len() {
+                fail Error { message: "Invalid sculpt border" }
+            }
+            let border = Vec.filled<u32>(ids_src.len(), 0)
+            let mut_k: u64 = 0
+            while mut_k < pairs.len() {
+                let row = pairs[mut_k]
+                let donor = pairs[mut_k + 1]
+                let row_u = row.to_u64()
+                let weight_ok = row_u < weights_src.len() &&
+                    weights_src[row_u] > 0.0 && weights_src[row_u] < 1e-6
+                let order_ok = mut_k == 0 || row > pairs[mut_k - 2]
+                if !weight_ok || donor >= ids_src.len().to_u32() || !order_ok {
+                    fail Error { message: "Invalid sculpt border sample" }
+                }
+                border[row_u] = donor + 1
+                mut_k += 2
+            }
+            let mut_b: u64 = 1
+            while mut_b < pairs.len() {
+                let donor_index = pairs[mut_b].to_u64()
+                if donor_index >= border.len() { fail Error { message: "Invalid sculpt border donor" } }
+                if border[donor_index] != 0 { fail Error { message: "Invalid sculpt border donor" } }
+                mut_b += 2
+            }
+            mut_patch.border = .Some(border)
+        }
+        out.push(mut_patch)
+        mut_pi += 1
+    }
+    out
+}
+
+pub fn sculpt_origin(ids: [u32], border: Option<Vec<u32>>, mean: [f32], fitting: bool) -> Vec<f64> {
+    let count: u64 = match border {
+        .Some(b) => {
+            let c: u64 = 0
+            for v in b.view_of() { if v == 0 { c += 1 } }
+            c
+        }
+        .None => ids.len(),
+    }
+    let origin = Vec.filled<f64>(3, 0.0)
+    let mut_i: u64 = 0
+    while mut_i < ids.len() {
+        let skip = match border {
+            .Some(b) => mut_i < b.len() && b[mut_i] != 0,
+            .None => false,
+        }
+        if !skip {
+            let id = ids[mut_i].to_u64()
+            let v = if fitting { 3 * id } else { id }
+            for c in 0..3 {
+                let idx = v + c
+                let value: f64 = if idx < mean.len() { mean[idx].to_f64() } else { 0.0 / 0.0 }
+                if fitting {
+                    origin[c] = (origin[c] + value).to_f32().to_f64()
+                } else {
+                    origin[c] += value / count.to_f64()
+                }
+            }
+        }
+        mut_i += 1
+    }
+    if fitting {
+        for c in 0..3 { origin[c] = (origin[c] / count.to_f64()).to_f32().to_f64() }
+    }
+    origin
+}

@@ -1,0 +1,169 @@
+// Port of src/dynamics/finger-roll.js
+namespace humanoit.footloads
+
+@derive(std.Json)
+pub struct FingerFrame {
+    pub positions: Vec<f64>
+    pub joints: Vec<f64>
+    pub rotations: Vec<Quat>
+    pub pressure: Vec<f64>
+}
+
+priv struct FingerCapsule {
+    pub a: Vec3
+    pub axis: Vec3
+    pub length: f64
+    pub r0: f64
+    pub r1: f64
+    pub n0: Vec3
+    pub n1: Vec3
+}
+
+priv fn rotation_at(rotations: [Quat], i: u64) -> Quat {
+    if i < rotations.len() {
+        rotations[i].normalize()
+    } else {
+        Quat.identity()
+    }
+}
+
+// Complement the existing tip spheres when a hand rolls onto the opposite
+// arm. Keep the same units, 4 mm travel budget and fingertip count.
+pub fn roll_finger_pads(
+    frame: FingerFrame,
+    ids: JointIds,
+    arms: Vec<u64>,
+    compliance: f64
+) -> FingerFrame {
+    if !(compliance > 0.0) {
+        return frame.clone()
+    }
+    let p = frame.positions.clone()
+    let pressure = frame.pressure.clone()
+    let joints = frame.joints.clone()
+    let rotations = frame.rotations.clone()
+    let sides = ["l", "r"]
+    let si: u64 = 0
+    while si < 2 {
+        let side = sides[si]
+        let wrist = if ids.lookup("hand_${side}") is .Some(wi) {
+            flat_point(joints, wi)
+        } else {
+            vec3_zero()
+        }
+        let candidates: Vec<u64> = Vec.new()
+        let ai: u64 = 0
+        while ai < arms.len() {
+            let i = arms[ai]
+            if ids.side_of(i) != side &&
+                flat_point(p, i).distance_sq_to(wrist) < 0.245 * 0.245 {
+                candidates.push(i)
+            }
+            ai += 1
+        }
+        if candidates.len() != 0 {
+            let pads: Vec<FingerCapsule> = Vec.new()
+            let digits = ["index", "middle", "ring", "pinky"]
+            let di: u64 = 0
+            while di < 4 {
+                let digit = digits[di]
+                // The thumb has a different opposition axis. Leave it to tip contact.
+                let mut_indices: Vec<u64> = Vec.new()
+                let mut_ok = true
+                let n: u64 = 1
+                while n <= 3 {
+                    let key = "${digit}_0${n}_${side}"
+                    if ids.lookup(key) is .Some(idx) {
+                        mut_indices.push(idx)
+                    } else {
+                        mut_ok = false
+                    }
+                    n += 1
+                }
+                if mut_ok && mut_indices.len() == 3 {
+                    let base = flat_point(joints, mut_indices[0])
+                    let pip = flat_point(joints, mut_indices[1])
+                    let dip = flat_point(joints, mut_indices[2])
+                    let tip = dip.lerp(pip, -0.42)
+                    let proximal = clamp(base.distance_to(pip) * 0.24, 0.006, 0.011)
+                    let nodes = [base, pip, dip, tip]
+                    let radii = [proximal, (proximal + 0.0085) * 0.5, 0.0085, 0.0085]
+                    let up_side = if side == "l" { 1.0 } else { -1.0 }
+                    let normals: Vec<Vec3> = Vec.new()
+                    let mut_i: u64 = 0
+                    while mut_i < 3 {
+                        let q = rotation_at(rotations, mut_indices[mut_i])
+                        normals.push(vec3(0.0, up_side, 0.0).rotate(q))
+                        mut_i += 1
+                    }
+                    normals.push(normals[2])
+                    let k: u64 = 0
+                    while k < 3 {
+                        let a = nodes[k]
+                        let axis0 = nodes[k + 1].sub(a)
+                        let length = axis0.length()
+                        if length >= 1e-6 {
+                            pads.push(FingerCapsule {
+                                a
+                                axis: axis0.normalize()
+                                length
+                                r0: radii[k]
+                                r1: radii[k + 1]
+                                n0: normals[k]
+                                n1: normals[k + 1]
+                            })
+                        }
+                        k += 1
+                    }
+                }
+                di += 1
+            }
+            let ci: u64 = 0
+            while ci < candidates.len() {
+                let i = candidates[ci]
+                let k = 3 * i
+                let used = (if i < pressure.len() { pressure[i] } else { 0.0 }) * 0.004
+                if used < 0.004 && k + 2 < p.len() {
+                    let weight: f64 = 0.0
+                    let peak: f64 = used
+                    let offset = vec3_zero()
+                    let pi: u64 = 0
+                    while pi < pads.len() {
+                        let pad = pads[pi]
+                        let delta0 = flat_point(p, i).sub(pad.a)
+                        let t = clamp(delta0.dot(pad.axis) / pad.length, 0.0, 1.0)
+                        let radius = pad.r0 + (pad.r1 - pad.r0) * t
+                        let delta1 = delta0.add_scaled(pad.axis, -t * pad.length)
+                        let d = delta1.length()
+                        if d < radius && d >= 1e-8 {
+                            let delta = delta1.scale(1.0 / d)
+                            let facing = (1.0 - t) * delta.dot(pad.n0) + t * delta.dot(pad.n1)
+                            let amount = 0.004f64.min((radius - d + used) * 0.65 * compliance) * smooth(facing * 2.0)
+                            if amount > used {
+                                // Blend directions across a bend, but do not sum the depth of
+                                // adjacent capsules or charge a tip already handled by handContact.
+                                let w = (amount - used) * (amount - used)
+                                offset = offset.add_scaled(delta, w)
+                                weight += w
+                                if amount > peak { peak = amount }
+                            }
+                        }
+                        pi += 1
+                    }
+                    if weight != 0.0 {
+                        let v = flat_point(p, i).add_scaled(offset, (peak - used) / weight)
+                        p[k] = v.x
+                        p[k + 1] = v.y
+                        p[k + 2] = v.z
+                        if i < pressure.len() {
+                            pressure[i] = peak / 0.004
+                        }
+                    }
+                }
+                ci += 1
+            }
+        }
+        si += 1
+    }
+    FingerFrame { positions: p, joints, rotations, pressure }
+}

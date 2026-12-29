@@ -1,0 +1,317 @@
+// Port of src/character/lash-layout.js
+namespace humanoit.facemesh
+
+@derive(std.Json)
+pub struct LashLayoutInput {
+    pub card_faces: Vec<u32>
+    pub card_quads: Vec<u32>
+    pub card_uv: Vec<f32>
+    pub lash_surface: Option<u64>
+    pub lash_order: Option<u64>
+}
+
+@derive(std.Json)
+pub struct LashLayout {
+    pub strips: Vec<u32>
+    pub strip_counts: Vec<u32>
+    pub strip_top: Vec<u32>
+    pub card_vertex: Vec<u32>
+}
+
+struct LashChart {
+    ids: Vec<u32>
+    rows: u64
+    x: f64
+    y: f64
+}
+
+pub struct SeededRowsInput {
+    pub strips: Vec<u32>
+    pub strip_counts: Vec<u32>
+    pub strip_top: Vec<u32>
+    pub fans_ordered: bool
+    pub atlas_ordered: bool
+}
+
+pub struct SeededLashRow {
+    pub cursor: u64
+    pub steps: u64
+    pub top: u32
+    pub address: Option<u32> = .None
+}
+
+priv fn ll_exposed(neighbors: [Set<u32>], uv: [f32], id: u64) -> u32 {
+    let own = uv[2 * id + 1]
+    for j in neighbors[id].items_view() {
+        let ju = j.to_u64()
+        if uv[2 * ju + 1] < own { return 1 }
+    }
+    0
+}
+
+priv fn ll_sort_by_uv(ids: Vec<u32>, uv: [f32], seq: Map<u32, u64>) -> Vec<u32> {
+    let pairs = Vec.with_capacity<(u32, u64)>(ids.len())
+    for id in ids.view_of() {
+        pairs.push((id, seq.lookup(id) ?? 0))
+    }
+    pairs.sort_by { a, b =>
+        let av = uv[2 * a.0.to_u64()]
+        let bv = uv[2 * b.0.to_u64()]
+        if av < bv { .Less } else if av > bv { .Greater } else if a.1 < b.1 { .Less } else if a.1 > b.1 { .Greater } else { .Equal }
+    }
+    let out = Vec.with_capacity<u32>(pairs.len())
+    for p in pairs { out.push(p.0) }
+    out
+}
+
+priv fn ll_sort_order(ids: Vec<u32>, uv: [f32], neighbors: [Set<u32>], seq: Map<u32, u64>) -> Vec<u32> {
+    let pairs = Vec.with_capacity<(u32, u64)>(ids.len())
+    for id in ids.view_of() {
+        pairs.push((id, seq.lookup(id) ?? 0))
+    }
+    pairs.sort_by { a, b =>
+        let av = uv[2 * a.0.to_u64() + 1]
+        let bv = uv[2 * b.0.to_u64() + 1]
+        if av > bv { return .Less }
+        if av < bv { return .Greater }
+        let ae = ll_exposed(neighbors, uv, a.0.to_u64())
+        let be = ll_exposed(neighbors, uv, b.0.to_u64())
+        if ae > be { return .Less }
+        if ae < be { return .Greater }
+        if a.1 < b.1 { .Less } else if a.1 > b.1 { .Greater } else { .Equal }
+    }
+    let out = Vec.with_capacity<u32>(pairs.len())
+    for p in pairs { out.push(p.0) }
+    out
+}
+
+priv fn ll_split(rows: [LashChart], use_x: bool) -> f64 fails { Error } {
+    let values = Vec.with_capacity<f64>(rows.len())
+    for row in rows {
+        values.push(if use_x { row.x } else { row.y })
+    }
+    // JS default numeric sort is ascending.
+    values.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    let gap: f64 = 0.0
+    let boundary: f64 = 0.0
+    let i: u64 = 1
+    while i < values.len() {
+        if values[i] - values[i - 1] > gap {
+            gap = values[i] - values[i - 1]
+            boundary = values[i - 1]
+        }
+        i += 1
+    }
+    if gap == 0.0 { fail Error { message: "Missing lash margin" } }
+    boundary
+}
+
+pub fn lash_layout(input: LashLayoutInput, points: [f64]) -> LashLayout fails { Error } {
+    let has_order = input.lash_order.is_some()
+    let order = match input.lash_order {
+        .Some(v) => v,
+        .None => 0,
+    }
+    let has_surface = input.lash_surface.is_some()
+    let surface = match input.lash_surface {
+        .Some(v) => v,
+        .None => 0,
+    }
+    if has_order && (order != 1 || !has_surface || surface != 2) {
+        fail Error { message: "Invalid lash order" }
+    }
+    let step: u64 = if has_surface && surface == 2 { 4 } else { 3 }
+    let faces = if step == 4 { input.card_quads.view_of() } else { input.card_faces.view_of() }
+    if points.len() % 3 != 0 { fail Error { message: "Invalid lash surface" } }
+    let n = points.len() / 3
+    if n < 8 || n > 65536 { fail Error { message: "Invalid lash surface" } }
+    for x in points {
+        if !x.is_finite() { fail Error { message: "Invalid lash surface" } }
+    }
+    let uv = input.card_uv.view_of()
+    if uv.len() != 2 * n { fail Error { message: "Invalid lash surface" } }
+    for x in uv {
+        let xf = x.to_f64()
+        if !(xf >= 0.0 && xf <= 1.0 && xf.is_finite()) { fail Error { message: "Invalid lash surface" } }
+    }
+    if faces.len() == 0 || faces.len() % step != 0 || faces.len() > step * n {
+        fail Error { message: "Invalid lash surface" }
+    }
+    for x in faces {
+        if x.to_u64() >= n { fail Error { message: "Invalid lash surface" } }
+    }
+    let neighbors = Vec.with_capacity<Set<u32>>(n)
+    for _ in 0..n { neighbors.push(Set.new<u32>()) }
+    let i: u64 = 0
+    while i < faces.len() {
+        let j: u64 = 0
+        while j < step {
+            let a = faces[i + j]
+            let b = faces[i + (j + 1) % step]
+            if a == b { fail Error { message: "Degenerate lash triangle" } }
+            neighbors[a.to_u64()].insert(b)
+            neighbors[b.to_u64()].insert(a)
+            j += 1
+        }
+        i += step
+    }
+    let seen = Vec.filled<u8>(n, 0)
+    let charts = Vec.new<LashChart>()
+    let start: u64 = 0
+    while start < n {
+        if seen[start] != 0 { start += 1; continue }
+        let chart = Vec.with_capacity<u32>(2)
+        chart.push(start.to_u32())
+        seen[start] = 1
+        let head: u64 = 0
+        while head < chart.len() {
+            let id = chart[head].to_u64()
+            for next in neighbors[id].items_view() {
+                let nu = next.to_u64()
+                if seen[nu] == 0 {
+                    chart.push(next)
+                    seen[nu] = 1
+                }
+            }
+            head += 1
+        }
+        if chart.len() % 2 != 0 { fail Error { message: "Invalid lash chart" } }
+        let rows = chart.len() / 2
+        if rows < 2 || rows > 255 { fail Error { message: "Invalid lash chart" } }
+        let seq = Map.new<u32, u64>()
+        for k in 0..chart.len() { seq.insert(chart[k], k) }
+        let sorted = ll_sort_by_uv(chart, uv, seq)
+        let left_raw = sorted.slice(0, rows)
+        let right_raw = sorted.slice(rows, rows * 2)
+        let left = ll_sort_order(left_raw, uv, neighbors.view_of(), seq)
+        let right = ll_sort_order(right_raw, uv, neighbors.view_of(), seq)
+        let ids = Vec.with_capacity<u32>(2 * rows)
+        let r: u64 = 0
+        while r < rows {
+            let a = left[r]
+            let b = right[r]
+            if uv[2 * a.to_u64()] >= uv[2 * b.to_u64()] || !neighbors[a.to_u64()].contains(b) {
+                fail Error { message: "Unpaired lash station" }
+            }
+            ids.push(a)
+            ids.push(b)
+            r += 1
+        }
+        let l0 = left[0].to_u64()
+        let r0 = right[0].to_u64()
+        let x = (points[3 * l0] + points[3 * r0]) / 2.0
+        let y = (points[3 * l0 + 1] + points[3 * r0 + 1]) / 2.0
+        charts.push(LashChart { ids: ids, rows: rows, x: x, y: y })
+        start += 1
+    }
+    let expected_faces = (if step == 4 { 4.0 } else { 6.0 }) * (n.to_f64() / 2.0 - charts.len().to_f64())
+    if faces.len().to_f64() != expected_faces {
+        fail Error { message: "Invalid lash chart faces" }
+    }
+    let divider: f64 = if has_order {
+        // split over x
+        let values = Vec.with_capacity<f64>(charts.len())
+        for chart in charts.view_of() { values.push(chart.x) }
+        values.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+        let gap: f64 = 0.0
+        let boundary: f64 = 0.0
+        let k: u64 = 1
+        while k < values.len() {
+            if values[k] - values[k - 1] > gap {
+                gap = values[k] - values[k - 1]
+                boundary = values[k - 1]
+            }
+            k += 1
+        }
+        if gap == 0.0 { fail Error { message: "Missing lash margin" } }
+        boundary
+    } else { std.f64.INFINITY }
+    let left_eye = Vec.new<LashChart>()
+    let right_eye = Vec.new<LashChart>()
+    for chart in charts.view_of() {
+        if chart.x <= divider { left_eye.push(chart.clone()) } else { right_eye.push(chart.clone()) }
+    }
+    let eyes = Vec.with_capacity<Vec<LashChart>>(2)
+    eyes.push(left_eye)
+    eyes.push(right_eye)
+    let strips = Vec.new<u32>()
+    let strip_counts = Vec.new<u32>()
+    let strip_top = Vec.new<u32>()
+    let side: u64 = 0
+    while side < 2 {
+        let eye = eyes[side]
+        if eye.len() > 0 {
+            let lower = ll_split(eye.view_of(), false)?
+            let ordered_eye = Vec.with_capacity<LashChart>(eye.len())
+            for idx in 0..eye.len() {
+                ordered_eye.push(eye[idx].clone())
+            }
+            if has_order {
+                let _seq = Map.new<LashChart, u64>()
+                // Use original index as stable tie breaker.
+                let indexed = Vec.with_capacity<(LashChart, u64)>(ordered_eye.len())
+                for k in 0..ordered_eye.len() { indexed.push((ordered_eye[k].clone(), k)) }
+                indexed.sort_by { a, b =>
+                    let at: i64 = if a.0.y > lower { 1 } else { 0 }
+                    let bt: i64 = if b.0.y > lower { 1 } else { 0 }
+                    let first: i64 = bt - at
+                    if first < 0 { return .Less }
+                    if first > 0 { return .Greater }
+                    let dir: f64 = if side != 0 { 1.0 } else { -1.0 }
+                    let d = dir * (a.0.x - b.0.x)
+                    if d < 0.0 { .Less } else if d > 0.0 { .Greater } else if a.1 < b.1 { .Less } else if a.1 > b.1 { .Greater } else { .Equal }
+                }
+                for k in 0..ordered_eye.len() { ordered_eye[k] = indexed[k].0.clone() }
+            }
+            for chart in ordered_eye.view_of() {
+                for id in chart.ids.view_of() { strips.push(id) }
+                strip_counts.push(chart.rows.to_u32())
+                strip_top.push(if chart.y > lower { 1 } else { 0 })
+            }
+        }
+        side += 1
+    }
+    let card_vertex = Vec.with_capacity<u32>(n)
+    for k in 0..n { card_vertex.push(k.to_u32()) }
+    LashLayout { strips: strips, strip_counts: strip_counts, strip_top: strip_top, card_vertex: card_vertex }
+}
+
+pub fn seeded_lash_rows(input: SeededRowsInput) -> Vec<SeededLashRow> {
+    let rows = Vec.new<SeededLashRow>()
+    let ordered = input.fans_ordered || input.atlas_ordered
+    let cursor: u64 = 0
+    let i: u64 = 0
+    while i < input.strip_counts.len() {
+        let steps = input.strip_counts[i].to_u64()
+        let top = if i < input.strip_top.len() { input.strip_top[i] } else { 0 }
+        let row = SeededLashRow { cursor: cursor, steps: steps, top: top, address: .None }
+        if ordered {
+            let start = cursor
+            let mut_addr: Option<u32> = if start < input.strips.len() { .Some(input.strips[start]) } else { .None }
+            let j: u64 = 1
+            while j < steps * 2 && cursor + j < input.strips.len() {
+                let candidate = input.strips[cursor + j]
+                match mut_addr {
+                    .Some(a) => if candidate < a { mut_addr = .Some(candidate) },
+                    .None => mut_addr = .Some(candidate),
+                }
+                j += 1
+            }
+            row.address = mut_addr
+        }
+        rows.push(row)
+        cursor += steps * 2
+        i += 1
+    }
+    if ordered {
+        let indexed = Vec.with_capacity<(SeededLashRow, u64)>(rows.len())
+        for k in 0..rows.len() { indexed.push((rows[k].clone(), k)) }
+        indexed.sort_by { a, b =>
+            let aa = a.0.address ?? 0
+            let bb = b.0.address ?? 0
+            if aa < bb { .Less } else if aa > bb { .Greater } else if a.1 < b.1 { .Less } else if a.1 > b.1 { .Greater } else { .Equal }
+        }
+        for k in 0..rows.len() { rows[k] = indexed[k].0.clone() }
+    }
+    rows
+}

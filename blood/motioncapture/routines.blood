@@ -1,0 +1,263 @@
+// Motion routines share the gaze clock with clips and live previews.
+namespace humanoit.motioncapture
+
+pub const ROUTINE_LENGTH: f64 = 5.0
+
+@derive(Eq, Show)
+pub enum RoutineError {
+    UnknownRoutine
+    InvalidTiming
+}
+
+@derive(std.Json)
+pub struct RoutineCue {
+    pub time: f64
+    pub kind: str
+    pub strength: f64
+}
+
+@derive(std.Json)
+pub struct RoutineDef {
+    pub id: str
+    pub label: str
+    pub travel: f64
+    pub cues: Vec<RoutineCue>
+}
+
+pub struct RoutinePose {
+    pub raw: Vec<f32>
+    pub rotations: Vec<f32>
+    pub translations: Vec<f32>
+    pub scales: Vec<f32>
+    pub stance: f64
+    pub pupil: f64
+}
+
+pub struct RoutineClip {
+    pub id: str
+    pub label: str
+    pub travel: f64
+    pub cues: Vec<RoutineCue>
+    pub length: f64
+    pub fps: f64
+    pub frames: u64
+    pub planted: bool
+    pub names: Option<Vec<str>>
+    pub eyes: Option<Vec<humanoit.motion.EyeCue>>
+}
+
+pub fn routine_defs() -> Vec<RoutineDef> {
+    [
+        RoutineDef { id: "standard", label: "Standard", travel: 1.0,
+            cues: [RoutineCue { time: 0.85, kind: "smile", strength: 0.65 }] },
+        RoutineDef { id: "quiet", label: "Quiet idle", travel: 0.72, cues: [] },
+        RoutineDef { id: "expressive", label: "Expressive", travel: 1.0,
+            cues: [
+                RoutineCue { time: 0.0, kind: "surprise", strength: 0.72 },
+                RoutineCue { time: 1.9, kind: "smile", strength: 1.0 },
+            ] },
+    ]
+}
+
+pub fn routine_def(id: str) -> Option<RoutineDef> {
+    for def in routine_defs() {
+        if def.id == id { return .Some(def.clone()) }
+    }
+    .None
+}
+
+pub fn routine_ease(t: f64) -> f64 {
+    let v = std.num.clamp(t, 0.0, 1.0)
+    v * v * (3.0 - 2.0 * v)
+}
+
+fn routine_mix(mut a: Vec<f32>, b: [f32], t: f64) {
+    for j in 0..a.len() {
+        a[j] = (a[j].to_f64() + t * (b[j].to_f64() - a[j].to_f64())).to_f32()
+    }
+}
+
+pub fn eye_track(fps: u64) -> Vec<humanoit.motion.EyeCue> {
+    if fps == 0 || fps > 1000 { return [] }
+    let motion = humanoit.motion.eye_motion_new(1)
+    let out: Vec<humanoit.motion.EyeCue> = []
+    for i in 0..(5 * fps) {
+        let dt = if i == 0 { 0.0 } else { 1.0 / fps.to_f64() }
+        let sample = motion.step(dt, .None)
+        let edge = std.num.min(i.to_f64() / fps.to_f64(),
+            5.0 - i.to_f64() / fps.to_f64())
+        let gain = routine_ease(edge / 0.4)
+        out.push(humanoit.motion.EyeCue {
+            x: sample.x * gain, y: sample.y * gain,
+            blink: sample.blink * gain, squeeze: sample.squeeze * gain,
+            pupil: sample.pupil * gain,
+        })
+    }
+    out
+}
+
+priv fn eye_name_index(names: [str], name: str) -> i64 {
+    for i in 0..names.len() {
+        if names[i] == name { return i.to_i64() }
+    }
+    -1
+}
+
+priv fn routine_slerp_flat(mut dst: Vec<f32>, offset: u64, other: [f32], t_in: f64) {
+    let x0_in = dst[offset].to_f64()
+    let y0_in = dst[offset + 1].to_f64()
+    let z0_in = dst[offset + 2].to_f64()
+    let w0_in = dst[offset + 3].to_f64()
+    let mut_x0 = x0_in
+    let mut_y0 = y0_in
+    let mut_z0 = z0_in
+    let mut_w0 = w0_in
+    let mut_x1 = other[offset].to_f64()
+    let mut_y1 = other[offset + 1].to_f64()
+    let mut_z1 = other[offset + 2].to_f64()
+    let mut_w1 = other[offset + 3].to_f64()
+    if t_in <= 0.0 {
+        dst[offset] = mut_x0.to_f32()
+        dst[offset + 1] = mut_y0.to_f32()
+        dst[offset + 2] = mut_z0.to_f32()
+        dst[offset + 3] = mut_w0.to_f32()
+        return
+    }
+    if t_in >= 1.0 {
+        dst[offset] = mut_x1.to_f32()
+        dst[offset + 1] = mut_y1.to_f32()
+        dst[offset + 2] = mut_z1.to_f32()
+        dst[offset + 3] = mut_w1.to_f32()
+        return
+    }
+    let mut_t = t_in
+    if mut_w0 != mut_w1 || mut_x0 != mut_x1 || mut_y0 != mut_y1 || mut_z0 != mut_z1 {
+        let mut_dot = mut_x0 * mut_x1 + mut_y0 * mut_y1 + mut_z0 * mut_z1 + mut_w0 * mut_w1
+        if mut_dot < 0.0 {
+            mut_x1 = -mut_x1
+            mut_y1 = -mut_y1
+            mut_z1 = -mut_z1
+            mut_w1 = -mut_w1
+            mut_dot = -mut_dot
+        }
+        let mut_s = 1.0 - mut_t
+        if mut_dot < 0.9995 {
+            let theta = mut_dot.acos()
+            let sin_theta = theta.sin()
+            mut_s = ((1.0 - mut_t) * theta).sin() / sin_theta
+            mut_t = (mut_t * theta).sin() / sin_theta
+            mut_x0 = mut_x0 * mut_s + mut_x1 * mut_t
+            mut_y0 = mut_y0 * mut_s + mut_y1 * mut_t
+            mut_z0 = mut_z0 * mut_s + mut_z1 * mut_t
+            mut_w0 = mut_w0 * mut_s + mut_w1 * mut_t
+        } else {
+            mut_x0 = mut_x0 * mut_s + mut_x1 * mut_t
+            mut_y0 = mut_y0 * mut_s + mut_y1 * mut_t
+            mut_z0 = mut_z0 * mut_s + mut_z1 * mut_t
+            mut_w0 = mut_w0 * mut_s + mut_w1 * mut_t
+            let f = 1.0 / (mut_x0 * mut_x0 + mut_y0 * mut_y0 + mut_z0 * mut_z0 + mut_w0 * mut_w0).sqrt()
+            mut_x0 *= f
+            mut_y0 *= f
+            mut_z0 *= f
+            mut_w0 *= f
+        }
+    }
+    dst[offset] = mut_x0.to_f32()
+    dst[offset + 1] = mut_y0.to_f32()
+    dst[offset + 2] = mut_z0.to_f32()
+    dst[offset + 3] = mut_w0.to_f32()
+}
+
+priv fn routine_apply_accent(mut pose: RoutinePose, kind: str, w: f64, names: [str]) {
+    let accent_keys: Vec<str> = if kind == "smile" {
+        ["mouthCornerPullL", "mouthCornerPullR", "eyeCheekRaiseL", "eyeCheekRaiseR"]
+    } else if kind == "surprise" {
+        ["browRaiseInL", "browRaiseInR", "browRaiseOuterL", "browRaiseOuterR",
+            "eyeWidenL", "eyeWidenR", "jawOpen"]
+    } else { [] }
+    let accent_values: Vec<f64> = if kind == "smile" {
+        [0.62, 0.62, 0.32, 0.32]
+    } else if kind == "surprise" {
+        [0.5, 0.5, 0.45, 0.45, 0.34, 0.34, 0.18]
+    } else { [] }
+    for j in 0..accent_keys.len() {
+        let index: i64 = eye_name_index(names, accent_keys[j])
+        if index >= 0 && index.to_u64() < pose.raw.len() {
+            let i = index.to_u64()
+            let value = accent_values[j]
+            pose.raw[i] = (pose.raw[i].to_f64() + (value - pose.raw[i].to_f64()) * w).to_f32()
+        }
+    }
+}
+
+pub fn routine_frame(
+    id: str,
+    time: f64,
+    names: Option<Vec<str>>,
+    idle_fps: f64,
+    eyes: Option<Vec<humanoit.motion.EyeCue>>,
+    idle: fn(f64) -> RoutinePose
+) -> RoutinePose fails { RoutineError } {
+    let def = match routine_def(id) { .Some(v) => v, .None => fail .UnknownRoutine }
+    if !time.is_finite() || !(idle_fps > 0.0 && idle_fps <= 1000.0) { fail .InvalidTiming }
+    let rem = time % ROUTINE_LENGTH
+    let t = if rem < 0.0 { rem + ROUTINE_LENGTH } else { rem }
+    let mut_pose = idle(t + 0.8)
+    if t > 4.2 {
+        let start = idle(t - 4.2)
+        let w = routine_ease((t - 4.2) / 0.8)
+        routine_mix(mut mut_pose.translations, start.translations, w)
+        routine_mix(mut mut_pose.scales, start.scales, w)
+        routine_mix(mut mut_pose.raw, start.raw, w)
+        let offsets = mut_pose.rotations.len() / 4
+        for i in 0..offsets {
+            routine_slerp_flat(mut mut_pose.rotations, i * 4, start.rotations, w)
+        }
+    }
+    mut_pose.stance = def.travel * (0.8 - 1.72 * routine_ease((t - 0.35) / 1.85) +
+        1.72 * routine_ease((t - 2.9) / 1.85))
+    let accent_names: Vec<str> = match names { .Some(v) => v.clone(), .None => [] }
+    for ci in 0..def.cues.len() {
+        let cue = def.cues[ci]
+        let start = cue.time
+        let end = if ci + 1 < def.cues.len() { def.cues[ci + 1].time } else { ROUTINE_LENGTH }
+        if t <= start || t >= end { continue }
+        let w = cue.strength * routine_ease(std.num.min(t - start, end - t) / 0.82)
+        routine_apply_accent(mut mut_pose, cue.kind, w, accent_names)
+    }
+    match eyes {
+        .Some(track) => match names {
+            .Some(name_list) => {
+                if track.len() > 0 {
+                    let idx = ((t * idle_fps + 0.5).floor().to_u64()) % track.len()
+                    let eye = track[idx]
+                    let raw = humanoit.motion.eye_channels_apply(name_list, mut_pose.raw, eye)
+                    mut_pose.raw = raw
+                    mut_pose.pupil = eye.pupil
+                }
+            },
+            .None => {},
+        },
+        .None => {},
+    }
+    mut_pose
+}
+
+pub fn load_routine(id: str, idle_fps: f64, names: Option<Vec<str>>) -> RoutineClip fails { RoutineError } {
+    let def = match routine_def(id) { .Some(v) => v, .None => fail .UnknownRoutine }
+    if !idle_fps.is_finite() || idle_fps < 1.0 || idle_fps > 1000.0 || idle_fps.trunc() != idle_fps { fail .InvalidTiming }
+    let eyes: Option<Vec<humanoit.motion.EyeCue>> = match names {
+        .Some(_) => .Some(eye_track(idle_fps.to_u64())),
+        .None => .None,
+    }
+    RoutineClip {
+        id: def.id, label: def.label, travel: def.travel, cues: def.cues,
+        length: ROUTINE_LENGTH, fps: idle_fps,
+        frames: ROUTINE_LENGTH.to_u64() * idle_fps.to_u64() + 1,
+        planted: true, names: names.clone(), eyes,
+    }
+}
+
+pub fn RoutineClip.sample(clip: RoutineClip, time: f64, idle: fn(f64) -> RoutinePose) -> RoutinePose fails { RoutineError } {
+    routine_frame(clip.id, time, clip.names, clip.fps, clip.eyes, idle)?
+}

@@ -1,0 +1,521 @@
+// Port of src/dynamics/calf-load.js
+namespace humanoit.calf
+
+pub struct StanceBinding {
+    pub active: bool
+    pub left: Vec<u64>
+    pub right: Vec<u64>
+    pub a: u64
+    pub b: u64
+    pub l: u64
+    pub r: u64
+}
+
+priv fn find_joint(names: [str], wanted: str) -> i64 {
+    let i: u64 = 0
+    while i < names.len() {
+        if names[i] == wanted { return i.to_i64() }
+        i += 1
+    }
+    -1
+}
+
+/// Bind left/right support from an anchor height threshold.
+pub fn bind_stance(anchor: [f64], joint_names: [str]) -> StanceBinding {
+    let left: Vec<u64> = []
+    let right: Vec<u64> = []
+    let k: u64 = 0
+    while k + 1 < anchor.len() {
+        if anchor[k + 1] < 0.055 {
+            if anchor[k] > 0.0 { left.push(k + 1) } else { right.push(k + 1) }
+        }
+        k += 3
+    }
+    let a_idx = find_joint(joint_names, "foot_l")
+    let b_idx = find_joint(joint_names, "foot_r")
+    let l_idx = find_joint(joint_names, "thigh_l")
+    let r_idx = find_joint(joint_names, "thigh_r")
+    if a_idx < 0 || b_idx < 0 || l_idx < 0 || r_idx < 0 || left.len() == 0 || right.len() == 0 {
+        return StanceBinding {
+            active: false, left: [], right: [], a: 0, b: 0, l: 0, r: 0,
+        }
+    }
+    StanceBinding {
+        active: true, left, right,
+        a: (3 * a_idx).to_u64(), b: (3 * b_idx).to_u64(),
+        l: (3 * l_idx).to_u64(), r: (3 * r_idx).to_u64(),
+    }
+}
+
+pub fn stance_sample(
+    binding: StanceBinding,
+    positions: [f64],
+    joints: [f64],
+    seated: bool
+) -> Option<(f64, f64)> {
+    if !binding.active { return .None }
+    let left_y = std.f64.INFINITY
+    for i in binding.left {
+        if positions[i] < left_y { left_y = positions[i] }
+    }
+    let right_y = std.f64.INFINITY
+    for i in binding.right {
+        if positions[i] < right_y { right_y = positions[i] }
+    }
+    let left = smooth(0.027, 0.003, left_y)
+    let right = smooth(0.027, 0.003, right_y)
+    let x = joints[binding.a] - joints[binding.b]
+    let z = joints[binding.a + 2] - joints[binding.b + 2]
+    let u = (joints[binding.l] + joints[binding.r] - joints[binding.a] - joints[binding.b]) * 0.5
+    let v = (joints[binding.l + 2] + joints[binding.r + 2]
+        - joints[binding.a + 2] - joints[binding.b + 2]) * 0.5
+    let denom = x * x + z * z
+    let balance = clamp(0.5 + (x * u + z * v) / (if denom > 0.015 { denom } else { 0.015 }), 0.02, 0.98)
+    let first = left * balance
+    let second = right * (1.0 - balance)
+    let factor = if seated { 0.36 } else { 2.0 }
+    let high = if left > right { left } else { right }
+    let low = if first + second > 0.001 { first + second } else { 0.001 }
+    let load = factor * high / low
+    .Some((first * load, second * load))
+}
+
+pub struct SoleArea {
+    pub faces: Vec<u64>,
+}
+
+pub fn sole_area(anchor: [f64], triangles: [u64], leg_map: [u64]) -> SoleArea {
+    let selected: Vec<bool> = []
+    // Vertex ids up to the anchor length.
+    let count = anchor.len() / 3
+    let i: u64 = 0
+    while i < count {
+        selected.push(false)
+        i += 1
+    }
+    for v in leg_map {
+        let idx = v
+        if idx < count && anchor[3 * idx + 1] < 0.055 {
+            selected[idx] = true
+        }
+    }
+    let faces: Vec<u64> = []
+    let t: u64 = 0
+    while t + 2 < triangles.len() {
+        let a = triangles[t]
+        let b = triangles[t + 1]
+        let c = triangles[t + 2]
+        if a < count && b < count && c < count {
+            if selected[a] && selected[b] && selected[c] {
+                faces.push(a)
+                faces.push(b)
+                faces.push(c)
+            }
+        }
+        t += 3
+    }
+    SoleArea { faces }
+}
+
+priv fn sole_center(
+    area: SoleArea,
+    p: [f64],
+    has_pressure: bool,
+    pressure: [f64]
+) -> Option<(f64, f64, f64)> {
+    let total = 0.0
+    let x = 0.0
+    let z = 0.0
+    let i: u64 = 0
+    while i + 2 < area.faces.len() {
+        let fa = area.faces[i]
+        let fb = area.faces[i + 1]
+        let fc = area.faces[i + 2]
+        let a = 3 * fa
+        let b = 3 * fb
+        let c = 3 * fc
+        if !(p[a + 1] > 0.025 && p[b + 1] > 0.025 && p[c + 1] > 0.025) {
+            let tri_area = ((p[b] - p[a]) * (p[c + 2] - p[a + 2])
+                - (p[c] - p[a]) * (p[b + 2] - p[a + 2])).abs()
+            let j = i
+            while j < i + 3 {
+                let fv = area.faces[j]
+                let k = 3 * fv
+                if p[k + 1] <= 0.025 {
+                    let w = tri_area * (if has_pressure {
+                        if fv < pressure.len() { pressure[fv] } else { 0.0 }
+                    } else {
+                        smooth(0.022, 0.003, p[k + 1])
+                    })
+                    total += w
+                    x += p[k] * w
+                    z += p[k + 2] * w
+                }
+                j += 1
+            }
+        }
+        i += 3
+    }
+    if total > 1e-12 {
+        .Some((x / total, 0.0, z / total))
+    } else {
+        .None
+    }
+}
+
+pub fn sole_sample(
+    area: SoleArea,
+    p: [f64],
+    has_pressure: bool,
+    pressure: [f64],
+    estimate: bool
+) -> Option<(f64, f64, f64)> {
+    if has_pressure {
+        let cop = sole_center(area, p, true, pressure)
+        if cop is .Some(found) { return .Some(found) }
+    }
+    if estimate {
+        return sole_center(area, p, false, pressure)
+    }
+    .None
+}
+
+pub fn fitted_ankle_units(
+    leg_length: f64,
+    section_rows: [Sec4],
+    offsets: AnkleOffsets
+) -> Vec<FibreUnit> {
+    let sec = section_at(section_rows, 0.65)
+    ankle_units(leg_length, sec.rx * sec.rz / 0.00375, offsets)
+}
+
+pub struct AnkleSystem {
+    pub units: Vec<FibreUnit>
+    pub foot: u64
+    pub length: f64
+    pub sole: SoleArea,
+}
+
+pub fn ankle_system(
+    body_anchor: [f64],
+    body_triangles: [u64],
+    rest_joints: [f64],
+    leg_foot: u64,
+    leg_ball: u64,
+    leg_map: [u64],
+    leg_length: f64,
+    section_rows: [Sec4],
+    offsets: AnkleOffsets
+) -> AnkleSystem {
+    let foot = 3 * leg_ball
+    let fx = rest_joints[foot] - rest_joints[3 * leg_foot]
+    let fy = rest_joints[foot + 1] - rest_joints[3 * leg_foot + 1]
+    let fz = rest_joints[foot + 2] - rest_joints[3 * leg_foot + 2]
+    let length = (fx * fx + fy * fy + fz * fz).sqrt()
+    AnkleSystem {
+        units: fitted_ankle_units(leg_length, section_rows, offsets),
+        foot, length,
+        sole: sole_area(body_anchor, body_triangles, leg_map),
+    }
+}
+
+pub fn scale_setting(n: Option<f64>, max_value: f64) -> f64 {
+    if n is .Some(value) && value.is_finite() {
+        clamp(value * 0.01, 0.0, max_value)
+    } else {
+        1.0
+    }
+}
+
+pub fn lever3(p: Vec3, q: Vec3, axis: Vec3) -> f64 {
+    (p.z - q.z) * axis.x - (p.x - q.x) * axis.z
+}
+
+pub struct LoadBalanceState {
+    pub time: f64
+    pub dt: f64
+    pub distal: LinkMomentum
+    pub proximal: LinkMomentum
+    pub ankle: Vec3
+    pub knee: Vec3
+    pub ankle_axis: Vec3
+    pub shin_axis: Vec3
+    pub ankle_load: PlanarLoad
+    pub knee_load: PlanarLoad
+}
+
+pub fn empty_link_momentum() -> LinkMomentum {
+    LinkMomentum {
+        p: v3_zero(), axis: v3_zero(), v: v3_zero(), accel: v3_zero(),
+        force: v3_zero(), angular: v3_zero(), spin: v3_zero(),
+    }
+}
+
+pub fn empty_load_balance() -> LoadBalanceState {
+    LoadBalanceState {
+        time: 0.0, dt: 0.0, distal: empty_link_momentum(),
+        proximal: empty_link_momentum(), ankle: v3_zero(), knee: v3_zero(),
+        ankle_axis: v3_zero(), shin_axis: v3_zero(),
+        ankle_load: PlanarLoad { x: 0.0, y: 0.0, moment: 0.0 },
+        knee_load: PlanarLoad { x: 0.0, y: 0.0, moment: 0.0 },
+    }
+}
+
+priv fn balance_segment(
+    a: Vec3,
+    b: Vec3,
+    link: Link,
+    before: LinkMomentum,
+    has_before: bool,
+    dt: f64,
+    span: f64
+) -> LinkMomentum {
+    let d = v3_sub(b, a)
+    let raw_len = norm3(v3_t(d))
+    let length = if raw_len != 0.0 { raw_len } else { 1.0 }
+    let p = v3_add(a, v3_scale(d, link.center))
+    let axis = v3_scale(d, 1.0 / length)
+    let result = link_momentum(p, axis, link.mass, 1.0, 0.0, dt, span, has_before, before, false, v3_zero())
+    result.dt = dt
+    result.mass = link.mass
+    if span != 0.0 {
+        result.spin = v3_scale(result.spin, link.inertia)
+    }
+    result
+}
+
+priv fn balance_load(
+    distal: LinkMomentum,
+    proximal: LinkMomentum,
+    part_count: u64,
+    pivot: Vec3,
+    axis: Vec3,
+    prior_pivot: Vec3,
+    prior_axis: Vec3,
+    cop: Vec3,
+    force: f64,
+    gravity: f64,
+    span: f64,
+    last: LoadBalanceState
+) -> PlanarLoad {
+    let x = 0.0
+    let y = -force
+    let moment = lever3(cop, pivot, axis) * force
+    y += distal.mass * gravity
+    moment -= lever3(distal.p, pivot, axis) * distal.mass * gravity
+    if part_count > 1 {
+        y += proximal.mass * gravity
+        moment -= lever3(proximal.p, pivot, axis) * proximal.mass * gravity
+    }
+    if span != 0.0 {
+        let moving: Vec<WrenchLink> = []
+        moving.push(WrenchLink { p: last.distal.p, force: distal.force, spin: distal.spin })
+        if part_count > 1 {
+            moving.push(WrenchLink { p: last.proximal.p, force: proximal.force, spin: proximal.spin })
+        }
+        let w = sum_wrench(moving, prior_pivot)
+        x = w.force.z * prior_axis.x - w.force.x * prior_axis.z
+        y += w.force.y
+        moment += w.moment.x * prior_axis.x + w.moment.y * prior_axis.y + w.moment.z * prior_axis.z
+    }
+    PlanarLoad { x, y, moment }
+}
+
+pub fn balance_leg(
+    links: Segments,
+    ankle: Vec3,
+    knee: Vec3,
+    ball: Vec3,
+    ankle_axis: Vec3,
+    shin_axis: Vec3,
+    cop: Vec3,
+    force: f64,
+    gravity: f64,
+    time: f64,
+    has_last: bool,
+    last: LoadBalanceState
+) -> LoadBalanceState {
+    let elapsed = time - last.time
+    let dt = if has_last && elapsed > 0.0 && elapsed <= 0.12 { elapsed } else { 0.0 }
+    let span = if dt != 0.0 && last.dt != 0.0 { 0.5 * (dt + last.dt) } else { 0.0 }
+    let distal_before = if has_last { last.distal } else { empty_link_momentum() }
+    let proximal_before = if has_last { last.proximal } else { empty_link_momentum() }
+    let distal = balance_segment(ankle, ball, links.foot, distal_before, has_last, dt, span)
+    let proximal = balance_segment(knee, ankle, links.shank, proximal_before, has_last, dt, span)
+    let prior_ankle = if has_last { last.ankle } else { v3_zero() }
+    let prior_knee = if has_last { last.knee } else { v3_zero() }
+    let prior_ankle_axis = if has_last { last.ankle_axis } else { v3_zero() }
+    let prior_shin_axis = if has_last { last.shin_axis } else { v3_zero() }
+    let ankle_load = balance_load(
+        distal, proximal, 1, ankle, ankle_axis, prior_ankle, prior_ankle_axis,
+        cop, force, gravity, span, last,
+    )
+    let knee_load = balance_load(
+        distal, proximal, 2, knee, shin_axis, prior_knee, prior_shin_axis,
+        cop, force, gravity, span, last,
+    )
+    LoadBalanceState {
+        time, dt, distal, proximal, ankle, knee, ankle_axis, shin_axis,
+        ankle_load, knee_load,
+    }
+}
+
+pub struct CalfLoadBinding {
+    pub transverse: FootAxisState,
+    pub system: AnkleSystem,
+    pub foot_joint: u64,
+    pub ball_joint: u64,
+    pub index: u64,
+    pub basis_pitch: f64,
+    pub basis_flexion: f64,
+    pub basis_shin: f64,
+}
+
+pub fn bind_calf_load(
+    rest_joints: [f64],
+    rest_rotations: [f64],
+    body_anchor: [f64],
+    body_triangles: [u64],
+    leg_map: [u64],
+    section_rows: [Sec4],
+    basis_length: f64,
+    basis_pitch: f64,
+    basis_flexion: f64,
+    basis_out: Vec3,
+    offsets: AnkleOffsets,
+    foot_joint: u64,
+    ball_joint: u64,
+    index: u64
+) -> CalfLoadBinding {
+    CalfLoadBinding {
+        transverse: foot_axis_bind(rest_rotations, foot_joint, basis_out, index),
+        system: ankle_system(
+            body_anchor, body_triangles, rest_joints,
+            foot_joint, ball_joint, leg_map, basis_length, section_rows, offsets,
+        ),
+        foot_joint, ball_joint, index,
+        basis_pitch, basis_flexion, basis_shin: basis_length,
+    }
+}
+
+@derive(Copy, std.Json)
+pub struct LoadSpace {
+    pub ankle: Vec3
+    pub knee: Vec3
+    pub out: Vec3
+    pub pitch: f64
+    pub flexion: f64
+}
+
+@derive(Copy, std.Json)
+pub struct LoadSettings {
+    pub weight: Option<f64> = .None
+    pub gravity: Option<f64> = .None
+}
+
+pub struct CalfLoadPrevious {
+    pub has_balance: bool,
+    pub balance: LoadBalanceState,
+    pub has_muscle: bool,
+    pub muscle: AnkleState,
+}
+
+pub struct CalfLoadResult {
+    pub balance: LoadBalanceState,
+    pub muscle: AnkleState,
+    pub force: f64,
+    pub arm: f64,
+    pub medial_arm: f64,
+    pub gravity: f64,
+}
+
+pub fn empty_calf_load_previous() -> CalfLoadPrevious {
+    // Build a harmless default; callers copy replacement values after sampling.
+    let dummy_units = ankle_units(0.4, 1.0, AnkleOffsets {})
+    let _ = dummy_units
+    CalfLoadPrevious {
+        has_balance: false, balance: empty_load_balance(), has_muscle: false,
+        muscle: AnkleState {
+            time: 0.0, angle: 0.0, knee: 0.0, input: 0.0, torque: 0.0,
+            moment: 0.0, residual: 0.0, achilles: 0.0, knee_moment: 0.0,
+            energy: 0.0, fibres: [], omega: 0.0, stop: 0.0, net: 0.0,
+        },
+    }
+}
+
+/// Reduced playback solve: infer the ankle moment from the moving foot
+/// and its support without any tetrahedral mesh in the loop.
+pub fn calf_load_sample(
+    binding: CalfLoadBinding,
+    frame_joints: [f64],
+    frame_positions: [f64],
+    frame_rotations: [f64],
+    has_rotations: bool,
+    space: LoadSpace,
+    load: f64,
+    has_pressure: bool,
+    pressure: [f64],
+    time: f64,
+    has_settings: bool,
+    settings: LoadSettings,
+    solved_loads: bool,
+    previous: CalfLoadPrevious
+) -> CalfLoadResult fails { AnkleError } {
+    let foot = 3 * binding.ball_joint
+    let ball = Vec3 {
+        x: frame_joints[foot], y: frame_joints[foot + 1], z: frame_joints[foot + 2],
+    }
+    let ankle = space.ankle
+    let knee = space.knee
+    let axis = foot_axis_sample(
+        binding.transverse, has_rotations, frame_rotations,
+        binding.foot_joint, frame_joints, binding.ball_joint,
+    )
+    let sign = if binding.index != 0 { -1.0 } else { 1.0 }
+    let shin = Vec3 { x: space.out.x * sign, y: space.out.y * sign, z: space.out.z * sign }
+    let angle = clamp(space.pitch - binding.basis_pitch, -0.75, 1.0)
+    let flexion = clamp(space.flexion - binding.basis_flexion, -0.18, 2.85)
+    let weight_setting: Option<f64> = if has_settings { settings.weight } else { .None }
+    let gravity_setting: Option<f64> = if has_settings { settings.gravity } else { .None }
+    let mass = 70.0 * scale_setting(weight_setting, 3.0)
+    let gravity = 9.81 * scale_setting(gravity_setting, 2.0)
+    let force = 0.5 * (if load > 0.0 { load } else { 0.0 })
+        * (if solved_loads { 70.0 * 9.81 } else { mass * gravity })
+    let reach = 0.34 + 0.66 * smooth(0.0, 0.23, angle)
+    let patch: Option<Vec3> = .None
+    if force != 0.0 {
+        if sole_sample(binding.system.sole, frame_positions, has_pressure, pressure, true) is .Some(cop3) {
+            patch = .Some(Vec3 { x: cop3.0, y: cop3.1, z: cop3.2 })
+        }
+    }
+    let cop = match patch {
+        .Some(p) => p,
+        .None => Vec3 {
+            x: ankle.x + reach * (ball.x - ankle.x),
+            y: 0.0,
+            z: ankle.z + reach * (ball.z - ankle.z),
+        },
+    }
+    let arm = lever3(cop, ankle, axis)
+    let links = ankle_segments(mass, binding.system.length, binding.basis_shin)
+    let balance = balance_leg(
+        links, ankle, knee, ball, axis, shin, cop, force, gravity, time,
+        previous.has_balance, previous.balance,
+    )
+    let moment = balance.ankle_load.moment
+    let last_ankle = AnkleLast {
+        has: previous.has_muscle, time: previous.muscle.time,
+        fibres: previous.muscle.fibres.clone(),
+    }
+    let muscle = solve_ankle(
+        binding.system.units, angle, flexion, moment, time, 0.0, false, 0.0,
+        previous.has_muscle, last_ankle,
+    )?
+    let medial_arm = if patch is .Some(p) {
+        (if binding.index != 0 { 1.0 } else { -1.0 })
+            * ((p.x - ankle.x) * axis.x + (p.z - ankle.z) * axis.z)
+    } else {
+        0.0
+    }
+    CalfLoadResult { balance, muscle, force, arm, medial_arm, gravity }
+}

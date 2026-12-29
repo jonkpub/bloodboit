@@ -1,0 +1,189 @@
+// Port of services/character-download.mjs
+namespace humanoit.catalog
+
+priv fn cdt_pack_response(pack: str, archive: Vec<u8>, abort_after: bool) -> PackResponse {
+    PackResponse {
+        pack: pack.clone(), status: 200, content_length: .Some("${archive.len()}"),
+        chunks: [archive.clone()], abort_after_receive: abort_after,
+    }
+}
+
+priv fn cdt_source(name: str, offset: u64, bytes: u64, raw: Vec<u8>, pack: str,
+        archive_len: u64, remote: str) -> CharacterSource {
+    CharacterSource {
+        name: name.clone(), pack: pack.clone(), compressed: archive_len, expanded: raw.len(),
+        bytes, offset, sha256: sha256_hex(raw[offset..offset + bytes].to_vec()),
+        remote: remote.clone(), path: "fixture", blob: "fixture",
+    }
+}
+
+test "source URLs, blob verification and gzip archive unpacking" {
+    let raw = std.bytes.of_str("abc0123456789")
+    let archive = std.compress.gzip.compress(raw.clone())
+    let pack_id = sha1_hex(raw.clone())
+    let a = cdt_source("a", 0, 3, raw, pack_id, archive.len(), "UnrealEngine-123")
+    let b = cdt_source("b", 3, 10, raw, pack_id, archive.len(), "UnrealEngine-123")
+    let url = character_source_url(a)?
+    assert url == "https://cdn.unrealengine.com/dependencies/UnrealEngine-123/${pack_id}"
+    let bad_remote = cdt_source("a", 0, 3, raw, pack_id, archive.len(), "UnrealEngine-x")
+    assert (try character_source_url(bad_remote)).is_err()
+    let short_pack = cdt_source("a", 0, 3, raw, "abc", archive.len(), "UnrealEngine-123")
+    assert (try character_source_url(short_pack)).is_err()
+    let parts = unpack_sources([a.clone(), b.clone()], archive.clone())?
+    assert parts.len() == 2
+    assert std.text.from_utf8(parts[0].clone())? == "abc"
+    assert std.text.from_utf8(parts[1].clone())? == "0123456789"
+    let short = archive[1..archive.len()].to_vec()
+    assert (try unpack_sources([a.clone()], short)).is_err()
+    let wrong_pack = cdt_source("a", 0, 3, raw, "0".repeat(40), archive.len(), "UnrealEngine-123")
+    assert cdt_unpack_fails([wrong_pack], archive)
+    let failed_ok = try_is_err_unpack(a, archive)
+    assert failed_ok
+    let copied = check_blob(std.bytes.of_str("abc"), a)?
+    assert copied.len() == 3
+    let missing_ok = try_is_err_blob(a)
+    assert missing_ok
+}
+
+priv fn try_is_err_unpack(a: CharacterSource, archive: Vec<u8>) -> bool {
+    let wrong_member = CharacterSource {
+        name: "b", pack: a.pack.clone(), compressed: archive.len(), expanded: a.expanded,
+        bytes: 10, offset: 3, sha256: "a".repeat(64), remote: "UnrealEngine-123",
+        path: "fixture", blob: "fixture",
+    }
+    (try unpack_sources([a.clone(), wrong_member], archive)).is_err()
+}
+
+priv fn cdt_unpack_fails(items: Vec<CharacterSource>, archive: Vec<u8>) -> bool {
+    (try unpack_sources(items, archive)).is_err()
+}
+
+priv fn cdt_observation_fails(observation: Option<FileObservation>, item: CharacterSource) -> bool {
+    (try verified_source_observation(observation, item)).is_err()
+}
+
+priv fn try_is_err_blob(a: CharacterSource) -> bool {
+    (try check_blob(std.bytes.of_str("abd"), a)).is_err()
+}
+
+test "receive validation, chunk caps, private directories and verified observations" {
+    let raw = std.bytes.of_str("abc0123456789")
+    let archive = std.compress.gzip.compress(raw.clone())
+    let pack_id = sha1_hex(raw.clone())
+    let a = cdt_source("a", 0, 3, raw, pack_id, archive.len(), "UnrealEngine-123")
+    let ok = receive_validation(a, 200, Option.None)
+    assert ok.is_none()
+    let .Some(error) = receive_validation(a, 500, Option.None) else { fail NotFound {} }
+    assert error_text(error) == "Publisher response changed or was unavailable for a (HTTP 500)."
+    let mismatch = receive_validation(a, 200, .Some("1"))
+    assert mismatch.is_some()
+    let exact = receive_validation(a, 200, .Some("${archive.len()}"))
+    assert exact.is_none()
+    let nonnumeric = receive_validation(a, 200, .Some("abc"))
+    assert nonnumeric.is_some()
+    let received = receive_chunks(a, 200, Option.None, [archive[0..2].to_vec(), archive[2..archive.len()].to_vec()])
+    assert received.error.is_none() && received.progress == [2, archive.len()]
+    let .Some(bytes) = received.bytes else { fail NotFound {} }
+    assert bytes.len() == archive.len()
+    let overflow = receive_chunks(a, 200, Option.None, [Vec.filled<u8>(archive.len() + 1, 0)])
+    let .Some(overflow_error) = overflow.error else { fail NotFound {} }
+    assert error_text(overflow_error) == "Publisher response exceeded the expected size."
+    let dir_ok = private_directory_outcome("/root", "child", "/root/child")
+    assert dir_ok.error.is_none() && dir_ok.path is .Some(p) && p == "/root/child"
+    let dir_bad = private_directory_outcome("/root", "child", "/elsewhere/child")
+    let .Some(link_error) = dir_bad.error else { fail NotFound {} }
+    assert error_text(link_error) == "Unexpected link in the local package directory."
+    let missing = FileObservation { exists: false, is_file: false, size: 0, bytes: [], error_code: .Some("ENOENT") }
+    assert !verified_source_observation(.Some(missing), a)?
+    let other = FileObservation { exists: false, is_file: false, size: 0, bytes: [], error_code: .Some("EACCES") }
+    let other_failed = cdt_observation_fails(.Some(other), a)
+    assert other_failed
+    let good = FileObservation { exists: true, is_file: true, size: 3, bytes: std.bytes.of_str("abc"), error_code: Option.None }
+    assert verified_source_observation(.Some(good), a)?
+    let wrong_size = FileObservation { exists: true, is_file: true, size: 2, bytes: std.bytes.of_str("ab"), error_code: Option.None }
+    assert !verified_source_observation(.Some(wrong_size), a)?
+}
+
+test "saving blobs is atomic and fetch sources caches, repairs and aborts" {
+    let raw = std.bytes.of_str("abc0123456789")
+    let archive = std.compress.gzip.compress(raw.clone())
+    let pack_id = sha1_hex(raw.clone())
+    let a = cdt_source("a", 0, 3, raw, pack_id, archive.len(), "UnrealEngine-123")
+    let b = cdt_source("b", 3, 10, raw, pack_id, archive.len(), "UnrealEngine-123")
+    let saved = save_blob_outcome("/root", a, std.bytes.of_str("abc"), [], false, false, false)
+    assert saved.error.is_none() && saved.temp_removed && saved.files.len() == 1
+    assert saved.files[0].name == "/root/${a.sha256}"
+    let aborted = save_blob_outcome("/root", a, std.bytes.of_str("abc"), [], true, false, false)
+    assert aborted.error is .Some(e) && error_text(e) == "The operation was aborted." && aborted.files.is_empty()
+    let renamed_abort = save_blob_outcome("/root", a, std.bytes.of_str("abc"), [], false, true, false)
+    assert renamed_abort.error is .Some(e) && error_text(e) == "The operation was aborted." && renamed_abort.files.is_empty()
+    let write_fail = save_blob_outcome("/root", a, std.bytes.of_str("abc"), [], false, false, true)
+    assert write_fail.error.is_some() && write_fail.files.is_empty() && write_fail.temp_removed
+    let items: Vec<CharacterSource> = [a.clone(), b.clone()]
+    let responses: Vec<PackResponse> = [cdt_pack_response(pack_id, archive, false)]
+    let first = fetch_sources_sim("/cache", items, [], responses, Option.None)
+    assert first.error.is_none() && first.sources.len() == 2
+    assert first.sources[0].name == "a" && first.sources[0].path == "/cache/${a.sha256}"
+    assert first.events.len() == 3
+    assert first.events[0].bytes == 0 && first.events[0].message is .Some(m) && m == "Downloading a"
+    assert first.events[2].message is .Some(m) && m == "Verified a"
+    let files: Vec<VirtualBlob> = []
+    for blob in first.files.clone() {
+        if blob.name == "/cache/${a.sha256}" { assert std.text.from_utf8(blob.bytes)? == "abc" }
+        if blob.name == "/cache/${b.sha256}" { assert std.text.from_utf8(blob.bytes)? == "0123456789" }
+        files.push(VirtualBlob { name: blob.name.clone(), bytes: blob.bytes.clone() })
+    }
+    assert files.len() == 2
+    let reused = fetch_sources_sim("/cache", items, files, [], Option.None)
+    assert reused.error.is_none() && reused.events.len() == 1
+    assert reused.events[0].message is .Some(m) && m == "Reused a"
+    let corrupt: Vec<VirtualBlob> = []
+    for blob in files.clone() {
+        if blob.name == "/cache/${a.sha256}" {
+            corrupt.push(VirtualBlob { name: blob.name.clone(), bytes: std.bytes.of_str("bad") })
+        } else {
+            corrupt.push(VirtualBlob { name: blob.name.clone(), bytes: blob.bytes.clone() })
+        }
+    }
+    let repaired = fetch_sources_sim("/cache", items, corrupt, responses, Option.None)
+    assert repaired.error.is_none() && repaired.events.len() == 3
+    assert repaired.events[2].message is .Some(m) && m == "Verified a"
+    let aborted_fetch = fetch_sources_sim("/cache", items, [], responses, .Some(0))
+    assert aborted_fetch.error is .Some(e) && error_text(e) == "The operation was aborted." && aborted_fetch.files.is_empty()
+    let abort_response: Vec<PackResponse> = [cdt_pack_response(pack_id, archive, true)]
+    let aborted_mid = fetch_sources_sim("/cache", items, [], abort_response, Option.None)
+    assert aborted_mid.error is .Some(e) && error_text(e) == "The operation was aborted." && aborted_mid.files.is_empty()
+    let mut_oversized = archive.clone()
+    mut_oversized.push(0)
+    let oversized_response: Vec<PackResponse> = [cdt_pack_response(pack_id, mut_oversized, false)]
+    let mismatched = fetch_sources_sim("/cache", items.clone(), [], oversized_response.clone(), Option.None)
+    let header_error = mismatched.error ?? fail NotFound {}
+    assert error_text(header_error) == "Publisher response changed or was unavailable for a (HTTP 200)."
+    oversized_response[0].content_length = .None
+    let oversized = fetch_sources_sim("/cache", items.clone(), [], oversized_response, Option.None)
+    let .Some(over_error) = oversized.error else { fail NotFound {} }
+    assert error_text(over_error) == "Publisher response exceeded the expected size."
+    let bad_b: Vec<CharacterSource> = [a.clone(), CharacterSource {
+        name: "b", pack: pack_id.clone(), compressed: archive.len(), expanded: raw.len(),
+        bytes: 10, offset: 3, sha256: "a".repeat(64), remote: "UnrealEngine-123",
+        path: "fixture", blob: "fixture",
+    }]
+    let bad_result = fetch_sources_sim("/cache", bad_b, [], responses, Option.None)
+    let .Some(bad_error) = bad_result.error else { fail NotFound {} }
+    assert error_text(bad_error) == "Source verification failed for b. No new package was mounted."
+    assert bad_result.files.is_empty()
+}
+
+test "character archive sizes and offsets are checked before slicing or allocation" {
+    let raw = std.bytes.of_str("abc")
+    let archive = std.compress.gzip.compress(raw.clone())
+    let item = cdt_source("a", 0, 3, raw, sha1_hex(raw), archive.len(), "UnrealEngine-123")
+    item.offset = std.u64.MAX
+    assert cdt_unpack_fails([item.clone()], archive)
+    item.offset = 0
+    item.expanded = std.u64.MAX
+    assert cdt_unpack_fails([item.clone()], archive)
+    item.compressed = std.u64.MAX
+    let partial = receive_chunks(item, 200, .None, [[1, 2, 3]])
+    assert partial.bytes.is_none() && partial.error.is_some()
+}

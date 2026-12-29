@@ -1,0 +1,585 @@
+// Port of services/projects.mjs
+namespace humanoit.assets
+
+// Pure validators, metadata and state transitions used by the local project
+// middleware in services/projects.mjs. Host filesystem and ZIP inspection are
+// represented by typed probe/audit records.
+
+pub const PROJECTS_LIMIT: u64 = 256000000
+pub const PROJECTS_HAIRSTYLES_FOLDER: str = "Hairstyles"
+pub const PROJECTS_THUMBNAIL_LIMIT: u64 = 512000
+pub const PROJECTS_HAIRSTYLE_LIMIT: u64 = 130000000
+pub const PROJECTS_HAIRSTYLE_PREVIEW_LIMIT: u64 = 512000
+pub const PROJECTS_CONFLICT_MESSAGE: str = "The project changed on disk. Reopen it or save a copy with a different name."
+pub const PROJECTS_CHANGED_HAIR_MESSAGE: str = "This hairstyle changed. Reopen the hair library to load the latest copy."
+
+@derive(Eq)
+pub enum ProjectsError {
+    Problem { status: u16, message: str }
+    Io { code: str }
+}
+
+@derive(Eq, Copy)
+pub struct ProjectsStat {
+    pub dev: u64
+    pub ino: u64
+    pub size: u64
+    pub mtime_ns: i64
+    pub ctime_ns: i64
+    pub mtime_ms: i64
+}
+
+@derive(std.Json)
+pub struct ProjectsRow {
+    pub file: str
+    pub name: str
+    pub updated: i64
+    pub size: u64
+    pub version: str
+    pub hasThumbnail: bool
+}
+
+pub struct ProjectsInspectInput {
+    pub file: str
+    pub read: bool
+    pub is_file: bool
+    pub stat: ProjectsStat
+    pub stat_after: Option<ProjectsStat>
+    pub bytes: Vec<u8>
+}
+
+pub struct ProjectsInspectResult {
+    pub row: ProjectsRow
+    pub bytes: Vec<u8>
+    pub stat: ProjectsStat
+}
+
+pub struct ProjectsBundleAudit {
+    pub document_valid: bool
+    pub libraries_valid: bool
+    pub attachments_valid: bool
+    pub thumbnail_valid: bool
+    pub thumbnail_present: bool
+}
+
+pub struct ProjectsThumbnailAudit {
+    pub present: bool
+    pub bytes: Vec<u8>
+}
+
+pub struct ProjectsStyleInfo {
+    pub size: u64
+    pub updated: i64
+    pub version: str
+}
+
+@derive(std.Json)
+pub struct ProjectsHairstyleRow {
+    pub file: str
+    pub name: str
+    pub updated: i64
+    pub size: u64
+    pub version: str
+    pub hasThumbnail: bool
+}
+
+pub struct ProjectsDirProbe {
+    pub error_code: Option<str> = .None
+    pub is_directory: bool = false
+}
+
+pub struct ProjectsListEntry {
+    pub name: str
+    pub is_file: bool
+    pub row: Option<ProjectsRow> = .None
+    pub error_code: Option<str> = .None
+}
+
+pub enum ProjectsHairstyleSelection {
+    Listing
+    Read { name: str, selected: ProjectsStyleInfo }
+}
+
+pub fn projects_error_message(error: ProjectsError) -> str {
+    match error {
+        .Problem { message, .. } => message.clone(),
+        .Io { code } => "Could not access the Humanoit Projects folder. (${code})",
+    }
+}
+
+pub fn projects_error_status(error: ProjectsError) -> u16 {
+    match error {
+        .Problem { status, .. } => status,
+        .Io { .. } => 500,
+    }
+}
+
+pub fn projects_problem(status: u16, message: str) -> ProjectsError {
+    .Problem { status, message: message.clone() }
+}
+
+pub fn projects_conflict() -> ProjectsError {
+    .Problem { status: 409, message: PROJECTS_CONFLICT_MESSAGE.clone() }
+}
+
+pub fn projects_changed_hairstyle() -> ProjectsError {
+    .Problem { status: 409, message: PROJECTS_CHANGED_HAIR_MESSAGE.clone() }
+}
+
+priv fn projects_valid_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 255 || name.starts_with(".") || name.trim() != name { return false }
+    for c in name.chars() {
+        if c < 32 || c == 127 || c == '<' || c == '>' || c == ':' || c == '"' ||
+           c == '/' || c == '\\' || c == '|' || c == '?' || c == '*' { return false }
+    }
+    let prefix = name.split(".")[0].ascii_lower_str()
+    if prefix == "con" || prefix == "prn" || prefix == "aux" || prefix == "nul" { return false }
+    if prefix.len() == 4 && (prefix.starts_with("com") || prefix.starts_with("lpt")) {
+        let digit = prefix.byte(3)
+        if digit >= '0' && digit <= '9' { return false }
+    }
+    true
+}
+
+pub fn projects_valid(name: str) -> bool {
+    let lower = name.ascii_lower_str()
+    projects_valid_name(name) &&
+        (lower.ends_with(".humanoit") || lower.ends_with(".ultrahuman") || lower.ends_with(".forma"))
+}
+
+pub fn projects_valid_asset(name: str) -> bool {
+    let lower = name.ascii_lower_str()
+    projects_valid_name(name) && (lower.ends_with(".obj") || lower.ends_with(".glb"))
+}
+
+pub fn projects_valid_id(id: str) -> bool {
+    id.len() == 64 && std.enc.is_lower_hex(id)
+}
+
+pub fn projects_hairstyle_limit(preview: bool) -> u64 {
+    if preview { PROJECTS_HAIRSTYLE_PREVIEW_LIMIT } else { PROJECTS_HAIRSTYLE_LIMIT }
+}
+
+priv fn projects_ascii_eq_ignore_case(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        let x = a.byte(i)
+        let y = b.byte(i)
+        let lx = if x >= 65u8 && x <= 90u8 { x + 32 } else { x }
+        let ly = if y >= 65u8 && y <= 90u8 { y + 32 } else { y }
+        if lx != ly { return false }
+    }
+    true
+}
+
+pub fn projects_hairstyle_preview_name(file: str) -> str {
+    if file.len() < 5 { return file.clone() }
+    if !projects_ascii_eq_ignore_case(file[file.len() - 5..file.len()], ".hair") {
+        return file.clone()
+    }
+    let stem = file[0..file.len() - 5]
+    "${stem}.jpg"
+}
+
+priv fn projects_reserved_prefix(value: str) -> bool {
+    let lower = value.ascii_lower_str()
+    if lower == "con" || lower == "prn" || lower == "aux" || lower == "nul" { return true }
+    lower.len() == 4 && (lower.starts_with("com") || lower.starts_with("lpt")) &&
+        lower.byte(3) >= '0' && lower.byte(3) <= '9'
+}
+
+pub fn projects_valid_hairstyle(file: str) -> bool {
+    if file.is_empty() || file.starts_with(".") || file.trim() != file { return false }
+    if file.len() > 255 { return false }
+    let lower = file.ascii_lower_str()
+    if !lower.ends_with(".hair") { return false }
+    for c in file.chars() {
+        if c < 32 || c == 127 || c == '<' || c == '>' || c == ':' || c == '"' ||
+           c == '/' || c == '\\' || c == '|' || c == '?' || c == '*' { return false }
+    }
+    let dot = file.find(".") catch { std.NotFound { .. } => return true }
+    let prefix = file[0..dot]
+    if projects_reserved_prefix(prefix) { return false }
+    true
+}
+
+pub fn projects_thumbnail_valid(jpg: [u8]) -> bool {
+    jpg.len() >= 2 && jpg.len() <= PROJECTS_THUMBNAIL_LIMIT && jpg[0] == 255 && jpg[1] == 216
+}
+
+pub fn projects_validate_thumbnail(audit: ProjectsThumbnailAudit) -> Vec<u8> fails { ProjectsError } {
+    if !audit.present { fail .Problem { status: 404, message: "No preview available." } }
+    if !projects_thumbnail_valid(audit.bytes) {
+        fail .Problem { status: 400, message: "Invalid project thumbnail." }
+    }
+    audit.bytes.clone()
+}
+
+pub fn projects_glb_header_valid(bytes: [u8], length: u64) -> bool {
+    length >= 20 && length <= PROJECTS_LIMIT && bytes.len() >= 20 &&
+        std.bytes.load_u32_le(bytes, 0) == 0x46546c67 &&
+        std.bytes.load_u32_le(bytes, 4) == 2 &&
+        std.bytes.load_u32_le(bytes, 8).to_u64() == length &&
+        std.bytes.load_u32_le(bytes, 12).to_u64() <= length - 20 &&
+        std.bytes.load_u32_le(bytes, 16) == 0x4e4f534a
+}
+
+pub fn projects_validate_glb(file: str, bytes: [u8]) fails { ProjectsError } {
+    if !projects_valid_asset(file) || !file.ends_with(".glb") {
+        fail .Problem { status: 400, message: "Choose a valid GLB export." }
+    }
+    if bytes.len() > PROJECTS_LIMIT {
+        fail .Problem { status: 413, message: "GLB exceeds the 256 MB limit. Reduce texture size." }
+    }
+    if !projects_glb_header_valid(bytes, bytes.len()) {
+        fail .Problem { status: 400, message: "Incomplete GLB export." }
+    }
+}
+
+pub fn projects_validate_bundle(audit: ProjectsBundleAudit) -> bool fails { ProjectsError } {
+    if !audit.document_valid || !audit.libraries_valid || !audit.attachments_valid || !audit.thumbnail_valid {
+        fail .Problem { status: 400, message: "The project bundle is incomplete or invalid. Nothing was saved." }
+    }
+    audit.thumbnail_present
+}
+
+pub fn projects_validate_hairstyle_bytes(bytes: [u8], preview: bool) fails { ProjectsError } {
+    if bytes.len() > projects_hairstyle_limit(preview) {
+        fail .Problem { status: 413, message: "Hairstyle file too large." }
+    }
+    if preview {
+        if bytes.len() < 2 || bytes[0] != 255 || bytes[1] != 216 {
+            fail .Problem { status: 400, message: "Invalid hairstyle thumbnail." }
+        }
+    } else {
+        if bytes.len() < 4 || bytes[0] != 80 || bytes[1] != 75 || bytes[2] != 3 || bytes[3] != 4 {
+            fail .Problem { status: 400, message: "Invalid .hair archive." }
+        }
+    }
+}
+
+priv fn projects_sha256_hex(bytes: [u8]) -> str {
+    std.enc.hex_str(std.crypto.sha256(bytes))
+}
+
+pub fn projects_stamp(stat: ProjectsStat, windows: bool) -> str {
+    let dev = if windows { 0 } else { stat.dev }
+    "${dev}:${stat.ino}:${stat.size}:${stat.mtime_ns}"
+}
+
+pub fn projects_version(stat: ProjectsStat, windows: bool) -> str {
+    let input = "${projects_stamp(stat, windows)}:${stat.ctime_ns}"
+    projects_sha256_hex(std.bytes.of_str(input).view_of())
+}
+
+priv fn projects_strip_extension(file: str) -> str {
+    let lower = file.ascii_lower_str()
+    let suffixes = [".humanoit", ".ultrahuman", ".forma"]
+    for suffix in suffixes {
+        if lower.ends_with(suffix) {
+            return file[0..file.len() - suffix.len()].clone()
+        }
+    }
+    file.clone()
+}
+
+priv fn projects_strip_hair_extension(file: str) -> str {
+    if file.len() >= 5 && projects_ascii_eq_ignore_case(file[file.len() - 5..file.len()], ".hair") {
+        return file[0..file.len() - 5].clone()
+    }
+    file.clone()
+}
+
+pub fn projects_metadata(file: str, stat: ProjectsStat, has_thumbnail: bool, windows: bool) -> ProjectsRow {
+    ProjectsRow {
+        file: file.clone(),
+        name: projects_strip_extension(file),
+        updated: stat.mtime_ms,
+        size: stat.size,
+        version: projects_version(stat, windows),
+        hasThumbnail: has_thumbnail,
+    }
+}
+
+priv fn projects_bytes_contains(haystack: [u8], needle: str) -> bool {
+    if needle.is_empty() { return true }
+    if haystack.len() < needle.len() { return false }
+    for i in 0..haystack.len() - needle.len() + 1 {
+        let found = true
+        for j in 0..needle.len() {
+            if haystack[i + j] != needle.byte(j) {
+                found = false
+                break
+            }
+        }
+        if found { return true }
+    }
+    false
+}
+
+pub fn projects_inspect_decision(input: ProjectsInspectInput, windows: bool) -> ProjectsInspectResult fails { ProjectsError } {
+    if !input.is_file { fail .Problem { status: 404, message: "Project not found." } }
+    if input.read && input.stat.size > PROJECTS_LIMIT {
+        fail .Problem { status: 413, message: "Choose a project under 256 MB." }
+    }
+    if input.read {
+        match input.stat_after {
+            .Some(after) => {
+                if projects_version(input.stat, windows) != projects_version(after, windows) {
+                    fail projects_conflict()
+                }
+            }
+            .None => fail projects_conflict(),
+        }
+    }
+    let has_thumb = projects_bytes_contains(input.bytes, "thumbnail.jpg")
+    let row = projects_metadata(input.file, input.stat, has_thumb, windows)
+    ProjectsInspectResult { row, bytes: input.bytes.clone(), stat: input.stat }
+}
+
+pub fn projects_list_collect(entries: Vec<ProjectsListEntry>) -> Vec<ProjectsRow> fails { ProjectsError } {
+    let rows = Vec.new<ProjectsRow>()
+    for entry in entries {
+        if !entry.is_file || !projects_valid(entry.name) { continue }
+        match entry.row {
+            .Some(row) => rows.push(row.clone()),
+            .None => match entry.error_code {
+                .Some(code) => {
+                    if code == "ENOENT" || code == "ELOOP" || code == "EACCES" ||
+                       code == "EPERM" || code == "EBUSY" { continue }
+                    fail .Io { code: code.clone() }
+                }
+                .None => fail .Io { code: "EUNKNOWN" },
+            },
+        }
+    }
+    projects_sort_rows(rows)
+}
+
+priv fn projects_name_compare(a: str, b: str) -> i32 {
+    let n = std.num.min(a.len(), b.len())
+    for i in 0..n {
+        let x = a.byte(i)
+        let y = b.byte(i)
+        if x < y { return -1 }
+        if x > y { return 1 }
+    }
+    if a.len() < b.len() { return -1 }
+    if a.len() > b.len() { return 1 }
+    0
+}
+
+priv fn projects_sort_rows(rows: Vec<ProjectsRow>) -> Vec<ProjectsRow> {
+    let sorted = rows.clone()
+    if sorted.len() < 2 { return sorted }
+    let n = sorted.len()
+    for i in 0..n {
+        for j in 0..(n - 1 - i) {
+            let left_updated = sorted[j].updated
+            let right_updated = sorted[j + 1].updated
+            let swap = if left_updated < right_updated {
+                true
+            } else if left_updated > right_updated {
+                false
+            } else {
+                projects_name_compare(sorted[j].file, sorted[j + 1].file) > 0
+            }
+            if swap {
+                let held = sorted[j].clone()
+                sorted[j] = sorted[j + 1].clone()
+                sorted[j + 1] = held
+            }
+        }
+    }
+    sorted
+}
+
+pub fn projects_style_from_stat(stat: ProjectsStat, windows: bool) -> ProjectsStyleInfo {
+    ProjectsStyleInfo {
+        size: stat.size,
+        updated: stat.mtime_ms,
+        version: projects_version(stat, windows),
+    }
+}
+
+pub fn projects_check_hairstyle(style: Option<ProjectsStyleInfo>, expected: Option<str>) fails { ProjectsError } {
+    let info: ProjectsStyleInfo = match style {
+        .Some(value) => value.clone(),
+        .None => fail .Problem { status: 404, message: "Hairstyle not found." },
+    }
+    if info.size > PROJECTS_HAIRSTYLE_LIMIT {
+        fail .Problem { status: 413, message: "Choose a hairstyle under 130 MB." }
+    }
+    let wanted = match expected {
+        .Some(value) => value,
+        .None => fail projects_changed_hairstyle(),
+    }
+    if wanted.is_empty() || wanted != info.version {
+        fail projects_changed_hairstyle()
+    }
+}
+
+pub fn projects_hairstyle_rows(
+    names: Vec<str>,
+    styles: Vec<Option<ProjectsStyleInfo>>,
+    previews: Vec<Option<ProjectsStyleInfo>>,
+) -> Vec<ProjectsHairstyleRow> {
+    let rows = Vec.new<ProjectsHairstyleRow>()
+    for i in 0..names.len() {
+        let file = names[i]
+        if !projects_valid_hairstyle(file) { continue }
+        let info: Option<ProjectsStyleInfo> = if i < styles.len() {
+            styles[i].clone()
+        } else { .None }
+        let style = match info {
+            .Some(value) => value,
+            .None => continue,
+        }
+        if style.size == 0 || style.size > PROJECTS_HAIRSTYLE_LIMIT { continue }
+        let preview_info: Option<ProjectsStyleInfo> = if i < previews.len() {
+            match previews[i] {
+                .Some(value) => .Some(value.clone()),
+                .None => .None,
+            }
+        } else { .None }
+        let has_thumbnail = match preview_info {
+            .Some(jpg) => jpg.size != 0 && jpg.size <= PROJECTS_HAIRSTYLE_PREVIEW_LIMIT,
+            .None => false,
+        }
+        rows.push(ProjectsHairstyleRow {
+            file: file.clone(),
+            name: projects_strip_hair_extension(file),
+            updated: style.updated,
+            size: style.size,
+            version: style.version,
+            hasThumbnail: has_thumbnail,
+        })
+    }
+    projects_sort_hairstyle_rows(rows)
+}
+
+priv fn projects_sort_hairstyle_rows(rows: Vec<ProjectsHairstyleRow>) -> Vec<ProjectsHairstyleRow> {
+    let sorted = rows.clone()
+    if sorted.len() < 2 { return sorted }
+    let n = sorted.len()
+    for i in 0..n {
+        for j in 0..(n - 1 - i) {
+            let left_updated = sorted[j].updated
+            let right_updated = sorted[j + 1].updated
+            let swap = if left_updated < right_updated {
+                true
+            } else if left_updated > right_updated {
+                false
+            } else {
+                projects_name_compare(sorted[j].file, sorted[j + 1].file) > 0
+            }
+            if swap {
+                let held = sorted[j].clone()
+                sorted[j] = sorted[j + 1].clone()
+                sorted[j + 1] = held
+            }
+        }
+    }
+    sorted
+}
+
+pub fn projects_check_hairstyles_folders(
+    root: ProjectsDirProbe,
+    dir: ProjectsDirProbe,
+    listing: bool,
+) fails { ProjectsError } {
+    let probes = [root.clone(), dir.clone()]
+    for probe in probes {
+        match probe.error_code {
+            .Some(code) => {
+                if code != "ENOENT" { fail .Io { code: code.clone() } }
+                if listing { return }
+                fail .Problem { status: 404, message: "Hairstyles folder not found." }
+            }
+            .None => {}
+        }
+        if !probe.is_directory {
+            fail .Problem { status: 403, message: "Use a local Hairstyles folder." }
+        }
+    }
+}
+
+pub fn projects_hairstyle_selection(
+    file: Option<str>,
+    preview: bool,
+    expected: Option<str>,
+    style: Option<ProjectsStyleInfo>,
+    preview_style: Option<ProjectsStyleInfo>,
+) -> ProjectsHairstyleSelection fails { ProjectsError } {
+    let listing = file.is_none() && !preview
+    if listing { return .Listing }
+    let name_value = match file {
+        .Some(value) => value,
+        .None => fail .Problem { status: 400, message: "Choose a valid .hair filename." },
+    }
+    if !projects_valid_hairstyle(name_value) {
+        fail .Problem { status: 400, message: "Choose a valid .hair filename." }
+    }
+    projects_check_hairstyle(style, expected)?
+    let info: ProjectsStyleInfo = match style {
+        .Some(value) => value.clone(),
+        .None => fail .Problem { status: 404, message: "Hairstyle not found." },
+    }
+    if !preview {
+        return .Read { name: name_value.clone(), selected: info }
+    }
+    let selected: ProjectsStyleInfo = match preview_style {
+        .Some(value) => value.clone(),
+        .None => fail .Problem { status: 404, message: "Hairstyle thumbnail not found." },
+    }
+    return .Read { name: projects_hairstyle_preview_name(name_value), selected }
+}
+
+pub fn projects_check_hairstyle_open(
+    selected: ProjectsStyleInfo,
+    stat: ProjectsStat,
+    is_file: bool,
+    preview: bool,
+    windows: bool,
+) fails { ProjectsError } {
+    if !is_file {
+        fail .Problem { status: 404, message: "Hairstyle file not found." }
+    }
+    if stat.size > projects_hairstyle_limit(preview) {
+        fail .Problem { status: 413, message: "Hairstyle file too large." }
+    }
+    if projects_version(stat, windows) != selected.version {
+        fail projects_changed_hairstyle()
+    }
+}
+
+pub fn projects_check_hairstyle_complete(
+    selected: ProjectsStyleInfo,
+    stat_before: ProjectsStat,
+    stat_after: ProjectsStat,
+    style_after: Option<ProjectsStyleInfo>,
+    expected: Option<str>,
+    windows: bool,
+    bytes: [u8],
+    preview: bool,
+) fails { ProjectsError } {
+    if projects_version(stat_before, windows) != projects_version(stat_after, windows) {
+        fail projects_changed_hairstyle()
+    }
+    let _ = selected
+    projects_check_hairstyle(style_after, expected)?
+    projects_validate_hairstyle_bytes(bytes, preview)?
+}
+
+pub fn projects_check_projects_directory(probe: ProjectsDirProbe) -> Option<ProjectsError> {
+    match probe.error_code {
+        .Some(code) => .Some(.Io { code: code.clone() }),
+        .None => if probe.is_directory { .None } else {
+            .Some(projects_problem(403, "Use a local Projects directory."))
+        },
+    }
+}
+
+pub fn projects_thumbnail_valid_header(bytes: [u8]) -> bool {
+    bytes.len() >= 2 && bytes[0] == 255 && bytes[1] == 216
+}

@@ -1,0 +1,407 @@
+// Port of src/presets/epic.js
+namespace humanoit.presets
+
+priv fn pb_fround(value: f64) -> f64 {
+    value.to_f32().to_f64()
+}
+
+priv fn pb_u32_be(bytes: [u8], at: u64) -> Option<u32> {
+    if at + 4 > bytes.len() { return .None }
+    let b0 = bytes[at].to_u64()
+    let b1 = bytes[at + 1].to_u64()
+    let b2 = bytes[at + 2].to_u64()
+    let b3 = bytes[at + 3].to_u64()
+    .Some(((b0 << 24) | (b1 << 16) | (b2 << 8) | b3).to_u32())
+}
+
+priv fn pb_u32_le(bytes: [u8], at: u64) -> Option<u32> {
+    if at + 4 > bytes.len() { return .None }
+    let b0 = bytes[at].to_u64()
+    let b1 = bytes[at + 1].to_u64()
+    let b2 = bytes[at + 2].to_u64()
+    let b3 = bytes[at + 3].to_u64()
+    .Some((b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)).to_u32())
+}
+
+priv fn pb_u16_le(bytes: [u8], at: u64) -> Option<u16> {
+    if at + 2 > bytes.len() { return .None }
+    let b0 = bytes[at].to_u64()
+    let b1 = bytes[at + 1].to_u64()
+    .Some((b0 | (b1 << 8)).to_u16())
+}
+
+priv fn pb_f32_le(bytes: [u8], at: u64) -> Option<f32> {
+    let bits = pb_u32_le(bytes, at) ?? return .None
+    .Some(std.f32.from_bits(bits))
+}
+
+pub fn compatible(body: Body) -> bool {
+    body.engine == "epic" &&
+        body.vertex_count == BODY_VERTICES &&
+        body.joint_names.len() == BODY_JOINTS &&
+        body.raw_names.len() == BODY_RAW
+}
+
+pub fn check_compatible(body: Body) -> () fails { PresetError } {
+    if !compatible(body) { fail .Compatible }
+}
+
+pub fn valid_preset_name(name: str) -> bool {
+    if name.is_empty() { return false }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        let keep = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+            (c >= '0' && c <= '9') || c == '_' || c == '-'
+        if !keep { return false }
+    }
+    true
+}
+
+pub fn validate_entry(entry: PresetEntry) -> () fails { PresetError } {
+    if !valid_preset_name(entry.name) || !(entry.kind == "preset" || entry.kind == "fixed") {
+        fail .InvalidPresetId
+    }
+}
+
+pub fn unpack_snapshot(bytes: [u8]) -> Snapshot fails { PresetError } {
+    if bytes.len() != SNAPSHOT_BYTES { fail .UnsupportedBodyState }
+    let magic = pb_u32_be(bytes, 0) ?? fail .UnsupportedBodyState
+    if magic != SNAPSHOT_MAGIC { fail .UnsupportedBodyState }
+    let storage = Vec.filled<f32>(SNAPSHOT_LENGTH, 0.0)
+    let i: u64 = 0
+    while i < SNAPSHOT_LENGTH {
+        let value = pb_f32_le(bytes, 4 + 4 * i) ?? fail .UnsupportedBodyState
+        if !value.is_finite() { fail .NonFiniteSnapshot }
+        storage[i] = value
+        i += 1
+    }
+    let positions = Vec.filled<f32>(BODY_VERTICES * 3, 0.0)
+    for k in 0..BODY_VERTICES * 3 {
+        positions[k] = storage[k]
+    }
+    let joint_start = BODY_VERTICES * 3
+    let joint_count = BODY_JOINTS * 3
+    let rest_joints = Vec.filled<f32>(joint_count, 0.0)
+    for k in 0..joint_count {
+        rest_joints[k] = (storage[joint_start + k].to_f64() * 0.01).to_f32()
+    }
+    let rotation_start = joint_start + joint_count
+    let rotation_count = BODY_JOINTS * 4
+    let rest_rotations = Vec.filled<f32>(rotation_count, 0.0)
+    for k in 0..rotation_count {
+        rest_rotations[k] = storage[rotation_start + k]
+    }
+    let gui_start = rotation_start + rotation_count
+    let gui = Vec.filled<f32>(BODY_GUI, 0.0)
+    for k in 0..BODY_GUI {
+        gui[k] = storage[gui_start + k]
+    }
+    let raw_start = gui_start + BODY_GUI
+    let raw = Vec.filled<f32>(BODY_RAW, 0.0)
+    for k in 0..BODY_RAW {
+        raw[k] = storage[raw_start + k]
+    }
+    Snapshot { positions, rest_joints, rest_rotations, gui, raw }
+}
+
+priv fn pb_contains_name(names: [str], want: str) -> bool {
+    for name in names {
+        if name == want { return true }
+    }
+    false
+}
+
+priv fn pb_group_contains(group: str, part: str) -> bool {
+    if group == "Torso" {
+        return part == "back" || part == "gluteus" || part == "groin" ||
+            part == "pelvis" || part == "shoulders" ||
+            part == "spine_03" || part == "spine_04"
+    }
+    if group == "Neck" {
+        return part == "neck_01" || part == "head"
+    }
+    if group == "Arms" {
+        let ends_l = part.ends_with("_l")
+        let ends_r = part.ends_with("_r")
+        if !(ends_l || ends_r) { return false }
+        let stem = part[0..part.len() - 2]
+        return stem == "bicep" || stem == "elbow" || stem == "forearm" ||
+            stem == "hand" || stem == "wrist"
+    }
+    if group == "Legs" {
+        let ends_l = part.ends_with("_l")
+        let ends_r = part.ends_with("_r")
+        if !(ends_l || ends_r) { return false }
+        let stem = part[0..part.len() - 2]
+        return stem == "calf" || stem == "foot" || stem == "knee" || stem == "thigh"
+    }
+    false
+}
+
+priv fn pb_has_group(name: str) -> bool {
+    name == "Torso" || name == "Arms" || name == "Legs" || name == "Neck"
+}
+
+pub fn region_row(masks: RegionMasks, name: str) -> Option<RegionRow> {
+    for row in masks.table {
+        if row.name == name { return .Some(row.clone()) }
+    }
+    .None
+}
+
+pub fn select_regions(masks: RegionMasks, names: [str], symmetry: bool) -> Selection fails { PresetError } {
+    if pb_contains_name(names, "Whole") {
+        return Selection { regions: masks.keys.clone(), global: true }
+    }
+    let chosen: Vec<str> = []
+    for name in names {
+        if pb_has_group(name) {
+            for part in masks.keys {
+                if pb_group_contains(name, part) && !pb_contains_name(chosen, part) {
+                    chosen.push(part.clone())
+                }
+            }
+        } else {
+            let known = region_row(masks, name)
+            if known is .None { fail .UnknownRegion(name.clone()) }
+            if !pb_contains_name(chosen, name) { chosen.push(name.clone()) }
+            let left = name.ends_with("_l")
+            let right = name.ends_with("_r")
+            if symmetry && (left || right) {
+                let stem = name[0..name.len() - 2]
+                let other = if left {
+                    std.text.concat(stem, "_r")
+                } else {
+                    std.text.concat(stem, "_l")
+                }
+                if !pb_contains_name(chosen, other) { chosen.push(other) }
+            }
+        }
+    }
+    let regions: Vec<str> = []
+    for key in masks.keys {
+        if pb_contains_name(chosen, key) { regions.push(key.clone()) }
+    }
+    Selection { regions, global: false }
+}
+
+pub fn select_region(masks: RegionMasks, name: str, symmetry: bool) -> Selection fails { PresetError } {
+    let names: Vec<str> = [name.clone()]
+    select_regions(masks, names, symmetry)?
+}
+
+priv struct RawRegionRow {
+    shape: Vec<u64>,
+    skeleton: Vec<u64>,
+    joints: Vec<u64>,
+    offset: Option<i64>,
+    count: Option<i64>,
+    landmark: i64,
+}
+
+priv fn pb_parse_u64_array(node: std.json.Cursor) -> Vec<u64> fails { std.json.Bad } {
+    let out: Vec<u64> = []
+    let iter = node
+    while iter.next_elem()? is .Some(elem) {
+        out.push(elem.as_u64()?)
+    }
+    out
+}
+
+priv fn pb_parse_region_table(text: str) -> Vec<(str, RawRegionRow)> fails { std.json.Bad } {
+    let cursor = std.json.Cursor.new(std.bytes.of_str(text))
+    let maybe_doc = cursor.next_doc()?
+    let .Some(doc) = maybe_doc else { return [] }
+    let trailing = cursor.next_doc()?
+    if trailing is .Some(_) { return [] }
+    let rows: Vec<(str, RawRegionRow)> = []
+    let iter = doc
+    while iter.next_field()? is .Some(field) {
+        let key = field.key_str()?
+        let value = field.value
+        let mut_shape: Vec<u64> = []
+        let mut_skeleton: Vec<u64> = []
+        let mut_joints: Vec<u64> = []
+        let mut_offset: Option<i64> = .None
+        let mut_count: Option<i64> = .None
+        let mut_landmark: i64 = -1
+        while value.next_field()? is .Some(item) {
+            let field_name = item.key_str()?
+            let node = item.value
+            if field_name == "shape" {
+                mut_shape = pb_parse_u64_array(node)?
+            } else if field_name == "skeleton" {
+                mut_skeleton = pb_parse_u64_array(node)?
+            } else if field_name == "joints" {
+                mut_joints = pb_parse_u64_array(node)?
+            } else if field_name == "offset" {
+                mut_offset = .Some(node.as_i64()?)
+            } else if field_name == "count" {
+                mut_count = .Some(node.as_i64()?)
+            } else if field_name == "landmark" {
+                mut_landmark = node.as_i64()?
+            } else {
+                node.skip_value()?
+            }
+        }
+        let row = RawRegionRow {
+            shape: mut_shape,
+            skeleton: mut_skeleton,
+            joints: mut_joints,
+            offset: mut_offset,
+            count: mut_count,
+            landmark: mut_landmark,
+        }
+        let mut_found: Option<u64> = .None
+        for i in 0..rows.len() {
+            if rows[i].0 == key { mut_found = .Some(i) }
+        }
+        if mut_found is .Some(index) {
+            rows[index].1 = row
+        } else {
+            rows.push((key.clone(), row))
+        }
+    }
+    rows
+}
+
+pub fn read_regions(bytes: [u8]) -> RegionMasks fails { PresetError } {
+    if bytes.len() < 4 { fail .OutOfBounds }
+    let magic = pb_u32_be(bytes, 0) ?? fail .OutOfBounds
+    if magic != REGION_MAGIC { fail .UnsupportedBlendData }
+    if bytes.len() < 12 { fail .OutOfBounds }
+    let size = (pb_u32_le(bytes, 4) ?? fail .OutOfBounds).to_u64()
+    let n = (pb_u32_le(bytes, 8) ?? fail .OutOfBounds).to_u64()
+    let padded = ((size + 3) / 4) * 4
+    let start = 12 + padded
+    if bytes.len() != start + 6 * n { fail .IncompleteBlendMasks }
+    let text = std.text.from_utf8_lossy(bytes[12..12 + size])
+    let parsed = pb_parse_region_table(text) catch {
+        std.json.Bad { .. } => fail .InvalidRegionalTables,
+    }
+    if parsed.is_empty() { fail .InvalidRegionalTables }
+    let table: Vec<RegionRow> = []
+    for (key, raw) in parsed {
+        let .Some(offset) = raw.offset else { fail .InvalidRegionalMaskSize }
+        let .Some(count) = raw.count else { fail .InvalidRegionalMaskSize }
+        if offset < 0 || count <= 0 { fail .InvalidRegionalMaskSize }
+        let off = offset.to_u64()
+        let cnt = count.to_u64()
+        if cnt > n || off > n || off + cnt > n { fail .InvalidRegionalMaskSize }
+        table.push(RegionRow {
+            name: key.clone(),
+            shape: raw.shape.clone(),
+            skeleton: raw.skeleton.clone(),
+            joints: raw.joints.clone(),
+            offset: off,
+            count: cnt,
+            landmark: raw.landmark,
+        })
+    }
+    let keys: Vec<str> = []
+    for row in table { keys.push(row.name.clone()) }
+    if keys.len() != 27 { fail .InvalidRegionalTables }
+    let weights = Vec.filled<f32>(n, 0.0)
+    for i in 0..n {
+        let value = pb_f32_le(bytes, start + 4 * i) ?? fail .IncompleteBlendMasks
+        if !(value >= 0.0 && value <= 1.0) { fail .InvalidRegionalTables }
+        weights[i] = value
+    }
+    let ids = Vec.filled<u16>(n, 0)
+    let ids_start = start + 4 * n
+    for i in 0..n {
+        let value = pb_u16_le(bytes, ids_start + 2 * i) ?? fail .IncompleteBlendMasks
+        if value.to_u64() >= BODY_VERTICES { fail .InvalidRegionalTables }
+        ids[i] = value
+    }
+    RegionMasks { table, weights, ids, keys }
+}
+
+pub fn read_deltas(bytes: [u8], floor: bool, scale: f64) -> ResidualOffset fails { PresetError } {
+    if bytes.len() < 4 { fail .OutOfBounds }
+    let magic = pb_u32_be(bytes, 0) ?? fail .OutOfBounds
+    let n = BODY_VERTICES * 3
+    let j = BODY_JOINTS * 3
+    let count = (bytes.len() - 4) / 4
+    if magic != DELTA_MAGIC || !(count == n + j || count == 2 * n + j) {
+        fail .InvalidOffsetFields
+    }
+    let data = Vec.filled<f32>(count, 0.0)
+    for i in 0..count {
+        let value = pb_f32_le(bytes, 4 + 4 * i) ?? fail .InvalidOffsetFields
+        if !value.is_finite() { fail .InvalidOffsetFields }
+        data[i] = value
+    }
+    let v = Vec.filled<f32>(n, 0.0)
+    for i in 0..n { v[i] = data[i] }
+    let joint = Vec.filled<f32>(j, 0.0)
+    for i in 0..j { joint[i] = data[n + i] }
+    let seam_len = count - n - j
+    let seam = Vec.filled<f32>(seam_len, 0.0)
+    for i in 0..seam_len { seam[i] = data[n + j + i] }
+    ResidualOffset { v, j: joint, seam, scale, floor }
+}
+
+pub fn verify_archive(
+    compressed: [u8],
+    filename: str,
+    size: u64,
+    sha256: str,
+    check_hash: bool,
+) -> Vec<u8> fails { PresetError } {
+    if compressed.len() != size { fail .IncompleteSnapshot(filename.clone()) }
+    if check_hash {
+        let digest = std.crypto.sha256(compressed)
+        let hex = std.enc.hex_32(digest)
+        if hex != sha256 { fail .IncorrectArchive(filename.clone()) }
+    }
+    std.compress.gzip.decompress(compressed, std.u64.MAX) catch { _ => fail .DecompressFailed }
+}
+
+pub fn saved_targets(body: Body, entry: PresetEntry) -> Vec<TargetPin> fails { PresetError } {
+    let pins: Vec<TargetPin> = []
+    for target in entry.targets {
+        let found: Option<u64> = .None
+        for i in 0..body.contours.len() {
+            let name = body.contours[i].name
+            let bust = target.name == "Chest" && name == "Bust"
+            if name == target.name || bust {
+                found = .Some(i)
+                break
+            }
+        }
+        let .Some(index) = found else { fail .UnknownMeasurement(target.name.clone()) }
+        let contour = body.contours[index]
+        let value = if contour.kind == "Semantic" {
+            target.value
+        } else {
+            pb_fround(target.value * entry.scale)
+        }
+        let mut_existing: Option<u64> = .None
+        for i in 0..pins.len() {
+            if pins[i].key == index { mut_existing = .Some(i) }
+        }
+        if mut_existing is .Some(pos) {
+            pins[pos].value = value
+        } else {
+            pins.push(TargetPin { key: index, value })
+        }
+    }
+    // JavaScript enumerates integer object keys in ascending order.
+    let sorted: Vec<TargetPin> = []
+    let used = Vec.filled<bool>(pins.len(), false)
+    while sorted.len() < pins.len() {
+        let mut_best: u64 = 0
+        let mut_found = false
+        for i in 0..pins.len() {
+            if !used[i] && (!mut_found || pins[i].key < pins[mut_best].key) {
+                mut_best = i
+                mut_found = true
+            }
+        }
+        if !mut_found { break }
+        used[mut_best] = true
+        sorted.push(pins[mut_best].clone())
+    }
+    return sorted
+}

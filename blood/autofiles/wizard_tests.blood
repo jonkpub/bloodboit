@@ -1,0 +1,179 @@
+// Port of src/automation/wizard.js
+namespace humanoit.autofiles
+
+priv fn wt_val(text: str) -> std.json.Value {
+    af_json_parse(text) ?? std.json.Value.Null
+}
+
+priv fn wt_chunk(data: str, offset: u64, final: bool) -> ChunkInput {
+    ChunkInput { mime_type: "image/png", offset, data: data.clone(), final }
+}
+
+priv fn wt_fit_error(node_id: str, slot: str, capture: bool, chunk: bool) -> str {
+    try {
+        let _ = publish_fit_preview_check(node_id, slot, capture, chunk)?
+        ""
+    } catch {
+        WizardError { message } => message
+    }
+}
+
+test "upload chunks stay bound to target and revision" {
+    let key = upload_key("wiz", 2, "body", "front", "image/png")
+    assert key == r#"["wiz",2,"body","front","image/png"]"#
+    let first = collect_chunk(.None, "wiz", 2, "body", "front", wt_chunk("iVBO", 0, false))
+    let pending = match first {
+        .Pending { pending, next_offset } => {
+            assert next_offset == 4
+            assert pending.data == "iVBO"
+            pending
+        },
+        .Complete { .. } => { assert false; UploadPending { key: "".clone(), data: "".clone() } },
+        .Failed { .. } => { assert false; UploadPending { key: "".clone(), data: "".clone() } },
+    }
+    match collect_chunk(.Some(pending.clone()), "wiz", 3, "body", "front", wt_chunk("Rw==", 4, true)) {
+        .Failed { message } => assert message == upload_interrupted_message(),
+        _ => assert false,
+    }
+    match collect_chunk(.Some(pending.clone()), "wiz", 2, "body", "front", wt_chunk("Rw==", 5, true)) {
+        .Failed { message } => assert message == upload_interrupted_message(),
+        _ => assert false,
+    }
+    match collect_chunk(.Some(pending.clone()), "wiz", 2, "body", "front", wt_chunk("Rw==", 4, true)) {
+        .Complete { mime_type, data } => {
+            assert mime_type == "image/png"
+            assert data == "iVBORw=="
+        },
+        _ => assert false,
+    }
+    match collect_chunk(.Some(pending), "wiz", 2, "body", "front", wt_chunk("AAAA", 0, false)) {
+        .Pending { pending, next_offset } => {
+            assert pending.data == "AAAA" && next_offset == 4
+        },
+        _ => assert false,
+    }
+    assert upload_size_message() == "Preview exceeds 12 MiB."
+}
+
+test "preview file decodes base64 and names by MIME type" {
+    let png = preview_file("image/png", "iVBORw==", "front")
+    assert png.ok && png.name == "front.png" && png.mime_type == "image/png"
+    assert png.bytes.len() == 4
+    assert png.bytes[0] == 137 && png.bytes[1] == 80 && png.bytes[2] == 78 && png.bytes[3] == 71
+    let jpeg = preview_file("image/jpeg", "/9j/2Q==", "detail")
+    assert jpeg.ok && jpeg.name == "detail.jpg" && jpeg.bytes[0] == 255
+    let webp = preview_file("image/webp", "UklGRg==", "sheet")
+    assert webp.ok && webp.name == "sheet.webp"
+    let bad = preview_file("image/png", "!!!", "front")
+    assert !bad.ok && bad.error == "Invalid image encoding. Start again at offset 0."
+}
+
+test "publish routing distinguishes fit-preview, comparison and output slots" {
+    assert publish_revision_matches(3, 3) && !publish_revision_matches(3, 2)
+    assert publish_fit_preview_check("body", "fit-preview", true, false)?
+    assert publish_fit_preview_check("apparel-7", "fit-preview", true, false)?
+    assert wt_fit_error("result", "fit-preview", true, false) == "Use fit-preview with capture:{} on Body, Head, Hair, Clothing or an apparel item."
+    assert wt_fit_error("body", "fit-preview", false, true) == "Use fit-preview with capture:{} on Body, Head, Hair, Clothing or an apparel item."
+    assert !publish_fit_preview_check("body", "front", true, false)?
+    assert publish_legacy_triptych("head", "comparison", .Some("triptych"), .Some("head"))
+    assert !publish_legacy_triptych("body", "comparison", .Some("triptych"), .Some("head"))
+    let comparison_err = try {
+        publish_comparison_check("hair", "comparison", false)?
+        ""
+    } catch {
+        WizardError { message } => message
+    }
+    assert comparison_err == "Use slot \"fit-preview\" and capture:{} for the approved front and left comparison. Use \"triptych\" for a three-angle Head render."
+    assert publish_output_slot("comparison", true) == "triptych"
+    assert publish_output_slot("front", false) == "front"
+    let event = publish_fit_preview_event("head", .Some(wt_val(r#"{"a":1}"#)))
+    let ec = std.json.Cursor.new(std.json.encode(event))
+    assert ec.field("type")?.as_str()? == "fitPreview"
+    assert ec.field("nodeId")?.as_str()? == "head"
+    assert ec.field("headFrame")?.field("a")?.as_u64()? == 1
+}
+
+test "chunk and capture publish steps produce pending, file and failure states" {
+    let pending_step = publish_chunk_step(.None, "wiz", 4, "body", "front",
+        wt_chunk("iVBO", 0, false), false)
+    let pending = match pending_step {
+        .Pending { pending, next_offset } => { assert next_offset == 4; pending },
+        _ => { assert false; UploadPending { key: "".clone(), data: "".clone() } },
+    }
+    let done = publish_chunk_step(.Some(pending.clone()), "wiz", 4, "body", "front",
+        wt_chunk("Rw==", 4, true), false)
+    match done {
+        .File { preview, output_slot } => {
+            assert preview.name == "front.png" && preview.bytes.len() == 4 && output_slot == "front"
+        },
+        _ => assert false,
+    }
+    let legacy = publish_capture_preview("image/png", "iVBORw==", "comparison", true)
+    match legacy {
+        .File { preview, output_slot } => assert preview.name == "triptych.png" && output_slot == "triptych",
+        _ => assert false,
+    }
+    let bad = publish_capture_preview("image/png", "!!!", "front", false)
+    match bad {
+        .Failed { message } => assert message == "Invalid image encoding. Start again at offset 0.",
+        _ => assert false,
+    }
+    let pending_json = publish_chunk_result_json(
+        .Pending { pending, next_offset: 4 }, "wiz", 4, "body")
+    let pc = std.json.Cursor.new(std.json.encode(pending_json))
+    assert pc.field("nextOffset")?.as_u64()? == 4
+    let file_step = publish_capture_preview("image/png", "iVBORw==", "front", false)
+    let file_json = publish_chunk_result_json(file_step, "wiz", 4, "body")
+    let fc = std.json.Cursor.new(std.json.encode(file_json))
+    assert fc.field("ok")?.as_bool()? == true
+    assert fc.field("event")?.field("slot")?.as_str()? == "front"
+    assert fc.field("event")?.field("files")?.index(0)?.field("name")?.as_str()? == "front.png"
+}
+
+test "poll transform masks scan storage and annotates schedule, activity and references" {
+    let front = "6f1c5a8e-2d6f-4a0c-9e4b-0d0f3a2e1b7c"
+    let side = "11111111-2222-4333-8444-555555555555"
+    let poll_text = "{\"id\":\"${front}\",\"revision\":5,\"state\":{\"id\":\"${front}\",\"revision\":5,\"started\":true,\"paused\":false,\"tripo\":true,\"allowGeneration\":false,\"allowHair\":false,\"nodes\":{\"previews\":{\"id\":\"previews\",\"title\":\"Previews\",\"status\":\"approved\",\"summary\":\"\",\"agents\":[],\"outputs\":{\"body-front\":\"${front}\",\"body-side\":\"${side}\"},\"messages\":[]},\"body\":{\"id\":\"body\",\"title\":\"Body\",\"status\":\"working\",\"summary\":\"Fitting\",\"agents\":[{\"id\":\"a\",\"name\":\"A\",\"tokens\":null,\"summary\":\"\"}],\"outputs\":{},\"messages\":[],\"reportedAt\":99990,\"scanFile\":\"scan.glb\",\"scanId\":\"${front}\"},\"head\":{\"id\":\"head\",\"title\":\"Head\",\"status\":\"ready\",\"summary\":\"\",\"agents\":[],\"outputs\":{},\"messages\":[]}},\"images\":{}}}"
+    let hidden = transform_poll_result(wt_val(poll_text), false, 100000, wt_val("{}")) ?? std.json.Value.Null
+    let hc = std.json.Cursor.new(std.json.encode(hidden))
+    let body = hc.field("state")?.field("nodes")?.field("body")?
+    assert body.get_field("scanFile")? is .None && body.get_field("scanId")? is .None
+    assert body.field("activity")?.as_str()? == "working"
+    assert body.field("schedule")?.field("group")?.as_str()? == "working"
+    let agents_json = af_json_parse(std.text.from_utf8_slice(body.field("agents")?.raw()?) ?? "[]") ?? std.json.Value.Null
+    assert agents_json.len() == 1
+    assert body.field("referenceViews")?.field("front")?.as_str()? == front
+    let shown = transform_poll_result(wt_val(poll_text), true, 100000, wt_val("{}")) ?? std.json.Value.Null
+    let sc = std.json.Cursor.new(std.json.encode(shown))
+    assert sc.field("state")?.field("nodes")?.field("body")?.field("scanFile")?.as_str()? == "scan.glb"
+}
+
+test "poll transform handles paused, queued, hints and tripo fallback" {
+    let token = "6f1c5a8e-2d6f-4a0c-9e4b-0d0f3a2e1b7c"
+    let paused_text = "{\"id\":\"${token}\",\"revision\":5,\"state\":{\"id\":\"${token}\",\"revision\":5,\"started\":true,\"paused\":true,\"tripo\":true,\"allowGeneration\":false,\"allowHair\":false,\"nodes\":{\"body\":{\"id\":\"body\",\"title\":\"Body\",\"status\":\"working\",\"summary\":\"Fitting\",\"agents\":[{\"id\":\"a\",\"name\":\"A\",\"tokens\":null,\"summary\":\"\"}],\"outputs\":{},\"messages\":[],\"reportedAt\":99990},\"head\":{\"id\":\"head\",\"title\":\"Head\",\"status\":\"working\",\"summary\":\"\",\"agents\":[],\"outputs\":{},\"messages\":[]}},\"images\":{}}}"
+    let paused = transform_poll_result(wt_val(paused_text), false, 100000, wt_val("{\"headNextStep\":{\"label\":\"Head\",\"action\":\"Do head\"}}")) ?? std.json.Value.Null
+    let pc = std.json.Cursor.new(std.json.encode(paused))
+    let body = pc.field("state")?.field("nodes")?.field("body")?
+    assert body.field("activity")?.as_str()? == "queued"
+    assert body.field("schedule")?.field("group")?.as_str()? == "paused"
+    let agents_json = af_json_parse(std.text.from_utf8_slice(body.field("agents")?.raw()?) ?? "[]") ?? std.json.Value.Null
+    assert agents_json.len() == 0
+    assert body.field("schedule")?.field("blockers")?.index(0)?.as_str()? == "wizard"
+    let head = pc.field("state")?.field("nodes")?.field("head")?
+    assert head.field("nextStep")?.field("label")?.as_str()? == "Project files needed"
+    let with_files = transform_poll_result(wt_val(paused_text), true, 100000, wt_val("{\"headNextStep\":{\"label\":\"Head\",\"action\":\"Do head\"}}")) ?? std.json.Value.Null
+    let wc = std.json.Cursor.new(std.json.encode(with_files))
+    assert wc.field("state")?.field("nodes")?.field("head")?.field("nextStep")?.field("label")?.as_str()? == "Head"
+    let queued_text = "{\"id\":\"${token}\",\"revision\":5,\"state\":{\"id\":\"${token}\",\"revision\":5,\"started\":true,\"paused\":false,\"tripo\":false,\"allowGeneration\":false,\"allowHair\":false,\"nodes\":{\"body\":{\"id\":\"body\",\"title\":\"Body\",\"status\":\"approved\",\"summary\":\"\",\"agents\":[],\"outputs\":{},\"messages\":[]},\"apparel-3\":{\"id\":\"apparel-3\",\"title\":\"Dress\",\"status\":\"working\",\"summary\":\"\",\"agents\":[],\"outputs\":{},\"messages\":[],\"waiting\":true,\"wait\":{\"for\":\"body\",\"action\":\"Bind to approved shape.\"}}},\"images\":{}}}"
+    let queued = transform_poll_result(wt_val(queued_text), false, 100, wt_val("{}")) ?? std.json.Value.Null
+    let qc = std.json.Cursor.new(std.json.encode(queued))
+    let piece = qc.field("state")?.field("nodes")?.field("apparel-3")?
+    assert piece.field("schedule")?.field("group")?.as_str()? == "blocked"
+    assert piece.field("schedule")?.field("action")?.as_str()? == "Bind to approved shape."
+    assert piece.field("activity")?.as_str()? == "queued"
+    let hinted = transform_poll_result(wt_val(queued_text), false, 100, wt_val("{\"body\":{\"nextStep\":{\"label\":\"Body\",\"action\":\"Go\"},\"bodySolve\":null}}")) ?? std.json.Value.Null
+    let hc = std.json.Cursor.new(std.json.encode(hinted))
+    let hb = hc.field("state")?.field("nodes")?.field("body")?
+    assert hb.field("nextStep")?.field("label")?.as_str()? == "Body"
+    assert hb.get_field("bodySolve")? is .None
+}

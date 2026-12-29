@@ -1,0 +1,196 @@
+// Port of src/character/petite-face.js tests
+namespace humanoit.facemesh
+
+priv fn pf_test_f32(xs: [f64]) -> Vec<f32> {
+    let v = Vec.with_capacity<f32>(xs.len())
+    for x in xs { v.push(x.to_f32()) }
+    v
+}
+
+priv fn pf_test_f64(xs: [f64]) -> Vec<f64> {
+    let v = Vec.with_capacity<f64>(xs.len())
+    for x in xs { v.push(x) }
+    v
+}
+
+priv fn pf_test_f32_from_mesh(mesh: [f32]) -> Vec<f32> {
+    let out = Vec.with_capacity<f32>(mesh.len())
+    let i: u64 = 0
+    while i < mesh.len() {
+        let offsets: [f64; 3] = [1.0, 2.0, 3.0]
+        out.push((100.0 * mesh[i].to_f64() + offsets[i % 3]).to_f32())
+        i += 1
+    }
+    out
+}
+
+priv fn pf_test_mesh() -> Vec<f32> {
+    pf_test_f32([0.0, 1.6, 0.0, 0.1, 1.6, 0.0, 0.0, 1.7, 0.0,
+        0.0, 1.6, 0.1, 0.0, 1.3, 0.0, 0.02, 1.3, 0.0])
+}
+
+priv fn pf_test_gains() -> Vec<f64> {
+    pf_test_f64([1.0, 1.0, 1.0, 1.0, 0.5, 0.3])
+}
+
+priv fn pf_test_options() -> PetiteOptions {
+    let frame = pf_test_f64([1.0, 0.0, 0.0, 1.0, 0.0, 1.0, 0.0, 2.0, 0.0, 0.0, 1.0, 3.0])
+    let collar = Vec.with_capacity<Vec<f64>>(2)
+    collar.push(pf_test_f64([4.0, 0.7347056812377938, 0.0, 0.0]))
+    collar.push(pf_test_f64([5.0, 0.36289800917719006, 0.0, 0.0]))
+    PetiteOptions { frame: .Some(frame), collar: .Some(collar) }
+}
+
+priv fn pf_test_head() -> PetiteHead {
+    let joints = Vec.with_capacity<str>(1)
+    joints.push("root")
+    let offsets = Vec.filled<u32>(9, 0)
+    PetiteHead {
+        joint_names: joints,
+        attachments: pf_test_f32([11.0, 12.0, 13.0, 14.0, 15.0, 16.0]),
+        fit_attachments: pf_test_f32([41.0, 42.0, 43.0]),
+        fit_joints: pf_test_f32([1.0, 2.0, 3.0]),
+        skin_offsets: offsets,
+    }
+}
+
+priv fn pf_test_error(head: PetiteHead, body: PetiteBody, options: PetiteOptions, gains: [f64]) -> str {
+    let local = head.clone()
+    match try bind_petite_face(mut local, body, 6.0, options, gains) {
+        .Ok(_) => "ok",
+        .Err(err) => err.message,
+    }
+}
+
+test "petite bind places fitted face in rig, keeps attachments and aligns collar" {
+    let head = pf_test_head()
+    let mesh = pf_test_mesh()
+    let body = PetiteBody { origin_mesh: mesh.clone() }
+    match try bind_petite_face(mut head, body, 6.0, pf_test_options(), pf_test_gains().view_of()) {
+        .Ok(_) => {}
+        .Err(_) => assert false,
+    }
+    let native = match head.native { .Some(v) => v, .None => Vec.new<f32>() }
+    let mean = match head.mean { .Some(v) => v, .None => Vec.new<f32>() }
+    let base = pf_test_f32_from_mesh(mesh.view_of())
+    base[12] = (base[12].to_f64() + 1.0).to_f32()
+    base[15] = (base[15].to_f64() + 0.9).to_f32()
+    assert native.len() == 24 && mean.len() == 24
+    for i in 0..3 {
+        assert native[i] == mean[3 + i]
+    }
+    for i in 0..18 {
+        assert (native[i].to_f64() - base[i].to_f64()).abs() < 0.011
+    }
+    assert native[18] == 11.0 && native[23] == 16.0
+    assert mean[0] == 1.0 && mean[2] == 3.0
+    assert mean[21] == 41.0 && mean[23] == 43.0
+
+    let moved = PetiteBody { origin_mesh: mesh.clone() }
+    moved.origin_mesh[0] = mesh[0] + 0.01
+    let changed = pf_test_head()
+    match try bind_petite_face(mut changed, moved, 6.0, pf_test_options(), pf_test_gains().view_of()) {
+        .Ok(_) => {}
+        .Err(_) => assert false,
+    }
+    let cn = match changed.native { .Some(v) => v, .None => Vec.new<f32>() }
+    let cm = match changed.mean { .Some(v) => v, .None => Vec.new<f32>() }
+    assert (cn[0].to_f64() - native[0].to_f64() - 1.0).abs() < 0.0001
+    assert cn[0] == cm[3]
+    for i in 3..24 { assert cn[i] == native[i] }
+}
+
+test "collar point feathers by neck height and RBF influence is compact" {
+    let surface = pf_test_f32([0.0, 1.5, 0.0, 0.0, 1.3, 0.0, 0.0, 1.3, 0.5, 0.0, 1.2, 0.0])
+    let gains = pf_test_f64([1.0, 0.5, 1.0, 1.0])
+    match collar_point(surface.view_of(), 0, gains.view_of()) {
+        .Some(p) => {
+            assert p.v == 0 && p.w == 1.75
+            assert (p.fade - 1.0).abs() < 1e-9
+        }
+        .None => assert false,
+    }
+    match collar_point(surface.view_of(), 2, gains.view_of()) {
+        .Some(p) => {
+            assert p.w == 1.75
+            assert p.fade == 1.0
+        }
+        .None => assert false,
+    }
+    let a = CollarPoint { v: 0, x: 0.0, y: 0.0, z: 0.0, w: 0.0, fade: 1.0 }
+    let b = CollarPoint { v: 1, x: 3.0, y: 4.0, z: 0.0, w: 0.0, fade: 1.0 }
+    assert (influence(a, a) - 1.0).abs() < 1e-12
+    assert (influence(a, b) - 0.1875).abs() < 1e-12
+    let far = CollarPoint { v: 2, x: 10.0, y: 0.0, z: 0.0, w: 0.0, fade: 1.0 }
+    assert influence(a, far) == 0.0
+}
+
+
+
+test "collar point bounds reject oversized vertex indices without overflow" {
+    let surface = pf_test_f32([0.0, 1.5, 0.0, 0.0, 1.3, 0.0])
+    let gains = pf_test_f64([1.0, 0.5])
+    assert collar_point(surface.view_of(), std.u64.MAX, gains.view_of()).is_none()
+    assert collar_point(surface.view_of(), 2, gains.view_of()).is_none()
+    assert collar_point(surface.view_of(), 1, gains.view_of()).is_some()
+    let short = pf_test_f32([0.0, 1.5, 0.0])
+    assert collar_point(short.view_of(), 1, gains.view_of()).is_none()
+}
+
+test "petite bind rejects malformed counts and oversized handles without overflow" {
+    let head = pf_test_head()
+    let body = PetiteBody { origin_mesh: pf_test_mesh() }
+    let gains = pf_test_gains()
+    let counts = pf_test_f64([0.0, 1.5, 7.0, 9007199254740991.0])
+    for count in counts.view_of() {
+        let local = head.clone()
+        match try bind_petite_face(mut local, body, count, pf_test_options(), gains.view_of()) {
+            .Ok(_) => assert false,
+            .Err(err) => assert err.message == "Invalid Petite facial calibration",
+        }
+    }
+    let rows = Vec.with_capacity<Vec<f64>>(1)
+    rows.push(pf_test_f64([9007199254740991.0, 1.0, 2.0, 3.0]))
+    let opts = PetiteOptions { frame: pf_test_options().frame, collar: .Some(rows) }
+    assert pf_test_error(pf_test_head(), body, opts, gains.view_of()) == "Invalid collar handle"
+}
+
+test "conflicting geometry, malformed frames and out-of-range collar handles fail closed" {
+    let mesh = pf_test_mesh()
+    let body = PetiteBody { origin_mesh: mesh.clone() }
+    let gains = pf_test_gains()
+    let mut_head = pf_test_head()
+    mut_head.native = .Some(Vec.new<f32>())
+    assert pf_test_error(mut_head, body, pf_test_options(), gains.view_of()) == "Invalid Petite facial calibration"
+
+    let mut_mean = pf_test_head()
+    mut_mean.mean = .Some(Vec.new<f32>())
+    assert pf_test_error(mut_mean, body, pf_test_options(), gains.view_of()) == "Invalid Petite facial calibration"
+
+    let mut_joints = pf_test_head()
+    mut_joints.fit_joints = Vec.new<f32>()
+    assert pf_test_error(mut_joints, body, pf_test_options(), gains.view_of()) == "Invalid Petite facial calibration"
+
+    let bad_frame = PetiteOptions {
+        frame: .Some(pf_test_f64([0.0 / 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])),
+        collar: pf_test_options().collar,
+    }
+    assert pf_test_error(pf_test_head(), body, bad_frame, gains.view_of()) == "Invalid Petite facial calibration"
+
+    let flipped = PetiteOptions {
+        frame: .Some(pf_test_f64([-1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0])),
+        collar: pf_test_options().collar,
+    }
+    assert pf_test_error(pf_test_head(), body, flipped, gains.view_of()) == "Invalid Petite frame orientation"
+
+    let rows = Vec.with_capacity<Vec<f64>>(3)
+    rows.push(pf_test_f64([6.0, 1.0, 2.0, 3.0]))
+    rows.push(pf_test_f64([-1.0, 1.0, 2.0, 3.0]))
+    rows.push(pf_test_f64([0.0, 0.0 / 0.0, 2.0, 3.0]))
+    for row in rows.view_of() {
+        let bad_collar = Vec.with_capacity<Vec<f64>>(1)
+        bad_collar.push(row.clone())
+        let opts = PetiteOptions { frame: pf_test_options().frame, collar: .Some(bad_collar) }
+        assert pf_test_error(pf_test_head(), body, opts, gains.view_of()) == "Invalid collar handle"
+    }
+}

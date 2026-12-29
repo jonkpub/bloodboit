@@ -1,0 +1,360 @@
+// Port of src/motion/sitting-hair.js
+namespace humanoit.seated
+
+pub const HAIR_YIELD_MS: f64 = 8.0
+
+@derive(std.Json)
+pub struct HairLayoutMesh {
+    pub index: Vec<u32>
+}
+
+@derive(std.Json)
+pub struct HairLayout {
+    pub meshes: Vec<HairLayoutMesh>
+}
+
+@derive(std.Json)
+pub struct HairSample {
+    pub id: u64
+    pub positions: Vec<Vec<f32>>
+    pub joints: Vec<f32>
+    pub motion: Vec<f32>
+    pub support: Vec<u8>
+    pub has_fan: bool
+    pub fan: Vec<u8>
+}
+
+@derive(std.Json)
+pub struct HairCheckpoint {
+    pub index: u64
+    pub anchored: bool
+    pub support: Vec<u8>
+    pub state: Vec<f32>
+    pub token: u64
+}
+
+pub fn hair_clone_checkpoint(cp: HairCheckpoint) -> HairCheckpoint {
+    HairCheckpoint {
+        index: cp.index,
+        anchored: cp.anchored,
+        support: cp.support.clone(),
+        state: cp.state.clone(),
+        token: 0,
+    }
+}
+
+@derive(std.Json)
+pub struct HairFrame {
+    pub positions: Vec<f32>
+    pub joints: Vec<f32>
+    pub head_anchor: Vec<f32>
+}
+
+@derive(std.Json)
+pub struct HairLayer {
+    pub index: Vec<u32>
+    pub positions: Vec<f32>
+}
+
+@derive(Eq, Copy)
+pub enum HairStepKind {
+    Prime
+    PreRoll
+    Sample
+}
+
+pub struct HairCommand {
+    pub kind: HairStepKind
+    pub sample_index: u64
+    pub time: f64
+    pub frame: HairFrame
+    pub layers: Vec<HairLayer>
+}
+
+pub struct HairPlan {
+    pub token: u64,
+    pub start: u64,
+    pub sample_count: u64,
+    pub prior_present: bool,
+    pub prior_same: bool,
+    pub prior_anchored: bool,
+    pub prior_support: Vec<u8>,
+    pub restore_state: Option<Vec<f32>>,
+    pub commands: Vec<HairCommand>
+    pub yield_points: Vec<u64>
+}
+
+@derive(std.Json)
+pub struct HairWorkspaceOutput {
+    pub delta: Vec<f32>
+    pub support: Vec<u8>
+    pub has_fan: bool
+    pub fan: Vec<u8>
+}
+
+pub struct HairExecution {
+    pub before: HairWorkspaceOutput,
+    pub steps: Vec<HairWorkspaceOutput>,
+    pub final_snapshot: Vec<f32>,
+}
+
+pub struct HairSession {
+    pub fps: f64
+    pub length: f64
+    pub initial_state: Vec<f32>,
+    pub has_prime: bool,
+    pub has_fan: bool,
+    pub current_token: u64
+    in_flight: Option<u64>
+    next_token: u64
+}
+
+pub fn hair_session(fps: f64, length: f64, initial_state: [f32], has_prime: bool, has_fan: bool) -> HairSession {
+    HairSession {
+        fps,
+        length,
+        initial_state: initial_state.to_vec(),
+        has_prime,
+        has_fan,
+        current_token: 0,
+        in_flight: .None,
+        next_token: 0,
+    }
+}
+
+pub fn hair_should_yield(playing: bool, elapsed_ms: f64) -> bool {
+    playing && elapsed_ms > HAIR_YIELD_MS
+}
+
+priv fn hair_js_round(x: f64) -> f64 {
+    if !x.is_finite() { x } else { (x + 0.5).floor() }
+}
+
+priv fn hair_sample_frame(samples: [HairSample], index: u64, body_anchor_len: u64) -> HairFrame fails { Error } {
+    if index >= samples.len() { fail Error.InvalidTrack }
+    let sample = samples[index]
+    if sample.positions.len() < 2 { fail Error.InvalidTrack }
+    let p0 = sample.positions[0].view_of()
+    let take = std.num.min(body_anchor_len, p0.len())
+    let positions = Vec.with_capacity<f32>(take)
+    for i in 0..take { positions.push(p0[i]) }
+    HairFrame {
+        positions,
+        joints: sample.joints.clone(),
+        head_anchor: sample.positions[1].clone(),
+    }
+}
+
+pub fn hair_layers(samples: [HairSample], layouts: [HairLayout], index: u64) -> Vec<HairLayer> fails { Error } {
+    if index >= samples.len() { fail Error.InvalidTrack }
+    let sample = samples[index]
+    if sample.id >= layouts.len() { fail Error.InvalidTrack }
+    let layout = layouts[sample.id]
+    let layers = Vec.with_capacity<HairLayer>(layout.meshes.len())
+    for j in 0..layout.meshes.len() {
+        if 6 + j >= sample.positions.len() { fail Error.InvalidTrack }
+        let mesh = layout.meshes[j]
+        layers.push(HairLayer {
+            index: mesh.index.clone(),
+            positions: sample.positions[6 + j].clone(),
+        })
+    }
+    layers
+}
+
+/// The serialized plan/commit transition mirrors streamHair's queued integrate().
+/// The host owns the actual hair workspace and runs the emitted prime/pre-roll/sample
+/// commands in order; commit writes their outputs back into the sample pages.
+pub fn hair_begin(mut session: HairSession, samples: Vec<HairSample>, layouts: [HairLayout],
+                  start: u64, prior: Option<HairCheckpoint>, body_anchor_len: u64) -> HairPlan fails { Error } {
+    if session.in_flight is .Some(_) { fail Error.InvalidOperation }
+    if !session.fps.is_finite() || session.fps <= 0.0 || !session.length.is_finite() || session.length < 0.0 {
+        fail Error.InvalidTime
+    }
+    if samples.is_empty() { fail Error.InvalidTrack }
+    let has_prior = prior.is_some()
+    let prior_value = match prior {
+        .Some(p) => p,
+        .None => HairCheckpoint { index: start, anchored: false, support: Vec.new(), state: Vec.new(), token: 0 },
+    }
+    if has_prior && prior_value.index != start { fail Error.CheckpointMismatch }
+    let prior_same = has_prior && prior_value.token != 0 && prior_value.token == session.current_token
+    let restore_state: Option<Vec<f32>> = if !has_prior {
+        .Some(session.initial_state.clone())
+    } else if !prior_same {
+        .Some(prior_value.state.clone())
+    } else { .None }
+    let commands = Vec.with_capacity<HairCommand>(samples.len() + 3)
+    if has_prior {
+        if !prior_same && session.has_prime {
+            let frame = hair_sample_frame(samples.view_of(), 0, body_anchor_len)?
+            let layers = hair_layers(samples.view_of(), layouts, 0)?
+            commands.push(HairCommand { kind: .Prime, sample_index: 0, time: 0.0, frame, layers })
+        }
+    } else {
+        let first = if start >= 2 { start - 2 } else { 0 }
+        let frame = hair_sample_frame(samples.view_of(), 0, body_anchor_len)?
+        let layers = hair_layers(samples.view_of(), layouts, 0)?
+        for i in first..start {
+            commands.push(HairCommand {
+                kind: .PreRoll,
+                sample_index: 0,
+                time: i.to_f64() / session.fps,
+                frame: frame.clone(),
+                layers: layers.clone(),
+            })
+        }
+    }
+    let loop_first: u64 = if has_prior { 1 } else { 0 }
+    let yield_points = Vec.new<u64>()
+    for i in loop_first..samples.len() {
+        let frame = hair_sample_frame(samples.view_of(), i, body_anchor_len)?
+        let layers = hair_layers(samples.view_of(), layouts, i)?
+        let absolute = start + i
+        let time = std.num.min(session.length, absolute.to_f64() / session.fps)
+        if i + 1 < samples.len() { yield_points.push(i) }
+        commands.push(HairCommand { kind: .Sample, sample_index: i, time, frame, layers })
+    }
+    let token = session.next_token + 1
+    session.next_token = token
+    session.in_flight = .Some(token)
+    HairPlan {
+        token,
+        start,
+        sample_count: samples.len(),
+        prior_present: has_prior,
+        prior_same,
+        prior_anchored: if has_prior { prior_value.anchored } else { false },
+        prior_support: if has_prior { prior_value.support.clone() } else { Vec.new() },
+        restore_state,
+        commands,
+        yield_points,
+    }
+}
+
+pub fn hair_commit(mut session: HairSession, plan: HairPlan, execution: HairExecution,
+                   mut samples: Vec<HairSample>) -> HairCheckpoint fails { Error } {
+    let triple: (bool, u64) = match session.in_flight {
+        .Some(token) => (true, token),
+        .None => (false, 0),
+    }
+    let (active, token) = triple
+    if !active || token != plan.token { fail Error.InvalidOperation }
+    if samples.len() != plan.sample_count || execution.steps.len() != plan.commands.len() {
+        fail Error.InvalidMotion
+    }
+    let prime_index: Option<u64> = .None
+    for c in 0..plan.commands.len() {
+        let kind = plan.commands[c].kind
+        let sample_index = plan.commands[c].sample_index
+        if kind is .Prime && prime_index.is_none() { prime_index = .Some(c) }
+        if kind is .Sample {
+            if sample_index >= samples.len() { fail Error.InvalidTrack }
+            let out = execution.steps[c].clone()
+            samples[sample_index].motion = out.delta
+            samples[sample_index].support = out.support
+            if session.has_fan {
+                samples[sample_index].has_fan = true
+                samples[sample_index].fan = out.fan
+            }
+        }
+    }
+    if plan.prior_present {
+        let before = execution.before.clone()
+        let prefix = match prime_index {
+            .Some(index) => execution.steps[index].clone(),
+            .None => before,
+        }
+        samples[0].motion = prefix.delta
+        samples[0].support = plan.prior_support.clone()
+        if session.has_fan {
+            samples[0].has_fan = true
+            samples[0].fan = prefix.fan
+        }
+    }
+    let last = samples.len() - 1
+    let support = samples[last].support.clone()
+    let index = plan.start + samples.len() - 1
+    let anchored = plan.start == 0 || (plan.prior_present && plan.prior_anchored)
+    let checkpoint = HairCheckpoint {
+        index,
+        anchored,
+        support,
+        state: execution.final_snapshot.clone(),
+        token: plan.token,
+    }
+    session.current_token = plan.token
+    session.in_flight = .None
+    checkpoint
+}
+
+priv fn join_equal_prefix(a: [f32], b: [f32]) -> bool {
+    if a.len() > b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn join_equal_fan_prefix(a: [u8], b: [u8]) -> bool {
+    if a.len() > b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+/// joinStreamHair(left,right,fps): smooth only the displayed tail of two
+/// independently baked runs. Persisted right samples are never touched.
+pub fn join_stream_hair(mut left: Vec<HairSample>, right: Vec<HairSample>, fps: f64) fails { Error } {
+    if left.is_empty() || right.is_empty() { return }
+    if !fps.is_finite() || fps < 0.0 { fail Error.InvalidTime }
+    let end = left.len() - 1
+    let from = left[end].motion.clone()
+    let to = right[0].motion.clone()
+    if from.len() != to.len() { fail Error.InvalidMotion }
+    left[end].support = right[0].support.clone()
+    let fan_a = left[end].fan.clone()
+    let fan_b = right[0].fan.clone()
+    let fan_a_present = left[end].has_fan
+    let fan_b_present = right[0].has_fan
+    let spread = fan_a_present && fan_b_present && !join_equal_fan_prefix(fan_a.view_of(), fan_b.view_of())
+    if !spread && join_equal_prefix(from.view_of(), to.view_of()) { return }
+    let n_f = std.num.max(2.0, hair_js_round(fps * 0.25))
+    let n = std.num.min(end, n_f.to_u64())
+    let i: u64 = 1
+    while i < n {
+        let idx = end - n + i
+        let t = i.to_f64() / n.to_f64()
+        let w = t * t * (3.0 - 2.0 * t)
+        let key_len = left[idx].motion.len()
+        if key_len != from.len() { fail Error.InvalidMotion }
+        let result = Vec.with_capacity<f32>(from.len())
+        for j in 0..from.len() {
+            let value = from[j].to_f64() + (to[j].to_f64() - from[j].to_f64()) * w
+            result.push(value.to_f32())
+        }
+        left[idx].motion = result
+        if spread {
+            if !left[idx].has_fan || left[idx].fan.len() != fan_a.len() || fan_b.len() < fan_a.len() {
+                fail Error.InvalidFan
+            }
+            let updated = Vec.with_capacity<u8>(left[idx].fan.len())
+            for j in 0..left[idx].fan.len() {
+                let fa = fan_a[j].to_f64()
+                let fb = fan_b[j].to_f64()
+                let value = (left[idx].fan[j].to_f64() + (fb - fa) * w).round()
+                let clamped = std.num.max(0.0, std.num.min(255.0, value))
+                updated.push(clamped.to_u8())
+            }
+            left[idx].fan = updated
+            left[idx].has_fan = true
+        }
+        i += 1
+    }
+    left[end].motion = to
+    if fan_b_present {
+        left[end].has_fan = true
+        left[end].fan = fan_b
+    }
+}

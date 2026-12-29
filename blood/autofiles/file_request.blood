@@ -1,0 +1,129 @@
+// File, confirmation and renderer effects stay with the editor. The engine
+// sees filenames, sizes, modes and the outcome of a single host operation.
+namespace humanoit.autofiles
+
+priv fn request_saved(payload: std.json.Value) -> Option<std.json.Value> {
+    let action_name = req_str(payload, "action", 16) ?? return .None
+    let action: SaveAction = match action_name {
+        "save" => .Save,
+        "checkpoint" => .Checkpoint,
+        "flush" => .Flush,
+        "autosave" => .QueueAutosave,
+        _ => return .None,
+    }
+    let name = req_opt_str(payload, "name", 80) ?? return .None
+    let expected = req_str(payload, "expectedFile", 255) ?? return .None
+    let failed = req_bool_or(payload, "failed", false) ?? return .None
+    let conflict = req_bool_or(payload, "conflict", false) ?? return .None
+    let current_after = req_opt_str(payload, "current", 255) ?? return .None
+    let status = req_opt_str(payload, "status", 64) ?? return .None
+    let plan = SavePlan { action, name, expected_file: expected }
+    let host = HostSaveOutcome { conflict, failed, status: status ?? "", current_after }
+    let saved = finish_save(plan, host) catch {
+        FileFailure { message, .. } => return .Some(req_json_error(message))
+    }
+    let fields = Vec.new<(str, std.json.Value)>()
+    let file: std.json.Value = if saved.file is .Some(path) { .Str(path) } else { .Null }
+    fields.push(("file", file))
+    if saved.status is .Some(value) { fields.push(("status", std.json.Value.Str(value))) }
+    .Some(af_json_object_from(fields))
+}
+
+priv fn requested_preset(payload: std.json.Value) -> Option<ExportPreset> {
+    let preset = req_str(payload, "preset", 16) ?? return .None
+    match preset {
+        "rigged" => .Some(.Rigged),
+        "animation" => .Some(.Animation),
+        "game" => .Some(.Game),
+        _ => .None,
+    }
+}
+
+priv fn request_export_check(payload: std.json.Value) -> Option<std.json.Value> {
+    let preset = requested_preset(payload) ?? return .None
+    let epic = req_bool(payload, "epic") ?? return .None
+    let rigged = req_bool_or(payload, "rigged", false) ?? return .None
+    let titles = Vec.new<str>()
+    if af_json_field(payload, "terms") is .Some(terms) {
+        if !terms.is_array() || terms.len() > 1024 { return .None }
+        for i in 0..terms.len() {
+            let text = terms.at_view(i)?.to_owned().as_str() ?? return .None
+            titles.push(text)
+        }
+    }
+    export_precheck(epic, preset, rigged, titles) catch {
+        FileFailure { message, .. } => return .Some(req_json_error(message))
+    }
+    let format = if preset == .Rigged { "glb" } else { export_preset_name(preset) }
+    .Some(std.json.Value.Str(format))
+}
+
+priv fn request_export_result(payload: std.json.Value) -> Option<std.json.Value> {
+    let file = req_str(payload, "file", 255) ?? return .None
+    let saved = req_opt_str(payload, "saved", 255) ?? return .None
+    let versioned = req_bool(payload, "versioned") ?? return .None
+    if !versioned || saved != .Some(file.clone()) {
+        return .Some(req_json_error(files_error_message(.ExportVerify)))
+    }
+    let preset = requested_preset(payload) ?? return .None
+    let bytes = req_u64(payload, "bytes", 9007199254740991) ?? return .None
+    let textures = req_opt_str(payload, "textures", 16) ?? return .None
+    let hair = req_opt_str(payload, "hair", 16) ?? return .None
+    let cards = req_opt_str(payload, "cards", 16) ?? return .None
+    let texture_size = if textures == .Some("none") { 0 }
+        else { req_u64(payload, "textureSize", 65536) ?? return .None }
+    .Some(export_result(file, bytes, preset, texture_size, textures, hair, cards))
+}
+
+priv fn request_file_decision(operation: str, data: std.json.Value) -> Option<std.json.Value> {
+    match operation {
+        "file_store" => {
+            let connected = req_bool(data, "connected") ?? return .None
+            require_project_store(connected) catch {
+                FileFailure { message, .. } => return .Some(req_json_error(message))
+            }
+            .Some(std.json.Value.Bool(true))
+        },
+        "file_face" => {
+            let epic = req_bool(data, "epic") ?? return .None
+            let body = req_bool(data, "body") ?? return .None
+            let model = req_bool(data, "model") ?? return .None
+            require_fitted_face(epic, body, model) catch {
+                FileFailure { message, .. } => return .Some(req_json_error(message))
+            }
+            .Some(std.json.Value.Bool(true))
+        },
+        "file_open" => {
+            let opened = req_bool(data, "opened") ?? return .None
+            let name = req_str(data, "name", 255) ?? return .None
+            let current = req_opt_str(data, "current", 255) ?? return .None
+            let file = verify_open(opened, name, current) catch {
+                FileFailure { message, .. } => return .Some(req_json_error(message))
+            }
+            .Some(std.json.Value.Str(file))
+        },
+        "save_finish" => request_saved(data),
+        "export_check" => request_export_check(data),
+        "export_name" => {
+            let name = req_opt_str(data, "name", 80) ?? return .None
+            let suggested = req_opt_str(data, "suggested", 2048) ?? return .None
+            let file = resolve_export_name(name, suggested ?? "")
+            validate_export_file(file) catch {
+                FileFailure { message, .. } => return .Some(req_json_error(message))
+            }
+            .Some(std.json.Value.Str(file))
+        },
+        "export_finish" => request_export_result(data),
+        "export_error" => {
+            let kind = req_str(data, "kind", 16) ?? return .None
+            let error: FilesError = match kind {
+                "cancelled" => .ExportCancelled,
+                "missing" => .ExportFailed,
+                "status" => map_export_status(req_u64(data, "status", 65535) ?? return .None),
+                _ => return .None,
+            }
+            .Some(req_json_error(files_error_message(error)))
+        },
+        _ => .None,
+    }
+}

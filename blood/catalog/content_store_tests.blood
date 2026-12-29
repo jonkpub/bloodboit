@@ -1,0 +1,142 @@
+// Port of services/content-store.mjs
+namespace humanoit.catalog
+
+priv fn cst_pin_bytes(bytes: [u8]) -> PinRecord {
+    PinRecord { bytes: bytes.len(), sha256: sha256_hex(bytes) }
+}
+
+priv fn cst_manifest(files: Vec<PinRecord>) -> str {
+    let parts: Vec<str> = []
+    for pin in files {
+        parts.push("{\"bytes\":${pin.bytes},\"sha256\":\"${pin.sha256}\"}")
+    }
+    "{\"format\":\"${CONTENT_FORMAT}\",\"id\":\"fixture\",\"version\":2,\"files\":[${std.text.join(parts, ",")}]}"
+}
+
+priv fn cst_offer(sha: str, bytes: Vec<u8>) -> OfferedDownload {
+    OfferedDownload { sha256: sha.clone(), bytes: .Some(bytes.clone()), progress: [] }
+}
+
+priv fn cst_parse_helper(bytes: Vec<u8>) -> Option<ContentManifest> {
+    let value = parse_manifest(bytes) ?? return .None
+    .Some(value)
+}
+
+priv fn cst_error(bytes: Vec<u8>) -> Option<Error> {
+    let value = parse_manifest(bytes) catch { error => return .Some(error) }
+    let _ = value
+    Option.None
+}
+
+test "parse manifest validates library schema and size limits" {
+    let first = std.bytes.of_str("alpha")
+    let second = std.bytes.of_str("beta")
+    let pins: Vec<PinRecord> = [cst_pin_bytes(first.clone()), cst_pin_bytes(second.clone())]
+    let text = cst_manifest(pins)
+    let raw = std.bytes.of_str(text)
+    let doc = cst_parse_helper(raw) ?? ContentManifest { id: "", version: 0, files: [], total: 0 }
+    assert doc.id == "fixture" && doc.version == 2 && doc.files.len() == 2 && doc.total == 9
+    let sha_a = cst_pin_bytes(std.bytes.of_str("a")).sha256
+    let bad_id = "{\"format\":\"humanoit-content-1\",\"id\":\"../invalid\",\"version\":1,\"files\":[{\"bytes\":1,\"sha256\":\"${sha_a}\"}]}"
+    assert (try parse_manifest(std.bytes.of_str(bad_id))).is_err()
+    let zero_version = "{\"format\":\"humanoit-content-1\",\"id\":\"fixture\",\"version\":0,\"files\":[{\"bytes\":1,\"sha256\":\"${sha_a}\"}]}"
+    assert (try parse_manifest(std.bytes.of_str(zero_version))).is_err()
+    let empty = "{\"format\":\"humanoit-content-1\",\"id\":\"fixture\",\"version\":1,\"files\":[]}"
+    assert (try parse_manifest(std.bytes.of_str(empty))).is_err()
+    let bad_file = "{\"format\":\"humanoit-content-1\",\"id\":\"fixture\",\"version\":1,\"files\":[{\"bytes\":0,\"sha256\":\"${sha_a}\"}]}"
+    assert (try parse_manifest(std.bytes.of_str(bad_file))).is_err()
+    let bad_sha = "{\"format\":\"humanoit-content-1\",\"id\":\"fixture\",\"version\":1,\"files\":[{\"bytes\":1,\"sha256\":\"bad\"}]}"
+    assert (try parse_manifest(std.bytes.of_str(bad_sha))).is_err()
+    let zeros = "0000000000000000000000000000000000000000000000000000000000000000"
+    let huge = Vec.new<PinRecord>()
+    for i in 0..5 { huge.push(PinRecord { bytes: LIBRARY_MAX_FILE_BYTES, sha256: zeros.clone() }) }
+    let huge_text = cst_manifest(huge)
+    let .Some(huge_error) = cst_error(std.bytes.of_str(huge_text)) else { fail NotFound {} }
+    assert error_text(huge_error) == "Library package too large."
+    let many = Vec.new<PinRecord>()
+    for i in 0..65 { many.push(cst_pin_bytes(std.bytes.of_str("a"))) }
+    assert (try parse_manifest(std.bytes.of_str(cst_manifest(many)))).is_err()
+}
+
+test "library install verifies downloads, reports progress and reuses cache" {
+    let map = std.bytes.of_str("synthetic map")
+    let rough = std.bytes.of_str("synthetic roughness")
+    let pins: Vec<PinRecord> = [cst_pin_bytes(map.clone()), cst_pin_bytes(rough.clone())]
+    let manifest = cst_manifest(pins)
+    let manifest_bytes = std.bytes.of_str(manifest)
+    let manifest_pin = cst_pin_bytes(manifest_bytes.clone())
+    let revision = "${manifest_pin.bytes}-${manifest_pin.sha256}"
+    let downloads: Vec<OfferedDownload> = [
+        cst_offer(manifest_pin.sha256, manifest_bytes),
+        cst_offer(pins[0].sha256.clone(), map),
+        cst_offer(pins[1].sha256.clone(), rough),
+    ]
+    let outcome = library_install(revision, library_revisions(), [], [], downloads, Option.None)
+    let total_ok = if outcome.total is .Some(v) { v == 32 } else { false }
+    assert outcome.error.is_none() && total_ok
+    assert outcome.downloaded.len() == 3
+    assert outcome.downloaded[0] == manifest_pin.sha256
+    assert outcome.reports == [13, 32]
+    assert outcome.objects.len() == 3
+    let checked = library_check(revision, library_revisions(), outcome.objects, [])?
+    assert checked == 32
+    let first = library_get(revision, 0, library_revisions(), outcome.objects, [])?
+    assert std.text.from_utf8(first)? == "synthetic map"
+    let second = library_get(revision, 1, library_revisions(), outcome.objects, [])?
+    assert std.text.from_utf8(second)? == "synthetic roughness"
+    assert (try library_get(revision, 2, library_revisions(), outcome.objects, [])).is_err()
+}
+
+test "cancelling preserves completed files and retries only the remainder" {
+    let color = std.bytes.of_str("synthetic color")
+    let rough = std.bytes.of_str("synthetic roughness")
+    let pins: Vec<PinRecord> = [cst_pin_bytes(color.clone()), cst_pin_bytes(rough.clone())]
+    let manifest = cst_manifest(pins)
+    let manifest_bytes = std.bytes.of_str(manifest)
+    let manifest_pin = cst_pin_bytes(manifest_bytes.clone())
+    let revision = "${manifest_pin.bytes}-${manifest_pin.sha256}"
+    let downloads: Vec<OfferedDownload> = [
+        cst_offer(manifest_pin.sha256, manifest_bytes),
+        cst_offer(pins[0].sha256.clone(), color),
+        cst_offer(pins[1].sha256.clone(), rough),
+    ]
+    let stopped = library_install(revision, library_revisions(), [], [], downloads, .Some(1))
+    assert stopped.error is .Some(e) && error_text(e) == "The operation was aborted."
+    assert stopped.reports == [15] && stopped.downloaded.len() == 2
+    assert (try library_check(revision, library_revisions(), stopped.objects, [])).is_err()
+    let first = library_get(revision, 0, library_revisions(), stopped.objects, [])?
+    assert std.text.from_utf8(first)? == "synthetic color"
+    let retry = library_install(revision, library_revisions(), stopped.objects,
+        [], [cst_offer(pins[1].sha256.clone(), rough)], Option.None)
+    assert retry.error.is_none() && retry.reports == [15, 34]
+    let total_ok = if retry.total is .Some(v) { v == 34 } else { false }
+    assert total_ok && retry.downloaded.len() == 1
+    assert library_check(revision, library_revisions(), retry.objects, [])? == 34
+}
+
+test "invalid manifests, local imports and import-content boundaries" {
+    let bad = "{\"format\":\"humanoit-content-1\",\"id\":\"../invalid\",\"version\":1,\"files\":[]}"
+    let raw = std.bytes.of_str(bad)
+    let pin = cst_pin_bytes(raw.clone())
+    let revision = "${pin.bytes}-${pin.sha256}"
+    let downloads: Vec<OfferedDownload> = [cst_offer(pin.sha256, raw)]
+    let outcome = library_install(revision, library_revisions(), [], [], downloads, Option.None)
+    assert outcome.error is .Some(e) && error_text(e) == "Invalid library manifest."
+    assert outcome.downloaded.len() == 1 && outcome.reports.is_empty()
+    let local = local_feet()[0].revision.clone()
+    let local_outcome = library_install(local, library_revisions(), [], [], [], Option.None)
+    assert local_outcome.error is .Some(e) && error_text(e) == "Local import only."
+    let lexi = content_items()[2]
+    let wrong = std.bytes.of_str("synthetic")
+    let bad_import = import_content(lexi, [lexi.keys[0].clone()], [wrong.clone()])
+    let .Some(import_error) = bad_import.error else { fail NotFound {} }
+    assert error_text(import_error) == "Package checksum mismatch."
+    assert bad_import.saved.is_empty()
+    let synthetic_item = ContentItem {
+        id: "fixture", version: 1, keys: ["a"],
+        revision: "1-0000000000000000000000000000000000000000000000000000000000000000",
+    }
+    let bad_keys = import_content(synthetic_item, ["a"], [wrong.clone()])
+    let .Some(key_error) = bad_keys.error else { fail NotFound {} }
+    assert error_text(key_error) == "Unknown package file."
+}

@@ -1,0 +1,375 @@
+// Port of src/dynamics/calf-cage.js
+namespace humanoit.calf
+
+@derive(Copy, Eq)
+pub enum CageError {
+    InvalidDimensions
+    InvalidSections
+}
+
+@derive(Copy, std.Json)
+pub struct Sec4 {
+    pub cx: f64
+    pub cz: f64
+    pub rx: f64
+    pub rz: f64
+}
+
+@derive(Copy, std.Json)
+pub struct Sec8 {
+    pub t: f64
+    pub cx: f64
+    pub cz: f64
+    pub rx: f64
+    pub rz: f64
+    pub bx: f64
+    pub bz: f64
+    pub bw: f64
+    pub bd: f64
+}
+
+pub struct CalfLayout {
+    pub medial: Vec<Ctrl>
+    pub lateral: Vec<Ctrl>
+    pub soleus: Vec<Ctrl>
+    pub anterior: Vec<Ctrl>
+    pub peak_medial: f64
+    pub peak_lateral: f64
+    pub peak_soleus: f64
+    pub peak_anterior: f64
+}
+
+pub fn default_layout() -> CalfLayout {
+    let peaks = calf_peaks()
+    CalfLayout {
+        medial: path_medial(),
+        lateral: path_lateral(),
+        soleus: path_soleus(),
+        anterior: path_anterior(),
+        peak_medial: peaks.0,
+        peak_lateral: peaks.1,
+        peak_soleus: peaks.2,
+        peak_anterior: peaks.3,
+    }
+}
+
+pub fn shifted_layout(offsets: Option<LayoutOffsets>) -> CalfLayout {
+    if offsets is .Some(o) {
+        let base = (path_medial(), path_lateral(), path_soleus(), path_anterior())
+        let shifted = contour_layout(o, base)
+        let peaks = calf_peaks()
+        CalfLayout {
+            medial: shifted.0,
+            lateral: shifted.1,
+            soleus: shifted.2,
+            anterior: shifted.3,
+            peak_medial: shifted.4.0,
+            peak_lateral: shifted.4.1,
+            peak_soleus: shifted.4.2,
+            peak_anterior: peaks.3,
+        }
+    } else {
+        default_layout()
+    }
+}
+
+@derive(std.Json)
+pub struct CageInput {
+    pub length: f64
+    pub core: Vec<Sec4> = []
+    pub rigid: Vec<Sec4> = []
+    pub offsets: Option<LayoutOffsets> = .None
+    pub padding: f64 = 0.0
+    pub sides: u64 = 14
+    pub rows: u64 = 12
+    pub sliding: bool = false
+}
+
+pub struct CageShape {
+    pub sides: u64
+    pub rows: u64
+    pub levels: Vec<f64>
+    pub sections: Vec<Sec8>
+    pub sliding: bool
+    pub length: f64
+    pub layout: CalfLayout
+    pub padding: f64
+}
+
+pub struct CageNode {
+    pub x: f64
+    pub y: f64
+    pub z: f64
+    pub ring: u64
+    pub weights: Vec<f64>
+    pub skin: bool
+    pub fascia: bool
+    pub fixed: bool
+}
+
+pub struct CageCell {
+    pub ids: (u64, u64, u64, u64)
+    pub cover: bool
+    pub glide: bool
+    pub braced: bool
+}
+
+pub struct Cage {
+    pub nodes: Vec<CageNode>
+    pub cells: Vec<CageCell>
+    pub sides: u64
+    pub rows: u64
+    pub rings: u64
+}
+
+pub struct CageGrid {
+    pub sides: u64
+    pub rows: u64
+    pub rings: u64
+}
+
+const CAGE_LO: f64 = 0.10
+const CAGE_HI: f64 = 0.94
+
+pub fn section_at(rows: [Sec4], t: f64) -> Sec4 {
+    let n = rows.len()
+    let stations = n - 1
+    let f = clamp(t, 0.0, 1.0) * stations.to_f64()
+    let i = f.floor().to_u64()
+    if i >= stations { i = stations - 1 }
+    let u = f - i.to_f64()
+    let a = rows[i]
+    let b = rows[i + 1]
+    Sec4 {
+        cx: a.cx + (b.cx - a.cx) * u,
+        cz: a.cz + (b.cz - a.cz) * u,
+        rx: a.rx + (b.rx - a.rx) * u,
+        rz: a.rz + (b.rz - a.rz) * u,
+    }
+}
+
+/// Sample rest sections at uniformly spaced heights.
+/// Rows are the fitted shin sections; rigid rows optionally carry bone-only sections.
+pub fn sample_cage(input: CageInput) -> CageShape fails { CageError } {
+    if input.sides == 0 || input.sides > 512 || input.rows == 0 || input.rows > 256 {
+        fail CageError.InvalidDimensions
+    }
+    if input.core.len() < 2 || (input.rigid.len() != 0 && input.rigid.len() < 2) || input.length <= 0.0 || !input.length.is_finite() {
+        fail CageError.InvalidSections
+    }
+    let use_rigid = if input.rigid.len() >= 2 { input.rigid } else { input.core.clone() }
+    let levels: Vec<f64> = if input.sliding {
+        [0.0, 0.45, 0.873, 0.915, 1.0]
+    } else {
+        [0.0, 0.45, 0.873, 1.0]
+    }
+    let sections: Vec<Sec8> = []
+    let j: u64 = 0
+    while j <= input.rows {
+        let t = CAGE_LO + (CAGE_HI - CAGE_LO) * j.to_f64() / input.rows.to_f64()
+        let c = section_at(input.core, t)
+        let r = section_at(use_rigid, t)
+        sections.push(Sec8 {
+            t, cx: c.cx, cz: c.cz, rx: c.rx, rz: c.rz,
+            bx: r.cx, bz: r.cz, bw: r.rx, bd: r.rz,
+        })
+        j += 1
+    }
+    CageShape {
+        sides: input.sides, rows: input.rows, levels, sections,
+        sliding: input.sliding, length: input.length,
+        layout: shifted_layout(input.offsets), padding: input.padding,
+    }
+}
+
+pub fn calf_cage(input: CageInput) -> Cage fails { CageError } {
+    build_cage(sample_cage(input)?)
+}
+
+pub fn cage_grid(sides: u64, rows: u64, rings: u64) -> CageGrid {
+    CageGrid { sides, rows, rings }
+}
+
+pub fn cage_node(grid: CageGrid, j: u64, i: u64, r: u64) -> u64 {
+    let wrapped = (i + grid.sides) % grid.sides
+    grid.rings * (j * grid.sides + wrapped) + r
+}
+
+/// Linear barycentric embedding on the outer skin ring. Ids are 3 * node.
+pub fn cage_embed(grid: CageGrid, t: f64, a: f64, b: f64) -> (Vec<u64>, Vec<f64>) {
+    let rows_f = grid.rows.to_f64()
+    let j0 = clamp((t - CAGE_LO) * rows_f / (CAGE_HI - CAGE_LO), 0.0, rows_f)
+    let jf = j0.floor()
+    let j = if jf >= rows_f { grid.rows - 1 } else { jf.to_u64() }
+    let i0 = b.atan2(a) * grid.sides.to_f64() / (2.0 * std.f64.PI)
+    let ifloor = i0.floor()
+    let i = (ifloor.to_i64() + grid.sides.to_i64()).to_u64()
+    let u = i0 - ifloor
+    let v = j0 - j.to_f64()
+    let end = grid.rings - 1
+    let ids: Vec<u64> = [
+        3 * cage_node(grid, j, i, end),
+        3 * cage_node(grid, j, i + 1, end),
+        3 * cage_node(grid, j + 1, i, end),
+        3 * cage_node(grid, j + 1, i + 1, end),
+    ]
+    let w: Vec<f64> = [
+        (1.0 - u) * (1.0 - v),
+        u * (1.0 - v),
+        (1.0 - u) * v,
+        u * v,
+    ]
+    (ids, w)
+}
+
+priv fn primary_weight(path: [Ctrl], at: f64, u: f64, z: f64) -> f64 {
+    if at < path[0].t || at > path[path.len() - 1].t {
+        return 0.0
+    }
+    let p = contour_profile(path, at)
+    let dx = (u - p.0) / (p.2 + 0.14)
+    let dz = (z - p.1) / (p.3 + 0.14)
+    (-0.64 * (dx * dx + dz * dz)).exp()
+}
+
+pub fn build_cage(shape: CageShape) -> Cage {
+    let grid = cage_grid(shape.sides, shape.rows, shape.levels.len())
+    let bones = bone_paths()
+    let nodes: Vec<CageNode> = []
+    let cells: Vec<CageCell> = []
+    let j: u64 = 0
+    while j <= shape.rows {
+        let s = shape.sections[j]
+        let t = s.t
+        let tibia_raw = contour_profile(bones.0, 100.0 * t)
+        let fibula_raw = contour_profile(bones.1, 100.0 * t)
+        let shift = if -s.bz - 0.022 * shape.length > 0.0 { -s.bz - 0.022 * shape.length } else { 0.0 }
+        let tibia = (
+            (s.bx + tibia_raw.0 * s.bw - s.cx) / s.rx,
+            (s.bz + tibia_raw.1 * s.bd - s.cz) / s.rz,
+            tibia_raw.2 * s.bw / s.rx,
+            tibia_raw.3 * s.bd / s.rz,
+        )
+        let fibula = (
+            (s.bx + fibula_raw.0 * s.bw - s.cx) / s.rx,
+            (s.bz + fibula_raw.1 * s.bd + shift - s.cz) / s.rz,
+            fibula_raw.2 * s.bw / s.rx,
+            fibula_raw.3 * s.bd / s.rz,
+        )
+        let nearest = std.f64.INFINITY
+        let has_attachment = false
+        let attachment: u64 = 0
+        let start = nodes.len()
+        let i: u64 = 0
+        while i < shape.sides {
+            let angle = i.to_f64() * 2.0 * std.f64.PI / shape.sides.to_f64()
+            let a = angle.cos()
+            let b = angle.sin()
+            let cover = shape.padding * shape.length * calf_cover(t, b)
+            let ring: u64 = 0
+            while ring < shape.levels.len() {
+                let f = shape.levels[ring]
+                let u = (tibia.0 + tibia.2 * a) * (1.0 - f) + a * f
+                let z = (tibia.1 + tibia.3 * b) * (1.0 - f) + b * f
+                if ring == 1 {
+                    let dx = (u - fibula.0) / fibula.2
+                    let dz = (z - fibula.1) / fibula.3
+                    let distance = dx * dx + dz * dz
+                    if distance < nearest {
+                        nearest = distance
+                        attachment = nodes.len()
+                        has_attachment = true
+                    }
+                }
+                let weights: Vec<f64> = []
+                let at = t * 100.0
+                weights.push(primary_weight(shape.layout.medial, at, u, z))
+                weights.push(primary_weight(shape.layout.lateral, at, u, z))
+                weights.push(primary_weight(shape.layout.soleus, at, u, z))
+                weights.push(primary_weight(shape.layout.anterior, at, u, z))
+                if shape.sliding {
+                    let s1 = smooth(0.24, 0.37, t) * smooth(0.86, 0.69, t)
+                    let s2 = smooth(0.19, 0.32, t) * smooth(0.91, 0.74, t)
+                    let s3 = smooth(0.13, 0.26, t) * smooth(0.73, 0.56, t)
+                    let s4 = smooth(0.20, 0.33, t) * smooth(0.86, 0.69, t)
+                    weights.push(0.84 * gauss2(u, z, -0.17, -0.27, 0.35) * s1)
+                    weights.push(0.84 * gauss2(u, z, 0.72, -0.11, 0.38) * s2)
+                    weights.push(0.77 * gauss2(u, z, -0.37, -0.46, 0.48) * s3)
+                    weights.push(0.78 * gauss2(u, z, 0.53, 0.60, 0.35) * s4)
+                }
+                let sum = 0.0
+                for w in weights { sum += w }
+                if sum < 1.0 { sum = 1.0 }
+                let pi: u64 = 0
+                while pi < weights.len() {
+                    weights[pi] = weights[pi] / sum
+                    pi += 1
+                }
+                let pad = if ring == grid.rings - 1 { cover } else { 0.0 }
+                nodes.push(CageNode {
+                    x: s.cx + u * s.rx + a * pad,
+                    y: t * shape.length,
+                    z: s.cz + z * s.rz + b * pad,
+                    ring,
+                    weights,
+                    skin: ring == grid.rings - 1,
+                    fascia: ring == 2,
+                    fixed: ring == 0 || j == 0 || j == shape.rows,
+                })
+                ring += 1
+            }
+            i += 1
+        }
+        if nearest < 5.0 && has_attachment && attachment >= start {
+            nodes[attachment].fixed = true
+        }
+        j += 1
+    }
+    let jj: u64 = 0
+    while jj < shape.rows {
+        let ii: u64 = 0
+        while ii < shape.sides {
+            let r: u64 = 0
+            while r + 1 < grid.rings {
+                let a_idx: u64 = 0
+                while a_idx < 3 {
+                    let a = if a_idx == 0 { 1 } else if a_idx == 1 { 2 } else { 4 }
+                    let b_idx: u64 = 0
+                    while b_idx < 3 {
+                        let b = if b_idx == 0 { 1 } else if b_idx == 1 { 2 } else { 4 }
+                        if a != b {
+                            let ids = (
+                                cell_vertex(grid, jj, ii, r, 0),
+                                cell_vertex(grid, jj, ii, r, a),
+                                cell_vertex(grid, jj, ii, r, a + b),
+                                cell_vertex(grid, jj, ii, r, 7),
+                            )
+                            cells.push(CageCell {
+                                ids,
+                                cover: r >= 2,
+                                glide: shape.sliding && r == 2,
+                                braced: shape.sliding && r < 2,
+                            })
+                        }
+                        b_idx += 1
+                    }
+                    a_idx += 1
+                }
+                r += 1
+            }
+            ii += 1
+        }
+        jj += 1
+    }
+    Cage { nodes, cells, sides: shape.sides, rows: shape.rows, rings: grid.rings }
+}
+
+priv fn gauss2(u: f64, z: f64, x: f64, y: f64, r: f64) -> f64 {
+    let du = u - x
+    let dz = z - y
+    (-(du * du + dz * dz) / (r * r)).exp()
+}
+
+priv fn cell_vertex(grid: CageGrid, j: u64, i: u64, r: u64, k: u64) -> u64 {
+    cage_node(grid, j + (k >> 2), i + ((k >> 1) & 1), r + (k & 1))
+}

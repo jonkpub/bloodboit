@@ -1,0 +1,168 @@
+// Port of tests/dynamics/air-toes.test.mjs (synthetic)
+namespace humanoit.footloads
+
+priv fn at_names() -> Vec<str> {
+    let names: Vec<str> = Vec.new()
+    names.push("foot_l"); names.push("ball_l")
+    names.push("foot_r"); names.push("ball_r")
+    let sides = ["l", "r"]
+    for suffix in sides {
+        let i: u64 = 0
+        while i < 5 {
+            let toe = toe_name(i)
+            names.push("${toe}_01_${suffix}")
+            names.push("${toe}_02_${suffix}")
+            i += 1
+        }
+    }
+    names
+}
+
+priv fn at_relax_digits(side: str) -> Digits {
+    let relax = RelaxSettings { enabled: true, curl: [4.0, 16.0, 24.0, 28.0, 14.0], tip: Option.Some(45.0) }
+    if side == "left" {
+        Digits { left: DigitValues { relax: Option.Some(relax) } }
+    } else {
+        Digits { right: DigitValues { relax: Option.Some(relax) } }
+    }
+}
+
+priv fn at_model() -> AirModel {
+    let names = at_names()
+    let count = names.len()
+    let zero_joints = Vec.filled<f64>(count * 3, 0.0)
+    let rotations = Vec.filled<Quat>(count, Quat.identity())
+    let positions: Vec<f64> = [0.02, 0.0, 0.0]
+    AirModel {
+        rest_joints: zero_joints.clone()
+        rest_positions: positions.clone()
+        rest_rotations: rotations.clone()
+        positions
+        joints: zero_joints
+        rotations
+        skin: RelaxSkin { joint_ids: [], weights: [], offsets: [0, 0] }
+        digits: at_relax_digits("left")
+    }
+}
+
+test "rest profile defaults and packing temper authored curl" {
+    let digits = at_relax_digits("left")
+    let p = rest_profile(digits, "left")
+    assert p.enabled
+    assert p.curl.len() == 5
+    assert p.curl[0] == 4.0 && p.curl[1] == 16.0 && p.curl[2] == 24.0 && p.curl[3] == 28.0 && p.curl[4] == 14.0
+    assert p.tip == 45.0
+    let packed = Digits {
+        left: DigitValues { relax: Option.Some(RelaxSettings { enabled: true }) }
+        shared: DigitValues { toe_packing: Option.Some(100.0), toe_gather: Option.Some(0.0) }
+    }
+    let q = rest_profile(packed, "left")
+    assert (q.curl[0] - 2.0).abs() < 1e-12 && (q.curl[1] - 8.0).abs() < 1e-12
+    assert rest_profile(Digits {}, "left").enabled == false
+}
+
+test "freeing toe bends preserves opposite overrides and unrelated channels" {
+    let digits = Digits {
+        shared: DigitValues {
+            middletoe_mtp: Option.Some(0.0),
+            ringtoe_dip: Option.Some(5.0)
+        }
+        left: DigitValues {
+            indextoe_ip: Option.Some(0.0),
+            tip_softness: Option.Some(5.0)
+        }
+        right: DigitValues { ringtoe_dip: Option.Some(0.0) }
+    }
+    let out = free_toe_bends(digits, "left")
+    assert out.left.lookup("indextoeIp") is .None
+    assert out.left.lookup("tipSoftness") == .Some(5.0)
+    assert out.right.lookup("middletoeMtp") == .Some(0.0)
+    assert out.right.lookup("ringtoeDip") == .Some(0.0)
+    assert out.shared.lookup("middletoeMtp") is .None
+    assert out.shared.lookup("ringtoeDip") is .None
+    assert digits.left.lookup("indextoeIp") == .Some(0.0)
+}
+
+test "motion toe inputs transfer only active mechanical channels" {
+    let digits = Digits {
+        shared: DigitValues { toe_spring: Option.Some(0.0) }
+        left: DigitValues {
+            toe_spring: Option.Some(100.0),
+            indextoe_dip: Option.Some(0.0),
+            middletoe_rest_curl: Option.Some(75.0)
+        }
+        right: DigitValues {
+            spring_stiffness: Option.Some(120.0),
+            relax: Option.Some(RelaxSettings { enabled: true })
+        }
+    }
+    let inputs = motion_toe_inputs(digits, true) ?? MotionToeInputs {
+        left: MotionInputSide { values: Map.new() }, right: MotionInputSide { values: Map.new() }
+    }
+    assert inputs.left.values.lookup("toeSpring") == .Some(100.0)
+    assert inputs.left.values.lookup("indextoeDip") == .Some(0.0)
+    assert inputs.left.values.lookup("middletoeRestCurl") == .Some(75.0)
+    assert inputs.left.values.lookup("bigtoeNailWidth") is .None
+    assert inputs.right.values.len() == 0
+    assert inputs.right.relax is .None
+    let off = Digits {
+        shared: DigitValues { toe_spring: Option.Some(0.0) }
+        left: DigitValues { relax: Option.Some(RelaxSettings { enabled: true }) }
+    }
+    assert motion_toe_inputs(off, true) is .None
+    let standing = motion_toe_inputs(off, false) ?? inputs
+    assert standing.left.relax is .Some(_)
+}
+
+test "airborne rest relaxation records toe poses and is idempotent" {
+    let body = AirBody { joint_names: at_names(), anchor: [0.02, 0.0, 0.0] }
+    let model = at_model()
+    let air = create_air_toes(body, model.clone(), Option.Some(at_relax_digits("left")))
+    let frame = AirFrame {
+        positions: [0.02, 0.06, 0.0]
+        joints: Vec.filled<f64>(at_names().len() * 3, 0.0)
+        rotations: Vec.filled<Quat>(at_names().len(), Quat.identity())
+        pose_euler: Vec.filled<f64>(at_names().len() * 3, 0.0)
+        digits: at_relax_digits("left")
+    }
+    let out = air_toes_apply(air, frame.clone(), false)
+    assert out.air_toes
+    if out.air_toe_pose_left is .Some(pose) {
+        assert ((pose.lookup("middletoeIp") ?? 0.0) - 24.0).abs() < 1e-9
+        assert ((pose.lookup("middletoeDip") ?? 0.0) - 10.8).abs() < 1e-9
+    } else {
+        assert false
+    }
+    assert out.air_toe_pose_right is .None
+    let air2 = create_air_toes(
+        AirBody { joint_names: at_names(), anchor: [0.02, 0.0, 0.0] },
+        at_model(), Option.Some(at_relax_digits("left"))
+    )
+    let again = air_toes_apply(air2, out.clone(), false)
+    assert again.air_toes
+    let seated = AirFrame { positions: frame.positions.clone(), joints: frame.joints.clone(), rotations: frame.rotations.clone(), seated: true }
+    let unchanged = air_toes_apply(
+        create_air_toes(AirBody { joint_names: at_names(), anchor: [0.02, 0.0, 0.0] }, at_model(), Option.Some(at_relax_digits("left"))),
+        seated, false
+    )
+    assert !unchanged.air_toes
+}
+
+test "keep air toes writes local channels without touching relax settings" {
+    let project = AirProject {
+        angles: Map.new()
+        digits: at_relax_digits("left")
+    }
+    let pose = DigitValues {
+        middletoe_ip: Option.Some(12.5),
+        middletoe_dip: Option.Some(3.0),
+        middletoe_mtp: Option.Some(-1.5)
+    }
+    let out = keep_air_toes(project, Option.Some(pose), Option.None)
+    let ip_vec = out.angles.lookup("middletoe_02_l") ?? Vec.filled<f64>(3, 0.0)
+    let mtp_vec = out.angles.lookup("middletoe_01_l") ?? Vec.filled<f64>(3, 0.0)
+    assert (ip_vec[2] + 12.5).abs() < 1e-12
+    assert (mtp_vec[2] + 1.5).abs() < 1e-12
+    assert out.digits.left.lookup("middletoeDip") == .Some(3.0)
+    assert out.digits.left.relax is .Some(_)
+}

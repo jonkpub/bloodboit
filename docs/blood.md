@@ -9,13 +9,20 @@ website and its published installers are separate from this checkout.
 
 ## Build
 
-Use [Blood 0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25)
+Use [Blood 0.0.26](https://github.com/anomalyco/blood/releases/tag/v0.0.26)
 with its matching standard library and Clang 16 or newer. Building the
 WebAssembly engine also requires LLVM’s `wasm-ld`.
 The compiler and linker must be on `PATH`, or set `BLOOD_CC` and
 `BLOOD_WASM_LD` to the corresponding executables. On macOS the linker is
 distributed separately from Apple's Clang. The web toolchain needs Node
-22.12 or newer. Run these commands at the repository root:
+22.12 or newer.
+
+If a newer compiler reports a minimum checkout pin, select the installed
+compiler for this project only. For example, in a POSIX shell use
+`export BLOOD_TOOLCHAIN=0.0.26` before these commands. Use a separate
+shell for Bloodshot, which has its own compiler pin.
+
+Run these commands at the repository root:
 
 ```sh
 blood --version
@@ -38,7 +45,8 @@ npm run packages:audit
 npm run licenses:check
 ```
 
-`build:blood` builds both the CLI and `output/blood/humanoit.wasm`. Rebuild
+`build:blood` builds the CLI, the [native MCP server](#native-mcp-server)
+and `output/blood/humanoit.wasm`. Rebuild
 after editing the Blood sources. A missing engine will prevent initialization.
 Serve `.wasm` as `application/wasm`. The app loads the module on the main
 thread and in workers. Node loads it from a file URL. `npm run build`
@@ -103,6 +111,39 @@ when the argument is omitted. The command router rejects unknown operations
 and inputs larger than 32,000,000 bytes. Performance-sensitive mesh operations
 use the typed WebAssembly exports directly.
 
+## Native MCP server
+
+`npm run build:mcp` builds `output/humanoit-mcp`. Use the usual **AI
+assistant (MCP)** instructions in the editor. Existing client configurations
+still point to `mcp/server.mjs` with the editor origin and optional
+`--profile` argument. Keep that entry point: the Blood process expects a
+private stream of events from the Node host.
+
+Blood handles MCP requests, tool and resource discovery, pairing, saved
+profiles and the connection state. Node supplies the WebSocket listener,
+timers and schema checks. The editor still grants permissions.
+
+| `HUMANOIT_MCP_ENGINE` | Behavior |
+| --- | --- |
+| `auto` (default) | Use the local Blood executable when present. A missing executable selects the bundled SDK. |
+| `native` | Require the Blood executable. |
+| `sdk` | Use the SDK implementation for compatibility testing. |
+
+A broken executable fails visibly in automatic mode. Local Apple silicon
+Companion builds include the native executable when built on Apple silicon
+with the binary present. The macOS packager checks its architecture. Intel
+Mac, Windows and hosted command-line bundles keep the portable SDK. Building
+from source does not update an already installed Companion.
+
+```sh
+npm run build:blood
+node --test tests/platform/blood-mcp.test.mjs tests/companion/package.test.mjs
+```
+
+These tests use a synthetic loopback editor, a temporary profile and a
+staged copy outside the checkout. See [the browser and MCP guide](browser-and-mcp.md)
+for setup and reconnection.
+
 ## Code map
 
 The [workspace](../workspace.blood) pins the compiler. The [lockfile](../package.lock)
@@ -115,20 +156,45 @@ changing a shared library.
 | `hands/` | [Procedural and fitted hands](hands.md), gesture and wrist math, landmarks, nail plates, portable identities, file codecs and Bloodshot exports. |
 | `handalign/` | Reference-image traces, masks, projections, arm and body silhouette scores, fitting steps and posed mesh checks. |
 | `handdetail/` | Skin, vein and cuticle color response, shader source and captured toe motion. |
+| `digitpanel/` | Hand and foot cameras, gallery lighting, nail status, lash pigments and eye playback transitions. |
+| `motion/`, `motioncapture/` | Shared gaze and eyelid motion, voice curves, facial CSV templates, parsing and interpolation. The host owns media attachments and playback clocks. |
+| `seated/` | Seated motion, expression binding, support and arm corrections, pose caching and hair motion packet encoding. |
+| `webcompanion/` | Browser permission decisions, service compatibility, route checks, approval timing and project request metadata. The browser holds credentials, file bodies and network handles. |
+| `autofiles/` | Active-folder checks, project pagination, save and recovery plans, export prerequisites and receipts. The editor performs file and rendering operations. |
 | `editor/`, `workspace/` | Presets, saved controls, gestures, navigation, undo and redo decisions, autosave, recovery, catalogs and development settings. |
 | `commands/`, `wasm/` | JSON dispatch and typed-array exports. The [host loader](../src/blood.js) allocates temporary buffers per call. |
 | `math/`, `body/`, `character/` | Mesh operations, body controls, fitted origins, morphs, age, expression calibration, skin weights and subdivision. |
 | `state/`, `dna/`, `rig/` | Binary state and scan records, DNA validation and geometry, pose channels, influences and export preparation. |
 | `survey/`, `skirt/`, `lips/` | Measurement sections and contours, skirt fitting, lip maps, fitting and registration. |
+| `bodysolver/` | Native body assembly, rig and pose evaluation; the browser calls the region and landmark functions through typed arrays. |
+| `normals/`, `posercontact/` | Normal calibration and pose contact. The live editor delegates centering, seeded displacement fields and plane distance to Blood. |
+| `assets/`, `platform/`, `ik/`, `starter/` | Managed Python target metadata, hairstyle filenames, pose IDs and accessory defaults. The packages also expose other operations to native clients. |
+| `mcp/`, `mcpio/` | MCP protocol, pairing, saved profiles, discovery and native event processing. |
 | `locations/` | Cross-platform file locations used by the CLI, browser tooling and Companion. |
 
-Other workspace packages contain tested Blood implementations with integration
-still in progress. `hair/`, `head/`, `skin/`, `dynamics/` and `motion/` cover
-strand selection, head surfaces, appearance, contact and preview data.
-`companion/`, `services/`, `deploy/` and `mcp/` contain host and protocol
-logic. The existing JavaScript hosts still run the application, WebGL renderer,
-network listeners, filesystem integrations and release scripts. A package
-passing its unit tests does not establish end-to-end parity.
+The native `autofiles.editor_authorize` operation checks grants and input
+schemas for controls, variations, scans, file operations, wizard requests
+and direct editor actions. It rejects commands with no native schema.
+The interactive editor still uses the [host schemas](../src/automation/protocol.js)
+and asks for control, file and capture permissions before running a tool.
+Calling the native checker by itself performs no editor or file operations.
+
+Several libraries have a native API and test coverage while their editor
+integrations are in progress:
+
+- `assembly/` reads body and face models with the shared `dna/` parser.
+  `facemesh/`, `scan/` and `epicshape/` handle fitted surfaces, scan input
+  and shape controls. `survey/` also provides body reports and corrections.
+- `calf/` and `footloads/` model lower-leg and foot mechanics. `groomdesign/`
+  handles hair authoring. `presets/` and `catalog/` cover preset data and
+  catalog operations.
+- `hair/`, `head/`, `skin/` and `dynamics/` cover strand selection, head
+  surfaces, appearance and contact. `companion/`, `services/` and `deploy/`
+  contain host and release logic.
+
+The browser and Node hosts still run the application, WebGL renderer,
+network listeners, filesystem integrations and release scripts. The full
+character workflow requires separately installed assets.
 
 ## Verify a change
 
@@ -138,6 +204,18 @@ native engine for the whole workspace. For a focused run, for example:
 ```sh
 blood --frozen test blood/character --engine native
 node --test tests/platform/blood-character.test.mjs
+```
+
+To exercise the gallery, eye preview and Companion adapters without a
+character package, build the engine first. The reconnect suite uses
+Playwright Chromium with a synthetic Companion and local WebAssembly.
+Set `COMPANION_CHANNEL=chrome` to use an installed Chrome instead.
+
+```sh
+npm run build:blood
+node --test tests/app/hand-thumbnail.test.mjs tests/app/foot-thumbnail.test.mjs tests/app/eye-playback.test.mjs
+node --test tests/platform/blood-companion.test.mjs tests/platform/files-mcp.test.mjs tests/platform/blood-inputs.test.mjs
+COMPANION_BROWSER=1 node --test tests/companion/reconnect.test.mjs
 ```
 
 The [public tests](../tests/platform/) also exercise CLI and web archive

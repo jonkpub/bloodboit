@@ -1,0 +1,513 @@
+// Port of src/automation/wizard-protocol.js
+// Snapshot, node and output validation for wizard poll, image, update and
+// publish replies. Fields not declared by the zod objects are stripped.
+namespace humanoit.autofiles
+
+priv fn wp_str(value: std.json.Value, key: str, min: u64, max: u64) -> Option<str> {
+    .Some(af_json_string_field(value, key, min, max) ?? return .None)
+}
+
+priv fn wp_uuid(value: std.json.Value, key: str) -> Option<str> {
+    let s = wp_str(value, key, 36, 36) ?? return .None
+    if !is_uuid(s) { return .None }
+    .Some(s)
+}
+
+priv fn wp_revision(value: std.json.Value, key: str) -> Option<u64> {
+    .Some(af_json_int_field(value, key, 0, 9007199254740991) ?? return .None)
+}
+
+priv fn wp_int_signed(value: std.json.Value, key: str) -> Option<std.json.Value> {
+    let field = af_json_field(value, key) ?? return .None
+    let x = field.as_f64() ?? return .None
+    if !x.is_finite() || x != x.trunc() || x < -9007199254740991.0 || x > 9007199254740991.0 { return .None }
+    .Some(field)
+}
+
+priv fn wp_num(value: std.json.Value, key: str) -> Option<f64> {
+    let x = af_json_number_field(value, key) ?? return .None
+    if !x.is_finite() { return .None }
+    .Some(x)
+}
+
+priv fn wp_enum(value: std.json.Value, key: str, options: [str]) -> Option<str> {
+    let s = wp_str(value, key, 0, 1000) ?? return .None
+    for i in 0..options.len() {
+        if s == options[i] { return .Some(s) }
+    }
+    .None
+}
+
+pub fn wizard_uuid_array(value: std.json.Value, max: u64) -> Option<std.json.Value> {
+    if !value.is_array() || value.len() > max { return .None }
+    let out = std.buf.new<std.json.Value>()
+    for i in 0..value.len() {
+        let s = value.at_view(i)?.to_owned().as_str() ?? return .None
+        if !is_uuid(s) { return .None }
+        out.push(std.json.Value.Str(s))
+    }
+    .Some(std.json.Value.List(out))
+}
+
+pub fn wizard_string_list(value: std.json.Value) -> Option<std.json.Value> {
+    if !value.is_array() { return .None }
+    let out = std.buf.new<std.json.Value>()
+    for i in 0..value.len() {
+        let s = value.at_view(i)?.to_owned().as_str() ?? return .None
+        out.push(std.json.Value.Str(s))
+    }
+    .Some(std.json.Value.List(out))
+}
+
+pub fn wizard_name_value(value: std.json.Value) -> Option<str> {
+    let raw = value.as_str() ?? return .None
+    wizard_trimmed(raw, 80)
+}
+
+pub fn wizard_proof(value: std.json.Value) -> Option<std.json.Value> {
+    if !value.is_object() { return .None }
+    if !af_json_object_exact_keys(value, ["kind", "feature", "imageId", "stale", "meta"]) { return .None }
+    let kind = wp_enum(value, "kind", ["detail", "light", "motion-front", "motion-left"]) ?? return .None
+    let image = wp_uuid(value, "imageId") ?? return .None
+    let out = Vec.new<(str, std.json.Value)>()
+    out.push(("kind", std.json.Value.Str(kind)))
+    if af_json_field(value, "feature") is .Some(v) {
+        out.push(("feature", std.json.Value.Str(wizard_name_value(v) ?? return .None)))
+    }
+    out.push(("imageId", std.json.Value.Str(image)))
+    if af_json_field(value, "stale") is .Some(v) {
+        out.push(("stale", std.json.Value.Bool(v.as_bool() ?? return .None)))
+    }
+    if af_json_field(value, "meta") is .Some(v) {
+        out.push(("meta", wizard_proof_meta(v) ?? return .None))
+    }
+    .Some(af_json_object_from(out))
+}
+
+pub fn wizard_review_revision(value: std.json.Value) -> Option<std.json.Value> {
+    let review = wizard_review(value, false) ?? return .None
+    let revision = wp_revision(value, "revision") ?? return .None
+    let out = Vec.new<(str, std.json.Value)>()
+    let entries = af_json_entries(review) ?? []
+    for (k, v) in entries { out.push((k.clone(), v.clone())) }
+    out.push(("revision", std.json.Value.from_u64(revision)))
+    .Some(af_json_object_from(out))
+}
+
+pub fn wizard_defect(value: std.json.Value) -> Option<std.json.Value> {
+    if !value.is_object() || !af_json_object_exact_keys(value, ["revision", "verdict", "notes", "closedAt"]) { return .None }
+    let revision = wp_revision(value, "revision") ?? return .None
+    let verdict = wp_enum(value, "verdict", ["PASS", "REWORK", "UNVERIFIED"]) ?? return .None
+    let notes = wp_str(value, "notes", 0, 16000) ?? return .None
+    let out = Vec.new<(str, std.json.Value)>()
+    out.push(("revision", std.json.Value.from_u64(revision)))
+    out.push(("verdict", std.json.Value.Str(verdict)))
+    out.push(("notes", std.json.Value.Str(notes)))
+    if af_json_field(value, "closedAt") is .Some(_) {
+        out.push(("closedAt", std.json.Value.from_u64(wp_revision(value, "closedAt") ?? return .None)))
+    }
+    .Some(af_json_object_from(out))
+}
+
+pub fn wizard_decision(value: std.json.Value) -> Option<std.json.Value> {
+    if !value.is_object() || !af_json_object_exact_keys(value, ["revision", "decision", "exceptions"]) { return .None }
+    let revision = wp_revision(value, "revision") ?? return .None
+    let decision = wp_enum(value, "decision", ["approved", "rejected", "draft"]) ?? return .None
+    let out = Vec.new<(str, std.json.Value)>()
+    out.push(("revision", std.json.Value.from_u64(revision)))
+    out.push(("decision", std.json.Value.Str(decision)))
+    if af_json_field(value, "exceptions") is .Some(v) {
+        out.push(("exceptions", wizard_string_list(v) ?? return .None))
+    }
+    .Some(af_json_object_from(out))
+}
+
+pub fn wizard_apparel(value: std.json.Value) -> Option<std.json.Value> {
+    if !value.is_object() { return .None }
+    let out = Vec.new<(str, std.json.Value)>()
+    if af_json_field(value, "maker") is .Some(v) {
+        out.push(("maker", std.json.Value.Str(wizard_name_value(v) ?? return .None)))
+    }
+    if af_json_field(value, "layerIds") is .Some(v) {
+        if !v.is_array() || v.len() > 64 { return .None }
+        let ids = std.buf.new<std.json.Value>()
+        for i in 0..v.len() {
+            let s = v.at_view(i)?.to_owned().as_str() ?? return .None
+            if !wizard_is_identifier(s) { return .None }
+            ids.push(std.json.Value.Str(s))
+        }
+        out.push(("layerIds", std.json.Value.List(ids)))
+    }
+    if af_json_field(value, "features") is .Some(v) {
+        if !v.is_array() || v.len() > 32 { return .None }
+        let fs = std.buf.new<std.json.Value>()
+        for i in 0..v.len() {
+            fs.push(std.json.Value.Str(wizard_name_value(v.at_view(i)?.to_owned()) ?? return .None))
+        }
+        out.push(("features", std.json.Value.List(fs)))
+    }
+    if af_json_field(value, "weakest") is .Some(v) {
+        out.push(("weakest", std.json.Value.Str(wizard_name_value(v) ?? return .None)))
+    }
+    if af_json_field(value, "motion") is .Some(v) {
+        out.push(("motion", std.json.Value.Bool(v.as_bool() ?? return .None)))
+    }
+    if af_json_field(value, "legacyClothing") is .Some(v) {
+        out.push(("legacyClothing", std.json.Value.Bool(v.as_bool() ?? return .None)))
+    }
+    let since = wp_revision(value, "since") ?? return .None
+    out.push(("since", std.json.Value.from_u64(since)))
+    let verdict = wp_enum(value, "verdict", ["PASS", "REWORK", "UNVERIFIED"]) ?? return .None
+    out.push(("verdict", std.json.Value.Str(verdict)))
+    if af_json_field(value, "draft") is .Some(v) {
+        out.push(("draft", std.json.Value.Bool(v.as_bool() ?? return .None)))
+    }
+    if af_json_field(value, "exceptions") is .Some(v) {
+        out.push(("exceptions", wizard_string_list(v) ?? return .None))
+    }
+    let proofs_raw = af_json_field(value, "proofs") ?? return .None
+    if !proofs_raw.is_array() { return .None }
+    let proofs = std.buf.new<std.json.Value>()
+    for i in 0..proofs_raw.len() {
+        proofs.push(wizard_proof(proofs_raw.at_view(i)?.to_owned()) ?? return .None)
+    }
+    out.push(("proofs", std.json.Value.List(proofs)))
+    let reviews_raw = af_json_field(value, "reviews") ?? return .None
+    if !reviews_raw.is_array() { return .None }
+    let reviews = std.buf.new<std.json.Value>()
+    for i in 0..reviews_raw.len() {
+        reviews.push(wizard_review_revision(reviews_raw.at_view(i)?.to_owned()) ?? return .None)
+    }
+    out.push(("reviews", std.json.Value.List(reviews)))
+    let defects_raw = af_json_field(value, "defects") ?? return .None
+    if !defects_raw.is_array() { return .None }
+    let defects = std.buf.new<std.json.Value>()
+    for i in 0..defects_raw.len() {
+        defects.push(wizard_defect(defects_raw.at_view(i)?.to_owned()) ?? return .None)
+    }
+    out.push(("defects", std.json.Value.List(defects)))
+    let decisions_raw = af_json_field(value, "decisions") ?? return .None
+    if !decisions_raw.is_array() { return .None }
+    let decisions = std.buf.new<std.json.Value>()
+    for i in 0..decisions_raw.len() {
+        decisions.push(wizard_decision(decisions_raw.at_view(i)?.to_owned()) ?? return .None)
+    }
+    out.push(("decisions", std.json.Value.List(decisions)))
+    .Some(af_json_object_from(out))
+}
+
+pub fn wizard_schedule(value: std.json.Value) -> Option<std.json.Value> {
+    if !value.is_object() { return .None }
+    let group = wp_enum(value, "group", ["blocked", "ready", "working", "review", "paused", "inactive", "complete", "error"]) ?? return .None
+    let blockers_raw = af_json_field(value, "blockers") ?? return .None
+    let blockers = wizard_string_list(blockers_raw) ?? return .None
+    let action = wp_str(value, "action", 0, 1_000_000) ?? return .None
+    let binding = af_json_bool_field(value, "bindingReady") ?? return .None
+    let out = Vec.new<(str, std.json.Value)>()
+    out.push(("group", std.json.Value.Str(group)))
+    out.push(("blockers", blockers))
+    out.push(("action", std.json.Value.Str(action)))
+    out.push(("bindingReady", std.json.Value.Bool(binding)))
+    .Some(af_json_object_from(out))
+}
+
+pub fn wizard_message(value: std.json.Value) -> Option<std.json.Value> {
+    if !value.is_object() { return .None }
+    let id = wp_str(value, "id", 0, 1_000_000) ?? return .None
+    let role = wp_str(value, "role", 0, 1_000_000) ?? return .None
+    let text = wp_str(value, "text", 0, 16000) ?? return .None
+    let images = wizard_uuid_array(af_json_field(value, "images") ?? return .None, 1_000_000) ?? return .None
+    let time = wp_num(value, "time") ?? return .None
+    let out = Vec.new<(str, std.json.Value)>()
+    out.push(("id", std.json.Value.Str(id)))
+    out.push(("role", std.json.Value.Str(role)))
+    out.push(("text", std.json.Value.Str(text)))
+    out.push(("images", images))
+    out.push(("time", std.json.Value.from_f64(time)))
+    .Some(af_json_object_from(out))
+}
+
+pub fn wizard_fit_inputs(value: std.json.Value) -> Option<std.json.Value> {
+    if !value.is_object() { return .None }
+    let out = Vec.new<(str, std.json.Value)>()
+    if af_json_field(value, "editToken") is .Some(_) {
+        out.push(("editToken", std.json.Value.Str(wp_uuid(value, "editToken") ?? return .None)))
+    }
+    if af_json_field(value, "expectedFile") is .Some(_) {
+        let file = wp_str(value, "expectedFile", 0, 255) ?? return .None
+        if !wizard_is_copy_file(file) { return .None }
+        out.push(("expectedFile", std.json.Value.Str(file)))
+    }
+    let pins = wizard_string_list(af_json_field(value, "pins") ?? return .None) ?? return .None
+    let offsets = wizard_string_list(af_json_field(value, "offsets") ?? return .None) ?? return .None
+    let pose = wp_str(value, "pose", 0, 1_000_000) ?? return .None
+    let amount = wp_num(value, "amount") ?? return .None
+    let keep = af_json_bool_field(value, "keepPose") ?? return .None
+    out.push(("pins", pins))
+    out.push(("offsets", offsets))
+    out.push(("pose", std.json.Value.Str(pose)))
+    out.push(("amount", std.json.Value.from_f64(amount)))
+    out.push(("keepPose", std.json.Value.Bool(keep)))
+    .Some(af_json_object_from(out))
+}
+
+pub fn wizard_next_step(value: std.json.Value) -> Option<std.json.Value> {
+    if !value.is_object() { return .None }
+    let label = wp_str(value, "label", 0, 1_000_000) ?? return .None
+    let action = wp_str(value, "action", 0, 1_000_000) ?? return .None
+    let out = Vec.new<(str, std.json.Value)>()
+    out.push(("label", std.json.Value.Str(label)))
+    out.push(("action", std.json.Value.Str(action)))
+    .Some(af_json_object_from(out))
+}
+
+pub fn wizard_surface(value: std.json.Value) -> Option<std.json.Value> {
+    if !value.is_object() { return .None }
+    let out = Vec.new<(str, std.json.Value)>()
+    if af_json_field(value, "orbit") is .Some(v) {
+        if !v.is_object() { return .None }
+        out.push(("orbit", v))
+    }
+    if af_json_field(value, "detail") is .Some(v) {
+        if !v.is_object() { return .None }
+        out.push(("detail", v))
+    }
+    let decision = wp_enum(value, "decision", ["preview", "applied", "retained"]) ?? return .None
+    out.push(("decision", std.json.Value.Str(decision)))
+    if af_json_field(value, "reason") is .Some(v) {
+        out.push(("reason", std.json.Value.Str(af_json_string_field(value, "reason", 0, 500) ?? return .None)))
+    }
+    out.push(("samples", wp_int_signed(value, "samples") ?? return .None))
+    out.push(("alignmentRmsMm", std.json.Value.from_f64(wp_num(value, "alignmentRmsMm") ?? return .None)))
+    if af_json_field(value, "meanMm") is .Some(_) {
+        out.push(("meanMm", std.json.Value.from_f64(wp_num(value, "meanMm") ?? return .None)))
+    }
+    if af_json_field(value, "p90Mm") is .Some(_) {
+        out.push(("p90Mm", std.json.Value.from_f64(wp_num(value, "p90Mm") ?? return .None)))
+    }
+    out.push(("addedPoints", wp_int_signed(value, "addedPoints") ?? return .None))
+    out.push(("blinkSteps", wp_int_signed(value, "blinkSteps") ?? return .None))
+    out.push(("motionFlags", wp_int_signed(value, "motionFlags") ?? return .None))
+    out.push(("safetyFlags", wizard_string_list(af_json_field(value, "safetyFlags") ?? return .None) ?? return .None))
+    .Some(af_json_object_from(out))
+}
+
+pub fn wizard_body_solve(value: std.json.Value) -> Option<std.json.Value> {
+    if !value.is_object() { return .None }
+    let views_raw = af_json_field(value, "views") ?? return .None
+    if !views_raw.is_array() || views_raw.len() != 3 { return .None }
+    let views = wizard_uuid_array(views_raw, 3) ?? return .None
+    let out = Vec.new<(str, std.json.Value)>()
+    out.push(("views", views))
+    out.push(("revision", std.json.Value.from_u64(wp_revision(value, "revision") ?? return .None)))
+    out.push(("summary", std.json.Value.Str(wp_str(value, "summary", 0, 500) ?? return .None)))
+    out.push(("applied", std.json.Value.Bool(af_json_bool_field(value, "applied") ?? return .None)))
+    .Some(af_json_object_from(out))
+}
+
+pub fn wizard_node(value: std.json.Value) -> Option<std.json.Value> {
+    if !value.is_object() { return .None }
+    let id_raw = wp_str(value, "id", 1, 80) ?? return .None
+    if !wizard_is_node_id(id_raw) { return .None }
+    let title_raw = wp_str(value, "title", 0, 200) ?? return .None
+    let title = wizard_trimmed(title_raw, 100) ?? return .None
+    let status = wp_enum(value, "status", ["locked", "ready", "working", "error", "paused", "review", "approved", "done"]) ?? return .None
+    let summary = wp_str(value, "summary", 0, 500) ?? return .None
+    let agents_raw = af_json_field(value, "agents") ?? return .None
+    if !agents_raw.is_array() { return .None }
+    let agents = std.buf.new<std.json.Value>()
+    for i in 0..agents_raw.len() {
+        agents.push(wizard_agent(agents_raw.at_view(i)?.to_owned()) ?? return .None)
+    }
+    let outputs_raw = af_json_field(value, "outputs") ?? return .None
+    if !outputs_raw.is_object() { return .None }
+    let output_entries = af_json_entries(outputs_raw) ?? return .None
+    let outputs = Vec.new<(str, std.json.Value)>()
+    for (key, raw) in output_entries {
+        let s = raw.as_str() ?? return .None
+        if !is_uuid(s) { return .None }
+        outputs.push((key.clone(), std.json.Value.Str(s)))
+    }
+    let out = Vec.new<(str, std.json.Value)>()
+    out.push(("id", std.json.Value.Str(id_raw)))
+    out.push(("title", std.json.Value.Str(title)))
+    out.push(("status", std.json.Value.Str(status)))
+    out.push(("summary", std.json.Value.Str(summary)))
+    out.push(("agents", std.json.Value.List(agents)))
+    out.push(("outputs", af_json_object_from(outputs)))
+    if af_json_field(value, "wait") is .Some(v) {
+        out.push(("wait", wizard_wait(v) ?? return .None))
+    }
+    if af_json_field(value, "schedule") is .Some(v) {
+        out.push(("schedule", wizard_schedule(v) ?? return .None))
+    }
+    if af_json_field(value, "activity") is .Some(v) {
+        let a = wp_enum(value, "activity", ["working", "queued", "inactive"]) ?? return .None
+        out.push(("activity", std.json.Value.Str(a)))
+    }
+    if af_json_field(value, "reportedAt") is .Some(_) {
+        out.push(("reportedAt", std.json.Value.from_f64(wp_num(value, "reportedAt") ?? return .None)))
+    }
+    let messages_raw = af_json_field(value, "messages") ?? return .None
+    if !messages_raw.is_array() { return .None }
+    let messages = std.buf.new<std.json.Value>()
+    for i in 0..messages_raw.len() {
+        messages.push(wizard_message(messages_raw.at_view(i)?.to_owned()) ?? return .None)
+    }
+    out.push(("messages", std.json.Value.List(messages)))
+    if af_json_field(value, "decision") is .Some(v) {
+        if v.as_str() is .None || (v.as_str() ?? "") != "rejected" { return .None }
+        out.push(("decision", std.json.Value.Str("rejected")))
+    }
+    if af_json_field(value, "legacyReview") is .Some(v) {
+        out.push(("legacyReview", std.json.Value.Bool(v.as_bool() ?? return .None)))
+    }
+    if af_json_field(value, "referenceViews") is .Some(v) {
+        if !v.is_object() || !af_json_object_exact_keys(v, ["front", "side"]) { return .None }
+        let front = wp_uuid(v, "front") ?? return .None
+        let side = wp_uuid(v, "side") ?? return .None
+        let rv = Vec.new<(str, std.json.Value)>()
+        rv.push(("front", std.json.Value.Str(front)))
+        rv.push(("side", std.json.Value.Str(side)))
+        out.push(("referenceViews", af_json_object_from(rv)))
+    }
+    if af_json_field(value, "apparel") is .Some(v) {
+        out.push(("apparel", wizard_apparel(v) ?? return .None))
+    }
+    if af_json_field(value, "bodySolve") is .Some(v) {
+        out.push(("bodySolve", wizard_body_solve(v) ?? return .None))
+    }
+    if af_json_field(value, "bodyPreviewRevision") is .Some(_) {
+        out.push(("bodyPreviewRevision", std.json.Value.from_u64(wp_revision(value, "bodyPreviewRevision") ?? return .None)))
+    }
+    if af_json_field(value, "fitInputs") is .Some(v) {
+        out.push(("fitInputs", wizard_fit_inputs(v) ?? return .None))
+    }
+    if af_json_field(value, "nextStep") is .Some(v) {
+        out.push(("nextStep", wizard_next_step(v) ?? return .None))
+    }
+    if af_json_field(value, "headFrame") is .Some(v) {
+        out.push(("headFrame", wizard_head_frame(v) ?? return .None))
+    }
+    if af_json_field(value, "headReviews") is .Some(v) {
+        if !v.is_array() { return .None }
+        let reviews = std.buf.new<std.json.Value>()
+        for i in 0..v.len() {
+            reviews.push(wizard_head_verdict(v.at_view(i)?.to_owned(), false) ?? return .None)
+        }
+        out.push(("headReviews", std.json.Value.List(reviews)))
+    }
+    if af_json_field(value, "accepted") is .Some(v) {
+        if !v.is_object() { return .None }
+        let ac = Vec.new<(str, std.json.Value)>()
+        ac.push(("revision", std.json.Value.from_u64(wp_revision(v, "revision") ?? return .None)))
+        ac.push(("preview", std.json.Value.Str(wp_uuid(v, "preview") ?? return .None)))
+        ac.push(("exceptions", wizard_string_list(af_json_field(v, "exceptions") ?? return .None) ?? return .None))
+        out.push(("accepted", af_json_object_from(ac)))
+    }
+    if af_json_field(value, "portraitStages") is .Some(v) {
+        out.push(("portraitStages", wizard_string_list(v) ?? return .None))
+    }
+    if af_json_field(value, "surface") is .Some(v) {
+        out.push(("surface", wizard_surface(v) ?? return .None))
+    }
+    if af_json_field(value, "job") is .Some(v) {
+        out.push(("job", std.json.Value.Str(v.as_str() ?? return .None)))
+    }
+    if af_json_field(value, "scanId") is .Some(_) {
+        out.push(("scanId", std.json.Value.Str(wp_uuid(value, "scanId") ?? return .None)))
+    }
+    if af_json_field(value, "scanFile") is .Some(v) {
+        let s = v.as_str() ?? return .None
+        if !fp_valid_asset(s) { return .None }
+        out.push(("scanFile", std.json.Value.Str(s)))
+    }
+    .Some(af_json_object_from(out))
+}
+
+pub fn wizard_snapshot(value: std.json.Value) -> Option<std.json.Value> {
+    if !value.is_object() { return .None }
+    let out = Vec.new<(str, std.json.Value)>()
+    out.push(("id", std.json.Value.Str(wp_uuid(value, "id") ?? return .None)))
+    out.push(("revision", std.json.Value.from_u64(wp_revision(value, "revision") ?? return .None)))
+    out.push(("started", std.json.Value.Bool(af_json_bool_field(value, "started") ?? return .None)))
+    out.push(("paused", std.json.Value.Bool(af_json_bool_field(value, "paused") ?? return .None)))
+    out.push(("tripo", std.json.Value.Bool(af_json_bool_field(value, "tripo") ?? return .None)))
+    out.push(("allowGeneration", std.json.Value.Bool(af_json_bool_field(value, "allowGeneration") ?? return .None)))
+    out.push(("allowHair", std.json.Value.Bool(af_json_bool_field(value, "allowHair") ?? return .None)))
+    let nodes_raw = af_json_field(value, "nodes") ?? return .None
+    if !nodes_raw.is_object() { return .None }
+    let nodes_entries = af_json_entries(nodes_raw) ?? return .None
+    let nodes = Vec.new<(str, std.json.Value)>()
+    for (key, raw) in nodes_entries {
+        if !wizard_is_node_id(key) { return .None }
+        let node = wizard_node(raw) ?? return .None
+        nodes.push((key.clone(), node))
+    }
+    out.push(("nodes", af_json_object_from(nodes)))
+    let images_raw = af_json_field(value, "images") ?? return .None
+    if !images_raw.is_object() { return .None }
+    let image_entries = af_json_entries(images_raw) ?? return .None
+    let images = Vec.new<(str, std.json.Value)>()
+    for (key, raw) in image_entries {
+        if !is_uuid(key) { return .None }
+        if !raw.is_object() { return .None }
+        let id = wp_uuid(raw, "id") ?? return .None
+        let name = wp_str(raw, "name", 0, 1_000_000) ?? return .None
+        let mime = wp_enum(raw, "mimeType", ["image/png", "image/jpeg", "image/webp"]) ?? return .None
+        let ie = Vec.new<(str, std.json.Value)>()
+        ie.push(("id", std.json.Value.Str(id)))
+        ie.push(("name", std.json.Value.Str(name)))
+        ie.push(("mimeType", std.json.Value.Str(mime)))
+        images.push((key.clone(), af_json_object_from(ie)))
+    }
+    out.push(("images", af_json_object_from(images)))
+    .Some(af_json_object_from(out))
+}
+
+pub fn validate_wizard_receipt(value: std.json.Value) -> Option<std.json.Value> {
+    if !value.is_object() || !af_json_object_exact_keys(value, ["id", "revision"]) { return .None }
+    let out = Vec.new<(str, std.json.Value)>()
+    out.push(("id", std.json.Value.Str(wp_uuid(value, "id") ?? return .None)))
+    out.push(("revision", std.json.Value.from_u64(wp_revision(value, "revision") ?? return .None)))
+    .Some(af_json_object_from(out))
+}
+
+pub fn validate_wizard_poll_output(value: std.json.Value) -> Option<std.json.Value> {
+    if !value.is_object() || !af_json_object_exact_keys(value, ["id", "revision", "state"]) { return .None }
+    let out = Vec.new<(str, std.json.Value)>()
+    out.push(("id", std.json.Value.Str(wp_uuid(value, "id") ?? return .None)))
+    out.push(("revision", std.json.Value.from_u64(wp_revision(value, "revision") ?? return .None)))
+    if af_json_field(value, "state") is .Some(v) {
+        out.push(("state", wizard_snapshot(v) ?? return .None))
+    }
+    .Some(af_json_object_from(out))
+}
+
+pub fn validate_wizard_image_output(value: std.json.Value) -> Option<std.json.Value> {
+    if !value.is_object() || !af_json_object_exact_keys(value, ["imageId", "image"]) { return .None }
+    let image_id = wp_uuid(value, "imageId") ?? return .None
+    let image = af_json_field(value, "image") ?? return .None
+    if !image.is_object() || !af_json_object_exact_keys(image, ["mimeType", "data"]) { return .None }
+    let mime = wp_enum(image, "mimeType", ["image/png", "image/jpeg", "image/webp"]) ?? return .None
+    let data = wp_str(image, "data", 1, WIZARD_MAX_ENCODED) ?? return .None
+    let ie = Vec.new<(str, std.json.Value)>()
+    ie.push(("mimeType", std.json.Value.Str(mime)))
+    ie.push(("data", std.json.Value.Str(data)))
+    let out = Vec.new<(str, std.json.Value)>()
+    out.push(("imageId", std.json.Value.Str(image_id)))
+    out.push(("image", af_json_object_from(ie)))
+    .Some(af_json_object_from(out))
+}
+
+pub fn validate_wizard_publish_output(value: std.json.Value) -> Option<std.json.Value> {
+    if !value.is_object() || !af_json_object_exact_keys(value, ["id", "revision", "nextOffset"]) { return .None }
+    let out = Vec.new<(str, std.json.Value)>()
+    out.push(("id", std.json.Value.Str(wp_uuid(value, "id") ?? return .None)))
+    out.push(("revision", std.json.Value.from_u64(wp_revision(value, "revision") ?? return .None)))
+    if af_json_field(value, "nextOffset") is .Some(_) {
+        let n = af_json_int_field(value, "nextOffset", 1, 9007199254740991) ?? return .None
+        out.push(("nextOffset", std.json.Value.from_u64(n)))
+    }
+    .Some(af_json_object_from(out))
+}

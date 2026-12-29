@@ -1,0 +1,142 @@
+// Port of src/state/index.js
+namespace humanoit.normals
+
+priv fn it_context() -> CreatorFilesContext {
+    CreatorFilesContext {
+        body_attachment: .Some(AssetRef { format: "creator-body", id: "b1" }),
+        face_attachment: .Some(AssetRef { format: "creator-face", id: "f1" }),
+        head: FaceSettings { preset: "dna:f1", symmetry: true, detail_scale: 1.0 },
+        project: BodyProjectState { body_delta: .Some(1.0), targets: [], parametric: true },
+        active_file: .None,
+    }
+}
+
+test "index: creator files load assets, export body and face, and always redraw" {
+    let loads: Vec<str> = []
+    let draw_count: u64 = 0
+    let repaint_count: u64 = 0
+    let result = creator_files(it_context(), .None,
+        { id =>
+            loads.push(id.clone())
+            if id == "b1" { .Some(vec_bytes("BODY")) } else if id == "f1" { .Some(vec_bytes("FACE")) } else { .None }
+        },
+        { _project, active, original =>
+            assert original is .Some(b) && std.bytes.eq(b, vec_bytes("BODY"))
+            assert active is .None
+            Result.Ok(vec_bytes("EXPORTED-BODY"))
+        },
+        { bytes =>
+            assert std.bytes.eq(bytes, vec_bytes("EXPORTED-BODY"))
+            Result.Ok([100.0, 200.0])
+        },
+        { head, positions, source =>
+            assert positions.view_of() == [1.0, 2.0]
+            assert source is .Some(b) && std.bytes.eq(b, vec_bytes("FACE"))
+            assert head.preset == "dna:f1"
+            Result.Ok(vec_bytes("EXPORTED-FACE"))
+        },
+        { => draw_count += 1 },
+        { => repaint_count += 1 })?
+    assert result.body is .Some(b) && std.bytes.eq(b, vec_bytes("EXPORTED-BODY"))
+    assert result.face is .Some(f) && std.bytes.eq(f, vec_bytes("EXPORTED-FACE"))
+    assert loads.view_of() == ["b1", "f1"]
+    assert draw_count == 1 && repaint_count == 1
+}
+
+priv fn vec_bytes(text: str) -> Vec<u8> {
+    std.bytes.of_str(text)
+}
+
+test "index: creator files honor kind filters and redraw on failure" {
+    let face_only = creator_files(CreatorFilesContext { face_attachment: .None, head: FaceSettings { preset: "neutral", symmetry: true, detail_scale: 1.0 }, ..it_context() }, .Some(["face"]),
+        { _id => .Some(vec_bytes("BODY")) },
+        { _project, _active, _original => Result.Ok(vec_bytes("B")) },
+        { _bytes => Result.Ok([50.0]) },
+        { _head, positions, source =>
+            assert positions.view_of() == [0.5]
+            assert source is .None
+            Result.Ok(vec_bytes("F"))
+        },
+        { => () }, { => () })?
+    assert face_only.body is .None
+    assert face_only.face is .Some(f) && std.bytes.eq(f, vec_bytes("F"))
+    let body_only = creator_files(it_context(), .Some(["body"]),
+        { _id => .Some(vec_bytes("BODY")) },
+        { _project, _active, _original => Result.Ok(vec_bytes("B")) },
+        { _bytes => Result.Err(NormalError.InvalidBodyState) },
+        { _head, _positions, _source => Result.Err(NormalError.InvalidExportFace) },
+        { => () }, { => () })?
+    assert body_only.body is .Some(b) && std.bytes.eq(b, vec_bytes("B"))
+    assert body_only.face is .None
+    let draws: u64 = 0
+    let repaints: u64 = 0
+    let failed = try creator_files(it_context(), .Some(["face"]),
+        { _id => .None },
+        { _project, _active, _original => Result.Err(NormalError.InvalidBodyState) },
+        { _bytes => Result.Ok([1.0]) },
+        { _head, _positions, _source => Result.Ok(vec_bytes("F")) },
+        { => draws += 1 },
+        { => repaints += 1 })
+    assert failed.is_err()
+    assert draws == 1 && repaints == 1
+}
+
+test "index: request dispatches JSON operations and rejects bad input" {
+    let d = request("displacement", std.bytes.of_str("{\"n\":4,\"seed\":2}")) ?? ""
+    assert d == "{\"values\":[0.48448929795995355,-0.5228064325638115,0.43015522696077824,0.9338924139738083]}"
+    let c = request("centered_bind", std.bytes.of_str("{\"vertex_count\":4,\"origin_mesh\":[0.0,0.0,0.0,1.0,0.0,0.0,0.0,1.0,0.0,0.0,0.0,1.0]}")) ?? ""
+    assert !c.is_empty()
+    let cursor = std.json.Cursor.new(c)
+    let vals = cursor.field("bind")?
+    assert vals.index(0)?.as_f64()? == -25.0
+    let snap = request("body_snapshot", std.bytes.of_str("{\"raw\":[1.0],\"rest_positions\":[2.0],\"rest_joints\":[3.0],\"rest_rotations\":[4.0]}")) ?? ""
+    assert std.json.Cursor.new(snap).field("raw")?.index(0)?.as_f64()? == 1.0
+    let off = request("expand_offsets", std.bytes.of_str("{\"patch_region\":{\"ids\":[0,1],\"border\":[0,1]},\"offsets\":[1.0,2.0,3.0]}")) ?? ""
+    let values = std.json.Cursor.new(off).field("values")?
+    assert values.index(3)?.as_f64()? == 1.0 && values.index(5)?.as_f64()? == 3.0
+    let ep = request("endpoints", std.bytes.of_str("{\"s_positions\":[1.0,2.0],\"s_joints\":[100.0],\"delta\":1.0,\"min_rest_positions\":[0.1,0.2],\"min_rest_joints\":[1.0]}")) ?? ""
+    let epv = std.json.Cursor.new(ep).field("zero_rest_joints")?
+    assert epv.index(0)?.as_f64()? == 1.0
+    let st = request("saved_targets", std.bytes.of_str("{\"contours\":[{\"name\":\"Height\",\"semantic\":true}],\"targets\":[{\"name\":\"Height\",\"value\":170.0}],\"scale\":1.0}")) ?? ""
+    let pin = std.json.Cursor.new(st).field("pins")?.index(0)?
+    assert pin.field("key")?.as_u64()? == 0 && pin.field("value")?.as_f64()? == 170.0
+    assert request("unknown_operation", std.bytes.of_str("{}")) is .None
+    assert request("displacement", [0xff, 0xfe]) is .None
+    assert request("displacement", std.bytes.of_str("{")) is .None
+    assert request("centered_bind", std.bytes.of_str("{\"vertex_count\":2,\"origin_mesh\":[0.0,0.0,0.0,1.0,0.0,0.0]}")) is .None
+    assert request("nearest_samples", std.bytes.of_str("{\"points\":[0.0,0.0,0.0],\"query\":[0.0],\"k\":0,\"count\":1}")) is .None
+    assert request("endpoints", std.bytes.of_str("{\"s_positions\":[1.0],\"s_joints\":[1.0],\"delta\":0.5,\"min_rest_positions\":[1.0],\"min_rest_joints\":[1.0]}")) is .None
+    assert request("fit_areas", std.bytes.of_str("{\"rest\":[0.0,0.0,0.0],\"strain\":[],\"tests\":[15],\"count\":1}")) is .None
+    assert request("expand_offsets", std.bytes.of_str("{\"patch_region\":{\"ids\":[0,1],\"border\":[0,1]},\"offsets\":[1.0]}")) is .None
+    assert request("saved_targets", std.bytes.of_str("{\"contours\":[],\"targets\":[{\"name\":\"Missing\",\"value\":1.0}],\"scale\":1.0}")) is .None
+    assert request("decode_face", std.bytes.of_str("{\"db\":{\"mean\":[],\"origins\":[],\"patches\":[]},\"id\":\"bad\",\"state\":{\"patches\":[],\"markers\":[],\"factor\":1.0}}")) is .None
+}
+
+test "index: request exposes stencil, sampling, nearest and archive operations" {
+    let level = NormalLevel {
+        copies: [0, 2, 3, 0],
+        drivers: [0, 1, 2, 0, 2, 1],
+        weights: [0.25, 0.25, 0.5, 0.5, 0.25, 0.25],
+        offsets: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        sizes: [3, 3, 3, 3],
+        neighbors: [1, 2, 3, 2, 3, 0, 3, 0, 1, 0, 1, 2],
+    }
+    let src: Vec<f32> = [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
+    let proj_req = ProjectSamplesRequestRequest { level: level.clone(), source: src.clone(), count: 4 }
+    let proj = request("project_samples", std.bytes.of_str(std.json.encode(proj_req))) ?? ""
+    assert (std.json.Cursor.new(proj).field("values")?.index(0)?.as_f64()? - 0.25).abs() < 1e-6
+    let st_req = ProjectSamplesRequestRequest { level: level.clone(), source: src.clone(), count: 4 }
+    let st = request("stencil_normals", std.bytes.of_str(std.json.encode(st_req))) ?? ""
+    assert (std.json.Cursor.new(st).field("values")?.index(2)?.as_f64()? - 1.0).abs() < 1e-6
+    let sa_req = SampleAreasRequestRequest { level: level.clone(), positions: src.clone(), count: 4, unit: true }
+    let sa = request("sample_areas", std.bytes.of_str(std.json.encode(sa_req))) ?? ""
+    assert (std.json.Cursor.new(sa).field("values")?.index(7)?.as_f64()? - (-1.0)).abs() < 1e-9
+    let ns_req = NearestSamplesRequestRequest { points: [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.2, 0.8, 0.1], query: [0.1, 0.2, 0.1], k: 0, count: 4, skip: .None }
+    let ns = request("nearest_samples", std.bytes.of_str(std.json.encode(ns_req))) ?? ""
+    let ids = std.json.Cursor.new(ns).field("ids")?
+    assert ids.index(0)?.as_u64()? == 0 && ids.index(1)?.as_u64()? == 4
+    let ao_req = ArchiveOffsetsRequestRequest { border: .Some([0, 1]), offsets: [1.0, 2.0, 3.0, 4.0, 5.0, 6.0] }
+    let ao = request("archive_offsets", std.bytes.of_str(std.json.encode(ao_req))) ?? ""
+    let aov = std.json.Cursor.new(ao).field("values")?
+    assert aov.index(0)?.as_f64()? == 1.0 && aov.index(2)?.as_f64()? == 3.0
+}

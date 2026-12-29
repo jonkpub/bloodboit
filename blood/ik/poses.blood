@@ -1,0 +1,221 @@
+// Port of src/posing/poses.js
+namespace humanoit.ik
+
+const POSE_RAD: f64 = PI / 180.0
+
+@derive(Eq)
+pub enum PoseError {
+    InvalidChannel(str)
+}
+
+pub struct PoseCompiled {
+    pub base: Option<str>
+    pub rotations: Vec<(u64, [f64; 3])>
+}
+
+pub struct PoseConfig {
+    pub joint_names: Vec<str>
+    pub indices: Map<str, u64>
+    pub compiled: Vec<(str, PoseCompiled)>
+    pub legs: LegPreparer
+}
+
+pub struct PoseOptions {
+    pub feet: Option<Feet>
+    pub amount: Option<f64>
+    pub pose_offsets: Vec<(str, Vec<f64>)>
+    pub angles: Vec<(str, Vec<f64>)>
+}
+
+pub fn PoseOptions.new() -> PoseOptions {
+    PoseOptions {
+        feet: .None,
+        amount: .None,
+        pose_offsets: Vec.new(),
+        angles: Vec.new(),
+    }
+}
+
+pub fn pose_ids() -> Vec<str> {
+    let ids: Vec<str> = ["a", "t", "relaxed", "stride", "squat", "contrapposto", "reach"]
+    for template in templates() {
+        ids.push(template.id.clone())
+    }
+    ids
+}
+
+pub fn compile_template(indices: Map<str, u64>, template: Template) -> Result<PoseCompiled, PoseError> {
+    let rotations: Vec<(u64, [f64; 3])> = Vec.new()
+    for (name, xyz) in template_rotations(template) {
+        let .Some(base_index) = indices.lookup(name) else {
+            return .Err(.InvalidChannel(name.clone()))
+        }
+        if !(xyz[0].is_finite() && xyz[1].is_finite() && xyz[2].is_finite()) {
+            return .Err(.InvalidChannel(name.clone()))
+        }
+        rotations.push((base_index + 3, [
+            xyz[0] * POSE_RAD,
+            xyz[1] * POSE_RAD,
+            xyz[2] * POSE_RAD,
+        ]))
+    }
+    .Ok(PoseCompiled { base: template.base.clone(), rotations })
+}
+
+pub fn configure(joint_names: [str], anchor: [f64]) -> Result<PoseConfig, PoseError> {
+    let indices: Map<str, u64> = Map.new()
+    for i in 0..joint_names.len() {
+        indices.insert(joint_names[i].clone(), 9 * i)
+    }
+    let legs = prepare_legs(joint_names, anchor)
+    let compiled: Vec<(str, PoseCompiled)> = Vec.new()
+    for template in templates() {
+        let id = template.id.clone()
+        let compiled_template = compile_template(indices, template)?
+        compiled.push((id, compiled_template))
+    }
+    .Ok(PoseConfig { joint_names: joint_names.to_vec(), indices, compiled, legs })
+}
+
+priv fn pose_set(indices: Map<str, u64>, mut d: [f64], name: str, x: f64, y: f64, z: f64) {
+    if indices.lookup(name) is .Some(base_index) {
+        let k = base_index + 3
+        d[k] = x * POSE_RAD
+        d[k + 1] = y * POSE_RAD
+        d[k + 2] = z * POSE_RAD
+    }
+}
+
+priv fn pose_torso(indices: Map<str, u64>, mut d: [f64], yaw: f64, roll: f64, pitch: f64) {
+    let yaws: [f64; 4] = [0.0, 0.14, 0.24, 0.62]
+    let rolls: [f64; 4] = [0.11, 0.19, 0.26, 0.44]
+    let pitches: [f64; 4] = [0.25, 0.36, 0.2, 0.19]
+    for i in 0..4 {
+        pose_set(indices, mut d, "spine_0${i + 1}", yaws[i] * yaw, rolls[i] * roll, pitches[i] * pitch)
+    }
+}
+
+priv fn pose_arm(indices: Map<str, u64>, mut d: [f64], side: str,
+                 clav: [f64; 3], upper: [f64; 3], elbow: f64, hand: [f64; 3]) {
+    pose_set(indices, mut d, "clavicle${side}", clav[0], clav[1], clav[2])
+    pose_set(indices, mut d, "upperarm${side}", upper[0], upper[1], upper[2])
+    pose_set(indices, mut d, "lowerarm${side}", 0.0, 0.0, elbow)
+    pose_set(indices, mut d, "hand${side}", hand[0], hand[1], hand[2])
+}
+
+pub fn PoseConfig.angles(config: PoseConfig, mut d: [f64], id: str, options: PoseOptions, rest: PoseRest) {
+    let found = false
+    let base_id: Option<str> = .None
+    let rotations: Vec<(u64, [f64; 3])> = Vec.new()
+    for (key, entry) in config.compiled {
+        if key == id {
+            found = true
+            if entry.base is .Some(value) { base_id = .Some(value.clone()) }
+            for pair in entry.rotations {
+                rotations.push(pair)
+            }
+            break
+        }
+    }
+    let pose_id = if found {
+        match base_id {
+            .Some(value) => value,
+            .None => id.clone(),
+        }
+    } else {
+        id.clone()
+    }
+    for i in 0..d.len() { d[i] = 0.0 }
+    let indices = config.indices
+    if pose_id == "stride" {
+        pose_set(indices, mut d, "pelvis", 8.0, 0.0, -1.0)
+        pose_torso(indices, mut d, -16.0, 1.0, -4.0)
+        pose_set(indices, mut d, "neck_01", 3.0, 0.0, 2.0)
+        pose_set(indices, mut d, "head", 5.0, 0.0, 2.0)
+    } else if pose_id == "squat" {
+        pose_set(indices, mut d, "pelvis", 0.0, 0.0, -19.0)
+        pose_torso(indices, mut d, 0.0, 0.0, -11.0)
+        pose_set(indices, mut d, "neck_01", 0.0, 0.0, 8.0)
+        pose_set(indices, mut d, "neck_02", 0.0, 0.0, 6.0)
+        pose_set(indices, mut d, "head", 0.0, 0.0, 10.0)
+    } else if pose_id == "contrapposto" {
+        pose_set(indices, mut d, "pelvis", -6.0, -5.0, 0.0)
+        pose_torso(indices, mut d, 15.0, 10.0, 1.0)
+        pose_set(indices, mut d, "neck_01", -2.0, -4.0, 0.0)
+        pose_set(indices, mut d, "head", -12.0, -4.0, -2.0)
+    }
+    for s in [1.0f64, -1.0] {
+        let side = if s == 1.0 { "_l" } else { "_r" }
+        let digit_factor: f64 = 0.0
+        if pose_id == "t" {
+            pose_arm(indices, mut d, side, [0.0, -13.0, 0.0], [0.0, -39.7, 1.5], 36.647, [0.0, 0.0, 0.0])
+            digit_factor = -0.88
+        } else if pose_id == "relaxed" {
+            pose_arm(indices, mut d, side, [0.0, 1.6, -3.0], [-6.0, 28.0, 11.0], 23.0, [-7.0, 0.0, -4.0])
+            digit_factor = -0.38
+        } else if pose_id == "reach" {
+            pose_arm(indices, mut d, side, [-3.0, -31.0, 0.0], [-8.0, -87.0, -5.0], 25.0, [-8.0, 0.0, -4.0])
+            digit_factor = -0.75
+        } else if pose_id == "squat" {
+            pose_arm(indices, mut d, side, [0.0, -8.0, -17.0], [-18.0, -17.0, -83.0], 17.0, [-19.0, 0.0, 2.0])
+            digit_factor = -0.56
+        } else if pose_id == "stride" {
+            if s > 0.0 {
+                pose_arm(indices, mut d, side, [0.0, 1.0, 5.0], [5.0, 23.0, 18.0], 21.0, [-7.0, 0.0, 0.0])
+            } else {
+                pose_arm(indices, mut d, side, [0.0, 1.0, -5.0], [-14.0, 25.0, -14.0], 8.0, [-9.0, 0.0, -5.0])
+            }
+        } else if pose_id == "contrapposto" {
+            if s > 0.0 {
+                pose_arm(indices, mut d, side, [0.0, 0.0, 0.0], [-7.0, 23.0, 7.0], 15.0, [-10.0, 0.0, 0.0])
+            } else {
+                pose_arm(indices, mut d, side, [0.0, 3.0, -4.0], [-7.0, 25.0, 8.0], 24.0, [-6.0, 0.0, -6.0])
+            }
+            digit_factor = -0.21
+        }
+        if digit_factor != 0.0 {
+            let digits: [str; 4] = ["pinky", "ring", "middle", "index"]
+            let bends: [[f64; 3]; 4] = [
+                [12.0, 20.0, 4.0],
+                [18.0, 25.0, 5.0],
+                [15.0, 20.0, 4.0],
+                [10.0, 15.0, 3.0],
+            ]
+            for digit in 0..4 {
+                for i in 0..3 {
+                    pose_set(indices, mut d, "${digits[digit]}_0${i + 1}${side}", 0.0, 0.0, bends[digit][i] * digit_factor)
+                }
+            }
+        }
+    }
+    let legs_id = if id == "sitting" { "sitting" } else { pose_id.clone() }
+    config.legs.support(mut d, rest, legs_id, options.feet.clone())
+    if found {
+        for (offset, xyz) in rotations {
+            for i in 0..3 {
+                d[offset + i] += xyz[i]
+            }
+        }
+    }
+    if options.amount is .Some(amount) {
+        for i in 0..d.len() {
+            d[i] *= amount
+        }
+    }
+    for (name, offset) in options.pose_offsets {
+        if config.indices.lookup(name) is .Some(base_index) {
+            for i in 0..3 {
+                if i < offset.len() { d[base_index + i] += offset[i] }
+                if 3 + i < offset.len() { d[base_index + 6 + i] += offset[3 + i] }
+            }
+        }
+    }
+    for (name, a) in options.angles {
+        if config.indices.lookup(name) is .Some(base_index) {
+            let k = base_index + 3
+            for i in 0..3 {
+                if i < a.len() { d[k + i] += a[i] * POSE_RAD }
+            }
+        }
+    }
+}

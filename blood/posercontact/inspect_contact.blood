@@ -1,0 +1,301 @@
+// Port of src/posing/inspect-contact.js
+namespace humanoit.posercontact
+
+@derive(std.Json)
+pub struct ContactPatch {
+    pub positions: Vec<f32>
+    pub indices: Vec<u32>
+}
+
+@derive(Copy, std.Json)
+pub struct ContactDistance {
+    pub distance: f64
+    pub sampled: bool
+}
+
+pub enum InspectTarget {
+    Level { level: f64 }
+    Surface { patch: ContactPatch }
+}
+
+priv fn inspect_region(name: str) -> Option<str> {
+    let suffix = if name.len() >= 2 {
+        name[name.len() - 2..name.len()].clone()
+    } else {
+        ""
+    }
+    if name.contains("toe") || name.starts_with("foot") || name.starts_with("ball") {
+        return .Some("foot$suffix")
+    }
+    if name.starts_with("hand_") || name.starts_with("thumb_") ||
+        name.starts_with("index_") || name.starts_with("middle_") ||
+        name.starts_with("ring_") || name.starts_with("pinky_") ||
+        name.starts_with("wrist_") {
+        return .Some("hand$suffix")
+    }
+    if name.starts_with("lowerarm") { return .Some("forearm$suffix") }
+    if name.starts_with("thigh") { return .Some("thigh$suffix") }
+    if name.starts_with("spine") || name.starts_with("pelvis") || name.starts_with("clavicle") {
+        return .Some("torso")
+    }
+    .None
+}
+
+pub fn contact_patch(body: ContactBody, model: ContactModel, key: str) -> Option<ContactPatch> {
+    let .Some(skin) = model.skin else { return .None }
+    let tags = Vec.with_capacity<Option<str>>(body.joint_names.len())
+    for name in body.joint_names { tags.push(inspect_region(name)) }
+    let vert_count = model.positions.len() / 3
+    let mapped = Vec.filled<i32>(vert_count, -1)
+    let points = Vec.new<f64>()
+    let i: u64 = 0
+    while i < vert_count {
+        let at = skin.offsets[i].to_u64()
+        let joint = skin.joint_ids[at].to_u64()
+        let matches = false
+        if joint < tags.len() {
+            if tags[joint] is .Some(tag) && tag == key { matches = true }
+        }
+        if matches {
+            mapped[i] = (points.len() / 3).to_i32()
+            points.push(model.positions[3 * i])
+            points.push(model.positions[3 * i + 1])
+            points.push(model.positions[3 * i + 2])
+        }
+        i += 1
+    }
+    let faces = Vec.new<u32>()
+    let j: u64 = 0
+    while j + 2 < body.triangles.len() {
+        let a = mapped[body.triangles[j].to_u64()]
+        let b = mapped[body.triangles[j + 1].to_u64()]
+        let c = mapped[body.triangles[j + 2].to_u64()]
+        if a >= 0 && b >= 0 && c >= 0 {
+            faces.push(a.to_u32())
+            faces.push(b.to_u32())
+            faces.push(c.to_u32())
+        }
+        j += 3
+    }
+    if faces.is_empty() { return .None }
+    let positions = Vec.with_capacity<f32>(points.len())
+    for value in points { positions.push(value.to_f32()) }
+    .Some(ContactPatch { positions, indices: faces })
+}
+
+priv fn inspect_point(patch: ContactPatch, index: u64) -> Vec3 {
+    let k = 3 * index
+    Vec3 {
+        x: patch.positions[k].to_f64()
+        y: patch.positions[k + 1].to_f64()
+        z: patch.positions[k + 2].to_f64()
+    }
+}
+
+priv fn inspect_triangle(patch: ContactPatch, face: u64) -> (Vec3, Vec3, Vec3) {
+    let a = inspect_point(patch, patch.indices[3 * face].to_u64())
+    let b = inspect_point(patch, patch.indices[3 * face + 1].to_u64())
+    let c = inspect_point(patch, patch.indices[3 * face + 2].to_u64())
+    (a, b, c)
+}
+
+priv fn inspect_point_in_triangle(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> bool {
+    let bary = triangle_barycoord(p, a, b, c)
+    if bary is .Some(w) {
+        let eps = 1e-9
+        w.x >= -eps && w.y >= -eps && w.z >= -eps
+    } else {
+        false
+    }
+}
+
+priv fn inspect_segment_triangle(p: Vec3, q: Vec3, a: Vec3, b: Vec3, c: Vec3) -> bool {
+    let normal = triangle_normal(a, b, c)
+    let denom = normal.dot(q.sub(p))
+    if denom.abs() < 1e-12 { return false }
+    let t = normal.dot(a.sub(p)) / denom
+    let eps = 1e-9
+    if t < -eps || t > 1.0 + eps { return false }
+    let hit = p.add_scaled(q.sub(p), t)
+    inspect_point_in_triangle(hit, a, b, c)
+}
+
+priv fn inspect_triangle_intersects(a1: Vec3, b1: Vec3, c1: Vec3, a2: Vec3, b2: Vec3, c2: Vec3) -> bool {
+    let n1 = triangle_normal(a1, b1, c1)
+    let n2 = triangle_normal(a2, b2, c2)
+    if n1.length_sq() == 0.0 || n2.length_sq() == 0.0 { return false }
+    let scale = n1.dot(n2).abs()
+    let side2a = n1.dot(a2.sub(a1))
+    let side2b = n1.dot(b2.sub(a1))
+    let side2c = n1.dot(c2.sub(a1))
+    let eps1 = 1e-12
+    if (side2a > eps1 && side2b > eps1 && side2c > eps1) ||
+        (side2a < -eps1 && side2b < -eps1 && side2c < -eps1) {
+        return false
+    }
+    let side1a = n2.dot(a1.sub(a2))
+    let side1b = n2.dot(b1.sub(a2))
+    let side1c = n2.dot(c1.sub(a2))
+    let eps2 = 1e-12
+    if (side1a > eps2 && side1b > eps2 && side1c > eps2) ||
+        (side1a < -eps2 && side1b < -eps2 && side1c < -eps2) {
+        return false
+    }
+    let _ = scale
+    if side2a.abs() <= eps1 && side2b.abs() <= eps1 && side2c.abs() <= eps1 {
+        // Coplanar: separating-axis test on the dominant projection plane.
+        return inspect_coplanar_overlap(a1, b1, c1, a2, b2, c2, n1)
+    }
+    if inspect_segment_triangle(a1, b1, a2, b2, c2) ||
+        inspect_segment_triangle(b1, c1, a2, b2, c2) ||
+        inspect_segment_triangle(c1, a1, a2, b2, c2) ||
+        inspect_segment_triangle(a2, b2, a1, b1, c1) ||
+        inspect_segment_triangle(b2, c2, a1, b1, c1) ||
+        inspect_segment_triangle(c2, a2, a1, b1, c1) {
+        return true
+    }
+    // One triangle can lie wholly inside the other's projected outline only
+    // when coplanar; non-coplanar contact always crosses an edge.
+    false
+}
+
+priv fn inspect_project_axis(v: Vec3, drop: u64) -> (f64, f64) {
+    if drop == 0 { (v.y, v.z) }
+    else if drop == 1 { (v.x, v.z) }
+    else { (v.x, v.y) }
+}
+
+priv fn inspect_axes_overlap(a: [(f64, f64); 3], b: [(f64, f64); 3]) -> bool {
+    let eps = 1e-9
+    for poly in [a, b] {
+        for edge in 0..3 {
+            let (x1, y1) = poly[edge]
+            let (x2, y2) = poly[(edge + 1) % 3]
+            let nx = y1 - y2
+            let ny = x2 - x1
+            let pmin: f64 = std.f64.INFINITY
+            let pmax: f64 = std.f64.NEG_INFINITY
+            for p in a {
+                let d = nx * p.0 + ny * p.1
+                if d < pmin { pmin = d }
+                if d > pmax { pmax = d }
+            }
+            let bmin: f64 = std.f64.INFINITY
+            let bmax: f64 = std.f64.NEG_INFINITY
+            for p in b {
+                let d = nx * p.0 + ny * p.1
+                if d < bmin { bmin = d }
+                if d > bmax { bmax = d }
+            }
+            if pmax < bmin - eps || bmax < pmin - eps { return false }
+        }
+    }
+    true
+}
+
+priv fn inspect_coplanar_overlap(a1: Vec3, b1: Vec3, c1: Vec3, a2: Vec3, b2: Vec3, c2: Vec3, n: Vec3) -> bool {
+    let ax = n.x.abs()
+    let ay = n.y.abs()
+    let az = n.z.abs()
+    let drop = if ax >= ay && ax >= az { 0 } else if ay >= az { 1 } else { 2 }
+    let p = [inspect_project_axis(a1, drop), inspect_project_axis(b1, drop), inspect_project_axis(c1, drop)]
+    let q = [inspect_project_axis(a2, drop), inspect_project_axis(b2, drop), inspect_project_axis(c2, drop)]
+    inspect_axes_overlap(p, q)
+}
+
+priv fn inspect_crossed(first: ContactPatch, second: ContactPatch) -> bool {
+    let faces_a = first.indices.len() / 3
+    let faces_b = second.indices.len() / 3
+    let i: u64 = 0
+    while i < faces_a {
+        let (a1, b1, c1) = inspect_triangle(first, i)
+        let j: u64 = 0
+        while j < faces_b {
+            let (a2, b2, c2) = inspect_triangle(second, j)
+            if inspect_triangle_intersects(a1, b1, c1, a2, b2, c2) {
+                return true
+            }
+            j += 1
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn inspect_near_target(p: Vec3, target: ContactPatch) -> Option<(f64, u64, Vec3)> {
+    let faces = target.indices.len() / 3
+    if faces == 0 { return .None }
+    let best_dist: f64 = std.f64.INFINITY
+    let best_face: u64 = 0
+    let best_point = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    let i: u64 = 0
+    while i < faces {
+        let (a, b, c) = inspect_triangle(target, i)
+        let cp = triangle_closest_point(p, a, b, c)
+        let dist = p.distance(cp)
+        if dist < best_dist {
+            best_dist = dist
+            best_face = i
+            best_point = cp
+        }
+        i += 1
+    }
+    .Some((best_dist, best_face, best_point))
+}
+
+priv fn inspect_separation(source: ContactPatch, target: ContactPatch, crossed: bool, start: f64) -> f64 {
+    let best: f64 = start
+    let seen = Vec.filled<bool>(source.positions.len() / 3, false)
+    for raw_index in source.indices {
+        let index = raw_index.to_u64()
+        if seen[index] { continue }
+        seen[index] = true
+        let p = inspect_point(source, index)
+        let .Some((dist, face, hit)) = inspect_near_target(p, target) else { continue }
+        if !crossed {
+            if dist < best { best = dist }
+            continue
+        }
+        if dist <= -best { continue }
+        let (a, b, c) = inspect_triangle(target, face)
+        let normal = triangle_normal(a, b, c)
+        if p.sub(hit).dot(normal) < -0.999 * dist {
+            best = -dist
+        }
+    }
+    best
+}
+
+pub fn plane_distance(points: [f64], indices: [u32], level: f64) -> Option<f64> {
+    if points.len() % 3 != 0 { return .None }
+    let low = std.f64.INFINITY
+    for index in indices {
+        let at = 3 * index.to_u64() + 1
+        if at >= points.len() { return .None }
+        low = low.minimum(points[at])
+    }
+    .Some(low - level)
+}
+
+pub fn inspect_contact_plane(patch: ContactPatch, other: f64) -> ContactDistance {
+    let points = Vec.with_capacity<f64>(patch.positions.len())
+    for x in patch.positions { points.push(x.to_f64()) }
+    let distance = plane_distance(points, patch.indices, other) ?? std.f64.INFINITY
+    ContactDistance { distance, sampled: false }
+}
+
+pub fn inspect_contact_surface(first: ContactPatch, second: ContactPatch) -> ContactDistance {
+    let crossed = inspect_crossed(first, second)
+    let best = inspect_separation(first, second, crossed, if crossed { 0.0 } else { std.f64.INFINITY })
+    let distance = inspect_separation(second, first, crossed, best)
+    ContactDistance { distance, sampled: true }
+}
+
+pub fn inspect_contact(patch: Option<ContactPatch>, other: Option<InspectTarget>) -> Option<ContactDistance> {
+    let .Some(face) = patch else { return .None }
+    let .Some(target) = other else { return .None }
+    match target {
+        InspectTarget.Level { level } => .Some(inspect_contact_plane(face, level))
+        InspectTarget.Surface { patch: second } => .Some(inspect_contact_surface(face, second))
+    }
+}

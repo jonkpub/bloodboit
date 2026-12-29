@@ -1,0 +1,447 @@
+// Port of src/character/face-controls.js
+namespace humanoit.facemesh
+
+@derive(std.Json, Copy)
+pub struct ControlSample {
+    pub v: u64
+    pub m: u64
+    pub w: f64
+    pub x: f64
+    pub y: f64
+    pub z: f64
+}
+
+pub struct ControlRegion {
+    pub midline: Vec<ControlSample>
+    pub paired: Vec<ControlSample>
+}
+
+pub struct FaceSymmetry {
+    pub size: f64
+    pub mirror: Vec<f64>
+}
+
+pub struct FacePatch {
+    pub id: str
+    pub ids: Vec<i64>
+    pub weights: Vec<f64>
+    pub border: Option<Vec<bool>> = .None
+}
+
+pub struct FaceControlsHead {
+    pub native: Vec<f64>
+    pub patches: Vec<FacePatch>
+    pub joint_names: Vec<str>
+    pub symmetry: Option<FaceSymmetry> = .None
+}
+
+pub struct FaceControlTarget {
+    pub names: Option<Vec<str>> = .None
+    pub region_name: Option<str> = .None
+    pub view: Option<str> = .None
+    pub at: Option<Vec<f64>> = .None
+}
+
+pub struct FaceHandleLimits {
+    pub min: Option<Vec<f64>> = .None
+    pub max: Option<Vec<f64>> = .None
+    pub min_rotation: Option<Vec<f64>> = .None
+    pub max_rotation: Option<Vec<f64>> = .None
+    pub min_scale: Option<f64> = .None
+    pub max_scale: Option<f64> = .None
+}
+
+pub struct FaceControlsProfile {
+    pub version: Option<f64> = .None
+    pub landmark_count: Option<f64> = .None
+    pub targets: Option<Vec<FaceControlTarget>> = .None
+    pub limits: Option<Map<str, FaceHandleLimits>> = .None
+}
+
+pub struct FaceCard {
+    pub face_controls: Option<FaceControlsProfile> = .None
+    pub symmetry: Option<FaceSymmetry> = .None
+    // Names of legacy tables still present on the card (markers/handles/gauges).
+    pub legacy_keys: Vec<str> = []
+}
+
+pub struct ResolvedFaceControls {
+    pub points: Map<str, u64>
+    pub markers: Map<str, u64>
+    pub limits: Map<str, FaceHandleLimits>
+}
+
+@derive(std.Json)
+pub struct ControlProjection {
+    pub matched: Option<ControlSample> = .None
+    pub best: f64
+    pub next: f64
+}
+
+pub fn face_control_view_axes(view: str) -> Option<(u64, u64)> {
+    if view == "front" { return .Some((0, 1)) }
+    if view == "profile" { return .Some((2, 1)) }
+    if view == "top" { return .Some((0, 2)) }
+    .None
+}
+
+pub fn face_control_views() -> Vec<(str, u64, u64)> {
+    let rows = Vec.with_capacity<(str, u64, u64)>(3)
+    rows.push(("front", 0, 1))
+    rows.push(("profile", 2, 1))
+    rows.push(("top", 0, 2))
+    rows
+}
+
+priv fn fc_selected_has(selected: Option<Vec<str>>, id: str) -> bool {
+    match selected {
+        .None => false,
+        .Some(items) => {
+            for s in items.view_of() {
+                if s == id { return true }
+            }
+            false
+        }
+    }
+}
+
+priv fn fc_sym_vertex(sym: FaceSymmetry, v: u64) -> f64 {
+    if v < sym.mirror.len() { sym.mirror[v] } else { 0.0 / 0.0 }
+}
+
+pub fn control_regions(head: FaceControlsHead, symmetry: Option<FaceSymmetry>,
+                       selected: Option<Vec<str>>) -> Map<str, ControlRegion> fails { Error } {
+    let n_f: f64 = match symmetry {
+        .Some(s) => s.size,
+        .None => 0.0 / 0.0,
+    }
+    let native_len = head.native.len()
+    let ok_n = is_safe_integer(n_f) && n_f >= 3.0 &&
+        n_f <= native_len.to_f64() / 3.0 && symmetry.is_some()
+    if !ok_n { fail Error { message: "Missing face control surface" } }
+    let sym = match symmetry {
+        .Some(s) => s,
+        .None => fail Error { message: "Missing face control surface" },
+    }
+    let n = n_f.to_u64()
+    let first = head.joint_names.len().to_i64()
+    let mates = Vec.filled<i64>(n, -1)
+    let regions = Map.new<str, ControlRegion>()
+    let patch_index: u64 = 0
+    while patch_index < head.patches.len() {
+        let patch = head.patches[patch_index]
+        if selected.is_some() && !fc_selected_has(selected, patch.id) {
+            patch_index += 1
+            continue
+        }
+        let samples = Vec.new<ControlSample>()
+        let mut_cx: f64 = 0.0
+        let mut_cy: f64 = 0.0
+        let mut_cz: f64 = 0.0
+        let mut_mass: f64 = 0.0
+        let mut_i: u64 = 0
+        while mut_i < patch.ids.len() {
+            let idf = patch.ids[mut_i]
+            let vf = idf.to_f64() - first.to_f64()
+            let is_border = match patch.border {
+                .Some(b) => mut_i < b.len() && b[mut_i],
+                .None => false,
+            }
+            if vf < 0.0 || vf >= n_f || is_border {
+                mut_i += 1
+                continue
+            }
+            if !is_integer(vf) {
+                fail Error { message: "Invalid face control sample" }
+            }
+            let v = vf.to_u64()
+            let m_val: f64 = if mates[v] < 0 {
+                fc_sym_vertex(sym, v)
+            } else {
+                mates[v].to_f64()
+            }
+            let w: f64 = if mut_i < patch.weights.len() { patch.weights[mut_i] } else { 0.0 / 0.0 }
+            if !(is_integer(m_val) && m_val >= 0.0 && m_val < n_f && w > 0.0 && w.is_finite()) {
+                fail Error { message: "Invalid face control sample" }
+            }
+            let m = m_val.to_u64()
+            mates[v] = m.to_i64()
+            mates[m] = v.to_i64()
+            let ix = 3 * v
+            let im = 3 * m
+            let px = (head.native[ix] - head.native[im]) / 2.0
+            let py = (head.native[ix + 1] + head.native[im + 1]) / 2.0
+            let pz = (head.native[ix + 2] + head.native[im + 2]) / 2.0
+            samples.push(ControlSample { v: v, m: m, w: w, x: px, y: py, z: pz })
+            mut_cx += w * px
+            mut_cy += w * py
+            mut_cz += w * pz
+            mut_mass += w
+            mut_i += 1
+        }
+        if samples.len() == 0 { patch_index += 1; continue }
+        let cx = mut_cx / mut_mass
+        let cy = mut_cy / mut_mass
+        let cz = mut_cz / mut_mass
+        let mut_sx: f64 = 0.0
+        let mut_sy: f64 = 0.0
+        let mut_sz: f64 = 0.0
+        for s in samples.view_of() {
+            let dx = s.x - cx
+            let dy = s.y - cy
+            let dz = s.z - cz
+            mut_sx += s.w * dx * dx
+            mut_sy += s.w * dy * dy
+            mut_sz += s.w * dz * dz
+        }
+        let sx = (mut_sx / mut_mass).sqrt()
+        let sy = (mut_sy / mut_mass).sqrt()
+        let sz = (mut_sz / mut_mass).sqrt()
+        if !(sx.is_finite() && sy.is_finite() && sz.is_finite()) {
+            fail Error { message: "Invalid face control region" }
+        }
+        let midline = Vec.new<ControlSample>()
+        let paired = Vec.new<ControlSample>()
+        for s in samples.view_of() {
+            if s.m != s.v && s.x <= 0.0 { continue }
+            let nx = if sx != 0.0 { (s.x - cx) / sx } else { 0.0 }
+            let ny = if sy != 0.0 { (s.y - cy) / sy } else { 0.0 }
+            let nz = if sz != 0.0 { (s.z - cz) / sz } else { 0.0 }
+            let out = ControlSample { v: s.v, m: s.m, w: s.w, x: nx, y: ny, z: nz }
+            if s.m == s.v { midline.push(out) } else { paired.push(out) }
+        }
+        regions.insert(patch.id.clone(), ControlRegion { midline: midline, paired: paired })
+        patch_index += 1
+    }
+    regions
+}
+
+priv fn sample_axis(s: ControlSample, axis: u64) -> f64 {
+    if axis == 0 { s.x } else if axis == 1 { s.y } else { s.z }
+}
+
+pub fn project_control(samples: [ControlSample], view: str, at: [f64]) -> ControlProjection fails { Error } {
+    let axes = match face_control_view_axes(view) {
+        .Some(v) => v,
+        .None => fail Error { message: "Invalid face control target" },
+    }
+    let a = axes.0
+    let b = axes.1
+    if at.len() < 2 { fail Error { message: "Invalid face control target" } }
+    let mut_best = std.f64.INFINITY
+    let mut_next = std.f64.INFINITY
+    let mut_match: Option<ControlSample> = .None
+    for sample in samples {
+        let d0 = sample_axis(sample, a) - at[0]
+        let d1 = sample_axis(sample, b) - at[1]
+        let d = d0 * d0 + d1 * d1
+        if d < mut_best {
+            mut_next = mut_best
+            mut_best = d
+            mut_match = .Some(sample)
+        } else if d < mut_next {
+            mut_next = d
+        }
+    }
+    ControlProjection { matched: mut_match, best: mut_best, next: mut_next }
+}
+
+priv fn fc_valid_vec3(v: Option<Vec<f64>>) -> bool {
+    match v {
+        .None => false,
+        .Some(xs) => {
+            if xs.len() != 3 { return false }
+            for x in xs.view_of() {
+                if !x.is_finite() { return false }
+            }
+            true
+        }
+    }
+}
+
+priv fn fc_is_landmark(key: str) -> bool {
+    if !key.starts_with("landmark_") { return false }
+    if key.len() == 9 { return false }
+    for i in 9..key.len() {
+        let c = key.byte(i)
+        let word = (c >= 65 && c <= 90) || (c >= 97 && c <= 122) ||
+            (c >= 48 && c <= 57) || c == 95
+        if !word { return false }
+    }
+    true
+}
+
+priv fn fc_take(mut bindings: Map<str, u64>, name: str) -> u64 fails { Error } {
+    match bindings.lookup(name) {
+        .Some(v) => {
+            bindings.remove(name.clone())
+            v
+        }
+        .None => fail Error { message: "Missing face control $name" },
+    }
+}
+
+priv fn fc_has_legacy(card: FaceCard) -> bool {
+    for k in card.legacy_keys.view_of() {
+        if k == "markers" || k == "handles" || k == "gauges" { return true }
+    }
+    false
+}
+
+pub fn resolve_face_controls(head: FaceControlsHead, card: FaceCard) -> ResolvedFaceControls fails { Error } {
+    let f = match card.face_controls {
+        .Some(v) => v,
+        .None => fail Error { message: "Invalid face control profile" },
+    }
+    let version_ok = match f.version { .Some(v) => v == 1.0, .None => false }
+    let lc_ok = match f.landmark_count {
+        .Some(v) => is_integer(v) && v >= 1.0 && v <= 512.0,
+        .None => false,
+    }
+    let targets_len_ok = match f.targets {
+        .Some(ts) => ts.len().to_f64() <=
+            (match f.landmark_count { .Some(v) => v, .None => 0.0 }) + 8.0 + head.patches.len().to_f64(),
+        .None => false,
+    }
+    if !version_ok || !lc_ok || !targets_len_ok || f.limits.is_none() || fc_has_legacy(card) {
+        fail Error { message: "Invalid face control profile" }
+    }
+    let targets = match f.targets {
+        .Some(ts) => ts,
+        .None => fail Error { message: "Invalid face control profile" },
+    }
+    let limits = match f.limits {
+        .Some(ls) => ls,
+        .None => fail Error { message: "Invalid face control profile" },
+    }
+    let landmark_count = match f.landmark_count {
+        .Some(v) => v.to_u64(),
+        .None => 0,
+    }
+    let selected = Vec.with_capacity<str>(targets.len())
+    let ti: u64 = 0
+    while ti < targets.len() {
+        let reg = match targets[ti].region_name {
+            .Some(r) => r,
+            .None => "",
+        }
+        let mut_seen = false
+        for existing in selected.view_of() {
+            if existing == reg { mut_seen = true }
+        }
+        if !mut_seen { selected.push(reg.clone()) }
+        ti += 1
+    }
+    let regions = control_regions(head, card.symmetry.clone(), .Some(selected))?
+    let bindings = Map.new<str, u64>()
+    let mut_t: u64 = 0
+    while mut_t < targets.len() {
+        let target = targets[mut_t]
+        let names = match target.names {
+            .Some(ns) => ns,
+            .None => fail Error { message: "Invalid face control target" },
+        }
+        let reg = match target.region_name {
+            .Some(r) => r,
+            .None => "",
+        }
+        let view = match target.view {
+            .Some(v) => v,
+            .None => "",
+        }
+        let at = match target.at {
+            .Some(a) => a,
+            .None => fail Error { message: "Invalid face control target" },
+        }
+        if !(names.len() == 1 || names.len() == 2) || !regions.contains(reg) ||
+            face_control_view_axes(view).is_none() || at.len() != 2 {
+            fail Error { message: "Invalid face control target" }
+        }
+        for x in at.view_of() {
+            if !x.is_finite() { fail Error { message: "Invalid face control target" } }
+        }
+        let region_data = match regions.lookup(reg) {
+            .Some(r) => r,
+            .None => fail Error { message: "Invalid face control target" },
+        }
+        let samples = if names.len() == 1 { region_data.midline.view_of() } else { region_data.paired.view_of() }
+        let projection = project_control(samples, view, at.view_of())?
+        let matched = match projection.matched {
+            .Some(m) => m,
+            .None => fail Error { message: "Ambiguous face control target" },
+        }
+        if projection.best > 2.0 / (16.0 * 16.0) || projection.next <= 4.0 * projection.best {
+            fail Error { message: "Ambiguous face control target" }
+        }
+        let ni: u64 = 0
+        while ni < names.len() {
+            let name = names[ni]
+            if bindings.contains(name) { fail Error { message: "Duplicate face control" } }
+            let vertex = if ni == 0 { matched.v } else { matched.m }
+            bindings.insert(name.clone(), vertex)
+            ni += 1
+        }
+        mut_t += 1
+    }
+    let gauge_names = Vec.with_capacity<str>(8)
+    gauge_names.push("pt_eye_corner_inner_l")
+    gauge_names.push("pt_eye_corner_inner_r")
+    gauge_names.push("pt_eye_corner_outer_l")
+    gauge_names.push("pt_eye_corner_outer_r")
+    gauge_names.push("pt_mouth_corner_l")
+    gauge_names.push("pt_mouth_corner_r")
+    gauge_names.push("pt_lip_upper_outer_m")
+    gauge_names.push("pt_lip_lower_outer_m")
+    let points = Map.new<str, u64>()
+    for id in gauge_names.view_of() {
+        let value = fc_take(mut bindings, id)?
+        points.insert(id.clone(), value)
+    }
+    let mut_names = Vec.new<str>()
+    for key in bindings.keys_view() {
+        if fc_is_landmark(key) { mut_names.push(key.clone()) }
+    }
+    mut_names.sort()
+    let markers = Map.new<str, u64>()
+    for id in mut_names.view_of() {
+        let value = fc_take(mut bindings, id)?
+        markers.insert(id.clone(), value)
+    }
+    if mut_names.len() != landmark_count {
+        fail Error { message: "Invalid landmark placements" }
+    }
+    let unique = Set.new<u64>()
+    let marker_values = markers.keys_view()
+    for key in marker_values {
+        let value = markers.lookup(key) ?? 0
+        if unique.contains(value) { fail Error { message: "Invalid landmark placements" } }
+        unique.insert(value)
+    }
+    if markers.len() != mut_names.len() { fail Error { message: "Invalid landmark placements" } }
+    let out_limits = Map.new<str, FaceHandleLimits>()
+    for key in limits.keys_view() {
+        match limits.lookup(key) {
+            .Some(v) => out_limits.insert(key.clone(), v.clone()),
+            .None => {}
+        }
+    }
+    for patch in head.patches.view_of() {
+        if patch.id == "neck" { continue }
+        let bounds = match out_limits.lookup(patch.id) {
+            .Some(b) => b,
+            .None => fail Error { message: "Invalid face handle limits" },
+        }
+        let bounds_ok = fc_valid_vec3(bounds.min) && fc_valid_vec3(bounds.max) &&
+            fc_valid_vec3(bounds.min_rotation) && fc_valid_vec3(bounds.max_rotation)
+        let scale_ok = match bounds.min_scale { .Some(v) => v.is_finite(), .None => false }
+        let scale_ok2 = match bounds.max_scale { .Some(v) => v.is_finite(), .None => false }
+        if !bounds_ok || !scale_ok || !scale_ok2 {
+            fail Error { message: "Invalid face handle limits" }
+        }
+        let key = "gizmo_${patch.id}"
+        let value = fc_take(mut bindings, key)?
+        markers.insert(key, value)
+    }
+    if bindings.len() != 0 { fail Error { message: "Unknown face control" } }
+    ResolvedFaceControls { points: points, markers: markers, limits: out_limits }
+}

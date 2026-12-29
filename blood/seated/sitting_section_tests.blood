@@ -1,0 +1,138 @@
+// Port of src/motion/sitting-section.js tests
+namespace humanoit.seated
+
+priv fn section_close(a: f64, b: f64) -> bool {
+    (a - b).abs() < 1e-9
+}
+
+priv fn section_input() -> SectionPlanInput {
+    let items = Vec.with_capacity<SectionItem>(2)
+    items.push(SectionItem { id: "sweater", pattern: false, has_cloth: false })
+    items.push(SectionItem { id: "skirt", pattern: true, has_cloth: true })
+    SectionPlanInput {
+        clip_length: 5.0,
+        clip_fps: 30.0,
+        take: false,
+        stride: 3,
+        start: 5,
+        end: 7,
+        has_groom: true,
+        groom_has_rig: false,
+        has_fibers: true,
+        fiber_ids_len: 100,
+        cached: false,
+        take_physics: false,
+        take_has_bytes: false,
+        take_has_raw: false,
+        sitting_body_only: false,
+        items,
+    }
+}
+
+test "section: hair stride, clip times and plan schedule" {
+    assert section_hair_stride(false, 10.0) == 5
+    assert section_hair_stride(true, 10.0) == 2
+    assert section_hair_stride(true, 12.5) == 3
+    assert section_first(5, false) == 4
+    assert section_first(5, true) == 3
+    assert section_first(0, true) == -2
+    assert section_close(section_time(10.0, -2, true, 30.0), 0.0)
+    assert section_close(section_time(10.0, -2, false, 30.0), 10.0 - 2.0 / 30.0)
+    assert section_close(section_time(10.0, 5, false, 30.0), 5.0 / 30.0)
+    assert section_close(section_time(0.1, 100, false, 30.0), 0.1)
+    assert section_close(section_progress(5, 5, 7), 1.0 / 3.0)
+    assert section_key_due(5, 5, 7, 2)
+    assert !section_key_due(6, 5, 7, 2)
+    assert section_key_due(7, 5, 7, 2)
+    assert section_contact_size(100) == 12288
+    assert section_contact_size(0) == 0
+
+    let plan = section_plan(section_input())
+    assert section_close(plan.fps, 10.0)
+    assert plan.hair_stride == 5
+    assert plan.legacy_hair
+    assert section_close(plan.legacy_hair_fps, 2.0)
+    assert plan.first == 4 && plan.iterations == 4 && plan.samples_count == 3
+    assert plan.contact_size == 12288
+    assert plan.dynamics_mode is .Garments
+    assert plan.sample_source is .Pose
+    assert !plan.bake_face
+    assert plan.garments_reversed.len() == 2
+    assert plan.garments_reversed[0].id == "skirt" && plan.garments_reversed[1].id == "sweater"
+    assert plan.has_bands
+}
+
+test "section: take timing, dress requests and dynamics source selection" {
+    let input = section_input()
+    input.take = true
+    input.stride = 1
+    input.clip_fps = 10.0
+    input.start = 1
+    input.end = 2
+    input.take_has_bytes = true
+    input.take_has_raw = true
+    input.take_physics = true
+    let plan = section_plan(input)
+    assert plan.first == -1 && plan.iterations == 4 && plan.samples_count == 2
+    assert !plan.bake_face
+    assert plan.dynamics_mode is .Physics
+    assert plan.sample_source is .DynamicsSample
+    assert section_actor_cached(true, true)
+    assert !section_actor_cached(false, true)
+    assert section_dress_mode(true, true) is .Cached
+    assert section_sample_source(true, true) is .Pose
+
+    let requests = section_dress_requests(input, .Some([1.0, 2.0]), .Some([3.0, 4.0]))
+    assert requests.len() == 4
+    assert section_close(requests[0].time, 0.0)
+    assert requests[0].reset && requests[0].update_step == 0.0
+    assert requests[0].contact_time_ms == 0.0
+    assert requests[0].loads[0] == 1.0 && requests[0].loads[1] == 2.0
+    assert section_close(requests[1].time, 0.0)
+    assert !requests[1].reset && section_close(requests[1].update_step, 0.1)
+    assert section_close(requests[2].time, 0.1)
+    assert section_close(requests[3].time, 0.2)
+    assert section_close(requests[3].contact_time_ms, 200.0)
+    let loads = section_dynamics_loads(.None, .Some([5.0, 6.0]))
+    assert loads[0] == 5.0 && loads[1] == 6.0
+    let default_loads = section_dynamics_loads(.None, .None)
+    assert default_loads[0] == 0.0 && default_loads[1] == 0.0
+}
+
+test "section: hair gap interpolation, contact choice and transfer order" {
+    let prev_contact: [u8] = [1]
+    let curr_contact: [u8] = [2]
+    let prev = SectionHairKey {
+        motion: [0.0f32, 10.0f32].to_vec(),
+        contact: prev_contact.to_vec(),
+        has_contact: true,
+        contact_size: 100,
+    }
+    let curr = SectionHairKey {
+        motion: [10.0f32, 20.0f32].to_vec(),
+        contact: curr_contact.to_vec(),
+        has_contact: true,
+        contact_size: 200,
+    }
+    let blends = section_interpolate_gap(2, 6, 0, prev, curr)?
+    assert blends.len() == 3
+    assert blends[0].sample_index == 3 && section_close(blends[0].f, 0.25)
+    assert section_close(blends[0].motion[0].to_f64(), 2.5)
+    assert section_close(blends[0].motion[1].to_f64(), 12.5)
+    assert blends[0].contact[0] == 1 && blends[0].contact_size == 200
+    assert blends[1].sample_index == 4 && section_close(blends[1].f, 0.5)
+    assert blends[1].contact[0] == 2
+    assert blends[2].sample_index == 5 && section_close(blends[2].f, 0.75)
+    assert section_close(blends[2].motion[0].to_f64(), 7.5)
+    let short = SectionHairKey { motion: [0.0f32].to_vec(), contact: Vec.new(), has_contact: false, contact_size: 0 }
+    match try section_interpolate_gap(2, 6, 0, prev, short) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e == Error.InvalidMotion,
+    }
+    let transfers = section_transfer_plan(2, true, 3, 2, 4, 1, true)
+    assert transfers.len() == 2 + 1 + 3 + 2 + 4 + 1 + 1
+    assert transfers[0] == "expression" && transfers[2] == "contact"
+    assert transfers[3] == "motion" && transfers[6] == "gap_motion"
+    assert section_cage_fields().len() == 4
+    assert section_cage_restore_count(2, 5, 3) == 2 * (2 + 5 + 3)
+}

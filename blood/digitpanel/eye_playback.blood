@@ -1,0 +1,228 @@
+// Port of src/app/eye-playback.js
+namespace humanoit.digitpanel
+
+@derive(Copy, std.Json)
+pub struct PlaybackPoint {
+    pub x: f64
+    pub y: f64
+}
+
+@derive(std.Json)
+pub struct EyePlaybackState {
+    pub mode: str
+    pub last_mode: str
+    pub has_step: bool
+    pub raf: u64
+    pub last_ms: f64
+    pub paused: u64
+    pub point: Option<PlaybackPoint>
+    pub host_attached: bool
+    pub hidden: bool
+    pub seed: u64
+}
+
+@derive(std.Json)
+pub struct EyePlaybackReset {
+    pub state: EyePlaybackState
+    pub cancel_frame: bool
+    pub detach_pointer: bool
+    pub attach_pointer: bool
+    pub schedule_frame: bool
+    pub draw_null: bool
+}
+
+@derive(std.Json)
+pub struct EyePlaybackSet {
+    pub changed: bool
+    pub state: EyePlaybackState
+    pub create_step: bool
+    pub seed: u64
+    pub sync_controls: bool
+    pub reset: Option<EyePlaybackReset>
+}
+
+@derive(std.Json)
+pub struct EyePlaybackTick {
+    pub state: EyePlaybackState
+    pub run_step: bool
+    pub dt: f64
+    pub schedule_next: bool
+    pub point: Option<PlaybackPoint>
+}
+
+@derive(std.Json)
+pub struct EyePlaybackStillBegin {
+    pub state: EyePlaybackState
+    pub run_direct: bool
+    pub reset: Option<EyePlaybackReset>
+}
+
+@derive(std.Json)
+pub struct EyePlaybackStillEnd {
+    pub state: EyePlaybackState
+    pub reset: EyePlaybackReset
+}
+
+@derive(std.Json)
+pub struct EyePlaybackVisibility {
+    pub state: EyePlaybackState
+    pub reset: Option<EyePlaybackReset>
+}
+
+@derive(std.Json)
+pub struct EyePlaybackMode {
+    pub id: str
+    pub label: str
+}
+
+pub fn eye_playback_initial(hidden: bool) -> EyePlaybackState {
+    EyePlaybackState {
+        mode: "off", last_mode: "idle", has_step: false, raf: 0, last_ms: 0.0,
+        paused: 0, point: .None, host_attached: false, hidden: hidden, seed: 0
+    }
+}
+
+pub fn eye_playback_modes() -> Vec<EyePlaybackMode> {
+    let out: Vec<EyePlaybackMode> = []
+    out.push(EyePlaybackMode { id: "off", label: "Off" })
+    out.push(EyePlaybackMode { id: "idle", label: "Idle" })
+    out.push(EyePlaybackMode { id: "follow", label: "Follow cursor" })
+    out
+}
+
+pub fn eye_playback_valid_mode(value: str) -> bool {
+    value == "off" || value == "idle" || value == "follow"
+}
+
+/// Math.floor(Math.random() * 0xffffffff) for a [0,1) host random sample.
+pub fn eye_playback_seed(random01: f64) -> u64 {
+    if !random01.is_finite() || random01 <= 0.0 { return 0 }
+    (random01.minimum(1.0) * 4294967295.0).floor().to_u64()
+}
+
+/// reset(): cancel the frame, clear pointer state, detach listeners and either
+/// follow the active mode or draw null. document.hidden is read here.
+pub fn eye_playback_reset(state: EyePlaybackState) -> EyePlaybackReset {
+    let active = state.mode != "off" && state.paused == 0 && !state.hidden
+    let attach = active && state.mode == "follow"
+    let schedule = active
+    let draw_null = !active
+    let next = EyePlaybackState {
+        mode: state.mode.clone(), last_mode: state.last_mode.clone(), has_step: state.has_step,
+        raf: if schedule { 1 } else { 0 }, last_ms: 0.0, paused: state.paused,
+        point: .None, host_attached: attach, hidden: state.hidden, seed: state.seed
+    }
+    EyePlaybackReset {
+        state: next,
+        cancel_frame: true,
+        detach_pointer: state.host_attached,
+        attach_pointer: attach,
+        schedule_frame: schedule,
+        draw_null: draw_null
+    }
+}
+
+pub fn eye_playback_set(state: EyePlaybackState, value: str, seed: u64) -> EyePlaybackSet {
+    if value == state.mode || !eye_playback_valid_mode(value) {
+        return EyePlaybackSet {
+            changed: false, state: state.clone(), create_step: false, seed: state.seed,
+            sync_controls: false, reset: .None
+        }
+    }
+    let create = state.mode == "off"
+    let next_mode = value.clone()
+    let last_mode = if next_mode != "off" { next_mode.clone() } else { state.last_mode.clone() }
+    let base = EyePlaybackState {
+        mode: next_mode.clone(), last_mode: last_mode.clone(),
+        has_step: state.has_step || create,
+        raf: state.raf, last_ms: state.last_ms, paused: state.paused,
+        point: state.point, host_attached: state.host_attached, hidden: state.hidden,
+        seed: if create { seed } else { state.seed }
+    }
+    let reset = eye_playback_reset(base)
+    EyePlaybackSet {
+        changed: true, state: reset.state.clone(), create_step: create,
+        seed: base.seed, sync_controls: true, reset: .Some(reset)
+    }
+}
+
+pub fn eye_playback_tick(state: EyePlaybackState, now_ms: f64) -> EyePlaybackTick {
+    let cleared = EyePlaybackState {
+        mode: state.mode.clone(), last_mode: state.last_mode.clone(), has_step: state.has_step,
+        raf: 0, last_ms: state.last_ms, paused: state.paused, point: state.point,
+        host_attached: state.host_attached, hidden: state.hidden, seed: state.seed
+    }
+    if state.paused > 0 || state.mode == "off" || state.hidden {
+        return EyePlaybackTick { state: cleared, run_step: false, dt: 0.0, schedule_next: false, point: .None }
+    }
+    let dt = if state.last_ms != 0.0 { ((now_ms - state.last_ms) / 1000.0).minimum(0.066) } else { 0.0 }
+    let next = EyePlaybackState {
+        mode: cleared.mode.clone(), last_mode: cleared.last_mode.clone(), has_step: cleared.has_step,
+        raf: 1, last_ms: now_ms, paused: cleared.paused, point: cleared.point,
+        host_attached: cleared.host_attached, hidden: cleared.hidden, seed: cleared.seed
+    }
+    EyePlaybackTick { state: next, run_step: true, dt: dt, schedule_next: true, point: state.point }
+}
+
+pub fn eye_playback_leave(state: EyePlaybackState) -> EyePlaybackState {
+    EyePlaybackState {
+        mode: state.mode.clone(), last_mode: state.last_mode.clone(), has_step: state.has_step,
+        raf: state.raf, last_ms: state.last_ms, paused: state.paused,
+        point: .None, host_attached: state.host_attached, hidden: state.hidden, seed: state.seed
+    }
+}
+
+/// pointermove handler: ignore held buttons and non-primary pointers.
+pub fn eye_playback_pointer_move(state: EyePlaybackState, client_x: f64, client_y: f64,
+                                 left: f64, top: f64, width: f64, height: f64,
+                                 buttons: bool, is_primary: bool) -> EyePlaybackState {
+    if buttons || !is_primary || width == 0.0 || height == 0.0 { return state.clone() }
+    let raw_x = (0.5 - (client_x - left) / width) * 1.32
+    let raw_y = (0.5 - (client_y - top) / height) * 0.94
+    let x = if raw_x.is_nan() { raw_x } else { (-0.66f64).maximum(0.66f64.minimum(raw_x)) }
+    let y = if raw_y.is_nan() { raw_y } else { (-0.47f64).maximum(0.47f64.minimum(raw_y)) }
+    EyePlaybackState {
+        mode: state.mode.clone(), last_mode: state.last_mode.clone(), has_step: state.has_step,
+        raf: state.raf, last_ms: state.last_ms, paused: state.paused,
+        point: .Some(PlaybackPoint { x: x, y: y }), host_attached: state.host_attached,
+        hidden: state.hidden, seed: state.seed
+    }
+}
+
+/// still(fn) increments the pause counter and resets before awaiting fn.
+pub fn eye_playback_begin_still(state: EyePlaybackState) -> EyePlaybackStillBegin {
+    if state.mode == "off" {
+        return EyePlaybackStillBegin { state: state.clone(), run_direct: true, reset: .None }
+    }
+    let paused_state = EyePlaybackState {
+        mode: state.mode.clone(), last_mode: state.last_mode.clone(), has_step: state.has_step,
+        raf: state.raf, last_ms: state.last_ms, paused: if state.paused == std.u64.MAX { state.paused } else { state.paused + 1 },
+        point: state.point, host_attached: state.host_attached, hidden: state.hidden, seed: state.seed
+    }
+    let reset = eye_playback_reset(paused_state)
+    EyePlaybackStillBegin { state: reset.state.clone(), run_direct: false, reset: .Some(reset) }
+}
+
+pub fn eye_playback_end_still(state: EyePlaybackState) -> EyePlaybackStillEnd {
+    let decremented = if state.paused > 0 { state.paused - 1 } else { 0 }
+    let base = EyePlaybackState {
+        mode: state.mode.clone(), last_mode: state.last_mode.clone(), has_step: state.has_step,
+        raf: state.raf, last_ms: state.last_ms, paused: decremented,
+        point: state.point, host_attached: state.host_attached, hidden: state.hidden, seed: state.seed
+    }
+    let reset = eye_playback_reset(base)
+    EyePlaybackStillEnd { state: reset.state.clone(), reset: reset }
+}
+
+pub fn eye_playback_visibility(state: EyePlaybackState, hidden: bool) -> EyePlaybackVisibility {
+    let updated = EyePlaybackState {
+        mode: state.mode.clone(), last_mode: state.last_mode.clone(), has_step: state.has_step,
+        raf: state.raf, last_ms: state.last_ms, paused: state.paused,
+        point: state.point, host_attached: state.host_attached, hidden: hidden, seed: state.seed
+    }
+    if updated.mode != "off" {
+        let reset = eye_playback_reset(updated)
+        return EyePlaybackVisibility { state: reset.state.clone(), reset: .Some(reset) }
+    }
+    EyePlaybackVisibility { state: updated, reset: .None }
+}

@@ -1,0 +1,206 @@
+// Port of src/automation/editor.js
+namespace humanoit.autofiles
+
+priv fn ed_val(text: str) -> std.json.Value {
+    af_json_parse(text) ?? std.json.Value.Null
+}
+
+priv fn ed_auth_error(access: EditorAccess, name: str, input: std.json.Value, options: EditorOptions) -> str {
+    try {
+        let _ = authorize_editor_command(no_editor_flags(), access, name, input, options)?
+        ""
+    } catch {
+        EditorError { message } => message
+    }
+}
+
+test "busy reasons follow dialog, poll, loading and modal order" {
+    let flags = no_editor_flags()
+    flags.dialog = .Settings
+    flags.loading = true
+    assert editor_busy_reason(flags, "humanoit_wizard_poll") == .Some("Close Settings before requesting edits.")
+    flags.dialog = .Generic
+    assert editor_busy_reason(flags, "humanoit_wizard_poll") == .Some("Finish the open dialog first.")
+    flags.dialog = .None
+    assert editor_busy_reason(flags, "humanoit_wizard_poll") == .None
+    assert editor_busy_reason(flags, "humanoit_inspect") == .Some("Wait for the editor to finish loading.")
+    flags.loading = false
+    flags.active_project_name = true
+    assert editor_busy_reason(flags, "humanoit_save_project") == .Some("Finish renaming the project before saving.")
+    assert editor_busy_reason(flags, "humanoit_open_panel") == .None
+    flags.clothing_baking = true
+    assert editor_busy_reason(flags, "humanoit_garment_bake_status") == .None
+    assert editor_busy_reason(flags, "humanoit_cancel_garment_bake") == .None
+    assert editor_busy_reason(flags, "humanoit_export") == .Some("Wait for the clothing bake to finish.")
+    flags.clothing_baking = false
+    flags.clothing_draft = true
+    assert editor_busy_reason(flags, "humanoit_export") == .Some("Finish the clothing edit first.")
+    flags.clothing_draft = false
+    flags.hair_preview = true
+    assert editor_busy_reason(flags, "humanoit_capture") == .Some("Finish the hair preview first.")
+    flags.hair_preview = false
+    flags.comparing = true
+    assert editor_busy_reason(flags, "humanoit_capture") == .Some("Exit comparison mode first.")
+    flags.comparing = false
+    flags.pending = true
+    assert editor_busy_reason(flags, "humanoit_capture") == .Some("Finish the active edit first.")
+}
+
+test "authorization checks command, schema, access and independent grants" {
+    let none = no_editor_options()
+    assert ed_auth_error(.Control, "constructor", ed_val("{}"), none) == "Unknown editor tool."
+    assert ed_auth_error(.Control, "humanoit_open_panel", ed_val(r#"{"panel":"Settings"}"#), none) == "Invalid editor arguments."
+    assert ed_auth_error(.Inspect, "humanoit_set_preview", ed_val(r#"{"renderStyle":"anime"}"#), none) == "Inspect only. Ask the user to check Allow editor control in Settings → Integrations → AI assistant (MCP), then close Settings."
+    assert ed_auth_error(.Control, "humanoit_capture", ed_val(r#"{"focus":"eyes"}"#), none) == "Ask the user to allow viewport captures in MCP settings."
+    assert ed_auth_error(.Control, "humanoit_list_projects", ed_val("{}"), none) == "Ask the user to allow project files in MCP settings."
+    assert ed_auth_error(.Control, "humanoit_fit_mesh", ed_val(r#"{"file":"test.obj"}"#), none) == "Ask the user to allow project files in MCP settings."
+    assert ed_auth_error(.Control, "humanoit_wizard_update", ed_val(r#"{"wizardId":"6f1c5a8e-2d6f-4a0c-9e4b-0d0f3a2e1b7c","revision":1,"event":{"type":"scan","nodeId":"head"}}"#), EditorOptions { capture: true, files: false }) == "Ask the user to allow project files in MCP settings."
+    let inspect = authorize_editor_command(no_editor_flags(), .Inspect, "humanoit_inspect", ed_val("{}"), none)?
+    assert inspect.grant == .Inspect && inspect.handler_group is .None
+    let component = authorize_editor_command(no_editor_flags(), .Control, "humanoit_open_panel", ed_val(r#"{"panel":"Hair"}"#), none)?
+    assert component.grant == .Control && component.handler_group is .None
+    let handler = authorize_editor_command(no_editor_flags(), .Control, "humanoit_list_projects", ed_val("{}"), EditorOptions { capture: false, files: true })?
+    assert handler.grant == .Files && handler.handler_group == .Some("files")
+}
+
+test "busy dialog blocks edits but inspect returns state carrying busyReason" {
+    let flags = no_editor_flags()
+    flags.dialog = .Settings
+    let err = ed_auth_error_with(flags, .Control, "humanoit_set_hair_color", ed_val(r##"{"color":"#123456"}"##), no_editor_options())
+    assert err == "Close Settings before requesting edits."
+    assert editor_busy_reason(flags, "humanoit_inspect") == .Some("Close Settings before requesting edits.")
+    let state = EditorState {
+        access: .Inspect, tab: "Body", engine: "epic", busy_reason: .Some("Close Settings before requesting edits."),
+        options: no_editor_options(), projects: .None, hair: "studio", hair_color: .Some("#ff0011"), garments: [],
+    }
+    let json = editor_state_json(state)
+    let c = std.json.Cursor.new(std.json.encode(json))
+    assert c.field("access")?.as_str()? == "inspect"
+    assert c.field("busy")?.as_bool()? == true
+    assert c.field("busyReason")?.as_str()? == "Close Settings before requesting edits."
+    assert c.field("hairColor")?.as_str()? == "#ff0011"
+    assert c.get_field("files")? is .None
+    assert c.get_field("capture")? is .None
+}
+
+priv fn ed_auth_error_with(flags: EditorFlags, access: EditorAccess, name: str, input: std.json.Value, options: EditorOptions) -> str {
+    try {
+        let _ = authorize_editor_command(flags, access, name, input, options)?
+        ""
+    } catch {
+        EditorError { message } => message
+    }
+}
+
+test "direct panel, hair and garment transitions preserve rejection errors" {
+    assert direct_open_panel("epic", "Hair", .Some("Hair"))? == "Hair"
+    let non_epic = try {
+        let _ = direct_open_panel("momentum", "Hair", .Some("Hair"))?
+        ""
+    } catch {
+        EditorError { message } => message
+    }
+    assert non_epic == "Hair is unavailable for this character."
+    let failed_tab = try {
+        let _ = direct_open_panel("epic", "Clothing", .Some("Body"))?
+        ""
+    } catch {
+        EditorError { message } => message
+    }
+    assert failed_tab == "Could not open this panel."
+    assert direct_set_hair_color("epic", "studio", .Some("#000000"), "#123456", true)? == .Some("#123456")
+    let no_hair = try {
+        let _ = direct_set_hair_color("momentum", "studio", .Some("#000000"), "#123456", true)?
+        false
+    } catch {
+        EditorError { message } => message == "Apply a hairstyle before changing its color."
+    }
+    assert no_hair
+    let garments = Vec.new<GarmentColor>()
+    garments.push(GarmentColor { id: "shirt", color: "#AABBCC" })
+    garments.push(GarmentColor { id: "pants", color: "#111111" })
+    let updated = direct_set_garment_color(garments, "shirt", "#aabbcc", true)?
+    assert updated[0].color == "#aabbcc" && updated[1].color == "#111111"
+    let unknown = try {
+        let _ = direct_set_garment_color(garments, "hat", "#aabbcc", true)?
+        false
+    } catch {
+        EditorError { message } => message == "Unknown garment. Inspect the current outfit again."
+    }
+    assert unknown
+    let rejected = try {
+        let _ = direct_set_garment_color(garments, "shirt", "#000000", true)?
+        false
+    } catch {
+        EditorError { message } => message == "The editor rejected this dye."
+    }
+    assert rejected
+}
+
+test "state serialization, guards and cleanup registry" {
+    let state = EditorState {
+        access: .Control, tab: "Body", engine: "epic", busy_reason: .None,
+        options: EditorOptions { capture: true, files: true }, projects: .Some(ProjectsState { source: .Some("companion"), writable: true }),
+        hair: "studio", hair_color: .Some("#112233"), garments: [GarmentColor { id: "shirt", color: "#AABBCC" }],
+    }
+    let json = editor_state_json(state)
+    let c = std.json.Cursor.new(std.json.encode(json))
+    assert c.field("files")?.as_bool()? == true && c.field("capture")?.as_bool()? == true
+    assert c.field("projects")?.field("source")?.as_str()? == "companion"
+    assert c.field("garments")?.index(0)?.field("id")?.as_str()? == "shirt"
+    assert editor_hair_color("epic", "none", .Some("#000000")) is .None
+    assert editor_handler_group("humanoit_vary") == .Some("variation")
+    assert editor_handler_group("humanoit_get_preview") == .Some("controls")
+    assert editor_handler_module("controls") == .Some("./controls.js")
+    assert editor_handler_module("missing") is .None
+    let target_a = ProjectTarget { origin_file: .Some("A.humanoit"), origin_folder: .Some("f"), origin_version: .Some("1"), files_folder: .Some("f") }
+    let target_b = ProjectTarget { origin_file: .Some("B.humanoit"), origin_folder: .Some("f"), origin_version: .Some("1"), files_folder: .Some("f") }
+    assert same_project_target(target_a, target_a)
+    assert !same_project_target(target_a, target_b)
+    let snapshot_a = BrushSnapshot { origin_id: 1, state_id: 2, body_id: 3, model_id: 4, face_state: "x" }
+    let snapshot_b = BrushSnapshot { origin_id: 1, state_id: 2, body_id: 3, model_id: 4, face_state: "y" }
+    assert same_brush_snapshot(snapshot_a, snapshot_a)
+    assert !same_brush_snapshot(snapshot_a, snapshot_b)
+    assert editor_guard_message(no_editor_flags(), "humanoit_save_project", true, false) == .Some("The active project changed. Verify the working file before saving.")
+    assert editor_guard_message(no_editor_flags(), "humanoit_smooth_face", false, true) == .Some("The character changed. Inspect the face and preview the brush again.")
+    let registry = register_fit_cleanup(["fit"], "fit")
+    assert registry.len() == 1
+    let added = register_fit_cleanup(registry, "head")
+    assert added.len() == 2 && clear_pending_fit(added) == ["fit", "head"]
+}
+
+test "native authorization requires a validated command even with all grants" {
+    let all = EditorOptions { files: true, capture: true }
+    let invalid = "Invalid editor arguments."
+    assert ed_auth_error(.Control, "humanoit_groom_hair", ed_val("{}"), all) == invalid
+    assert ed_auth_error(.Control, "humanoit_apply_fit", ed_val(r#"{"fitId":"wrong"}"#), all) == invalid
+    let apply = ed_val(r#"{"fitId":"6f1c5a8e-2d6f-4a0c-9e4b-0d0f3a2e1b7c"}"#)
+    assert ed_auth_error(.Control, "humanoit_apply_fit", apply, all) == ""
+    assert ed_auth_error(.Control, "humanoit_apply_variation", ed_val("{}"), all) == invalid
+    assert ed_auth_error(.Control, "humanoit_vary", ed_val(r#"{"seed":-1}"#), all) == invalid
+    let variation = editor_parse_command("humanoit_vary", ed_val(r#"{"seed":1}"#)) ?? fail NotFound {}
+    assert (af_json_string_field(variation, "scope", 1, 8) ?? "") == "both"
+    let denied = request("editor_authorize",
+        r#"{"flags":{},"access":"control","name":"humanoit_fit_mesh","input":{"file":"../scan.glb"},"options":{"files":true}}"#) ?? ""
+    assert !std.json.Cursor.new(denied).field("ok")?.as_bool()?
+}
+
+test "scan fitting validates filenames, axis, pose and bounded landmark coordinates" {
+    let all = EditorOptions { files: true, capture: true }
+    let name = "humanoit_fit_mesh"
+    let input = ed_val(r#"{"file":"scan.glb","axis":"negative","units":"mm","variant":"combined","heightCm":173.5,"turn":270,"fitFace":true,"keypoints":[{"index":54411,"position":[0,0,0]},{"name":"hand-L_1","position":[-100000,12.5,100000]}]}"#)
+    assert ed_auth_error(.Control, name, input, all) == ""
+    let bad: Vec<str> = [
+        r#"{"file":"../scan.obj"}"#, r#"{"file":"other.png"}"#,
+        r#"{"file":"a.obj","axis":"x"}"#, r#"{"file":"a.obj","units":"ft"}"#,
+        r#"{"file":"a.obj","variant":"head"}"#, r#"{"file":"a.obj","heightCm":29.9}"#,
+        r#"{"file":"a.obj","turn":45}"#, r#"{"file":"a.obj","fitFace":1}"#,
+        r#"{"file":"a.obj","other":0}"#, r#"{"file":"a.obj","keypoints":[]}"#,
+        r#"{"file":"a.obj","keypoints":[{"index":54412,"position":[0,1,2]}]}"#,
+        r#"{"file":"a.obj","keypoints":[{"index":1,"position":[0,1,100001]}]}"#,
+        r#"{"file":"a.obj","keypoints":[{"name":"a","index":1,"position":[0,1,2]}]}"#,
+        r#"{"file":"a.obj","keypoints":[{"name":"a/b","position":[0,1,2]}]}"#,
+        r#"{"file":"a.obj","keypoints":[{"name":"chin","position":[0,1]}]}"#,
+    ]
+    for text in bad { assert editor_parse_command(name, ed_val(text)).is_none() }
+}

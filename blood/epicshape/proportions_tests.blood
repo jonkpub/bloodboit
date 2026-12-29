@@ -1,0 +1,194 @@
+// Port of src/epic/proportions.js
+namespace humanoit.epicshape
+
+priv fn prop_close(a: f64, b: f64, tol: f64) -> bool { (a - b).abs() <= tol }
+
+priv fn prop_names() -> Vec<str> {
+    ["root", "head", "upperarm_l", "lowerarm_l", "hand_l", "thigh_l",
+     "calf_l", "foot_l", "thigh_out_l", "index_03_l", "index_03_r",
+     "tricep_l", "sternum"]
+}
+
+priv fn prop_positions() -> Vec<f64> {
+    [
+        0.0, 0.0, 0.0, 0.0, 1.6, 0.0, 0.18, 1.4, 0.0, 0.33, 1.2, 0.0,
+        0.45, 0.98, 0.12, 0.10, 0.90, 0.0, 0.10, 0.46, 0.0, 0.10, 0.08, 0.0,
+        0.18, 0.94, 0.03, 0.5, 0.88, 0.2, -0.5, 0.88, 0.2, 0.30, 1.3, 0.04,
+        0.0, 1.34, 0.12,
+    ]
+}
+
+priv fn prop_data(positions: [f64]) -> ProportionData {
+    let base = Vec.filled<f64>(positions.len(), 0.0)
+    for i in 0..positions.len() { base[i] = positions[i] * 100.0 }
+    ProportionData {
+        joint_names: prop_names(),
+        anchor: positions.to_vec(),
+        joint_base: .Some(base),
+        triangles: [0u32, 1, 2],
+        contours: [],
+    }
+}
+
+priv fn prop_rest(positions: [f64]) -> ProportionRest {
+    ProportionRest {
+        positions: positions.to_vec(),
+        joints: positions.to_vec(),
+        samples: [],
+        raw: [],
+    }
+}
+
+priv fn prop_index(name: str) -> u64 {
+    let names = prop_names()
+    for i in 0..names.len() {
+        if names[i] == name { return 3 * i }
+    }
+    0
+}
+
+priv fn prop_apply(settings: ProportionSettings, version: u64) -> ShapeProportionResult {
+    let positions = prop_positions()
+    let data = prop_data(positions)
+    let rest = prop_rest(positions)
+    match shape_proportions(data, rest, settings, version) {
+        .Ok(out) => out,
+        .Err(_) => ShapeProportionResult { positions: [], joints: [], values: [], normals: [] },
+    }
+}
+
+test "spec table exposes all 32 primary and 8 foot controls" {
+    let primary = primary_proportions()
+    let foot = foot_proportions()
+    let all = proportions()
+    assert primary.len() == 32 && foot.len() == 8 && all.len() == 40
+    assert primary[0].id == "head" && primary[0].label == "Head size"
+    assert primary[0].min == -12.0 && primary[0].max == 35.0 && primary[0].unit == "%"
+    assert primary[3].id == "shoulderY" && primary[3].unit == "mm"
+    assert foot[0].id == "footReach" && foot[0].step == 0.5
+    assert foot[4].id == "heelContour" && foot[4].min == 0.0 && foot[4].max == 9.0
+    assert all[32].id == "footReach"
+}
+
+test "proportion validation, bounds and detail editing" {
+    let good: [ProportionEntry] = [ProportionEntry { id: "head", value: 35.0 }, ProportionEntry { id: "footReach", value: -15.0 }]
+    assert check_proportions(good).is_ok()
+    let bad_key: [ProportionEntry] = [ProportionEntry { id: "bogus", value: 0.0 }]
+    assert check_proportions(bad_key).is_err()
+    let too_large: [ProportionEntry] = [ProportionEntry { id: "head", value: 35.1 }]
+    assert check_proportions(too_large).is_err()
+    let nan_entry: [ProportionEntry] = [ProportionEntry { id: "head", value: std.f64.NAN }]
+    assert check_proportions(nan_entry).is_err()
+    let empty = edit_proportions(DetailProportions { proportions: [] })
+    assert empty.proportion_version == .Some(2)
+    let existing = edit_proportions(DetailProportions {
+        proportions: [ProportionEntry { id: "hip", value: 10.0 }],
+        proportion_version: .None,
+    })
+    assert existing.proportion_version.is_none()
+    let preserved = edit_proportions(DetailProportions {
+        proportions: [ProportionEntry { id: "hip", value: 10.0 }],
+        proportion_version: .Some(1),
+    })
+    assert preserved.proportion_version == .Some(1)
+}
+
+test "hand and arm controls move fingers without touching hips" {
+    let out = prop_apply(ProportionSettings { hand: 20.0 }, 2)
+    let i = prop_index("index_03_l")
+    assert prop_close(out.positions[i], 0.5099999904632568, 1e-6)
+    assert prop_close(out.positions[i + 1], 0.8600000143051147, 1e-6)
+    assert prop_close(out.positions[i + 2], 0.2160000056028366, 1e-6)
+    assert prop_close(out.joints[i], out.positions[i], 1e-6)
+    let thigh = prop_index("thigh_out_l")
+    assert prop_close(out.positions[thigh], 0.18000000715255737, 1e-6)
+    let shoulder = prop_apply(ProportionSettings { shoulder_y: -30.0 }, 2)
+    let r = prop_index("index_03_r")
+    assert prop_close(shoulder.positions[r + 1], 0.8500000238418579, 1e-6)
+    let arm = prop_apply(ProportionSettings { arm: 12.0 }, 2)
+    assert prop_close(arm.positions[prop_index("hand_l")], 0.48240000009536743, 1e-6)
+    let upper = prop_apply(ProportionSettings { upper: 15.0 }, 2)
+    let t = prop_index("tricep_l")
+    assert prop_close(upper.positions[t], 0.3036450147628784, 1e-6)
+    assert prop_close(upper.positions[t + 1], 1.3027336597442627, 1e-6)
+}
+
+test "trunk controls preserve hanging fingers and move the pelvis and ribs" {
+    let base = prop_apply(ProportionSettings {}, 2)
+    for setting in [
+        ProportionSettings { hip: 10.0 },
+        ProportionSettings { pelvis_y: 30.0 },
+        ProportionSettings { seat_depth: 15.0 },
+        ProportionSettings { seat_z: -20.0 },
+    ] {
+        let out = prop_apply(setting, 2)
+        for name in ["hand_l", "index_03_l", "index_03_r"] {
+            let i = prop_index(name)
+            assert prop_close(out.positions[i], base.positions[i], 1e-6)
+            assert prop_close(out.positions[i + 1], base.positions[i + 1], 1e-6)
+            assert prop_close(out.positions[i + 2], base.positions[i + 2], 1e-6)
+        }
+        let t = prop_index("thigh_out_l")
+        let moved = !prop_close(out.positions[t], base.positions[t], 1e-6) ||
+            !prop_close(out.positions[t + 1], base.positions[t + 1], 1e-6) ||
+            !prop_close(out.positions[t + 2], base.positions[t + 2], 1e-6)
+        assert moved
+    }
+    let hip2 = prop_apply(ProportionSettings { hip: 10.0 }, 2)
+    assert prop_close(hip2.positions[prop_index("thigh_out_l")], 0.19676506519317627, 1e-6)
+    let hip1 = prop_apply(ProportionSettings { hip: 10.0 }, 1)
+    assert prop_close(hip1.positions[prop_index("index_03_l")], 0.52392578125, 1e-6)
+    assert prop_close(hip1.positions[prop_index("thigh_out_l")], 0.1905873417854309, 1e-6)
+    let rib = prop_apply(ProportionSettings { rib_depth: 10.0 }, 2)
+    assert prop_close(rib.positions[prop_index("sternum") + 2], 0.13199999928474426, 1e-6)
+}
+
+test "foot profile translates, flares and rounds the planted foot" {
+    let names: Vec<str> = ["head", "upperarm_l", "lowerarm_l", "hand_l", "thigh_l",
+        "calf_l", "foot_l", "ball_l", "foot_r", "ball_r"]
+    let joints: Vec<f64> = Vec.filled<f64>(30, 0.0)
+    let joint_values: [f64] = [
+        0.0, 1.6, 0.0, 0.18, 1.4, 0.0, 0.33, 1.2, 0.0, 0.45, 0.98, 0.0,
+        0.10, 0.90, 0.0, 0.10, 0.46, 0.0, 0.10, 0.08, 0.0, 0.10, 0.03, 0.14,
+        -0.10, 0.08, 0.0, -0.10, 0.03, 0.14,
+    ]
+    for i in 0..30 { joints[i] = joint_values[i] }
+    let positions: Vec<f64> = [
+        0.10, 0.06, 0.02, 0.10, 0.04, 0.12, 0.10, 0.03, 0.16, 0.10, 0.02, -0.04,
+        0.12, 0.10, 0.04, 0.10, 0.11, 0.10, 0.10, 0.07, 0.08, 0.10, 0.13, 0.02,
+    ]
+    let data = ProportionData {
+        joint_names: names, anchor: positions.clone(), joint_base: .None,
+        triangles: [0u32, 1, 2], contours: [],
+    }
+    let rest = ProportionRest { positions: positions.clone(), joints, samples: [], raw: [] }
+    let out = shape_proportions(data, rest, ProportionSettings { foot_reach: 10.0 }, 2)
+    assert out.is_ok()
+    let .Ok(result) = out else { assert false; return }
+    assert prop_close(result.positions[2], 0.0203767, 1e-6)
+    assert prop_close(result.positions[5], 0.132, 1e-6)
+    assert prop_close(result.positions[8], 0.176, 1e-6)
+    assert prop_close(result.positions[14], 0.04, 1e-6)
+}
+
+test "read measures handles semantic, axis and tape lengths" {
+    let data = ProportionData {
+        joint_names: ["a", "b", "c"],
+        anchor: [0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0],
+        joint_base: .None,
+        triangles: [0u32, 1, 2],
+        contours: [
+            ContourDef { kind: ContourKind.Semantic, weights: [1.0, 2.0, 0.0], vertex: [0] },
+            ContourDef { kind: ContourKind.Axis, weights: [], vertex: [] },
+        ],
+    }
+    let p: [f64] = [0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0]
+    let axis_samples: Vec<TapeSample> = [
+        TapeSample { i: 0, j: 1, k: 2, a: 1.0, b: 0.0, c: 0.0 },
+        TapeSample { i: 0, j: 1, k: 2, a: 0.0, b: 1.0, c: 0.0 },
+    ]
+    let samples: Vec<Vec<TapeSample>> = [Vec.new<TapeSample>(), axis_samples]
+    let values = read_measures(data, samples, p, [0.5, 0.25, 0.0])
+    assert prop_close(values[0], 1.0, 1e-12)
+    assert prop_close(values[1], 1.0, 1e-12)
+}

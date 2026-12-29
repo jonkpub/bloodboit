@@ -1,0 +1,129 @@
+// Port of tests/dynamics/ankle-mechanics.test.mjs (synthetic)
+namespace humanoit.footloads
+
+priv fn am_close(a: f64, b: f64, tol: f64) -> bool { (a - b).abs() <= tol }
+priv fn am_near(a: f64, b: f64, tol: f64) { assert am_close(a, b, tol) }
+
+priv fn am_contacts() -> Vec<ContactForce> {
+    [ContactForce { p: vec3(0.11, 0.0, 0.0), x: 13.0, y: 320.0 }]
+}
+
+priv fn am_turn(speed: f64) -> LegBalance {
+    let links = segments(70.0, 0.14, 0.4)
+    let times: [f64] = [0.0, 0.02, 0.04]
+    let empty: [ContactForce] = []
+    let finals: Vec<LegBalance> = Vec.new()
+    let state: Option<LegBalance> = Option.None
+    for t in times {
+        let c = (5.0 * t).cos()
+        let s = (5.0 * t).sin()
+        let x = 2.0 + speed * t
+        let next = leg_balance(
+            links,
+            vec3(x, 0.08, 0.0),
+            vec3(x, 0.48, 0.0),
+            vec3(x + 0.14 * c, 0.04, 0.14 * s),
+            empty,
+            9.81,
+            t,
+            Option.Some(Forward { c, s }),
+            state
+        )
+        finals.push(next.clone())
+        state = Option.Some(next)
+    }
+    finals[2].clone()
+}
+
+test "inverse dynamics includes load arm, gravity and acceleration without differentiating a seek" {
+    let links = segments(70.0, 0.14, 0.4)
+    am_near(links.foot.mass, 1.015, 1e-12)
+    am_near(links.shank.mass, 3.255, 1e-12)
+    let f = leg_balance(
+        links, vec3(0.0, 0.08, 0.0), vec3(0.0, 0.48, 0.0), vec3(0.14, 0.08, 0.0),
+        am_contacts(), 9.81, 0.0, Option.None, Option.None
+    )
+    am_near(f.ankle_load.moment, 35.5429995, 1e-4)
+    am_near(f.ankle_load.y, -310.04285, 1e-4)
+    am_near(f.knee_load.moment, 40.7429995, 1e-4)
+    am_near(f.distal.angle, 0.0, 1e-12)
+    am_near(f.proximal.angle, -1.5707963267948966, 1e-12)
+    let second = leg_balance(
+        links, vec3(0.0, 0.08 + 0.04 * 0.04, 0.0), vec3(0.0, 0.48 + 0.04 * 0.04, 0.0),
+        vec3(0.14, 0.08 + 0.04 * 0.04, 0.0), am_contacts(), 9.81, 0.04, Option.None, Option.Some(f)
+    )
+    am_near(second.ankle_load.y, -310.04285, 1e-3)
+    let seek = leg_balance(
+        links, vec3(0.0, 0.08, 0.0), vec3(0.0, 0.48, 0.0), vec3(0.14, 0.08, 0.0),
+        am_contacts(), 9.81, 3.0, Option.None, Option.None
+    )
+    am_near(seek.ankle_load.y, -310.04285, 1e-4)
+}
+
+test "turning the foot does not turn a constant world velocity into acceleration" {
+    let fixed = am_turn(0.0)
+    let moving = am_turn(2.0)
+    am_near(moving.proximal.x, 0.0, 1e-9)
+    assert moving.distal.x.abs() > 1.0
+    am_near(moving.distal.x, fixed.distal.x, 1e-6)
+    am_near(moving.ankle_load.moment, fixed.ankle_load.moment, 1e-6)
+}
+
+test "series forces equilibrate the ankle and co-contraction changes tendon loads" {
+    let units = ankle_units(0.4, 1.0, AnkleOffsets {})
+    assert units.len() == 4
+    am_near(units[0].max, 3116.0, 1e-9)
+    am_near(units[2].tendon, 0.277, 1e-9)
+    assert units[2].posterior && !units[2].biarticular && !units[3].posterior
+    let a = solve_ankle(units, AnkleInput { angle: 0.09, knee: 0.11, moment: 40.0, time: 0.0, brace: 0.0 }, Option.None)?
+    let b = solve_ankle(units, AnkleInput { angle: 0.09, knee: 0.11, moment: 40.0, time: 0.0, brace: 0.55 }, Option.None)?
+    am_near(a.torque, 40.0, 0.01)
+    am_near(b.torque, 40.0, 0.01)
+    assert b.achilles > a.achilles && b.energy > a.energy
+    assert a.input > 0.08 && a.input < 0.09
+    assert a.fibres[0].error < 0.1 && a.fibres[0].extension >= 0.0
+    let over = solve_ankle(units, AnkleInput { angle: 0.0, moment: 1000.0, time: 0.0 }, Option.None)?
+    assert over.residual > 10.0 && over.input > 0.999
+    let knee = solve_ankle(units, AnkleInput {
+        angle: 0.09, knee: 1.3, time: 0.0, command: Option.Some(a.input)
+    }, Option.None)?
+    am_near(knee.fibres[2].force, a.fibres[2].force, 1e-6)
+    assert knee.fibres[0].force < a.fibres[0].force
+}
+
+test "same neural signal drives less rotation against a larger load and stops react" {
+    let units = ankle_units(0.4, 1.0, AnkleOffsets {})
+    let start = solve_ankle(units, AnkleInput { angle: 0.0, time: 0.0, command: Option.Some(0.0) }, Option.None)?
+    let light = start.clone()
+    let j: u64 = 0
+    while j < 60 {
+        light = pedal_step(units, light, PedalInput { dt: 1.0 / 120.0, command: 0.28, load: 25.0 })?
+        assert light.angle >= 0.0 && light.angle <= 0.45
+        j += 1
+    }
+    let heavy = start.clone()
+    let k: u64 = 0
+    while k < 60 {
+        heavy = pedal_step(units, heavy, PedalInput { dt: 1.0 / 120.0, command: 0.28, load: 180.0 })?
+        k += 1
+    }
+    assert light.angle > heavy.angle && heavy.stop > 0.0
+    am_near(light.angle, 0.45, 1e-6)
+    am_near(light.stop, -light.net, 1e-6)
+    let bad = try {
+        let _ = solve_ankle(units, AnkleInput { angle: std.f64.NAN, time: 0.0 }, Option.None)?
+        false
+    } catch {
+        AnkleError.InvalidInput => true,
+        _ => ?
+    }
+    assert bad
+    let bad_step = try {
+        let _ = pedal_step(units, start, PedalInput { dt: 0.0, command: 0.2, load: 10.0 })?
+        false
+    } catch {
+        AnkleError.InvalidStep => true,
+        _ => ?
+    }
+    assert bad_step
+}

@@ -1,0 +1,133 @@
+// Port of src/epic/stance.js
+namespace humanoit.epicshape
+
+priv fn st_close(a: f64, b: f64, tol: f64) -> bool { (a - b).abs() <= tol }
+
+priv fn st_data() -> StanceData {
+    StanceData {
+        joint_names: ["pelvis", "thigh_l", "calf_l"],
+        anchor: [
+            0.04, 0.10, 0.0, 0.10, 0.30, 0.0, -0.08, 0.50, 0.0,
+            0.10, 0.70, 0.0, 0.20, 0.80, 0.0, 0.25, 0.30, 0.0,
+        ],
+    }
+}
+
+priv fn st_rest() -> StanceRest {
+    let positions: Vec<f64> = [
+        0.04, 0.10, 0.0, 0.001, 0.30, 0.0, -0.001, 0.50, 0.0,
+        0.001, 0.70, 0.0, 0.20, 0.80, 0.0, 0.25, 0.30, 0.0,
+    ]
+    let joints: Vec<f64> = [0.0, 1.0, 0.0, 0.09, 0.90, 0.0, 0.09, 0.46, 0.0]
+    let values = Vec.filled<f64>(8, 0.0)
+    values[7] = 110.0
+    StanceRest { positions, joints, values }
+}
+
+priv fn st_angle(entries: [AngleEntry], key: str) -> Vec3 {
+    for entry in entries {
+        if entry.key == key { return entry.value }
+    }
+    Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+}
+
+priv fn st_step_positions(shift: f64) -> Vec<f64> {
+    let positions: Vec<f64> = [
+        0.04, 0.10, 0.0, shift, 0.30, 0.0, -shift, 0.50, 0.0,
+        shift, 0.70, 0.0, 0.20, 0.80, 0.0, 0.25, 0.30, 0.0,
+    ]
+    positions
+}
+
+test "reference angles, narrow vertices and room clamp follow source" {
+    let refs = reference_angles()
+    assert refs.len() == 8
+    assert st_angle(refs, "upperarm_l").y == -4.0
+    assert st_angle(refs, "thigh_l").y == 7.22
+    assert st_angle(refs, "calf_r").y == -10.0
+    assert st_angle(refs, "foot_l").x == -10.0
+    assert st_close(stance_room(110.0), 3.22, 1e-12)
+    assert stance_room(100.0) == 0.0
+    assert stance_room(200.0) == 5.0
+    let data = st_data()
+    let narrow = stance_narrow(data.anchor)
+    assert narrow.len() == 3 && narrow[0] == 3 && narrow[1] == 6 && narrow[2] == 9
+}
+
+test "start plans non-study, clearance-off and custom-angle transitions" {
+    let rest = st_rest()
+    let relaxed = stance_start(rest, "relaxed", StanceOptions {})
+    assert relaxed.done
+    let .Some(req) = relaxed.request else { assert false; return }
+    assert !req.skipped && req.id == "relaxed"
+    assert st_close(st_angle(req.angles, "upperarm_l").y, -4.991, 1e-9)
+    let stride = stance_start(rest, "stride", StanceOptions { amount: .Some(0.5) })
+    let .Some(sreq) = stride.request else { assert false; return }
+    assert st_close(st_angle(sreq.angles, "upperarm_r").y, -2.4955, 1e-9)
+    let neutral = stance_start(rest, "neutral", StanceOptions {})
+    assert neutral.done
+    let .Some(nreq) = neutral.request else { assert false; return }
+    assert nreq.skipped && nreq.id == "neutral"
+    let off = stance_start(rest, "study", StanceOptions { clearance: false })
+    let .Some(oreq) = off.request else { assert false; return }
+    assert off.done && !oreq.skipped && oreq.id == "relaxed"
+    assert st_close(st_angle(oreq.angles, "upperarm_l").y, -6.576, 1e-9)
+    assert st_close(st_angle(oreq.angles, "thigh_l").y, 7.22, 1e-9)
+    let detail = stance_start(rest, "study", StanceOptions {
+        clearance: false, detail_forearm_profile: 10.0,
+    })
+    let .Some(dreq) = detail.request else { assert false; return }
+    assert st_close(st_angle(dreq.angles, "lowerarm_l").z, -4.0, 1e-9)
+    assert st_close(st_angle(dreq.angles, "thigh_r").z, 2.2, 1e-9)
+    let custom: Vec<AngleEntry> = [AngleEntry {
+        key: "thigh_l", value: Vec3 { x: 0.0, y: 2.0, z: 0.0 },
+    }]
+    let edited = stance_start(rest, "study", StanceOptions { clearance: false, angles: custom })
+    let .Some(ereq) = edited.request else { assert false; return }
+    assert st_close(st_angle(ereq.angles, "thigh_l").y, 9.22, 1e-9)
+    assert ereq.manual_angles.len() == 1
+}
+
+test "clearance iteration converges and caps with explicit step transitions" {
+    let data = st_data()
+    let rest = st_rest()
+    let start = stance_start(rest, "study", StanceOptions {})
+    assert !start.done
+    let .Some(req) = start.request else { assert false; return }
+    assert st_close(st_angle(req.angles, "thigh_l").y, 7.22, 1e-9)
+    let r0 = st_step_positions(0.0002)
+    let step0 = stance_clearance_step(data, rest, "study", StanceOptions {}, 0, 0.0, r0)
+    assert !step0.done
+    assert st_close(step0.delta, 4.944427993484821, 1e-6)
+    let .Some(next0) = step0.next else { assert false; return }
+    assert st_close(st_angle(next0.angles, "thigh_l").y, 2.275572006515179, 1e-6)
+    let shift1 = 0.0002 + 0.0008 * step0.delta
+    let r1 = st_step_positions(shift1)
+    let step1 = stance_clearance_step(data, rest, "study", StanceOptions {}, 1, step0.delta, r1)
+    assert step1.done && step1.next is .None && step1.extra == 0.0
+}
+
+test "manual leg edits keep the custom offset until the final request" {
+    let data = st_data()
+    let rest = st_rest()
+    let custom: Vec<AngleEntry> = [AngleEntry {
+        key: "thigh_l", value: Vec3 { x: 0.0, y: 2.0, z: 0.0 },
+    }]
+    let options = StanceOptions { angles: custom }
+    let start = stance_start(rest, "study", options)
+    let .Some(req) = start.request else { assert false; return }
+    assert st_close(st_angle(req.angles, "thigh_l").y, 7.22, 1e-9)
+    assert req.manual_angles.len() == 0
+    let r0 = st_step_positions(0.0002)
+    let step0 = stance_clearance_step(data, rest, "study", options, 0, 0.0, r0)
+    let .Some(next0) = step0.next else { assert false; return }
+    assert st_close(st_angle(next0.angles, "thigh_l").y, 2.275572006515179, 1e-6)
+    assert next0.manual_angles.len() == 0
+    let shift1 = 0.0002 + 0.0008 * step0.delta
+    let r1 = st_step_positions(shift1)
+    let step1 = stance_clearance_step(data, rest, "study", options, 1, step0.delta, r1)
+    assert step1.done
+    let .Some(last) = step1.next else { assert false; return }
+    assert st_close(st_angle(last.angles, "thigh_l").y, 4.275572006515179, 1e-6)
+    assert last.manual_angles.len() == 1
+}

@@ -92,3 +92,17 @@ test('reject invalid geometry, corrupted headers, aliases, masks and truncated r
   aliases.set([-3,0],2)
   assert.throws(()=>unpackLockMotion(aliases))
 })
+
+test('the lock codec rejects non-finite aliases and leaves the destination alone on failure',()=>{
+  const motion=new Float32Array(width*2)
+  const rig={parent:[0,0],parentRepresentatives:[1]}
+  motion[1]=NaN
+  assert.throws(()=>packLockMotion(motion,rig),/Non-finite/)
+  const packet=packLockMotion(motion.fill(0),rig)
+  assert.equal(packet[2],-2)
+  const target=new Float32Array(motion.length).fill(.25)
+  packet[3]=-1
+  assert.throws(()=>unpackLockMotion(packet,target),/Invalid lock motion packet/)
+  assert.ok(target.every(x=>x===.25))
+  assert.throws(()=>packLockMotion(new Float32Array(961*width)),/Invalid lock motion size/)
+})

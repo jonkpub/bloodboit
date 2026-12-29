@@ -1,0 +1,101 @@
+// Port of services/safe-hair-python.mjs
+namespace humanoit.assets
+
+test "hair python target platform and OS eligibility match the source" {
+    let home = "/tmp/Application Support/Humanoit Hair"
+    assert hair_python(home, "darwin") == hair_python(home, "darwin")
+    assert hair_python(home, "darwin").ends_with("/env/.venv/bin/python")
+    assert hair_python(home, "win32").ends_with("/env/.venv/Scripts/python.exe")
+    assert hair_python_unsupported_reason("darwin", "arm64", "23.0.0").is_empty()
+    assert hair_python_unsupported_reason("darwin", "x64", "23.0.0").is_empty()
+    assert hair_python_unsupported_reason("darwin", "arm64", "22.6.0") == "Hair generation requires macOS 14 or later."
+    assert hair_python_unsupported_reason("win32", "x64", "10.0.22631").is_empty()
+    assert hair_python_unsupported_reason("win32", "x64", "6.3.9600") == "Hair generation requires Windows 10 or later."
+    assert !hair_python_unsupported_reason("win32", "arm64", "10.0.22000").is_empty()
+    assert !hair_python_unsupported_reason("linux", "x64", "6.1").is_empty()
+    assert hair_python_supported("darwin", "arm64", "23.0.0")
+    assert hair_python_download_bytes("darwin", "arm64") == 365000000
+    assert hair_python_download_bytes("darwin", "x64") == 550000000
+    assert hair_python_download_bytes("win32", "x64") == 3020000000
+    assert hair_python_download_bytes("linux", "x64") == 0
+}
+
+test "hair python CUDA detection requires driver and architecture" {
+    assert supports_hair_cuda("572.61, 7.5")
+    assert supports_hair_cuda("591.44, 12.0\r\n591.44, 8.6\r\n")
+    assert supports_hair_cuda(" 591.44, 8.6 \n")
+    assert !supports_hair_cuda("")
+    assert !supports_hair_cuda("N/A")
+    assert !supports_hair_cuda("572.60, 8.6")
+    assert !supports_hair_cuda("591.44, 6.1")
+    assert !supports_hair_cuda("591.44, 6.1\n591.44, 8.9")
+    assert !supports_hair_cuda("591.44, N/A")
+    assert !supports_hair_cuda("591.44")
+    assert hair_python_cuda_probe(.Some("572.61, 7.5"), false)
+    assert !hair_python_cuda_probe(.Some("572.61, 7.5"), true)
+    assert !hair_python_cuda_probe(.None, false)
+    let exec = hair_python_cuda_exec()
+    assert exec.program == "nvidia-smi.exe"
+    assert exec.args.len() == 2
+    assert exec.timeout_ms == 5000 && exec.windows_hide
+}
+
+test "hair python revision pins platform wheels and locks" {
+    let mac = hair_python_revision("darwin", "arm64") ?? HairPythonRevision {
+        version: "", python_version: "", target: HairPythonTarget { archive: "", size: 0, sha256: "", wheels: "", download: 0 }, locks: [],
+    }
+    assert mac.version == "0.12.23" && mac.python_version == "3.12.15"
+    assert mac.target.archive == "uv-aarch64-apple-darwin.tar.gz"
+    assert mac.target.download == 365000000
+    assert mac.locks.len() == 1
+    assert mac.locks[0] == HAIR_PY_LOCK_ARM64
+    let win = hair_python_revision("win32", "x64") ?? mac
+    assert win.locks.len() == 2
+    assert win.locks[0] == HAIR_PY_LOCK_WIN_X64 && win.locks[1] == HAIR_PY_LOCK_WIN_CUDA
+    assert hair_python_revision("linux", "x64") is .None
+    assert hair_python_lock_hash("") == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    assert hair_python_lock_hash("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+}
+
+test "hair python Windows libraries and install plans select the CUDA wheel only when supported" {
+    let copies = hair_python_windows_library_copies("/h/env/.venv")
+    assert copies.len() == 8
+    assert copies[0].0 == "/h/env/.venv/Scripts/msvcp140.dll"
+    assert copies[0].1 == "/h/env/.venv/Library/bin/msvcp140.dll"
+    assert copies[7].0.ends_with("/vcruntime140_threads.dll")
+    let win_plan = hair_python_plan("/h", "win32", "x64", true) ?? HairPythonPlan {
+        python: "", lock: "", requirements: "", message: "", windows_libraries: [], backend_args: [],
+    }
+    assert win_plan.lock == "windows-cuda"
+    assert win_plan.message == "Installing NVIDIA CUDA and local hair packages"
+    assert win_plan.requirements == "services/hair-python/windows-cuda.txt"
+    assert win_plan.windows_libraries.len() == 8
+    assert win_plan.backend_args[0] == "-IBu" && win_plan.backend_args[1] == "-c"
+    assert win_plan.backend_args[2] == HAIR_PY_BACKEND_CODE
+    let mac_plan = hair_python_plan("/h", "darwin", "arm64", true) ?? win_plan
+    assert mac_plan.lock == "macos-arm64"
+    assert mac_plan.windows_libraries.len() == 0
+    let plain_plan = hair_python_plan("/h", "win32", "x64", false) ?? win_plan
+    assert plain_plan.lock == "windows-x64"
+    assert plain_plan.message == "Installing local hair packages"
+    assert hair_python_parse_backend("cuda\n") == .Some("cuda")
+    assert hair_python_parse_backend(" metal ") == .Some("metal")
+    assert hair_python_parse_backend("cpu") == .Some("cpu")
+    assert hair_python_parse_backend("directml") is .None
+}
+
+test "hair python request JSON supports eligibility, CUDA, revision and plan" {
+    let support = request("hair_python.supported", "{\"platform\":\"darwin\",\"arch\":\"arm64\",\"os\":\"22.6.0\"}") ?? ""
+    assert !(std.json.Cursor.new(support).field("supported")?.as_bool()?)
+    assert std.json.Cursor.new(support).field("reason")?.as_str()? == "Hair generation requires macOS 14 or later."
+    let cuda = request("hair_python.cuda", "{\"output\":\"591.44, 8.6\\n\"}") ?? ""
+    assert std.json.Cursor.new(cuda).field("supported")?.as_bool()?
+    let rev = request("hair_python.revision", "{\"platform\":\"win32\",\"arch\":\"x64\"}") ?? ""
+    assert std.json.Cursor.new(rev).field("target")?.field("wheels")?.as_str()? == "windows-x64"
+    assert std.json.Cursor.new(rev).field("locks")?.index(1)?.as_str()? == HAIR_PY_LOCK_WIN_CUDA
+    let plan = request("hair_python.plan", "{\"home\":\"/h\",\"platform\":\"win32\",\"arch\":\"x64\",\"cuda\":true}") ?? ""
+    assert std.json.Cursor.new(plan).field("lock")?.as_str()? == "windows-cuda"
+    assert request("hair_python.supported", "{} {}").is_none()
+    assert request("hair_python.revision", "{\"platform\":\"linux\",\"arch\":\"x64\"}").is_none()
+    assert request("hair_python.plan", "{\"home\":\"\",\"platform\":\"win32\",\"arch\":\"x64\"}").is_none()
+}

@@ -1,0 +1,143 @@
+// Port of src/automation/files.js
+namespace humanoit.autofiles
+
+priv fn ft_rows(count: u64) -> Vec<ProjectRow> {
+    let rows = Vec.new<ProjectRow>()
+    for i in 0..count {
+        let number = 100 + i
+        rows.push(ProjectRow { file: "P${number}.humanoit" })
+    }
+    rows
+}
+
+test "project pages sort, slice and report next offset" {
+    let page = list_project_page(ft_rows(101), 0, .None)
+    assert page.files.len() == 100
+    assert page.files[0] == "P100.humanoit" && page.files[99] == "P199.humanoit"
+    assert page.next_offset == .Some(100)
+    let second = list_project_page(ft_rows(101), 100, .Some("P100.humanoit"))
+    assert second.files == ["P200.humanoit"]
+    assert second.next_offset is .None
+    assert second.current == .Some("P100.humanoit")
+    let empty = list_project_page(ft_rows(5), 99, .None)
+    assert empty.files.is_empty() && empty.next_offset is .None
+    assert current_project("f", .Some("Copy.humanoit"), "f") == .Some("Copy.humanoit")
+    assert current_project("other", .Some("Copy.humanoit"), "f") is .None
+}
+
+priv fn ft_plan_error(name: Option<str>, expected: Option<str>, mode: Option<SaveMode>, current: Option<str>, versioned: bool) -> str {
+    try {
+        let _ = plan_save(name, expected, mode, current, versioned)?
+        ""
+    } catch {
+        FileFailure { message, .. } => message
+    }
+}
+
+test "save planning checks active project, name and mode before host IO" {
+    assert ft_plan_error(.None, .Some("Other.humanoit"), .None, .Some("Working.humanoit"), true) == "The active project changed. Nothing was saved. Verify the working copy with humanoit_list_projects."
+    assert ft_plan_error(.None, .None, .None, .None, true) == "Supply a new name to save this document as a .humanoit project."
+    assert ft_plan_error(.None, .None, .None, .Some("Draft.forma"), true) == "Supply a new name to save this document as a .humanoit project."
+    assert ft_plan_error(.Some("New"), .None, .Some(.Autosave), .Some("Working.humanoit"), true) == "Verify the active working file and save mode."
+    assert ft_plan_error(.Some("New"), .Some("Working.humanoit"), .Some(.Autosave), .Some("Working.humanoit"), true) == "Verify the active working file and save mode."
+    let auto = plan_save(.None, .Some("Working.humanoit"), .Some(.Autosave), .Some("Working.humanoit"), true)?
+    assert auto.action == .QueueAutosave && auto.expected_file == "Working.humanoit"
+    let checkpoint = plan_save(.Some("Copy"), .Some("Working.humanoit"), .Some(.Checkpoint), .Some("Working.humanoit"), true)?
+    assert checkpoint.action == .Checkpoint && checkpoint.name == .Some("Copy")
+    let in_place = plan_save(.None, .None, .None, .Some("Working.humanoit"), true)?
+    assert in_place.action == .Save
+}
+
+test "save completion maps conflicts and host failures by mode" {
+    let plan = SavePlan { action: .QueueAutosave, name: .None, expected_file: "Working.humanoit" }
+    let ok = finish_save(plan, HostSaveOutcome { conflict: false, failed: false, status: "queued", current_after: .None })?
+    assert ok.file == .Some("Working.humanoit") && ok.status == .Some("queued")
+    let conflict = try {
+        let _ = finish_save(plan, HostSaveOutcome { conflict: true, failed: false, status: "", current_after: .None })?
+        ""
+    } catch {
+        FileFailure { message, .. } => message
+    }
+    assert conflict == "That name is taken or the file changed on disk. Save As with a new name."
+    let autosave_fail = try {
+        let _ = finish_save(plan, HostSaveOutcome { conflict: false, failed: true, status: "", current_after: .None })?
+        ""
+    } catch {
+        FileFailure { message, .. } => message
+    }
+    assert autosave_fail == "Autosave could not be verified. Check the working file and flush before continuing."
+    let flush_plan = SavePlan { action: .Flush, name: .None, expected_file: "Working.humanoit" }
+    let flushed = finish_save(flush_plan, HostSaveOutcome { conflict: false, failed: false, status: "", current_after: .None })?
+    assert flushed.file == .Some("Working.humanoit") && flushed.status == .Some("saved")
+    let checkpoint = SavePlan { action: .Checkpoint, name: .Some("Copy"), expected_file: "Working.humanoit" }
+    let copied = finish_save(checkpoint, HostSaveOutcome { conflict: false, failed: false, status: "", current_after: .None })?
+    assert copied.file == .Some("Copy.humanoit") && copied.status == .Some("saved")
+    let saved = SavePlan { action: .Save, name: .None, expected_file: "" }
+    let result = finish_save(saved, HostSaveOutcome { conflict: false, failed: false, status: "", current_after: .Some("New.humanoit") })?
+    assert result.file == .Some("New.humanoit") && result.status is .None
+    let refused = try {
+        let _ = verify_open(false, "A.humanoit", .Some("A.humanoit"))?
+        ""
+    } catch {
+        FileFailure { message, .. } => message
+    }
+    assert refused == "Could not open this file. Check the project list and any editor warnings."
+}
+
+test "export preconditions, names and result layout" {
+    let terms_err = try {
+        export_precheck(true, .Rigged, false, ["Character package terms", "Portrait hair terms"])?
+        ""
+    } catch {
+        FileFailure { message, .. } => message
+    }
+    assert terms_err == "Accept the Character package terms and Portrait hair terms in the editor, then retry."
+    let preset_err = try {
+        export_precheck(false, .Game, false, [])?
+        ""
+    } catch {
+        FileFailure { message, .. } => message
+    }
+    assert preset_err == "This character supports the rigged preset only."
+    let rig_err = try {
+        export_precheck(true, .Animation, false, [])?
+        ""
+    } catch {
+        FileFailure { message, .. } => message
+    }
+    assert rig_err == "Build the animation rig in Pose → Rigging first."
+    assert resolve_export_name(.Some("hero"), "suggested.glb") == "hero.glb"
+    assert resolve_export_name(.None, "suggested.glb") == "suggested.glb"
+    let bad_name = try {
+        validate_export_file("hero.obj")?
+        ""
+    } catch {
+        FileFailure { message, .. } => message
+    }
+    assert bad_name == "Supply a valid export name."
+    let _ = validate_export_file("hero.glb")?
+    let json = export_result("test.glb", 48, .Game, 1024, .Some("none"), .Some("shell"), .None)
+    let c = std.json.Cursor.new(std.json.encode(json))
+    assert c.field("file")?.as_str()? == "test.glb"
+    assert c.field("bytes")?.as_u64()? == 48
+    assert c.field("preset")?.as_str()? == "game"
+    assert c.field("textures")?.as_str()? == "none"
+    assert c.get_field("textureSize")? is .None
+    assert c.field("hair")?.as_str()? == "shell"
+    assert map_export_status(409) == .ExportConflict && map_export_status(413) == .ExportTooLarge
+    let exported = try {
+        finish_export(.Success, json)?
+    } catch {
+        FileFailure { .. } => std.json.Value.Null
+    }
+    assert exported.is_object()
+    let failure = export_outcome_failure(.Conflict) ?? FileFailure { kind: .SaveFailed, message: "" }
+    assert failure.message == "Choose a new export name. Existing files are never replaced."
+    let fitted = try {
+        require_fitted_face(true, true, true)?
+        true
+    } catch {
+        FileFailure { .. } => false
+    }
+    assert fitted
+}

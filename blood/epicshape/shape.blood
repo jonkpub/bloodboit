@@ -1,0 +1,420 @@
+// Port of src/epic/shape.js
+namespace humanoit.epicshape
+
+pub enum ShapeError {
+    InvalidDimensions
+    InvalidInput
+    MissingTapeSamples
+}
+
+@derive(std.Json)
+pub struct StudentLayer {
+    pub rows: u64
+    pub cols: u64
+    pub rank: u64
+    pub encoder: Vec<f64>
+    pub decoder: Vec<f64>
+    pub bias: Option<Vec<f64>> = .None
+    pub reference: Option<Vec<f64>> = .None
+    pub center: Option<Vec<f64>> = .None
+    pub vertices: Vec<u32> = []
+}
+
+@derive(std.Json)
+pub struct JointWeight {
+    pub joint: u64
+    pub weight: f64
+}
+
+@derive(std.Json)
+pub struct DependentJoint {
+    pub joint: u64
+    pub sources: Vec<JointWeight>
+}
+
+@derive(std.Json)
+pub struct SurfaceBinding {
+    pub mode: u8
+    pub v: u64
+    pub a: u64 = 0
+    pub b: u64 = 0
+    pub u: f64 = 0.0
+    pub w: f64 = 0.0
+    pub joint: u64
+}
+
+@derive(std.Json)
+pub struct ShapeData {
+    pub base: Vec<f64>
+    pub basis: Vec<f64>
+    pub basis_offsets: Vec<u32>
+    pub basis_ids: Vec<u32>
+    pub student: Option<Vec<StudentLayer>> = .None
+    pub origin_raw: bool = false
+    pub joint_base: Vec<f64> = []
+    pub joint_basis: Vec<f64> = []
+    pub shape_count: u64 = 0
+    pub joint_predictor: Option<StudentLayer> = .None
+    pub joint_names: Vec<str> = []
+    pub triangles: Vec<u32> = []
+    pub dependent: Vec<DependentJoint> = []
+    pub surface: Vec<SurfaceBinding> = []
+    pub contours: Vec<ContourDef> = []
+    pub raw_names: Vec<str> = []
+    pub global_basis: Vec<f64> = []
+    pub global_count: u64 = 0
+    pub joint_rotation: Vec<f64> = []
+}
+
+@derive(std.Json)
+pub struct ShapeSolved {
+    pub x: Vec<f64> = []
+    pub raw: Vec<f64>
+    pub samples: Option<Vec<Vec<TapeSample>>> = .None
+    pub values: Option<Vec<f64>> = .None
+}
+
+@derive(std.Json)
+pub struct ShapeEvalResult {
+    pub positions: Vec<f64>
+    pub joints: Vec<f64>
+    pub rotations: Vec<f64>
+    pub globals: Vec<f64>
+    pub x: Vec<f64>
+    pub raw: Vec<f64>
+    pub normals: Vec<f64>
+    pub samples: Vec<Vec<TapeSample>>
+    pub values: Vec<f64>
+    pub stature: f64
+}
+
+priv fn shape_f32(x: f64) -> f64 {
+    x.to_f32().to_f64()
+}
+
+priv fn shape_safe(xs: [f64], i: u64) -> f64 {
+    if i < xs.len() { xs[i] } else { std.f64.NAN }
+}
+
+priv fn shape_safe_u32(xs: [u32], i: u64) -> u32 {
+    if i < xs.len() { xs[i] } else { 0 }
+}
+
+priv fn morph_shape(data: ShapeData, raw: [f64]) -> Vec<f64> {
+    let rest = data.base
+    let starts = data.basis_offsets
+    let channels = data.basis_ids
+    let vectors = data.basis
+    let destination = Vec.filled<f64>(rest.len(), 0.0)
+    if starts.len() < 2 { return destination }
+    let i: u64 = 0
+    while i + 1 < starts.len() {
+        let base = 3 * i
+        let x = 0.0
+        let y = 0.0
+        let z = 0.0
+        let j: u64 = starts[i].to_u64()
+        let end: u64 = starts[i + 1].to_u64()
+        while j < end {
+            let channel = shape_safe_u32(channels, j).to_u64()
+            let weight = shape_safe(raw, channel)
+            let offset = 3 * j
+            x = shape_f32(x + shape_f32(weight * shape_safe(vectors, offset)))
+            y = shape_f32(y + shape_f32(weight * shape_safe(vectors, offset + 1)))
+            z = shape_f32(z + shape_f32(weight * shape_safe(vectors, offset + 2)))
+            j += 1
+        }
+        if base < destination.len() {
+            destination[base] = shape_f32(shape_safe(rest, base) + x)
+        }
+        if base + 1 < destination.len() {
+            destination[base + 1] = shape_f32(shape_safe(rest, base + 1) + y)
+        }
+        if base + 2 < destination.len() {
+            destination[base + 2] = shape_f32(shape_safe(rest, base + 2) + z)
+        }
+        i += 1
+    }
+    destination
+}
+
+pub fn predict_layer(layer: StudentLayer, controls: [f64], derivative: bool) -> Result<Vec<f64>, ShapeError> {
+    if controls.len() != layer.cols || layer.rows > 100_000_000 {
+        return .Err(ShapeError.InvalidDimensions)
+    }
+    // Division keeps untrusted row and rank products out of the overflow path.
+    if layer.rank != 0 && (layer.cols > layer.encoder.len() / layer.rank ||
+        layer.rows > layer.decoder.len() / layer.rank) {
+        return .Err(ShapeError.InvalidDimensions)
+    }
+    if layer.rows == 0 { return .Ok([]) }
+    let out = Vec.filled<f64>(layer.rows, 0.0)
+    if !derivative && layer.reference is .Some(refr) {
+        for i in 0..out.len() { out[i] = if i < refr.len() { refr[i] } else { std.f64.NAN } }
+    } else if !derivative && layer.bias is .Some(bias) {
+        for i in 0..out.len() { out[i] = if i < bias.len() { bias[i] } else { std.f64.NAN } }
+    }
+    let rank = layer.rank
+    let cols = layer.cols
+    let rows = layer.rows
+    for k in 0..rank {
+        let feature = 0.0
+        for j in 0..cols {
+            let control = if !derivative && layer.center is .Some(center) {
+                controls[j] - (if j < center.len() { center[j] } else { std.f64.NAN })
+            } else {
+                controls[j]
+            }
+            feature += control * layer.encoder[j * rank + k]
+        }
+        if feature == 0.0 { continue }
+        for i in 0..rows {
+            out[i] += layer.decoder[k * rows + i] * feature
+        }
+    }
+    .Ok(out)
+}
+
+priv fn predict_surface(data: ShapeData, raw: [f64]) -> Result<Vec<f64>, ShapeError> {
+    let out = Vec.filled<f64>(data.base.len(), 0.0)
+    let layers = match data.student {
+        .Some(list) => list,
+        .None => return .Ok(out),
+    }
+    let first_has_bias = if layers.len() > 0 { layers[0].bias is .Some(_) } else { false }
+    if !first_has_bias && !data.origin_raw {
+        for i in 0..out.len() { out[i] = shape_f32(shape_safe(data.base, i)) }
+    }
+    for layer in layers {
+        let vertices = layer.vertices
+        if vertices.len() == 0 { continue }
+        let first_vertex = vertices[0].to_u64()
+        let start = if first_vertex < data.basis_offsets.len() {
+            data.basis_offsets[first_vertex].to_u64()
+        } else {
+            0
+        }
+        let x = Vec.filled<f64>(layer.cols, 0.0)
+        for j in 0..layer.cols {
+            let id = shape_safe_u32(data.basis_ids, start + j).to_u64()
+            x[j] = shape_safe(raw, id)
+        }
+        let y = predict_layer(layer, x, false)?
+        let absolute = layer.bias is .Some(_) || layer.reference is .Some(_)
+        for i in 0..vertices.len() {
+            let v = 3 * vertices[i].to_u64()
+            for k in 0..3 {
+                if v + k < out.len() {
+                    let value = shape_safe(y, 3 * i + k)
+                    out[v + k] = if absolute {
+                        shape_f32(value)
+                    } else {
+                        shape_f32(out[v + k] + value)
+                    }
+                }
+            }
+        }
+    }
+    .Ok(out)
+}
+
+pub fn deform(data: ShapeData, raw: [f64]) -> Result<Vec<f64>, ShapeError> {
+    if data.student is .Some(_) {
+        predict_surface(data, raw)
+    } else {
+        .Ok(morph_shape(data, raw))
+    }
+}
+
+priv fn surface_coordinate(positions: [f64], binding: SurfaceBinding, axis: u64) -> f64 {
+    if binding.mode == 0 {
+        shape_safe(positions, 3 * binding.v + axis)
+    } else {
+        let x = shape_safe(positions, 3 * binding.v + axis)
+        let a = shape_safe(positions, 3 * binding.a + axis)
+        let b = shape_safe(positions, 3 * binding.b + axis)
+        x + binding.u * (a - x) + binding.w * (b - x)
+    }
+}
+
+pub fn update_helpers(data: ShapeData, positions: [f64], mut joints: [f64], f32_steps: bool) {
+    let prev = Vec.filled<f64>(joints.len(), 0.0)
+    for i in 0..joints.len() { prev[i] = joints[i] }
+    let rnd = if f32_steps { true } else { false }
+    for dep in data.dependent {
+        for c in 0..3 {
+            let v = 0.0
+            for src in dep.sources {
+                let product = prev[3 * src.joint + c] * src.weight
+                let term = if rnd { shape_f32(product) } else { product }
+                let sum = v + term
+                v = if rnd { shape_f32(sum) } else { sum }
+            }
+            let idx = 3 * dep.joint + c
+            if idx < joints.len() { joints[idx] = shape_f32(v) }
+        }
+    }
+    for binding in data.surface {
+        for k in 0..3 {
+            let idx = 3 * binding.joint + k
+            if idx < joints.len() {
+                joints[idx] = shape_f32(surface_coordinate(positions, binding, k))
+            }
+        }
+    }
+}
+
+priv fn estimate_joints(data: ShapeData, p: [f64], raw: [f64]) -> Result<Vec<f64>, ShapeError> {
+    let joints = Vec.filled<f64>(data.joint_base.len(), 0.0)
+    if data.joint_predictor is .Some(predictor) {
+        if data.shape_count > raw.len() || predictor.cols != raw.len() - data.shape_count ||
+            predictor.rows != joints.len() {
+            return .Err(ShapeError.InvalidDimensions)
+        }
+        let input = Vec.filled<f64>(predictor.cols, 0.0)
+        for j in 0..predictor.cols {
+            input[j] = shape_safe(raw, data.shape_count + j)
+        }
+        let predicted = predict_layer(predictor, input, false)?
+        if predicted.len() != joints.len() { return .Err(ShapeError.InvalidDimensions) }
+        for i in 0..joints.len() { joints[i] = shape_f32(predicted[i]) }
+    } else {
+        let q = 0
+        for i in 0..joints.len() {
+            let v = shape_safe(data.joint_base, i)
+            let j = data.shape_count
+            while j < raw.len() {
+                v += shape_safe(data.joint_basis, q) * raw[j]
+                q += 1
+                j += 1
+            }
+            joints[i] = shape_f32(v)
+        }
+    }
+    update_helpers(data, p, mut joints, false)
+    .Ok(joints)
+}
+
+priv fn cholesky(mut a: [f64], mut b: [f64], n: u64) -> Vec<f64> {
+    if n == 0 { return b.to_vec() }
+    for i in 0..n {
+        let ii = i * n
+        for j in 0..=i {
+            let s = a[ii + j]
+            for k in 0..j { s -= a[ii + k] * a[j * n + k] }
+            if i == j {
+                let clamped = if s.is_nan() { s } else if s < 1e-15 { 1e-15 } else { s }
+                a[ii + j] = clamped.sqrt()
+            } else {
+                a[ii + j] = s / a[j * n + j]
+            }
+        }
+        for j in 0..i { b[i] -= a[ii + j] * b[j] }
+        b[i] /= a[ii + i]
+    }
+    let i = n
+    while i > 0 {
+        i -= 1
+        let j = i + 1
+        while j < n {
+            b[i] -= a[j * n + i] * b[j]
+            j += 1
+        }
+        b[i] /= a[i * n + i]
+    }
+    b.to_vec()
+}
+
+pub fn global_for(data: ShapeData, raw: [f64]) -> Vec<f64> {
+    let g = data.global_count
+    let gram = Vec.filled<f64>(g * g, 0.0)
+    let rows = data.raw_names.len()
+    for row in 0..rows {
+        for i in 0..g {
+            for j in 0..=i {
+                let idx = i * g + j
+                gram[idx] += shape_safe(data.global_basis, row * g + i) *
+                    shape_safe(data.global_basis, row * g + j)
+            }
+        }
+    }
+    let proj = Vec.filled<f64>(g, 0.0)
+    for i in 0..raw.len() {
+        for gi in 0..g {
+            proj[gi] += shape_safe(data.global_basis, i * g + gi) * raw[i]
+        }
+    }
+    cholesky(mut gram, mut proj, g)
+}
+
+priv fn metric(mut p: [f64], floor: f64, start: u64) {
+    let k: u64 = start
+    while k + 2 < p.len() {
+        p[k] = shape_f32(p[k] * 0.01)
+        p[k + 1] = shape_f32((p[k + 1] - floor) * 0.01)
+        p[k + 2] = shape_f32(p[k + 2] * 0.01)
+        k += 3
+    }
+}
+
+pub fn evaluate_shape(data: ShapeData, solved: ShapeSolved) -> Result<ShapeEvalResult, ShapeError> {
+    let positions = deform(data, solved.raw)?
+    let joints = estimate_joints(data, positions, solved.raw)?
+    let floor = if data.contours.len() > 0 && data.contours[0].vertex.len() > 0 {
+        let idx = 3 * data.contours[0].vertex[0].to_u64() + 1
+        if idx < positions.len() { positions[idx] } else { return .Err(ShapeError.InvalidInput) }
+    } else {
+        return .Err(ShapeError.InvalidInput)
+    }
+    for k in 0..positions.len() / 3 {
+        positions[3 * k + 1] = shape_f32(positions[3 * k + 1] - floor)
+    }
+    let n = epicshape_normals(positions, data.triangles)
+    let samples = match solved.samples {
+        .Some(v) => v.clone(),
+        .None => {
+            let all_semantic = true
+            for c in data.contours {
+                if c.kind != .Semantic { all_semantic = false }
+            }
+            if data.contours.len() == 0 || all_semantic {
+                let list = Vec.new<Vec<TapeSample>>()
+                for _ in 0..data.contours.len() { list.push(Vec.new<TapeSample>()) }
+                list
+            } else {
+                return .Err(ShapeError.MissingTapeSamples)
+            }
+        }
+    }
+    let values = match solved.values {
+        .Some(v) => v.clone(),
+        .None => {
+            let measure_data = ProportionData {
+                joint_names: data.joint_names.clone(),
+                anchor: Vec.new<f64>(),
+                joint_base: .None,
+                triangles: data.triangles.clone(),
+                contours: data.contours.clone(),
+            }
+            read_measures(measure_data, samples.clone(), positions, solved.raw)
+        }
+    }
+    let extent = epicshape_extent_y(positions)
+    let bottom = extent.0
+    let top = extent.1
+    metric(mut positions, 0.0, 0)
+    metric(mut joints, floor, 3)
+    let globals = global_for(data, solved.raw)
+    .Ok(ShapeEvalResult {
+        positions,
+        joints,
+        rotations: data.joint_rotation.clone(),
+        globals,
+        x: solved.x.clone(),
+        raw: solved.raw.clone(),
+        normals: n,
+        samples,
+        values,
+        stature: top - bottom,
+    })
+}

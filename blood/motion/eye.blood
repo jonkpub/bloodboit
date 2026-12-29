@@ -1,0 +1,290 @@
+// Shared gaze, eyelid and pupil clock for clips, routines and editor previews.
+namespace humanoit.motion
+
+priv struct Lcg {
+    seed: u32
+}
+
+priv fn lcg_new(seed: u32) -> Lcg { Lcg { seed: seed } }
+
+priv fn lcg_next(mut r: Lcg) -> f64 {
+    let v = (r.seed.to_u64() * 1664525 + 1013904223) & 4294967295
+    r.seed = v.to_u32()
+    r.seed.to_f64() / 4294967296.0
+}
+
+pub struct EyeCue {
+    pub x: f64
+    pub y: f64
+    pub blink: f64
+    pub squeeze: f64
+    pub pupil: f64
+}
+
+pub struct EyeMotion {
+    aim: Lcg
+    lids: Lcg
+    phase: f64
+    t: f64
+    glance: f64
+    next_micro: f64
+    look_away: bool
+    blink_at: f64
+    x: f64
+    y: f64
+    from_x: f64
+    from_y: f64
+    to_x: f64
+    to_y: f64
+    start: f64
+    duration: f64
+    micro_x: f64
+    micro_y: f64
+    amplitude: f64
+    speed: f64
+    repeat_blink: bool
+    blink_end: f64
+    cursor: bool
+}
+
+pub fn eye_motion_new(seed: u32) -> EyeMotion {
+    let aim = lcg_new(seed)
+    let lids = lcg_new(seed ^ 0xa45ce7)
+    let phase = lcg_next(mut aim) * 6.28
+    let blink_at = 1.7 + lcg_next(mut lids) * 0.65
+    EyeMotion {
+        aim: aim
+        lids: lids
+        phase: phase
+        t: 0.0
+        glance: 0.52
+        next_micro: 0.26
+        look_away: false
+        blink_at: blink_at
+        x: 0.0
+        y: 0.0
+        from_x: 0.0
+        from_y: 0.0
+        to_x: 0.0
+        to_y: 0.0
+        start: 0.0
+        duration: 0.09
+        micro_x: 0.0
+        micro_y: 0.0
+        amplitude: 1.0
+        speed: 1.0
+        repeat_blink: false
+        blink_end: 0.0
+        cursor: false
+    }
+}
+
+priv fn eye_shift(mut m: EyeMotion, u: f64, v: f64) {
+    m.from_x = m.x
+    m.from_y = m.y
+    m.to_x = u
+    m.to_y = v
+    m.start = m.t
+    let dx = u - m.x
+    let dy = v - m.y
+    m.duration = 0.061 + 0.123 * (dx * dx + dy * dy).sqrt().sqrt()
+}
+
+pub fn EyeMotion.step(mut m: EyeMotion, dt: f64, pointer: Option<(f64, f64)>) -> EyeCue {
+    m.t += dt
+    if pointer is .Some(point) {
+        let dx = m.to_x - point.0
+        let dy = m.to_y - point.1
+        if !m.cursor || ((dx * dx + dy * dy).sqrt() > 0.07 && m.t > m.start + m.duration + 0.04) {
+            eye_shift(mut m, point.0, point.1)
+        } else if m.t > m.start + m.duration {
+            let k = 1.0 - (-dt * 14.0).exp()
+            m.to_x = lerp(m.to_x, point.0, k)
+            m.to_y = lerp(m.to_y, point.1, k)
+        }
+        m.cursor = true
+    } else if m.cursor || m.t >= m.glance {
+        let away = !m.cursor && (!m.look_away || lcg_next(mut m.aim) < 0.18)
+        m.look_away = away
+        m.cursor = false
+        if m.look_away {
+            let sign = if lcg_next(mut m.aim) < 0.5 { -1.0 } else { 1.0 }
+            let sx = sign * (0.135 + lcg_next(mut m.aim) * 0.245)
+            let sy = lcg_next(mut m.aim) * 0.3 - 0.19
+            eye_shift(mut m, sx, sy)
+            m.glance = m.t + 0.48 + 0.79 * lcg_next(mut m.aim)
+        } else {
+            let sx = (lcg_next(mut m.aim) - 0.5) * 0.058
+            let sy = (lcg_next(mut m.aim) - 0.5) * 0.042
+            eye_shift(mut m, sx, sy)
+            m.glance = m.t + 1.08 + 1.85 * lcg_next(mut m.aim)
+        }
+    }
+    let a = smooth_ab(m.start, m.start + m.duration, m.t)
+    m.x = lerp(m.from_x, m.to_x, a)
+    m.y = lerp(m.from_y, m.to_y, a)
+    if m.t >= m.next_micro {
+        m.micro_x = (lcg_next(mut m.aim) - 0.5) * 0.031
+        m.micro_y = (lcg_next(mut m.aim) - 0.5) * 0.024
+        m.next_micro = m.t + 0.27 + lcg_next(mut m.aim) * 0.76
+    }
+    let attenuation = (-dt * 2.6).exp()
+    m.micro_x *= attenuation
+    m.micro_y *= attenuation
+    if m.t >= m.blink_at {
+        let double = !m.repeat_blink && lcg_next(mut m.lids) < 0.11
+        m.speed = 0.88 + 0.25 * lcg_next(mut m.lids)
+        if m.blink_end > 0.0 && !m.repeat_blink && lcg_next(mut m.lids) < 0.13 {
+            m.amplitude = 0.56 + 0.24 * lcg_next(mut m.lids)
+        } else {
+            m.amplitude = 1.0
+        }
+        m.blink_end = m.blink_at + 0.39 * m.speed
+        if double {
+            m.blink_at = m.blink_end + (0.105 + 0.12 * lcg_next(mut m.lids))
+        } else {
+            m.blink_at = m.blink_end + (1.63 + 2.42 * lcg_next(mut m.lids) + 2.13 * lcg_next(mut m.lids))
+        }
+        m.repeat_blink = double
+    }
+    let phase_time = (m.t - m.blink_end) / m.speed + 0.39
+    let b = if phase_time > 0.131 && phase_time - dt / m.speed < 0.098 { 0.131 } else { phase_time }
+    let blink = m.amplitude * smooth_ab(0.0, 0.098, b) *
+        sat(1.0 - 0.91 * smooth_ab(0.131, 0.302, b) - 0.09 * smooth_ab(0.215, 0.39, b))
+    let squeeze = m.amplitude * smooth_ab(0.022, 0.124, b) * (1.0 - smooth_ab(0.15, 0.39, b))
+    let ox = m.x + m.micro_x + 0.0037 * (m.t * 3.2 + m.phase).sin() + 0.0022 * (6.7 * m.t).sin()
+    let oy = m.y + m.micro_y + 0.0031 * (m.t * 4.7).sin() + 0.002 * (m.t * 2.3 + m.phase).cos()
+    let pupil = 0.011 * (2.35 * m.t + m.phase).sin() + 0.005 * (4.85 * m.t).sin()
+        + 0.008 * sat(m.x.abs() * 3.0)
+    EyeCue { x: ox, y: oy, blink, squeeze, pupil }
+}
+
+// A missing binding leaves the authored pose intact. Pair up the signed
+// left/right and up/down controls before moving either side of a channel.
+pub const EYE_BINDINGS: u64 = 24
+pub const EYE_MISSING: u32 = 0xffffffff
+
+pub fn eye_bindings(names: [str]) -> Vec<u32> {
+    let out = Vec.with_capacity<u32>(EYE_BINDINGS)
+    for side in ["L", "R"] {
+        for control in ["LookLeft", "LookRight", "LookDown", "LookUp", "Blink", "Widen", "Relax",
+                       "LowerLidUp", "CheekRaise", "SquintInner", "UpperLidUp", "LowerLidDown"] {
+            let full = "eye${control}${side}"
+            let index = for i in 0..names.len() {
+                if names[i] == full && i < EYE_MISSING.to_u64() { break i.to_u32() }
+            } else { EYE_MISSING }
+            out.push(index)
+        }
+    }
+    out
+}
+
+priv fn eye_steer(mut raw: [f64], low: u32, high: u32, delta: f64) {
+    if low == EYE_MISSING || high == EYE_MISSING { return }
+    let lo = low.to_u64()
+    let hi = high.to_u64()
+    let v = raw[hi] - raw[lo] + delta
+    raw[lo] = sat(-v)
+    raw[hi] = sat(v)
+}
+
+pub fn eye_apply(ids: [u32], mut raw: [f64], cue: EyeCue) -> bool {
+    if ids.len() != EYE_BINDINGS { return false }
+    for id in ids {
+        if id != EYE_MISSING && id.to_u64() >= raw.len() { return false }
+    }
+    for side in 0..2 {
+        let i = side * 12
+        let close = ids[i + 4].to_u64()
+        let open = if close < raw.len() { 1.0 - raw[close] } else { 1.0 }
+        eye_steer(mut raw, ids[i], ids[i + 1], cue.x * open)
+        eye_steer(mut raw, ids[i + 2], ids[i + 3], (cue.y - 0.055 * cue.blink) * open)
+        if close < raw.len() { raw[close] += open * cue.blink }
+        let effort = open * cue.squeeze
+        let lift = ids[i + 7].to_u64()
+        let cheek = ids[i + 8].to_u64()
+        let squint = ids[i + 9].to_u64()
+        if cheek < raw.len() { raw[cheek] = lerp(raw[cheek], 1.0, 0.12 * effort) }
+        if squint < raw.len() { raw[squint] = lerp(raw[squint], 1.0, 0.09 * effort) }
+        for k in [5u64, 6, 10, 11] {
+            let channel = ids[i + k].to_u64()
+            if channel < raw.len() { raw[channel] *= 1.0 - cue.blink }
+        }
+        if lift < raw.len() { raw[lift] = lerp(raw[lift], 1.0, 0.16 * effort) * (1.0 - cue.blink) }
+    }
+    true
+}
+
+pub fn eye_channels_apply(names: [str], base: [f32], cue: EyeCue) -> Vec<f32> {
+    let ids = eye_bindings(names)
+    let raw = Vec.with_capacity<f64>(base.len())
+    for value in base { raw.push(value.to_f64()) }
+    if !eye_apply(ids, mut raw, cue) { return base.to_vec() }
+    let out = Vec.with_capacity<f32>(base.len())
+    for value in raw { out.push(value.to_f32()) }
+    out
+}
+
+// Persistent state for a synchronous WASM call. Each editor and worker owns
+// its own buffer; no allocator handle or borrowed pointer survives the call.
+// Cells 0..23 hold the generator, 23..28 the last visible cue.
+pub const EYE_CELLS: u64 = 28
+
+priv fn eye_pack(m: EyeMotion, mut v: [f64]) {
+    v[0] = m.aim.seed.to_f64()
+    v[1] = m.lids.seed.to_f64()
+    v[2] = m.phase
+    v[3] = m.t
+    v[4] = m.glance
+    v[5] = m.next_micro
+    v[6] = if m.look_away { 1.0 } else { 0.0 }
+    v[7] = m.blink_at
+    v[8] = m.x
+    v[9] = m.y
+    v[10] = m.from_x
+    v[11] = m.from_y
+    v[12] = m.to_x
+    v[13] = m.to_y
+    v[14] = m.start
+    v[15] = m.duration
+    v[16] = m.micro_x
+    v[17] = m.micro_y
+    v[18] = m.amplitude
+    v[19] = m.speed
+    v[20] = if m.repeat_blink { 1.0 } else { 0.0 }
+    v[21] = m.blink_end
+    v[22] = if m.cursor { 1.0 } else { 0.0 }
+}
+
+pub fn eye_init(seed: u32, mut v: [f64]) -> bool {
+    if v.len() != EYE_CELLS { return false }
+    eye_pack(eye_motion_new(seed), mut v)
+    for i in 23..EYE_CELLS { v[i] = 0.0 }
+    true
+}
+
+pub fn eye_advance(mut v: [f64], dt: f64, pointer: Option<(f64, f64)>) -> bool {
+    if v.len() != EYE_CELLS || !dt.is_finite() || dt < 0.0 { return false }
+    if pointer is .Some(p) && (!p.0.is_finite() || !p.1.is_finite()) { return false }
+    for i in 0..23 { if !v[i].is_finite() { return false } }
+    for i in 0..2 {
+        if v[i] < 0.0 || v[i] > 4294967295.0 || v[i].trunc() != v[i] { return false }
+    }
+    if v[15] <= 0.0 || v[19] <= 0.0 || !(v[3] + dt).is_finite() { return false }
+    let motion = EyeMotion {
+        aim: lcg_new(v[0].to_u32()), lids: lcg_new(v[1].to_u32()), phase: v[2], t: v[3],
+        glance: v[4], next_micro: v[5], look_away: v[6] != 0.0, blink_at: v[7],
+        x: v[8], y: v[9], from_x: v[10], from_y: v[11], to_x: v[12], to_y: v[13],
+        start: v[14], duration: v[15], micro_x: v[16], micro_y: v[17],
+        amplitude: v[18], speed: v[19], repeat_blink: v[20] != 0.0,
+        blink_end: v[21], cursor: v[22] != 0.0,
+    }
+    let cue = motion.step(dt, pointer)
+    eye_pack(motion, mut v)
+    v[23] = cue.x
+    v[24] = cue.y
+    v[25] = cue.blink
+    v[26] = cue.squeeze
+    v[27] = cue.pupil
+    true
+}

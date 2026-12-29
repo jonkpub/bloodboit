@@ -1,0 +1,308 @@
+// Port of src/platform/library-cache.js
+namespace humanoit.platform
+
+pub const LIBRARY_CACHE_NAME: str = "humanoit-library-v1"
+pub const LIBRARY_PREFIX: str = "/library/"
+pub const LIBRARY_TIMEOUT_MS: u64 = 90000
+pub const LIBRARY_INDICATOR_DELAY_MS: u64 = 180
+const LIBRARY_SAFE_INT: i64 = 9_007_199_254_740_991
+
+@derive(Eq)
+pub struct LibraryPin {
+    pub bytes: i64
+    pub sha256: str
+}
+
+@derive(Eq)
+pub enum LibraryCacheError {
+    UnknownFile
+    Aborted
+    DownloadFailed { title: str }
+    VerificationFailed
+}
+
+pub fn LibraryCacheError.message(e: LibraryCacheError) -> str {
+    match e {
+        .UnknownFile => "Unknown library file.",
+        .Aborted => "AbortError",
+        .VerificationFailed => "Library file failed verification.",
+        .DownloadFailed { title } => {
+            let out = "Could not download "
+            out.push(title)
+            out.push(". Check your connection and try again.")
+            out
+        },
+    }
+}
+
+@derive(Copy, Eq)
+pub enum StreamStatus {
+    Accepted
+    BadResponse
+    LengthMismatch
+    NoBody
+    TooLong
+    Short
+    HashMismatch
+}
+
+pub struct StreamResult {
+    pub status: StreamStatus
+    pub bytes: Vec<u8>
+    pub cancelled: bool,
+}
+
+pub enum CacheDecision {
+    Hit { bytes: Vec<u8> }
+    PurgeAndFetch
+    Fetch
+}
+
+pub struct DirectFilePlan {
+    pub pin: LibraryPin
+    pub title: str
+    pub path: str,
+}
+
+pub struct ContentFileInfo {
+    pub distributable: bool
+    pub bundled: bool
+    pub title: str
+    pub pin: LibraryPin,
+}
+
+pub struct TransferEntry {
+    pub token: u64
+    pub title: str,
+}
+
+pub struct DownloadTray {
+    pub transfers: Vec<TransferEntry>
+    pub status_visible: bool
+    pub next_token: u64,
+}
+
+pub fn direct_library_enabled(web_library_build: bool) -> bool {
+    web_library_build
+}
+
+priv fn lc_lower_hex(b: u8) -> bool {
+    (b >= 48 && b <= 57) || (b >= 97 && b <= 102)
+}
+
+pub fn library_pin_valid(pin: Option<LibraryPin>) -> bool {
+    let .Some(p) = pin else { return false }
+    if p.bytes <= 0 || p.bytes > LIBRARY_SAFE_INT || p.sha256.len() != 64 {
+        return false
+    }
+    let i: u64 = 0
+    while i < 64 {
+        if !lc_lower_hex(p.sha256.byte(i)) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn lc_sha256_hex(bytes: [u8]) -> str {
+    std.enc.hex_32(std.crypto.sha256(bytes))
+}
+
+pub fn library_verify_bytes(bytes: [u8], pin: LibraryPin) -> bool {
+    if pin.bytes <= 0 || pin.bytes > LIBRARY_SAFE_INT {
+        return false
+    }
+    bytes.len() == pin.bytes.to_u64() && lc_sha256_hex(bytes) == pin.sha256
+}
+
+// Verify one streamed response with the same order and cancellation rules as
+// the browser reader. Chunks after an overflow are never consumed.
+pub fn library_verify_chunks(ok: bool, redirected: bool, content_length: Option<i64>,
+        has_body: bool, chunks: [Vec<u8>], pin: LibraryPin) -> StreamResult {
+    if !ok || redirected {
+        return StreamResult { status: .BadResponse, bytes: Vec.new<u8>(), cancelled: false }
+    }
+    if content_length is .Some(length) {
+        if length != pin.bytes {
+            return StreamResult { status: .LengthMismatch, bytes: Vec.new<u8>(), cancelled: false }
+        }
+    }
+    if !has_body {
+        return StreamResult { status: .NoBody, bytes: Vec.new<u8>(), cancelled: false }
+    }
+    if pin.bytes <= 0 || pin.bytes > LIBRARY_SAFE_INT {
+        return StreamResult { status: .HashMismatch, bytes: Vec.new<u8>(), cancelled: false }
+    }
+    let expected = pin.bytes.to_u64()
+    let buffer = Vec.with_capacity<u8>(expected)
+    let offset: u64 = 0
+    for chunk in chunks {
+        if offset + chunk.len() > expected {
+            return StreamResult { status: .TooLong, bytes: Vec.new<u8>(), cancelled: true }
+        }
+        for b in chunk {
+            buffer.push(b)
+        }
+        offset += chunk.len()
+    }
+    if offset != expected {
+        return StreamResult { status: .Short, bytes: Vec.new<u8>(), cancelled: false }
+    }
+    if lc_sha256_hex(buffer) != pin.sha256 {
+        return StreamResult { status: .HashMismatch, bytes: Vec.new<u8>(), cancelled: false }
+    }
+    StreamResult { status: .Accepted, bytes: buffer, cancelled: false }
+}
+
+pub fn library_cache_decision(cached: Option<Vec<u8>>, pin: LibraryPin) -> CacheDecision {
+    if cached is .Some(bytes) {
+        if library_verify_bytes(bytes, pin) {
+            return .Hit { bytes: bytes.clone() }
+        }
+        return .PurgeAndFetch
+    }
+    .Fetch
+}
+
+pub fn library_read_path(pin: Option<LibraryPin>, aborted: bool, prefix: str) -> str fails { LibraryCacheError } {
+    if aborted {
+        fail .Aborted
+    }
+    if !library_pin_valid(pin) {
+        fail .UnknownFile
+    }
+    let .Some(valid) = pin else { fail .UnknownFile }
+    let out = prefix.clone()
+    out.push(valid.sha256)
+    out
+}
+
+pub fn library_download_error(title: Option<str>) -> LibraryCacheError {
+    let name = if title is .Some(text) { text.clone() } else { "this preview" }
+    LibraryCacheError.DownloadFailed { title: name }
+}
+
+priv fn lc_pending_has(pending: [str], path: str) -> bool {
+    let i: u64 = 0
+    while i < pending.len() {
+        if pending[i] == path {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+// Returns true when this caller starts the shared transfer. A second caller
+// joins the pending path and receives its own buffer from the reader result.
+pub fn library_join_pending(mut pending: Vec<str>, path: str) -> bool {
+    if lc_pending_has(pending, path) {
+        return false
+    }
+    pending.push(path.clone())
+    true
+}
+
+pub fn library_finish_pending(mut pending: Vec<str>, path: str) {
+    let i: u64 = 0
+    while i < pending.len() {
+        if pending[i] == path {
+            let _ = pending.remove(i) ?? return
+            return
+        }
+        i += 1
+    }
+}
+
+pub fn library_indicator_ready(title: Option<str>, has_document: bool, has_body: bool) -> bool {
+    has_document && has_body && title is .Some(text) && !text.is_empty()
+}
+
+priv fn lc_unique_titles(titles: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for title in titles {
+        let seen = false
+        for existing in out {
+            if existing == title {
+                seen = true
+                break
+            }
+        }
+        if !seen {
+            out.push(title.clone())
+        }
+    }
+    out
+}
+
+pub fn library_download_label(titles: [str]) -> str {
+    let labels = lc_unique_titles(titles)
+    let out = "Downloading "
+    if labels.len() == 1 {
+        out.push(labels[0])
+    } else {
+        out.push(std.text.show(labels.len()))
+        out.push(" library items")
+    }
+    out.push("…")
+    out
+}
+
+pub fn DownloadTray.new() -> DownloadTray {
+    DownloadTray { transfers: Vec.new<TransferEntry>(), status_visible: false, next_token: 0u64 }
+}
+
+pub fn DownloadTray.timer(mut tray: DownloadTray, token: u64, title: str) {
+    tray.transfers.push(TransferEntry { token, title: title.clone() })
+}
+
+pub fn DownloadTray.cleanup(mut tray: DownloadTray, token: u64) -> bool {
+    let i: u64 = 0
+    while i < tray.transfers.len() {
+        if tray.transfers[i].token == token {
+            match try { tray.transfers.remove(i)? } {
+                .Ok(_) => return true,
+                .Err(_) => return false,
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+pub fn DownloadTray.status_text(tray: DownloadTray) -> Option<str> {
+    if tray.transfers.is_empty() {
+        return .None
+    }
+    let titles: Vec<str> = []
+    for entry in tray.transfers {
+        titles.push(entry.title.clone())
+    }
+    .Some(library_download_label(titles))
+}
+
+pub fn direct_file_plan(key: str, info: Option<ContentFileInfo>) -> DirectFilePlan fails { LibraryCacheError } {
+    let .Some(found) = info else { fail .UnknownFile }
+    let item = found.clone()
+    if !item.distributable || item.bundled {
+        fail .UnknownFile
+    }
+    let title = if key.ends_with(".jpg") { "" } else { item.title.clone() }
+    let path = ""
+    path.push(LIBRARY_PREFIX)
+    path.push(item.pin.sha256)
+    DirectFilePlan { pin: item.pin, title, path }
+}
+
+pub fn StreamStatus.name(s: StreamStatus) -> str {
+    match s {
+        .Accepted => "accepted",
+        .BadResponse => "bad_response",
+        .LengthMismatch => "length_mismatch",
+        .NoBody => "no_body",
+        .TooLong => "too_long",
+        .Short => "short",
+        .HashMismatch => "hash_mismatch",
+    }
+}

@@ -1,0 +1,135 @@
+// Port of src/dynamics/calf-surface-contact.js
+namespace humanoit.calf
+
+@derive(std.Json)
+pub struct ProbeContact {
+    pub max: f64
+    pub remaining: Option<f64> = .None
+    pub positions: Vec<f64> = []
+}
+
+fn vsub(a: (f64, f64, f64), b: (f64, f64, f64)) -> (f64, f64, f64) {
+    (a.0 - b.0, a.1 - b.1, a.2 - b.2)
+}
+
+fn closest_point_on_triangle(
+    p: (f64, f64, f64),
+    a: (f64, f64, f64),
+    b: (f64, f64, f64),
+    c: (f64, f64, f64)
+) -> (f64, f64, f64) {
+    let ab = vsub(b, a)
+    let ac = vsub(c, a)
+    let ap = vsub(p, a)
+    let d1 = dot3(ab, ap)
+    let d2 = dot3(ac, ap)
+    if d1 <= 0.0 && d2 <= 0.0 { return a }
+    let bp = vsub(p, b)
+    let d3 = dot3(ab, bp)
+    let d4 = dot3(ac, bp)
+    if d3 >= 0.0 && d4 <= d3 { return b }
+    let vc = d1 * d4 - d3 * d2
+    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
+        let v = d1 / (d1 - d3)
+        return (a.0 + ab.0 * v, a.1 + ab.1 * v, a.2 + ab.2 * v)
+    }
+    let cp = vsub(p, c)
+    let d5 = dot3(ab, cp)
+    let d6 = dot3(ac, cp)
+    if d6 >= 0.0 && d5 <= d6 { return c }
+    let vb = d5 * d2 - d1 * d6
+    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
+        let w = d2 / (d2 - d6)
+        return (a.0 + ac.0 * w, a.1 + ac.1 * w, a.2 + ac.2 * w)
+    }
+    let va = d3 * d6 - d5 * d4
+    if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
+        let w = (d4 - d3) / ((d4 - d3) + (d5 - d6))
+        let bc = vsub(c, b)
+        return (b.0 + bc.0 * w, b.1 + bc.1 * w, b.2 + bc.2 * w)
+    }
+    let denom = 1.0 / (va + vb + vc)
+    let v = vb * denom
+    let w = vc * denom
+    (a.0 + ab.0 * v + ac.0 * w, a.1 + ab.1 * v + ac.1 * w, a.2 + ab.2 * v + ac.2 * w)
+}
+
+fn bary_coord(
+    p: (f64, f64, f64),
+    a: (f64, f64, f64),
+    b: (f64, f64, f64),
+    c: (f64, f64, f64)
+) -> Option<(f64, f64, f64)> {
+    let v0 = vsub(c, a)
+    let v1 = vsub(b, a)
+    let v2 = vsub(p, a)
+    let dot00 = dot3(v0, v0)
+    let dot01 = dot3(v0, v1)
+    let dot02 = dot3(v0, v2)
+    let dot11 = dot3(v1, v1)
+    let dot12 = dot3(v1, v2)
+    let denom = dot00 * dot11 - dot01 * dot01
+    if denom == 0.0 { return .None }
+    let inv = 1.0 / denom
+    let u = (dot11 * dot02 - dot01 * dot12) * inv
+    let v = (dot00 * dot12 - dot01 * dot02) * inv
+    .Some((1.0 - u - v, v, u))
+}
+
+/// Project triangle vertices out of a curved probe. Triangles store flat
+/// position offsets (three times the vertex index), matching the caller.
+pub fn seat_probe(
+    mut positions: [f64],
+    triangles: [u64],
+    center: (f64, f64, f64),
+    radius: f64
+) -> (f64, Option<f64>) {
+    let r2 = radius * radius
+    let max_depth = 0.0
+    let pass: u64 = 0
+    while pass < 10 {
+        let depth = 0.0
+        let k: u64 = 0
+        while k + 2 < triangles.len() {
+            let ia = triangles[k]
+            let ib = triangles[k + 1]
+            let ic = triangles[k + 2]
+            let a = (positions[ia], positions[ia + 1], positions[ia + 2])
+            let b = (positions[ib], positions[ib + 1], positions[ib + 2])
+            let c = (positions[ic], positions[ic + 1], positions[ic + 2])
+            let near = closest_point_on_triangle(center, a, b, c)
+            let dx = near.0 - center.0
+            let dy = near.1 - center.1
+            let dz = near.2 - center.2
+            let d2 = dx * dx + dy * dy + dz * dz
+            if d2 < r2 && d2 >= 1e-16 {
+                if bary_coord(near, a, b, c) is .Some(weights) {
+                    let d = d2.sqrt()
+                    let pd = radius - d
+                    if pd > depth { depth = pd }
+                    if pd >= 1e-6 {
+                        let lsq = weights.0 * weights.0 + weights.1 * weights.1 + weights.2 * weights.2
+                        let scale = (pd + 0.000003) / (d * lsq)
+                        let mx = dx * scale
+                        let my = dy * scale
+                        let mz = dz * scale
+                        positions[ia] += mx * weights.0
+                        positions[ia + 1] += my * weights.0
+                        positions[ia + 2] += mz * weights.0
+                        positions[ib] += mx * weights.1
+                        positions[ib + 1] += my * weights.1
+                        positions[ib + 2] += mz * weights.1
+                        positions[ic] += mx * weights.2
+                        positions[ic + 1] += my * weights.2
+                        positions[ic + 2] += mz * weights.2
+                    }
+                }
+            }
+            k += 3
+        }
+        if depth > max_depth { max_depth = depth }
+        if depth < 0.000002 { return (max_depth, .Some(depth)) }
+        pass += 1
+    }
+    (max_depth, .None)
+}

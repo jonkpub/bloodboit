@@ -1,0 +1,790 @@
+// Port of src/posing/index.js
+// Includes direct helper ports of src/posing/deform.js, src/posing/skin.js,
+// src/posing/segment-motion.js and src/character/skin-balance.js that this
+// module calls directly. Correctives and clearance are unassigned modules;
+// they are injected through typed hooks and omitted when no hook is supplied.
+namespace humanoit.ik
+
+const POSER_RAD: f64 = PI / 180.0
+
+@derive(Eq)
+pub enum PoserError {
+    UnknownPose(str)
+    GlobalsLength
+    SkinDimensions
+    PoseConfig(PoseError)
+    CorrectivesFailed
+}
+
+pub struct SkinTable {
+    pub offsets: Vec<u32>
+    pub joint_ids: Vec<u16>
+    pub coefficients: Vec<f32>
+    pub predictor: Option<SolverPredictor>
+}
+
+pub struct PoserData {
+    pub joint_names: Vec<str>
+    pub parents: Vec<i64>
+    pub segment_drivers: Vec<i64>
+    pub anchor: Vec<f64>
+    pub offsets: Vec<u32>
+    pub joint_ids: Vec<u16>
+    pub weights: Vec<f32>
+    pub pose_skin: Option<SkinTable>
+    pub skin_balance: bool
+    pub origin_mesh: Vec<f32>
+    pub origin_joints: Vec<f32>
+}
+
+pub fn PoserData.new(joint_names: Vec<str>, parents: Vec<i64>, segment_drivers: Vec<i64>,
+                     anchor: Vec<f64>, offsets: Vec<u32>, joint_ids: Vec<u16>, weights: Vec<f32>) -> PoserData {
+    PoserData {
+        joint_names: joint_names.clone(),
+        parents: parents.clone(),
+        segment_drivers: segment_drivers.clone(),
+        anchor: anchor.clone(),
+        offsets: offsets.clone(),
+        joint_ids: joint_ids.clone(),
+        weights: weights.clone(),
+        pose_skin: .None,
+        skin_balance: false,
+        origin_mesh: Vec.new(),
+        origin_joints: Vec.new(),
+    }
+}
+
+pub struct CorrectivesHook {
+    pub evaluate: fn(mut [f64], mut [Quat], [f64], bool, bool) -> bool,
+}
+
+pub struct ClearanceHook {
+    pub place_arms: fn([f32], [f32], mut [f64]) -> bool,
+    pub relief: fn(mut [f32], [f64], [f64]),
+}
+
+pub struct PoserOptions {
+    pub feet: Option<Feet>
+    pub amount: Option<f64>
+    pub pose_offsets: Option<Vec<(str, Vec<f64>)>>
+    pub angles: Option<Vec<(str, Vec<f64>)>>
+    pub channels: Option<Vec<f64>>
+    pub manual_angles: Option<Vec<(str, Vec<f64>)>>
+    pub correctives: bool
+    pub clearance: Option<bool>
+    pub lock_feet: bool
+    pub reference: bool
+    pub surface_relief: Option<bool>
+    pub detail_balanced_shoulders: bool
+    pub preview_skin: Option<SkinWeights>
+    pub dynamic_skin: bool
+    pub capture_local: bool
+    pub ground: bool
+    pub fitted_arms: bool
+}
+
+pub fn PoserOptions.new() -> PoserOptions {
+    PoserOptions {
+        feet: .None,
+        amount: .None,
+        pose_offsets: .None,
+        angles: .None,
+        channels: .None,
+        manual_angles: .None,
+        correctives: true,
+        clearance: .None,
+        lock_feet: true,
+        reference: false,
+        surface_relief: .None,
+        detail_balanced_shoulders: false,
+        preview_skin: .None,
+        dynamic_skin: true,
+        capture_local: false,
+        ground: true,
+        fitted_arms: false,
+    }
+}
+
+@derive(Copy)
+pub struct SegmentFrame {
+    pub matrix: Mat4
+    pub rotation: Quat
+    pub scaled: bool
+}
+
+pub struct Poser {
+    pub data: PoserData
+    pub count: u64
+    pub config: PoseConfig
+    pub lock: FootLockPreparer
+    pub correctives_hook: Option<CorrectivesHook>
+    pub clearance_hook: Option<ClearanceHook>
+    pub skin_previous: bool
+    pub skin_cache: Vec<f32>
+    pub skin_prediction: Vec<f64>
+    pub skin_controls: Vec<f64>
+    pub skin_offsets: Vec<u32>
+    pub skin_ids: Vec<u16>
+    pub skin_weights: Vec<f32>
+    pub skin_result: Option<SkinWeights>
+    pub q: Vec<Quat>
+    pub world: Vec<Quat>
+    pub bind: Vec<Quat>
+    pub origin: Vec<Vec3>
+    pub mat: Vec<Mat4>
+    pub palette: Vec<f64>
+    pub d: Vec<f64>
+    pub control: Vec<f64>
+    pub local: Vec<f64>
+    pub segment_enabled: bool
+    pub segment_frames: Vec<Option<SegmentFrame>>
+    pub segment_channel: Quat
+}
+
+pub fn create_poser(data: PoserData, correctives: Option<CorrectivesHook>,
+                    clearance: Option<ClearanceHook>) -> Result<Poser, PoserError> {
+    let config = match configure(data.joint_names, data.anchor) {
+        .Ok(value) => value,
+        .Err(PoseError.InvalidChannel(name)) => return .Err(.PoseConfig(PoseError.InvalidChannel(name))),
+    }
+    let count = data.joint_names.len()
+    let lock = prepare_foot_lock(data.joint_names, data.anchor)
+    let segment_enabled = data.segment_drivers.len() > 0
+    let frames: Vec<Option<SegmentFrame>> = Vec.with_capacity<Option<SegmentFrame>>(count)
+    for _ in 0..count {
+        frames.push(.None)
+    }
+    if segment_enabled {
+        for i in 0..data.segment_drivers.len() {
+            let driver = data.segment_drivers[i]
+            if driver >= 0 && driver.to_u64() < count {
+                frames[driver.to_u64()] = .Some(SegmentFrame {
+                    matrix: Mat4.identity(),
+                    rotation: Quat.identity(),
+                    scaled: false,
+                })
+            }
+        }
+    }
+    let predictions: Vec<f64> = match data.pose_skin {
+        .None => Vec.new(),
+        .Some(table) => Vec.filled<f64>(table.joint_ids.len(), 0.0),
+    }
+    .Ok(Poser {
+        data: data.clone(),
+        count,
+        config,
+        lock,
+        correctives_hook: correctives.clone(),
+        clearance_hook: clearance.clone(),
+        skin_previous: false,
+        skin_cache: Vec.filled<f32>(15, std.f32.NAN),
+        skin_prediction: predictions,
+        skin_controls: Vec.filled<f64>(16, 0.0),
+        skin_offsets: Vec.new(),
+        skin_ids: Vec.new(),
+        skin_weights: Vec.new(),
+        skin_result: .None,
+        q: Vec.filled<Quat>(count, Quat.identity()),
+        world: Vec.filled<Quat>(count, Quat.identity()),
+        bind: Vec.filled<Quat>(count, Quat.identity()),
+        origin: Vec.filled<Vec3>(count, Vec3.zero()),
+        mat: Vec.filled<Mat4>(count, Mat4.identity()),
+        palette: Vec.filled<f64>(count * 12, 0.0),
+        d: Vec.filled<f64>(count * 9, 0.0),
+        control: Vec.filled<f64>(count * 9, 0.0),
+        local: Vec.filled<f64>(count * 10, 0.0),
+        segment_enabled,
+        segment_frames: frames,
+        segment_channel: Quat.identity(),
+    })
+}
+
+pub fn predict_student(layer: SolverPredictor, controls: [f64], mut out: [f64]) -> bool {
+    if controls.len() != layer.cols || out.len() != layer.rows { return false }
+    if layer.reference is .Some(reference) {
+        if reference.len() != layer.rows { return false }
+        for i in 0..layer.rows { out[i] = reference[i] }
+    } else if layer.bias is .Some(bias) {
+        if bias.len() != layer.rows { return false }
+        for i in 0..layer.rows { out[i] = bias[i] }
+    } else {
+        for i in 0..layer.rows { out[i] = 0.0 }
+    }
+    for k in 0..layer.rank {
+        let feature = 0.0
+        for j in 0..layer.cols {
+            let control = match layer.center {
+                .Some(center) if j < center.len() => controls[j] - center[j],
+                _ => controls[j],
+            }
+            feature += control * layer.encoder[j * layer.rank + k]
+        }
+        if feature == 0.0 { continue }
+        let q = k * layer.rows
+        for i in 0..layer.rows {
+            out[i] += layer.decoder[q + i] * feature
+        }
+    }
+    true
+}
+
+priv fn poser_balance_skin_row(mesh: [f32], joints: [f32], vertex: u64, ids: [u16], mut w: [f32],
+                               start: u64, end: u64) -> f64 {
+    if end <= start { return 0.0 }
+    if end - start < 2 { return 0.0 }
+    let cut0 = start + 1
+    let cut = cut0
+    let w_start = w[start].to_f64()
+    while cut < end && w[cut] == w[start] { cut += 1 }
+    if cut == end { return 0.0 }
+    let h = cut - start
+    let l = end - cut
+    let hf = h.to_f64()
+    let lf = l.to_f64()
+    let k = 3 * vertex
+    let near = 0.0
+    let far = 0.0
+    for i in start..end {
+        let j = 3 * ids[i].to_u64()
+        let dx = mesh[k].to_f64() - joints[j].to_f64()
+        let dy = mesh[k + 1].to_f64() - joints[j + 1].to_f64()
+        let dz = mesh[k + 2].to_f64() - joints[j + 2].to_f64()
+        let d = dx * dx + dy * dy + dz * dz
+        if i < cut { near += d } else { far += d }
+    }
+    let p25: f64 = 1.0 / 33554432.0
+    let p24: f64 = 1.0 / 16777216.0
+    let step = 3.0 * (if w_start + 3.0 * lf * p25 > 0.5 { p24 } else { p25 })
+    let close = w_start - w[cut].to_f64() <= (hf + lf) * step
+    let sign: f64 = if far * hf >= near * lf || close { 1.0 } else { -1.0 }
+    let up = sign * lf * step
+    let down = sign * hf * step
+    let candidate = w_start + up
+    let f32_candidate = candidate.to_f32().to_f64()
+    if candidate >= 1.0 || w[end - 1].to_f64() - down <= 0.0 || f32_candidate != candidate {
+        return 0.0
+    }
+    for i in start..cut {
+        w[i] = (w[i].to_f64() + up).to_f32()
+    }
+    for i in cut..end {
+        w[i] = (w[i].to_f64() - down).to_f32()
+    }
+    let larger = if hf >= lf { hf } else { lf }
+    larger * step
+}
+
+pub fn deform_skin(skin: SkinWeights, matrices: [Mat4], src: [f64], mut out: [f32]) {
+    if skin.offsets.len() == 0 { return }
+    let vertices = skin.offsets.len() - 1
+    for i in 0..vertices {
+        let k = 3 * i
+        if k + 2 >= src.len() || k + 2 >= out.len() { return }
+        let x = src[k]
+        let y = src[k + 1]
+        let z = src[k + 2]
+        let u = 0.0
+        let v = 0.0
+        let w = 0.0
+        let start = skin.offsets[i]
+        let end = skin.offsets[i + 1]
+        for h in start..end {
+            let m = matrices[skin.joint_ids[h].to_u64()].e
+            let f = skin.weights[h].to_f64()
+            u += f * (m[0] * x + m[4] * y + m[8] * z + m[12])
+            v += f * (m[1] * x + m[5] * y + m[9] * z + m[13])
+            w += f * (m[2] * x + m[6] * y + m[10] * z + m[14])
+        }
+        out[k] = u.to_f32()
+        out[k + 1] = v.to_f32()
+        out[k + 2] = w.to_f32()
+    }
+}
+
+pub fn Poser.update_skin(mut poser: Poser, globals: [f64], active: bool) -> Result<SkinWeights, PoserError> {
+    let fallback = SkinWeights {
+        offsets: poser.data.offsets.clone(),
+        joint_ids: poser.data.joint_ids.clone(),
+        weights: poser.data.weights.clone(),
+    }
+    let table = match poser.data.pose_skin {
+        .None => return .Ok(fallback),
+        .Some(value) => value,
+    }
+    if !active { return .Ok(fallback) }
+    let neutral = Vec.filled<f64>(15, 0.0)
+    let g: [f64] = if globals.len() == 0 { neutral } else { globals }
+    if g.len() != 15 { return .Err(.GlobalsLength) }
+    let changed = !poser.skin_previous
+    if !changed {
+        for k in 0..15 {
+            if poser.skin_cache[k].to_f64() != g[k] {
+                changed = true
+                break
+            }
+        }
+    }
+    if !changed {
+        match poser.skin_result {
+            .Some(value) => return .Ok(value.clone()),
+            .None => return .Ok(fallback),
+        }
+    }
+    poser.skin_previous = true
+    for k in 0..15 {
+        poser.skin_cache[k] = g[k].to_f32()
+    }
+    let starts = table.offsets
+    let ids_source = table.joint_ids
+    let coefficients = table.coefficients
+    let entries = ids_source.len()
+    if poser.skin_prediction.len() != entries {
+        poser.skin_prediction = Vec.filled<f64>(entries, 0.0)
+    }
+    if table.predictor is .Some(layer) {
+        poser.skin_controls[0] = 1.0
+        for k in 0..15 { poser.skin_controls[k + 1] = g[k] }
+        let ok = predict_student(layer, poser.skin_controls, mut poser.skin_prediction)
+        if !ok { return .Err(.SkinDimensions) }
+    }
+    if poser.skin_offsets.len() != starts.len() {
+        poser.skin_offsets = Vec.filled<u32>(starts.len(), 0)
+    }
+    if poser.skin_ids.len() != entries {
+        poser.skin_ids = Vec.filled<u16>(entries, 0)
+        poser.skin_weights = Vec.filled<f32>(entries, 0.0)
+    }
+    let end: u64 = 0
+    if starts.len() > 0 {
+        poser.skin_offsets[0] = 0
+    }
+    if starts.len() > 1 {
+    for i in 0..starts.len() - 1 {
+        let first = end
+        let begin = starts[i]
+        let stop = starts[i + 1]
+        for j in begin..stop {
+            let q = j.to_u64() * 16
+            let w = if table.predictor is .Some(_) {
+                poser.skin_prediction[j]
+            } else {
+                let value = coefficients[q].to_f64()
+                for k in 0..15 {
+                    value += coefficients[q + 1 + k].to_f64() * g[k]
+                }
+                value
+            }
+            if w < 0.005 { continue }
+            if end - first == 12 && w <= poser.skin_weights[end - 1].to_f64() { continue }
+            if end - first < 12 { end += 1 }
+            let h = end - 1
+            while h > first && poser.skin_weights[h - 1].to_f64() < w {
+                poser.skin_ids[h] = poser.skin_ids[h - 1]
+                poser.skin_weights[h] = poser.skin_weights[h - 1]
+                h -= 1
+            }
+            poser.skin_ids[h] = ids_source[j]
+            poser.skin_weights[h] = w.to_f32()
+        }
+        if end == first {
+            let k = poser.data.offsets[i]
+            poser.skin_ids[end] = poser.data.joint_ids[k]
+            poser.skin_weights[end] = 1.0f32
+            end += 1
+        }
+        let sum = 0.0
+        for k in first..end {
+            sum += poser.skin_weights[k].to_f64()
+        }
+        for k in first..end {
+            poser.skin_weights[k] = (poser.skin_weights[k].to_f64() / sum).to_f32()
+        }
+        if poser.data.skin_balance {
+            let d0 = poser_balance_skin_row(poser.data.origin_mesh, poser.data.origin_joints, i,
+                poser.skin_ids, mut poser.skin_weights, first, end)
+            let _ = d0
+        }
+        poser.skin_offsets[i + 1] = end.to_u32()
+    }
+    }
+    let result_ids: Vec<u16> = Vec.with_capacity<u16>(end)
+    let result_weights: Vec<f32> = Vec.with_capacity<f32>(end)
+    for k in 0..end {
+        result_ids.push(poser.skin_ids[k])
+        result_weights.push(poser.skin_weights[k])
+    }
+    let weights_out = SkinWeights {
+        offsets: poser.skin_offsets.clone(),
+        joint_ids: result_ids,
+        weights: result_weights,
+    }
+    poser.skin_result = .Some(weights_out.clone())
+    .Ok(weights_out)
+}
+
+pub fn Poser.evaluate_correctives(poser: Poser, mut d: [f64], mut q: [Quat], globals: [f64],
+                                  enabled: bool, balanced: bool) -> bool {
+    let count = poser.count
+    for i in 0..count {
+        let k = 9 * i
+        q[i] = Quat.set_from_euler_zyx(d[k + 3], d[k + 4], d[k + 5])
+    }
+    match poser.correctives_hook {
+        .None => true,
+        .Some(hook) => {
+            let evaluate = hook.evaluate
+            evaluate(mut d, mut q, globals, enabled, balanced)
+        }
+    }
+}
+
+priv fn add_local_stretch(mut rows: Vec<(u64, u64)>, i: u64, driver: u64) {
+    rows.push((i, driver))
+}
+
+priv fn poser_segment_compose(mut poser: Poser, i: u64, matrix: Mat4, t: Vec3, r: Quat,
+                              s: Vec3, mut stretch: Vec<(u64, u64)>, capture_local: bool) -> (Mat4, Vec3, Quat, Quat) {
+    let driver = if i < poser.data.segment_drivers.len() { poser.data.segment_drivers[i] } else { -1 }
+    let scaled = s.x != 1.0 || s.y != 1.0 || s.z != 1.0
+    if i < poser.segment_frames.len() {
+        if poser.segment_frames[i] is .Some(_) {
+            poser.segment_frames[i] = .Some(SegmentFrame { matrix, rotation: r, scaled })
+        }
+    }
+    let out_matrix = matrix
+    let out_t = t
+    let out_r = r
+    let rotation = r
+    if driver >= 0 && driver.to_u64() < poser.segment_frames.len() {
+        if poser.segment_frames[driver.to_u64()] is .Some(frame) {
+            out_matrix = out_matrix.premultiply(frame.matrix)
+            if capture_local && frame.scaled {
+                add_local_stretch(mut stretch, i, driver.to_u64())
+                rotation = r
+            } else if capture_local {
+                out_t = Vec3.from_array(out_matrix.e, 12)
+            }
+            out_r = r.premultiply(frame.rotation)
+            if !(capture_local && frame.scaled) {
+                rotation = out_r
+            }
+            if capture_local && frame.scaled {
+                poser.segment_channel = r
+                rotation = poser.segment_channel
+            }
+        }
+    }
+    if capture_local {
+        let base = 10 * i
+        if base + 9 < poser.local.len() {
+            poser.local[base] = out_t.x
+            poser.local[base + 1] = out_t.y
+            poser.local[base + 2] = out_t.z
+            poser.local[base + 3] = rotation.x
+            poser.local[base + 4] = rotation.y
+            poser.local[base + 5] = rotation.z
+            poser.local[base + 6] = rotation.w
+            poser.local[base + 7] = s.x
+            poser.local[base + 8] = s.y
+            poser.local[base + 9] = s.z
+        }
+    }
+    (out_matrix, out_t, out_r, rotation)
+}
+
+pub fn Poser.forward(mut poser: Poser, rest: PoseRest, mut result: PoseResult, capture_local: bool) {
+    let count = poser.count
+    let stretch_all: Vec<(u64, u64)> = Vec.new()
+    for i in 0..count {
+        let k = 9 * i
+        poser.origin[i] = Vec3.from_array(rest.joints, 3 * i)
+        poser.bind[i] = Quat.from_array(rest.rotations, 4 * i).normalized()
+        let p = if i < poser.data.parents.len() { poser.data.parents[i] } else { -1 }
+        let basis = if poser.segment_enabled && i < poser.data.segment_drivers.len() && poser.data.segment_drivers[i] >= 0 {
+            poser.data.segment_drivers[i]
+        } else {
+            p
+        }
+        let t = poser.origin[i]
+        let r = poser.bind[i]
+        if basis >= 0 && basis != i.to_i64() {
+            let ub = basis.to_u64()
+            let parent_q = poser.bind[ub].conjugate()
+            t = t.sub(poser.origin[ub]).apply_quat(parent_q)
+            r = r.premultiply(parent_q)
+        }
+        t = Vec3.new(t.x + poser.d[k], t.y + poser.d[k + 1], t.z + poser.d[k + 2])
+        let s = Vec3.new(1.0 + poser.d[k + 6], 1.0 + poser.d[k + 7], 1.0 + poser.d[k + 8])
+        r = r.multiply(poser.q[i])
+        let matrix0 = Mat4.compose(t, r, s)
+        let matrix = matrix0
+        if poser.segment_enabled {
+            let (m2, t2, r2, _rot) = poser_segment_compose(mut poser, i, matrix0, t, r, s, mut stretch_all, capture_local)
+            matrix = m2
+            t = t2
+            r = r2
+        } else if capture_local {
+            let base = 10 * i
+            if base + 9 < poser.local.len() {
+                poser.local[base] = t.x
+                poser.local[base + 1] = t.y
+                poser.local[base + 2] = t.z
+                poser.local[base + 3] = r.x
+                poser.local[base + 4] = r.y
+                poser.local[base + 5] = r.z
+                poser.local[base + 6] = r.w
+                poser.local[base + 7] = s.x
+                poser.local[base + 8] = s.y
+                poser.local[base + 9] = s.z
+            }
+        }
+        poser.mat[i] = matrix
+        poser.world[i] = r
+        if p >= 0 && p != i.to_i64() {
+            let up = p.to_u64()
+            poser.mat[i] = poser.mat[i].premultiply(poser.mat[up])
+            poser.world[i] = poser.world[i].premultiply(poser.world[up])
+        }
+        let wn = poser.world[i].normalized()
+        poser.world[i] = wn
+        result.rotations[4 * i] = wn.x.to_f32()
+        result.rotations[4 * i + 1] = wn.y.to_f32()
+        result.rotations[4 * i + 2] = wn.z.to_f32()
+        result.rotations[4 * i + 3] = wn.w.to_f32()
+        let e = poser.mat[i].e
+        result.joints[3 * i] = e[12].to_f32()
+        result.joints[3 * i + 1] = e[13].to_f32()
+        result.joints[3 * i + 2] = e[14].to_f32()
+    }
+    if stretch_all.len() > 0 {
+        result.local_stretch = .Some(stretch_all.clone())
+    }
+    for i in 0..count {
+        let inv = Mat4.compose(poser.origin[i], poser.bind[i], Vec3.new(1.0, 1.0, 1.0)).invert()
+        let skin_matrix = poser.mat[i].multiply(inv)
+        poser.mat[i] = skin_matrix
+        let mixed = skin_matrix.e
+        for j in 0..3 {
+            let k = 12 * i + j * 4
+            poser.palette[k] = mixed[j]
+            poser.palette[k + 1] = mixed[j + 4]
+            poser.palette[k + 2] = mixed[j + 8]
+            poser.palette[k + 3] = mixed[j + 12]
+        }
+    }
+}
+
+priv fn is_arm_name(id: str) -> bool {
+    id == "upperarm_l" || id == "upperarm_r" || id == "lowerarm_l" || id == "lowerarm_r"
+        || id == "hand_l" || id == "hand_r"
+}
+
+priv fn is_leg_name(id: str) -> bool {
+    id == "thigh_l" || id == "thigh_r" || id == "calf_l" || id == "calf_r"
+        || id == "foot_l" || id == "foot_r"
+}
+
+priv fn is_finger_name(id: str) -> bool {
+    id.starts_with("thumb_") || id.starts_with("index_") || id.starts_with("middle_")
+        || id.starts_with("ring_") || id.starts_with("pinky_")
+}
+
+priv fn edits_has(rows: [(str, Vec<f64>)], key: str) -> bool {
+    for (name, _) in rows {
+        if name == key { return true }
+    }
+    false
+}
+
+pub fn Poser.pose(mut poser: Poser, rest: PoseRest, pose_id: str, options: PoserOptions) -> Result<PoseResult, PoserError> {
+    let known = false
+    for id in pose_ids() {
+        if id == pose_id { known = true; break }
+    }
+    if !known { return .Err(.UnknownPose(pose_id.clone())) }
+    let skin_now = match options.preview_skin {
+        .Some(value) => value.clone(),
+        .None => match poser.update_skin(rest.globals, options.dynamic_skin) {
+            .Ok(value) => value,
+            .Err(error) => return .Err(error),
+        },
+    }
+    let result = PoseResult {
+        positions: Vec.filled<f32>(poser.data.anchor.len(), 0.0),
+        joints: Vec.filled<f32>(poser.count * 3, 0.0),
+        rotations: Vec.filled<f32>(poser.count * 4, 0.0),
+        pose_euler: Vec.filled<f64>(poser.count * 3, 0.0),
+        skin: .Some(skin_now),
+        skin_matrices: .None,
+        local_trs: .None,
+        local_stretch: .None,
+        balanced_shoulders: options.detail_balanced_shoulders,
+    }
+    let fast = (pose_id == "a" || (options.amount is .Some(amount) && amount == 0.0))
+        && options.angles is .None && options.channels is .None && options.pose_offsets is .None
+    if fast {
+        result.skin_matrices = .None
+        result.local_trs = .None
+        for i in 0..result.pose_euler.len() { result.pose_euler[i] = 0.0 }
+        for i in 0..poser.data.anchor.len() {
+            result.positions[i] = rest.positions[i].to_f32()
+        }
+        for i in 0..poser.count * 3 { result.joints[i] = rest.joints[i].to_f32() }
+        for i in 0..poser.count * 4 { result.rotations[i] = rest.rotations[i].to_f32() }
+    } else {
+        let active = match options.clearance {
+            .Some(value) => value,
+            .None => options.correctives && options.pose_offsets is .None,
+        }
+        let supports = pose_id == "stride" || pose_id == "squat" || pose_id == "contrapposto"
+        if options.channels is .Some(channels) {
+            for i in 0..channels.len() {
+                if i < poser.d.len() { poser.d[i] = channels[i] }
+            }
+        } else {
+            let pose_options = PoseOptions {
+                feet: options.feet.clone(),
+                amount: options.amount,
+                pose_offsets: match options.pose_offsets { .Some(v) => v.clone(), .None => Vec.new() },
+                angles: match options.angles { .Some(v) => v.clone(), .None => Vec.new() },
+            }
+            poser.config.angles(mut poser.d, pose_id, pose_options, rest)
+        }
+        let manual: Vec<(u64, f64)> = Vec.new()
+        if active && options.channels is .None {
+            let edits: Vec<(str, Vec<f64>)> = match options.manual_angles {
+                .Some(rows) => rows.clone(),
+                .None => match options.angles {
+                    .Some(rows) => rows.clone(),
+                    .None => Vec.new(),
+                },
+            }
+            let fitted = pose_id == "relaxed" && options.fitted_arms
+            for (id, value) in edits {
+                if !is_arm_name(id) && !(supports && is_leg_name(id)) {
+                    if !fitted || !is_finger_name(id) { continue }
+                    if id.len() < 2 { continue }
+                    let ident = "upperarm${id[id.len() - 2..]}"
+                    if !edits_has(edits, ident) { continue }
+                }
+                let i = poser.data_body_index(id)
+                if i < 0 { continue }
+                let ui = i.to_u64()
+                for j in 0..3 {
+                    if j < value.len() {
+                        let raw = value[j]
+                        if raw != 0.0 {
+                            let k = 9 * ui + 3 + j
+                            let r = raw * POSER_RAD
+                            manual.push((k, r))
+                            poser.d[k] -= r
+                        }
+                    }
+                }
+            }
+        }
+        poser.control = poser.d.clone()
+        // First solve.
+        for i in 0..poser.count {
+            for k in 0..3 {
+                result.pose_euler[3 * i + k] = poser.d[9 * i + 3 + k]
+            }
+        }
+        let globals = rest.globals
+        let ok = poser.evaluate_correctives(mut poser.d, mut poser.q, globals, options.correctives, options.detail_balanced_shoulders)
+        if !ok { return .Err(.CorrectivesFailed) }
+        poser.forward(rest, mut result, options.capture_local)
+        match result.skin {
+            .Some(skin_value) => deform_skin(skin_value, poser.mat, rest.positions, mut result.positions),
+            .None => {}
+        }
+        if active {
+            let lock_foot = false
+            if supports && options.lock_feet {
+                lock_foot = poser.lock.lock(rest, result, mut poser.control)
+            }
+            let adjust = false
+            if pose_id != "sitting" {
+                if poser.clearance_hook is .Some(hook) {
+                    let place_arms = hook.place_arms
+                    adjust = place_arms(result.positions, result.joints, mut poser.control)
+                }
+            }
+            if adjust || lock_foot || manual.len() > 0 {
+                for (k, r) in manual {
+                    poser.control[k] += r
+                }
+                poser.d = poser.control.clone()
+                for i in 0..poser.count {
+                    for k in 0..3 {
+                        result.pose_euler[3 * i + k] = poser.d[9 * i + 3 + k]
+                    }
+                }
+                let ok2 = poser.evaluate_correctives(mut poser.d, mut poser.q, globals, options.correctives, options.detail_balanced_shoulders)
+                if !ok2 { return .Err(.CorrectivesFailed) }
+                poser.forward(rest, mut result, options.capture_local)
+                match result.skin {
+                    .Some(skin_value) => deform_skin(skin_value, poser.mat, rest.positions, mut result.positions),
+                    .None => {}
+                }
+            }
+            let relief_on = match options.surface_relief {
+                .Some(value) => value,
+                .None => !options.reference,
+            }
+            if relief_on {
+                if poser.clearance_hook is .Some(hook) {
+                    let relief = hook.relief
+                    relief(mut result.positions, poser.palette, poser.control)
+                }
+            }
+        }
+        result.skin_matrices = .Some(poser.palette.clone())
+        if options.capture_local {
+            result.local_trs = .Some(poser.local.clone())
+        }
+    }
+    if !options.ground {
+        return .Ok(result)
+    }
+    let floor = std.f64.INFINITY
+    let lowest = floor
+    let y_index = 1
+    while y_index < result.positions.len() {
+        lowest = std.num.min(lowest, result.positions[y_index].to_f64())
+        y_index += 3
+    }
+
+    if lowest == lowest && lowest != 0.0 {
+        let local_opt = result.local_trs.clone()
+        match local_opt {
+            .Some(local_values) => {
+                let updated = local_values
+                if updated.len() > 1 { updated[1] -= lowest }
+                result.local_trs = .Some(updated)
+            }
+            .None => {}
+        }
+        let p_index = 1
+        while p_index < result.positions.len() {
+            result.positions[p_index] = (result.positions[p_index].to_f64() - lowest).to_f32()
+            p_index += 3
+        }
+        let j_index = 1
+        while j_index < result.joints.len() {
+            result.joints[j_index] = (result.joints[j_index].to_f64() - lowest).to_f32()
+            j_index += 3
+        }
+    }
+    .Ok(result)
+}
+
+pub fn Poser.data_body_index(poser: Poser, id: str) -> i64 {
+    let i: u64 = 0
+    while i < poser.data.joint_names.len() {
+        if poser.data.joint_names[i] == id { return i.to_i64() }
+        i += 1
+    }
+    -1
+}

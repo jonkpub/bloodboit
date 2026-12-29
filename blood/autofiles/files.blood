@@ -1,0 +1,308 @@
+// Port of src/automation/files.js
+// Pure project file transitions and export rules; browser storage, dialogs
+// and binary GLB writing stay behind the host boundary.
+namespace humanoit.autofiles
+
+@derive(Eq, Copy, Show)
+pub enum FilesError {
+    Disconnected
+    ActiveChanged
+    SelectNewName
+    ModeInvalid
+    OpenFailed
+    Conflict
+    AutosaveUnverified
+    SaveFailed
+    FaceRequired
+    ExportPreset
+    ExportRig
+    TermsPending
+    InvalidExportName
+    ExportConflict
+    ExportTooLarge
+    ExportCancelled
+    ExportFailed
+    ExportVerify
+}
+
+@derive(Eq, Show)
+pub struct FileFailure {
+    pub kind: FilesError
+    pub message: str
+}
+
+pub fn file_failure(kind: FilesError, message: str) -> FileFailure {
+    FileFailure { kind, message: message.clone() }
+}
+
+pub fn files_error_message(kind: FilesError) -> str {
+    match kind {
+        .Disconnected => "Choose and authorize a Projects folder in Open or Save As, or set HUMANOIT_PROJECTS for Companion.",
+        .ActiveChanged => "The active project changed. Nothing was saved. Verify the working copy with humanoit_list_projects.",
+        .SelectNewName => "Supply a new name to save this document as a .humanoit project.",
+        .ModeInvalid => "Verify the active working file and save mode.",
+        .OpenFailed => "Could not open this file. Check the project list and any editor warnings.",
+        .Conflict => "That name is taken or the file changed on disk. Save As with a new name.",
+        .AutosaveUnverified => "Autosave could not be verified. Check the working file and flush before continuing.",
+        .SaveFailed => "Could not save. Check folder permissions and editor warnings.",
+        .FaceRequired => "Choose a character with a fitted face.",
+        .ExportPreset => "This character supports the rigged preset only.",
+        .ExportRig => "Build the animation rig in Pose → Rigging first.",
+        .TermsPending => "Accept the pending terms in the editor, then retry.",
+        .InvalidExportName => "Supply a valid export name.",
+        .ExportConflict => "Choose a new export name. Existing files are never replaced.",
+        .ExportTooLarge => "GLB exceeds 256 MB. Reduce the texture size.",
+        .ExportCancelled => "Export cancelled in the editor.",
+        .ExportFailed => "Could not export the GLB. Check editor warnings.",
+        .ExportVerify => "Could not verify GLB.",
+    }
+}
+
+pub fn fail_file(kind: FilesError) fails { FileFailure } {
+    fail FileFailure { kind, message: files_error_message(kind) }
+}
+
+pub struct ProjectRow {
+    pub file: str
+}
+
+pub struct ProjectPage {
+    pub files: Vec<str>
+    pub next_offset: Option<u64>
+    pub current: Option<str>
+}
+
+pub fn current_project(origin_folder: str, origin_file: Option<str>, folder_id: str) -> Option<str> {
+    if origin_folder != folder_id { return .None }
+    origin_file.clone()
+}
+
+pub fn require_project_store(connected: bool) fails { FileFailure } {
+    if !connected { fail FileFailure { kind: .Disconnected, message: files_error_message(.Disconnected) } }
+}
+
+// JavaScript sorts unadorned filenames by UTF-16 code unit. UTF-8 already
+// sorts in code point order except that the two leading bytes for U+E000
+// through U+FFFF must follow the supplementary characters.
+priv fn file_sort_byte(b: u8) -> u8 {
+    if b == 0xee || b == 0xef { b + 8 } else { b }
+}
+
+priv fn file_order(a: str, b: str) -> Ordering {
+    for i in 0..std.num.min(a.len(), b.len()) {
+        if a.byte(i) != b.byte(i) { return file_sort_byte(a.byte(i)).cmp(file_sort_byte(b.byte(i))) }
+    }
+    a.len().cmp(b.len())
+}
+
+pub fn list_project_page(rows: Vec<ProjectRow>, offset: u64, current: Option<str>) -> ProjectPage {
+    let names = Vec.with_capacity<str>(rows.len())
+    for i in 0..rows.len() { names.push(rows[i].file.clone()) }
+    names.sort_by { a, b => file_order(a, b) }
+    let total = names.len()
+    let end = if offset > std.u64.MAX - 100 { std.u64.MAX } else { offset + 100 }
+    let page = Vec.new<str>()
+    if offset < total {
+        let stop = if end < total { end } else { total }
+        for i in offset..stop { page.push(names[i].clone()) }
+    }
+    let next: Option<u64> = if end < total { .Some(end) } else { .None }
+    ProjectPage { files: page, next_offset: next, current: current.clone() }
+}
+
+@derive(Eq, Copy, Show)
+pub enum SaveMode {
+    Autosave
+    Flush
+    Checkpoint
+}
+
+@derive(Eq, Copy, Show)
+pub enum SaveAction {
+    QueueAutosave
+    Flush
+    Save
+    Checkpoint
+}
+
+pub struct SavePlan {
+    pub action: SaveAction
+    pub name: Option<str>
+    pub expected_file: str
+}
+
+pub fn plan_save(name: Option<str>, expected: Option<str>, mode: Option<SaveMode>,
+    current: Option<str>, versioned: bool) -> SavePlan fails { FileFailure } {
+    if expected is .Some(ex) {
+        if current is .None || (current ?? "") != ex { fail FileFailure { kind: .ActiveChanged, message: files_error_message(.ActiveChanged) } }
+    }
+    let has_name = name is .Some(_)
+    let working = current is .Some(c) && c.ends_with(".humanoit") && versioned
+    if !has_name && !working { fail FileFailure { kind: .SelectNewName, message: files_error_message(.SelectNewName) } }
+    if mode is .Some(m) {
+        let valid_expected = expected is .Some(e) && e.ends_with(".humanoit")
+        if !valid_expected || !versioned || (m == .Checkpoint) != has_name {
+            fail FileFailure { kind: .ModeInvalid, message: files_error_message(.ModeInvalid) }
+        }
+    }
+    match mode {
+        .Some(.Autosave) => SavePlan {
+            action: .QueueAutosave,
+            name: .None,
+            expected_file: (expected ?? "").clone(),
+        },
+        .Some(.Flush) => SavePlan {
+            action: .Flush,
+            name: .None,
+            expected_file: (expected ?? "").clone(),
+        },
+        .Some(.Checkpoint) => SavePlan {
+            action: .Checkpoint,
+            name: name.clone(),
+            expected_file: (expected ?? "").clone(),
+        },
+        .None => SavePlan { action: .Save, name: name.clone(), expected_file: (expected ?? "").clone() },
+    }
+}
+
+pub struct HostSaveOutcome {
+    pub conflict: bool
+    pub failed: bool
+    pub status: str
+    pub current_after: Option<str>
+}
+
+pub struct SavedFile {
+    pub file: Option<str>
+    pub status: Option<str>
+}
+
+pub fn finish_save(plan: SavePlan, host: HostSaveOutcome) -> SavedFile fails { FileFailure } {
+    if host.conflict { fail FileFailure { kind: .Conflict, message: files_error_message(.Conflict) } }
+    if host.failed {
+        if plan.action == .QueueAutosave { fail FileFailure { kind: .AutosaveUnverified, message: files_error_message(.AutosaveUnverified) } }
+        fail FileFailure { kind: .SaveFailed, message: files_error_message(.SaveFailed) }
+    }
+    match plan.action {
+        .QueueAutosave => SavedFile { file: .Some(plan.expected_file.clone()), status: .Some(host.status.clone()) },
+        .Checkpoint => {
+            let base = plan.name ?? ""
+            let file = "${base}.humanoit"
+            SavedFile { file: .Some(file), status: .Some("saved") }
+        },
+        .Flush => SavedFile { file: .Some(plan.expected_file.clone()), status: .Some("saved") },
+        .Save => SavedFile { file: host.current_after.clone(), status: .None },
+    }
+}
+
+pub fn verify_open(opened: bool, requested: str, current: Option<str>) -> str fails { FileFailure } {
+    if !opened || current is .None || (current ?? "") != requested { fail FileFailure { kind: .OpenFailed, message: files_error_message(.OpenFailed) } }
+    requested.clone()
+}
+
+pub fn require_fitted_face(engine_epic: bool, has_body_head: bool, has_model_head: bool) fails { FileFailure } {
+    if !engine_epic || !has_body_head || !has_model_head { fail FileFailure { kind: .FaceRequired, message: files_error_message(.FaceRequired) } }
+}
+
+@derive(Eq, Copy, Show)
+pub enum ExportPreset {
+    Rigged
+    Animation
+    Game
+}
+
+pub fn export_preset_name(preset: ExportPreset) -> str {
+    match preset {
+        .Rigged => "rigged",
+        .Animation => "animation",
+        .Game => "game",
+    }
+}
+
+pub struct ExportOptions {
+    pub preset: ExportPreset
+    pub name: Option<str>
+    pub texture_size: Option<u64>
+    pub textures: Option<str>
+    pub bone_names: Option<str>
+    pub hair: Option<str>
+    pub cards: Option<str>
+}
+
+pub fn terms_joined(titles: Vec<str>) -> str {
+    let out: str = ""
+    for i in 0..titles.len() {
+        if i > 0 { out.push(" and ") }
+        out.push(titles[i].clone())
+    }
+    out
+}
+
+pub fn export_precheck(engine_epic: bool, preset: ExportPreset, rigged: bool,
+    pending_terms: Vec<str>) fails { FileFailure } {
+    if preset != .Rigged && !engine_epic { fail FileFailure { kind: .ExportPreset, message: files_error_message(.ExportPreset) } }
+    if preset == .Animation && !rigged { fail FileFailure { kind: .ExportRig, message: files_error_message(.ExportRig) } }
+    if !pending_terms.is_empty() {
+        let message = "Accept the ${terms_joined(pending_terms)} in the editor, then retry."
+        fail FileFailure { kind: .TermsPending, message }
+    }
+}
+
+pub fn resolve_export_name(name: Option<str>, suggested: str) -> str {
+    match name {
+        .Some(n) => "${n}.glb",
+        .None => suggested.clone(),
+    }
+}
+
+pub fn validate_export_file(file: str) fails { FileFailure } {
+    if !fp_valid_asset(file) || !file.ends_with(".glb") { fail FileFailure { kind: .InvalidExportName, message: files_error_message(.InvalidExportName) } }
+}
+
+pub fn export_result(file: str, bytes: u64, preset: ExportPreset, texture_size: u64,
+    textures: Option<str>, hair: Option<str>, cards: Option<str>) -> std.json.Value {
+    let out = Vec.new<(str, std.json.Value)>()
+    out.push(("file", std.json.Value.Str(file.clone())))
+    out.push(("bytes", std.json.Value.from_u64(bytes)))
+    out.push(("preset", std.json.Value.Str(export_preset_name(preset).clone())))
+    if textures is .Some(t) && t == "none" {
+        out.push(("textures", std.json.Value.Str("none")))
+    } else {
+        out.push(("textureSize", std.json.Value.from_u64(texture_size)))
+    }
+    if hair is .Some(h) { out.push(("hair", std.json.Value.Str(h.clone()))) }
+    if cards is .Some(c) { out.push(("cards", std.json.Value.Str(c.clone()))) }
+    af_json_object_from(out)
+}
+
+@derive(Eq, Copy, Show)
+pub enum ExportOutcome {
+    Success
+    Cancelled
+    Missing
+    Conflict
+    TooLarge
+    VerificationFailed
+}
+
+pub fn export_outcome_failure(outcome: ExportOutcome) -> Option<FileFailure> {
+    match outcome {
+        .Success => .None,
+        .Cancelled => .Some(FileFailure { kind: .ExportCancelled, message: files_error_message(.ExportCancelled) }),
+        .Missing => .Some(FileFailure { kind: .ExportFailed, message: files_error_message(.ExportFailed) }),
+        .Conflict => .Some(FileFailure { kind: .ExportConflict, message: files_error_message(.ExportConflict) }),
+        .TooLarge => .Some(FileFailure { kind: .ExportTooLarge, message: files_error_message(.ExportTooLarge) }),
+        .VerificationFailed => .Some(FileFailure { kind: .ExportVerify, message: files_error_message(.ExportVerify) }),
+    }
+}
+
+pub fn map_export_status(status: u64) -> FilesError {
+    if status == 409 { .ExportConflict }
+    else if status == 413 { .ExportTooLarge }
+    else { .ExportFailed }
+}
+
+pub fn finish_export(outcome: ExportOutcome, result: std.json.Value) -> std.json.Value fails { FileFailure } {
+    if export_outcome_failure(outcome) is .Some(failure) { fail failure }
+    result.clone()
+}

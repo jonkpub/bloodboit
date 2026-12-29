@@ -1,0 +1,636 @@
+// Port of src/motion/sitting.js
+namespace humanoit.seated
+
+@derive(Eq, Copy)
+pub enum Error {
+    InvalidTrack
+    InvalidTime
+    InvalidJoint
+    InvalidLayout
+    InvalidMotion
+    InvalidPacket
+    InvalidFan
+    InvalidOperation
+    CheckpointMismatch
+    CacheUnavailable
+    SeatedWorkerFailed
+}
+
+pub const SITTING_FRAMES: u64 = 4655
+pub const SITTING_FPS: f64 = 30.0
+pub const SITTING_LENGTH: f64 = 4654.0 / 30.0
+pub const SITTING_TRACK_SAMPLES: u64 = SITTING_FRAMES * 60
+
+@derive(std.Json)
+pub struct SittingInfo {
+    pub label: str
+    pub frames: u64
+    pub fps: f64
+    pub length: f64
+    pub body: bool
+    pub seated: bool
+}
+
+pub fn sitting_info() -> SittingInfo {
+    SittingInfo {
+        label: "Sitting · foot motion",
+        frames: SITTING_FRAMES,
+        fps: SITTING_FPS,
+        length: SITTING_LENGTH,
+        body: true,
+        seated: true,
+    }
+}
+
+pub struct SeatedTrack {
+    pub data: Vec<f32>
+    pub length: f64
+}
+
+pub fn seated_track_valid(data: [f32]) -> bool {
+    if data.len() != SITTING_TRACK_SAMPLES { return false }
+    for v in data {
+        if !v.is_finite() { return false }
+    }
+    true
+}
+
+pub fn seated_track(data: [f32]) -> SeatedTrack fails { Error } {
+    if !seated_track_valid(data) { fail Error.InvalidTrack }
+    SeatedTrack { data: data.to_vec(), length: SITTING_LENGTH }
+}
+
+@derive(std.Json)
+pub struct IdleFrame {
+    pub raw: Vec<f64>
+    pub rotations: Vec<f32>
+    pub translations: Vec<f32>
+    pub scales: Vec<f32>
+}
+
+pub struct IdleClip {
+    pub length: f64
+    pub fps: f64
+    pub frames: Vec<IdleFrame>
+}
+
+pub fn idle_clip(length: f64, fps: f64, frames: Vec<IdleFrame>) -> IdleClip fails { Error } {
+    if !length.is_finite() || length < 0.0 || !fps.is_finite() || fps <= 0.0 || frames.is_empty() {
+        fail Error.InvalidTrack
+    }
+    IdleClip { length, fps, frames: frames.clone() }
+}
+
+priv fn lerp_vec_f64(a: [f64], b: [f64], t: f64) -> Vec<f64> {
+    let out = Vec.with_capacity<f64>(a.len())
+    for i in 0..a.len() {
+        let bv = if i < b.len() { b[i] } else { 0.0 }
+        out.push(a[i] + (bv - a[i]) * t)
+    }
+    out
+}
+
+priv fn lerp_vec_f32(a: [f32], b: [f32], t: f64) -> Vec<f32> {
+    let out = Vec.with_capacity<f32>(a.len())
+    for i in 0..a.len() {
+        let bv = if i < b.len() { b[i].to_f64() } else { 0.0 }
+        let v = a[i].to_f64() + (bv - a[i].to_f64()) * t
+        out.push(v.to_f32())
+    }
+    out
+}
+
+pub fn seated_idle_sample(idle: IdleClip, seconds: f64) -> IdleFrame fails { Error } {
+    if !seconds.is_finite() { fail Error.InvalidTime }
+    if idle.frames.is_empty() || !idle.length.is_finite() || idle.length < 0.0 ||
+        !idle.fps.is_finite() || idle.fps <= 0.0 { fail .InvalidTrack }
+    let time = std.num.clamp(seconds, 0.0, idle.length)
+    let key = time * idle.fps
+    if !key.is_finite() { fail .InvalidTime }
+    let i = std.num.min((idle.frames.len() - 1).to_f64(), key.floor()).to_u64()
+    let j = std.num.min(idle.frames.len() - 1, i + 1)
+    let fraction = key - i.to_f64()
+    let .Some(a) = idle.frames.get_view(i) else { fail Error.InvalidTrack }
+    let .Some(b) = idle.frames.get_view(j) else { fail Error.InvalidTrack }
+    IdleFrame {
+        raw: lerp_vec_f64(a.raw.view_of(), b.raw.view_of(), fraction),
+        rotations: lerp_vec_f32(a.rotations.view_of(), b.rotations.view_of(), fraction),
+        translations: lerp_vec_f32(a.translations.view_of(), b.translations.view_of(), fraction),
+        scales: lerp_vec_f32(a.scales.view_of(), b.scales.view_of(), fraction),
+    }
+}
+
+@derive(std.Json)
+pub struct SeatedFrame {
+    pub raw: Vec<f64>
+    pub rotations: Vec<f32>
+    pub translations: Vec<f32>
+    pub scales: Vec<f32>
+    pub right: Vec<f32>
+    pub left: Vec<f32>
+    pub weight: f64
+}
+
+@derive(std.Json, Copy)
+pub struct SeatedPhase {
+    pub cycles: f64
+    pub phase: f64
+    pub weight: f64
+    pub blend: f64
+}
+
+priv fn js_round(x: f64) -> f64 {
+    if !x.is_finite() { x } else { (x + 0.5).floor() }
+}
+
+priv fn js_rem(a: f64, b: f64) -> f64 {
+    if !a.is_finite() || !b.is_finite() || b == 0.0 {
+        std.f64.NAN
+    } else {
+        a - (a / b).trunc() * b
+    }
+}
+
+pub fn seated_phase(idle_length: f64, time: f64) -> SeatedPhase fails { Error } {
+    if !idle_length.is_finite() || idle_length <= 0.0 || !time.is_finite() {
+        fail Error.InvalidTime
+    }
+    let cycles = js_round(SITTING_LENGTH / idle_length)
+    let phase = js_rem(time * cycles / SITTING_LENGTH, 1.0)
+    if !phase.is_finite() || !cycles.is_finite() { fail .InvalidTime }
+    let weight = std.num.min(1.0, std.num.min(phase * 70.0, (1.0 - phase) * 70.0))
+    let blend = weight * weight * (3.0 - 2.0 * weight)
+    SeatedPhase { cycles, phase, weight, blend }
+}
+
+/// Equivalent to seatedTrack(bytes, idle).sampler({})(time): both the captured
+/// feet samples and the cyclic idle face/spine blend are evaluated at time.
+// The browser keeps the capture and supplies one or two adjacent rows.
+// Native playback uses the same interpolation and ease at idle loop seams.
+pub fn seated_feet(rows: [f32], fraction: f64, mut out: [f32]) -> bool {
+    if (rows.len() != 60 && rows.len() != 120) || out.len() != 60 ||
+        !fraction.is_finite() || fraction < 0.0 || fraction > 1.0 { return false }
+    let b = rows.len() - 60
+    for j in 0..60 {
+        let a = rows[j].to_f64()
+        let next = rows[b + j].to_f64()
+        if !a.is_finite() || !next.is_finite() { return false }
+        out[j] = (a + fraction * (next - a)).to_f32()
+    }
+    true
+}
+
+pub fn seated_blend(first: [f64], mut raw: [f64], weight: f64) -> bool {
+    if raw.len() < first.len() || !weight.is_finite() { return false }
+    if weight < 1.0 {
+        for i in 0..first.len() { raw[i] = first[i] + (raw[i] - first[i]) * weight }
+    }
+    true
+}
+
+pub fn seated_track_sample(track: SeatedTrack, idle: IdleClip, time: f64) -> SeatedFrame fails { Error } {
+    let ph = seated_phase(idle.length, time)?
+    let frame = std.num.clamp(time * SITTING_FPS, 0.0, (SITTING_FRAMES - 1).to_f64())
+    let k = frame.floor().to_u64()
+    if track.data.len() != SITTING_TRACK_SAMPLES { fail .InvalidTrack }
+    let a = k * 60
+    let b = std.num.min(track.data.len(), a + 120)
+    let q = Vec.filled<f32>(60, 0.0)
+    if !seated_feet(track.data[a..b], frame - k.to_f64(), mut q) { fail .InvalidTrack }
+    let first = seated_idle_sample(idle, 0.0)?
+    let keys = seated_idle_sample(idle, ph.phase * idle.length)?
+    if !seated_blend(first.raw, mut keys.raw, ph.blend) { fail .InvalidTrack }
+    SeatedFrame {
+        raw: keys.raw, rotations: keys.rotations, translations: keys.translations, scales: keys.scales,
+        right: q.slice(0, 30), left: q.slice(30, 60), weight: ph.blend,
+    }
+}
+
+pub const TOE_NAMES: [str; 5] = ["bigtoe", "indextoe", "middletoe", "ringtoe", "littletoe"]
+
+/// Captured toe controls merged into the editor digit map (captured-toes.js).
+pub fn digit_pose(q: [f32]) -> Map<str, f64> fails { Error } {
+    if q.len() < 30 { fail .InvalidTrack }
+    let row = Vec.with_capacity<f64>(30)
+    for i in 0..30 { row.push(q[i].to_f64()) }
+    let pose = humanoit.handdetail.digit_pose(row) ?? fail .InvalidTrack
+    humanoit.handdetail.toe_pose_map(pose)
+}
+
+pub fn seated_digits(base: Map<str, f64>, q_right: [f32], q_left: [f32]) -> Map<str, Map<str, f64>> fails { Error } {
+    let sides = Map.new<str, Map<str, f64>>()
+    let right = digit_pose(q_right)?
+    let left = digit_pose(q_left)?
+    for key in base.keys_view() {
+        let value = base.lookup(key) ?? 0.0
+        if !right.contains(key) { right.insert(key.clone(), value) }
+        if !left.contains(key) { left.insert(key.clone(), value) }
+    }
+    sides.insert("right", right)
+    sides.insert("left", left)
+    sides
+}
+
+pub fn upper_joint_gain(name: str) -> Option<f64> {
+    if name == "head" { return .Some(0.48) }
+    if name == "clavicle_l" || name == "clavicle_r" { return .Some(0.03) }
+    if name.len() == 8 && name.starts_with("spine_0") {
+        let b = name.byte(7)
+        if b >= '0' && b <= '9' { return .Some(0.055) }
+    }
+    if name.len() == 7 && name.starts_with("neck_0") {
+        let b = name.byte(6)
+        if b >= '0' && b <= '9' { return .Some(0.48) }
+    }
+    .None
+}
+
+@derive(std.Json, Copy)
+pub struct UpperJoint {
+    pub at: u64
+    pub gain: f64
+}
+
+pub fn seated_upper(joint_names: [str]) -> Vec<UpperJoint> {
+    let out = Vec.with_capacity<UpperJoint>(joint_names.len())
+    for i in 0..joint_names.len() {
+        if upper_joint_gain(joint_names[i]) is .Some(gain) {
+            out.push(UpperJoint { at: 9 * i + 3, gain })
+        }
+    }
+    out
+}
+
+@derive(std.Json)
+pub struct Soles {
+    pub right: Vec<u64>
+    pub left: Vec<u64>
+}
+
+pub fn seated_soles(anchor: [f32]) -> Soles {
+    let right = Vec.with_capacity<u64>(anchor.len() / 3)
+    let left = Vec.with_capacity<u64>(anchor.len() / 3)
+    let k: u64 = 0
+    while k + 1 < anchor.len() {
+        if anchor[k + 1].to_f64() < 0.15 {
+            if anchor[k].to_f64() < 0.0 { right.push(k + 1) } else { left.push(k + 1) }
+        }
+        k += 3
+    }
+    Soles { right, left }
+}
+
+pub fn seated_adjust_upper(mut d: [f64], neutral: [f64], idle: [f64], upper: [UpperJoint], weight: f64) {
+    for joint in upper {
+        let k = joint.at
+        let count = std.num.min(d.len(), std.num.min(neutral.len(), idle.len()))
+        if k <= count && count - k >= 3 {
+            for j in k..k + 3 {
+                d[j] += (idle[j] - neutral[j]) * joint.gain * weight
+            }
+        }
+    }
+}
+
+// The seat height is fixed. Raise each chain by its own sole clearance;
+// the free arm follows the right leg while the other stays supported.
+pub fn seated_arm_angle(calf_y: f64, thigh_y: f64, right_correction: f64) -> f64 {
+    let rise = calf_y - thigh_y + 0.029 + right_correction
+    -rise * 169.0
+}
+
+pub fn seated_clearance(low: f64, offset: f64) -> f64 fails { Error } {
+    if !low.is_finite() || !offset.is_finite() { fail .InvalidTrack }
+    0.001 + offset * 0.001 - low
+}
+
+pub fn seated_support(
+    positions: [f32], right: [u32], left: [u32], offsets: [f64], mut values: [f64],
+) -> bool {
+    if offsets.len() != 6 || values.len() != 5 || right.is_empty() || left.is_empty() { return false }
+    for value in offsets { if !value.is_finite() { return false } }
+    let r = seated_support_low(positions, right) ?? return false
+    let l = seated_support_low(positions, left) ?? return false
+    let rc = seated_clearance(r, offsets[0]) ?? return false
+    let lc = seated_clearance(l, offsets[1]) ?? return false
+    let gains = seated_contact_gains(.Some(offsets[5]), .Some(offsets[4]))
+    values[0] = rc
+    values[1] = lc
+    values[2] = seated_arm_angle(offsets[2], offsets[3], rc)
+    values[3] = gains.right
+    values[4] = gains.left
+    true
+}
+
+priv fn seated_support_low(positions: [f32], indices: [u32]) -> Option<f64> {
+    let low = std.f64.INFINITY
+    for at in indices {
+        let j = at.to_u64()
+        if j >= positions.len() || !positions[j].is_finite() { return .None }
+        low = std.num.min(low, positions[j].to_f64())
+    }
+    .Some(low)
+}
+pub fn seated_foot_low(positions: [f32], soles: [u64]) -> f64 {
+    let low = std.f64.INFINITY
+    for j in soles {
+        if j < positions.len() {
+            let v = positions[j].to_f64()
+            if v < low { low = v }
+        }
+    }
+    low
+}
+
+pub fn seated_foot_correction(positions: [f32], soles: [u64], feet: [f32]) -> f64 fails { Error } {
+    if feet.len() < 25 || !feet[24].is_finite() || soles.is_empty() { fail .InvalidTrack }
+    for j in soles { if j >= positions.len() || !positions[j].is_finite() { fail .InvalidTrack } }
+    let low = seated_foot_low(positions, soles)
+    seated_clearance(low, feet[24].to_f64())?
+}
+
+pub fn seated_lowerarm_rise(joints: [f32], joint_names: [str], right_correction: f64) -> Vec<f64> fails { Error } {
+    let calf = 0
+    let thigh = 0
+    let has_calf = false
+    let has_thigh = false
+    for i in 0..joint_names.len() {
+        if joint_names[i] == "calf_r" { calf = i; has_calf = true }
+        if joint_names[i] == "thigh_r" { thigh = i; has_thigh = true }
+    }
+    if !has_calf || !has_thigh || calf * 3 + 1 >= joints.len() || thigh * 3 + 1 >= joints.len() {
+        fail Error.InvalidJoint
+    }
+    let z = seated_arm_angle(joints[calf * 3 + 1].to_f64(), joints[thigh * 3 + 1].to_f64(), right_correction)
+    let out = Vec.with_capacity<f64>(3)
+    out.push(0.0)
+    out.push(0.0)
+    out.push(z)
+    out
+}
+
+@derive(std.Json)
+pub struct ContactGains {
+    pub left: f64
+    pub right: f64
+}
+
+pub fn seated_contact_gains(left_pad: Option<f64>, right_pad: Option<f64>) -> ContactGains {
+    ContactGains {
+        left: (left_pad ?? 70.0) * 0.01,
+        right: (right_pad ?? 70.0) * 0.01,
+    }
+}
+
+@derive(std.Json, Copy)
+pub struct ExpressionChannel {
+    pub smile: u64
+    pub dimple: u64
+    pub cheek: u64
+    pub right: u64
+    pub left: u64
+    pub up: u64
+    pub down: u64
+    pub blink: u64
+}
+
+pub struct SeatedExpression {
+    pub channels: Vec<ExpressionChannel>
+}
+
+// Bind names once per track. Missing controls on a partial rig are unused.
+pub fn expression_indices(names: [str]) -> Vec<u32> {
+    let keys: [str; 8] = [
+        "mouthCornerPull", "mouthDimple", "eyeCheekRaise", "eyeLookRight",
+        "eyeLookLeft", "eyeLookUp", "eyeLookDown", "eyeBlink",
+    ]
+    let indices = Vec.with_capacity<u32>(16)
+    for side in ["L", "R"] {
+        for key in keys {
+            let wanted = "${key}${side}"
+            let index = for i in 0..std.num.min(names.len(), 0xffffffff) {
+                if names[i] == wanted { break i.to_u32() }
+            } else { std.u32.MAX }
+            indices.push(index)
+        }
+    }
+    indices
+}
+
+pub fn expression_from_indices(indices: [u32]) -> Option<SeatedExpression> {
+    if indices.len() != 16 { return .None }
+    let channels = Vec.with_capacity<ExpressionChannel>(2)
+    for i in 0..2 {
+        let j = i * 8
+        channels.push(ExpressionChannel {
+            smile: indices[j].to_u64(), dimple: indices[j + 1].to_u64(),
+            cheek: indices[j + 2].to_u64(), right: indices[j + 3].to_u64(),
+            left: indices[j + 4].to_u64(), up: indices[j + 5].to_u64(),
+            down: indices[j + 6].to_u64(), blink: indices[j + 7].to_u64(),
+        })
+    }
+    .Some(SeatedExpression { channels })
+}
+
+pub fn seated_expression(names: Option<[str]>) -> Option<SeatedExpression> {
+    let list = names ?? return .None
+    let indices = expression_indices(list)
+    if indices.contains(std.u32.MAX) { return .None }
+    expression_from_indices(indices)
+}
+
+pub fn seated_expression_apply(expr: SeatedExpression, mut raw: [f64], time: f64, length: f64) fails { Error } {
+    if !time.is_finite() || !length.is_finite() || length <= 0.0 { fail .InvalidTime }
+    let phase = 2.0 * std.f64.PI * time / length
+    if !(phase * 19.0).is_finite() { fail .InvalidTime }
+    for c in expr.channels {
+        for index in [c.smile, c.dimple, c.cheek, c.right, c.left, c.up, c.down, c.blink] {
+            if index != 0xffffffff && index >= raw.len() { fail .InvalidTrack }
+        }
+    }
+    for i in 0..expr.channels.len() {
+        let c = expr.channels[i]
+        let base = if i == 0 { 0.41 } else { 0.34 }
+        let amount = base + 0.06 * (phase * 19.0).sin()
+        if c.smile < raw.len() { raw[c.smile] += amount * (1.0 - raw[c.smile]) }
+        if c.dimple < raw.len() { raw[c.dimple] += 0.17 * amount * (1.0 - raw[c.dimple]) }
+        if c.cheek < raw.len() { raw[c.cheek] += 0.26 * amount * (1.0 - raw[c.cheek]) }
+        if c.blink >= raw.len() { continue }
+        let open = 1.0 - raw[c.blink]
+        if c.right < raw.len() && c.left < raw.len() {
+            let x = -0.32 * open + 0.29 * (raw[c.right] - raw[c.left])
+            raw[c.right] = std.num.max(0.0, x)
+            raw[c.left] = std.num.max(0.0, -x)
+        }
+        if c.up < raw.len() && c.down < raw.len() {
+            let y = 0.12 * open + 0.4 * (raw[c.up] - raw[c.down])
+            raw[c.up] = std.num.max(0.0, y)
+            raw[c.down] = std.num.max(0.0, -y)
+        }
+    }
+}
+
+priv fn request_f32_array(doc: std.json.Cursor) -> Vec<f32> fails { std.json.Bad } {
+    let c = doc
+    let out = Vec.new<f32>()
+    while c.next_elem()? is .Some(elem) {
+        let v = elem.as_f64()?.to_f32()
+        if !v.is_finite() { fail std.json.Bad { at: elem.offset(), expected: "finite 32-bit sample", found: .Other } }
+        out.push(v)
+    }
+    out
+}
+
+priv fn request_f64_array(doc: std.json.Cursor) -> Vec<f64> fails { std.json.Bad } {
+    let c = doc
+    let out = Vec.new<f64>()
+    while c.next_elem()? is .Some(elem) {
+        out.push(elem.as_f64()?)
+    }
+    out
+}
+
+priv fn request_str_array(doc: std.json.Cursor) -> Vec<str> fails { std.json.Bad } {
+    let c = doc
+    let out = Vec.new<str>()
+    while c.next_elem()? is .Some(elem) {
+        out.push(elem.as_str()?)
+    }
+    out
+}
+
+priv fn request_i16_array(doc: std.json.Cursor) -> Vec<i16> fails { std.json.Bad } {
+    let c = doc
+    let out = Vec.new<i16>()
+    while c.next_elem()? is .Some(elem) {
+        let v = elem.as_i64()?
+        if v < -32768 || v > 32767 { fail std.json.Bad { at: elem.offset(), expected: "signed 16-bit sample", found: .Other } }
+        out.push(v.to_i16())
+    }
+    out
+}
+
+@derive(std.Json)
+pub struct PackPositionsReply {
+    pub quantized: bool
+    pub values_i16: Vec<i16>
+    pub values_f32: Vec<f32>
+}
+
+@derive(std.Json)
+pub struct JoinHairRequest {
+    pub left: Vec<HairSample>
+    pub right: Vec<HairSample>
+    pub fps: f64
+}
+
+/// Typed JSON boundary for the primary seated operations. Unknown operation
+/// names and malformed JSON return None.
+pub fn request(operation: str, input: [u8]) -> Option<str> {
+    let doc = std.json.Cursor.new(input)
+    match try seated_request(operation, doc) {
+        .Ok(value) => value,
+        .Err(_) => .None,
+    }
+}
+
+priv fn seated_request(operation: str, doc: std.json.Cursor) -> Option<str> fails { std.json.Bad } {
+    match operation {
+        "expression_indices" => {
+            let names = request_str_array(doc.field("names")?)?
+            .Some(std.json.encode(expression_indices(names)))
+        },
+        "upper_joints" => {
+            let names = request_str_array(doc.field("names")?)?
+            .Some(std.json.encode(seated_upper(names)))
+        },
+        "defaults" => .Some(std.json.encode(setup_sitting(empty_sitting_state()))),
+        "lock_config" => .Some(std.json.encode(lock_layout())),
+        "sitting_info" => .Some(std.json.encode(sitting_info())),
+        "sitting_view" => {
+            let fov = doc.opt_f64("fov")?
+            let scale = doc.opt_f64("scale")?
+            .Some(std.json.encode(sitting_view(fov, scale)))
+        },
+        "seated_phase" => {
+            let idle_length = doc.field("idleLength")?.as_f64()?
+            let time = doc.field("time")?.as_f64()?
+            match try seated_phase(idle_length, time) {
+                .Ok(phase) => .Some(std.json.encode(phase)),
+                .Err(_) => .None,
+            }
+        },
+        "pack_positions" => {
+            let values = request_f32_array(doc.field("positions")?)?
+            match pack_positions(values.view_of()) {
+                .Quantized(values_i16) => .Some(std.json.encode(PackPositionsReply {
+                    quantized: true,
+                    values_i16,
+                    values_f32: Vec.new(),
+                })),
+                .Source(values_f32) => .Some(std.json.encode(PackPositionsReply {
+                    quantized: false,
+                    values_i16: Vec.new(),
+                    values_f32,
+                })),
+            }
+        },
+        "seated_expression" => {
+            let names = request_str_array(doc.field("names")?)?
+            let raw = request_f64_array(doc.field("raw")?)?
+            let time = doc.field("time")?.as_f64()?
+            let length = doc.field("length")?.as_f64()?
+            match seated_expression(.Some(names)) {
+                .Some(expr) => {
+                    match try seated_expression_apply(expr, mut raw, time, length) {
+                        .Ok(_) => .Some(std.json.encode(raw)),
+                        .Err(_) => .None,
+                    }
+                },
+                .None => .None,
+            }
+        },
+        "setup_sitting" => {
+            let state = doc.decode<SittingState>()?
+            .Some(std.json.encode(setup_sitting(state)))
+        },
+        "section_plan" => {
+            let input = doc.decode<SectionPlanInput>()?
+            .Some(std.json.encode(section_plan(input)))
+        },
+        "stream_sizes" => {
+            let take = doc.opt_bool("take")? ?? false
+            let sizes = stream_sizes(
+                take,
+                doc.opt_u64("stride")?,
+                doc.opt_u64("span")?,
+                doc.opt_u64("count")?,
+                doc.opt_f64("fps")?,
+                doc.opt_f64("length")?,
+            )
+            .Some(std.json.encode(sizes))
+        },
+        "join_hair" => {
+            let request_data = doc.decode<JoinHairRequest>()?
+            match try join_stream_hair(mut request_data.left, request_data.right, request_data.fps) {
+                .Ok(_) => .Some(std.json.encode(request_data.left)),
+                .Err(_) => .None,
+            }
+        },
+        "lock_pack" => {
+            let motion = request_f32_array(doc.field("motion")?)?
+            match try pack_lock_motion(motion.view_of(), .None) {
+                .Ok(packet) => .Some(std.json.encode(packet)),
+                .Err(_) => .None,
+            }
+        },
+        "lock_unpack" => {
+            let packet = request_i16_array(doc.field("packet")?)?
+            match try unpack_lock_motion(packet.view_of()) {
+                .Ok(values) => .Some(std.json.encode(values)),
+                .Err(_) => .None,
+            }
+        },
+        _ => .None,
+    }
+}

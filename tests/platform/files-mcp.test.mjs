@@ -139,3 +139,31 @@ test('accepted export terms skip the prompt and continue the MCP export',async t
   assert.equal(started,1)
   assert.equal(prompts.length,0)
 })
+
+test('project pagination keeps browser filename order across the Unicode surrogate range',async t=>{
+  const rows=['！.forma','𐐀.humanoit','一.ultrahuman','Alpha.humanoit']
+  for(let i=0;i<103;i++)rows.push(`Other ${i}.humanoit`)
+  t.mock.method(projectStore,'list',async()=>rows.map(file=>({file})))
+  const signal=new AbortController().signal
+  const ctx={origin:{folderId:projectStore.id,file:'Alpha.humanoit'}}
+  const first=await run(ctx,'humanoit_list_projects',{},{signal})
+  assert.deepEqual(first,{files:rows.toSorted().slice(0,100),nextOffset:100,current:'Alpha.humanoit'})
+  const next=await run(ctx,'humanoit_list_projects',{offset:100},{signal})
+  assert.deepEqual(next,{files:rows.toSorted().slice(100),nextOffset:null,current:'Alpha.humanoit'})
+})
+
+test('failed writes report conflict, recovery and permission errors without replaying a save',async()=>{
+  let attempts=0
+  const file='Work.humanoit',options={signal:new AbortController().signal,progress(){}}
+  const ctx={origin:{file,folderId:projectStore.id,version:'v1'},files:{
+    async queueSave(){attempts++;throw Error('offline')},
+    async checkpoint(){attempts++;throw Object.assign(Error('already exists'),{status:409})},
+    async saveProject(){attempts++;throw Error('permission')},
+  }}
+  const runSave=args=>run(ctx,'humanoit_save_project',{expectedFile:file,...args},options)
+  await assert.rejects(runSave({mode:'autosave'}),/Autosave could not be verified/)
+  await assert.rejects(runSave({mode:'checkpoint',name:'Snapshot'}),/That name is taken/)
+  await assert.rejects(runSave({mode:'flush'}),/Could not save/)
+  await assert.rejects(runSave({expectedFile:'Other.humanoit'}),/active project changed/)
+  assert.equal(attempts,3)
+})

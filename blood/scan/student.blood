@@ -1,0 +1,865 @@
+// Port of src/character/student.js (with private ports of src/character/centered.js)
+namespace humanoit.scan
+
+@derive(std.Json)
+pub struct StudentBlock {
+    pub group: str
+    pub cols: f64 = 0.0
+    pub rows: f64 = 0.0
+    pub rank: f64 = 0.0
+    pub offset: f64 = 0.0
+    pub float: bool = false
+    pub wide: bool = false
+    pub position: bool = false
+    pub vertices: Vec<f64> = []
+    pub channels: Vec<f64> = []
+}
+
+@derive(std.Json)
+pub struct StudentLayer {
+    pub encoder: Vec<f64> = []
+    pub decoder: Vec<f64> = []
+    pub rows: u64 = 0
+    pub cols: u64 = 0
+    pub rank: u64 = 0
+    pub bias: Option<Vec<f64>> = .None
+    pub reference: Option<Vec<f64>> = .None
+    pub center: Option<Vec<f64>> = .None
+    pub vertices: Vec<u64> = []
+    pub x: Vec<f64> = []
+    pub y: Vec<f64> = []
+}
+
+@derive(std.Json)
+pub struct StudentGroup {
+    pub vertices: Vec<u64> = []
+    pub width: u64 = 0
+}
+
+@derive(std.Json)
+pub struct StudentPatch {
+    pub id: str
+    pub modes: f64 = 0.0
+    pub ids: Vec<f64> = []
+    pub student: Option<StudentLayer> = .None
+    pub pca: Option<Vec<f32>> = .None
+    pub pca_deferred: bool = false
+    pub pca_scale: Option<Vec<f32>> = .None
+}
+
+@derive(std.Json)
+pub struct StudentModel {
+    pub vertex_count: f64 = 0.0
+    pub raw_names: Vec<str> = []
+    pub joint_names: Vec<str> = []
+    pub shape_count: f64 = 0.0
+    pub global_count: f64 = 0.0
+    pub origin_raw: Option<Vec<f32>> = .None
+    pub origin_mesh: Option<Vec<f32>> = .None
+    pub origin_joints: Option<Vec<f32>> = .None
+    pub unfit_mesh: Option<Vec<f64>> = .None
+    pub unfit_joints: Option<Vec<f64>> = .None
+    pub basis_offsets: Option<Vec<u32>> = .None
+    pub basis_ids: Option<Vec<u16>> = .None
+    pub base: Option<Vec<f32>> = .None
+    pub joint_base: Option<Vec<f32>> = .None
+    pub starter_mesh: Option<Vec<f32>> = .None
+    pub student: Vec<StudentLayer> = []
+    pub basis: Vec<f32> = []
+    pub joint_predictor: Option<StudentLayer> = .None
+    pub joint_basis: Vec<f32> = []
+    pub global_basis: Vec<f32> = []
+    pub patches: Vec<StudentPatch> = []
+    pub joint_ids: Vec<f64> = []
+    pub count: f64 = 0.0
+    pub predictor: Option<StudentLayer> = .None
+}
+
+@derive(Copy)
+struct StudentReadState {
+    index: u64
+    cursor: u64
+}
+
+pub fn student_f64_nan() -> f64 {
+    let z: f64 = 0.0
+    z / z
+}
+
+priv fn student_f32_nan() -> f32 {
+    let z: f32 = 0.0
+    z / z
+}
+
+priv fn student_safe_u64(x: f64) -> Option<u64> {
+    if x.is_finite() && x == x.trunc() && x >= 0.0 && x <= 9007199254740991.0 {
+        .Some(x.to_u64())
+    } else {
+        .None
+    }
+}
+
+priv fn student_finite32(xs: [f32]) -> bool {
+    for x in xs {
+        if !x.to_f64().is_finite() { return false }
+    }
+    true
+}
+
+priv fn student_finite64(xs: [f64]) -> bool {
+    for x in xs {
+        if !x.is_finite() { return false }
+    }
+    true
+}
+
+priv fn student_center_to_u16(x: f64) -> u16 {
+    if !x.is_finite() || x == 0.0 { return 0 }
+    let t = x.trunc()
+    let q = (t / 65536.0).trunc()
+    let r = t - q * 65536.0
+    let positive = if r < 0.0 { r + 65536.0 } else { r }
+    positive.to_u16()
+}
+
+priv fn student_center_f32_at(xs: [f32], i: u64) -> f64 {
+    if i < xs.len() { xs[i].to_f64() } else { student_f64_nan() }
+}
+
+priv fn student_center_f64_at(xs: [f64], i: u64) -> f64 {
+    if i < xs.len() { xs[i] } else { student_f64_nan() }
+}
+
+/// Port of centerPredictor from src/character/centered.js.
+pub fn center_predictor(mut layer: StudentLayer, origin: [f32], fit: [f64],
+                        controls: Vec<f64>, vertices: Option<Vec<u64>>) {
+    let rows = layer.rows
+    let reference = Vec.filled<f64>(rows, 0.0)
+    match vertices {
+        .None => {
+            for i in 0..rows {
+                reference[i] = 100.0 * student_center_f32_at(origin, i) +
+                    student_center_f64_at(fit, i)
+            }
+        }
+        .Some(vs) => {
+            for i in 0..rows {
+                match vs.get_cloned(i / 3) {
+                    .Some(v) => {
+                        let limit: u64 = (std.u64.MAX - 2) / 3
+                        if v > limit {
+                            reference[i] = student_f64_nan()
+                        } else {
+                            let j = 3 * v + i % 3
+                            reference[i] = 100.0 * student_center_f32_at(origin, j) +
+                                student_center_f64_at(fit, j)
+                        }
+                    }
+                    .None => reference[i] = student_f64_nan(),
+                }
+            }
+        }
+    }
+    layer.reference = .Some(reference)
+    layer.center = .Some(controls.clone())
+}
+
+/// Port of restoreRouting from src/character/centered.js.
+pub fn restore_routing(mut model: StudentModel, spec: [StudentBlock]) -> () fails { Error } {
+    let n_f = model.vertex_count
+    let conflict = model.basis_offsets.is_some() || model.basis_ids.is_some() ||
+        model.base.is_some() || model.joint_base.is_some() || model.starter_mesh.is_some()
+    if !conflict {
+        for block in spec {
+            if block.position { conflict = true }
+        }
+    }
+    if conflict { fail Error { message: "Conflicting body origins" } }
+
+    let n = match student_safe_u64(n_f) {
+        .Some(v) => v,
+        .None => fail Error { message: "Invalid body origin" },
+    }
+    let raw_len = model.raw_names.len()
+    let joint_count = model.joint_names.len()
+    let n3 = 3 * n
+    let j3 = 3 * joint_count
+    let origins_ok = match model.origin_raw {
+        .Some(v) => v.len() == raw_len && student_finite32(v.view_of()),
+        .None => false,
+    } && match model.origin_mesh {
+        .Some(v) => v.len() == n3 && student_finite32(v.view_of()),
+        .None => false,
+    } && match model.origin_joints {
+        .Some(v) => v.len() == j3 && student_finite32(v.view_of()),
+        .None => false,
+    } && match model.unfit_mesh {
+        .Some(v) => v.len() == n3 && student_finite64(v.view_of()),
+        .None => false,
+    } && match model.unfit_joints {
+        .Some(v) => v.len() == j3 && student_finite64(v.view_of()),
+        .None => false,
+    }
+    if !origins_ok { fail Error { message: "Invalid body origin" } }
+    if n > 2_000_000 { fail Error { message: "Invalid body origin" } }
+
+    let block_count = if spec.len() >= 2 { spec.len() - 2 } else { 0 }
+    let starts = Vec.filled<u32>(n + 1, 0)
+    let seen = Vec.filled<u8>(n, 0)
+    let last: f64 = -1.0
+    let bi: u64 = 0
+    while bi < block_count {
+        let block = spec[bi]
+        let vlen = block.vertices.len()
+        let clen = block.channels.len()
+        let inputs_ok = vlen > 0 && vlen.to_f64() * 3.0 == block.rows &&
+            block.vertices[0] > last && clen > 0 && clen.to_f64() == block.cols &&
+            block.cols <= 4294967295.0
+        if !inputs_ok { fail Error { message: "Invalid predictor inputs" } }
+        let ci: u64 = 0
+        while ci < clen {
+            let id = block.channels[ci]
+            let prev_ok = ci == 0 || id > block.channels[ci - 1]
+            let ok = id.is_finite() && id == id.trunc() && id >= 0.0 &&
+                id < raw_len.to_f64() && prev_ok
+            if !ok {
+                fail Error { message: "Invalid predictor inputs" }
+            }
+            ci += 1
+        }
+        last = block.vertices[0]
+        let vi: u64 = 0
+        while vi < vlen {
+            let v = block.vertices[vi]
+            let output_ok = v.is_finite() && v == v.trunc() && v >= 0.0 && v < n_f
+            if output_ok {
+                let vu = v.to_u64()
+                let unique_ok = seen[vu] == 0 && (vi == 0 || v > block.vertices[vi - 1])
+                let cols_ok = student_safe_u64(block.cols).is_some()
+                if unique_ok && cols_ok {
+                    seen[vu] = 1
+                    starts[vu + 1] = block.cols.to_u32()
+                } else {
+                    fail Error { message: "Invalid predictor output" }
+                }
+            } else {
+                fail Error { message: "Invalid predictor output" }
+            }
+            vi += 1
+        }
+        bi += 1
+    }
+    let missing = false
+    for s in seen.view_of() {
+        if s == 0 { missing = true }
+    }
+    if missing { fail Error { message: "Missing predictor output" } }
+    let si: u64 = 1
+    let cumulative: u64 = 0
+    while si <= n {
+        let next = cumulative + starts[si].to_u64()
+        if next > 4294967295 {
+            fail Error { message: "Invalid predictor inputs" }
+        }
+        cumulative = next
+        starts[si] = cumulative.to_u32()
+        si += 1
+    }
+    let total = cumulative
+    if total > 8_000_000 {
+        fail Error { message: "Invalid predictor inputs" }
+    }
+    let ids = Vec.filled<u16>(total, 0)
+    let bj: u64 = 0
+    while bj < block_count {
+        let block = spec[bj]
+        for vf in block.vertices.view_of() {
+            let v = vf.to_u64()
+            let first = starts[v].to_u64()
+            let channels = block.channels.view_of()
+            let k: u64 = 0
+            while k < channels.len() {
+                let at = first + k
+                if at >= ids.len() {
+                    fail Error { message: "Invalid predictor inputs" }
+                }
+                ids[at] = student_center_to_u16(channels[k])
+                k += 1
+            }
+        }
+        bj += 1
+    }
+    model.basis_offsets = .Some(starts)
+    model.basis_ids = .Some(ids)
+}
+
+priv fn student_groups_inner(starts: [u32], channels: [u16]) -> Vec<StudentGroup> {
+    let groups = Vec.new<StudentGroup>()
+    let keys = Vec.new<Vec<u16>>()
+    if starts.len() == 0 { return groups }
+    let count = starts.len() - 1
+    let i: u64 = 0
+    while i < count {
+        let start = starts[i].to_u64()
+        let stop = starts[i + 1].to_u64()
+        if stop > start && start < channels.len() {
+            let end = if stop < channels.len() { stop } else { channels.len() }
+            let width = end - start
+            let match_index = student_match_key(keys.view_of(), channels, start, width)
+            match match_index {
+                .Some(gi) => groups[gi].vertices.push(i),
+                .None => {
+                    let key = Vec.with_capacity<u16>(width)
+                    for k in 0..width {
+                        key.push(channels[start + k])
+                    }
+                    keys.push(key)
+                    let verts = Vec.with_capacity<u64>(1)
+                    verts.push(i)
+                    groups.push(StudentGroup { vertices: verts, width: width })
+                }
+            }
+        }
+        i += 1
+    }
+    groups
+}
+
+priv fn student_match_key(keys: [Vec<u16>], channels: [u16], start: u64, width: u64) -> Option<u64> {
+    for gi in 0..keys.len() {
+        let key = keys[gi]
+        let same = key.len() == width
+        if same {
+            for k in 0..width {
+                if key[k] != channels[start + k] { return .None }
+            }
+            return .Some(gi)
+        }
+    }
+    .None
+}
+
+pub fn student_groups(model: StudentModel) -> Vec<StudentGroup> {
+    let starts = match model.basis_offsets {
+        .Some(s) => s,
+        .None => Vec.new<u32>(),
+    }
+    let channels = match model.basis_ids {
+        .Some(s) => s,
+        .None => Vec.new<u16>(),
+    }
+    student_groups_inner(starts.view_of(), channels.view_of())
+}
+
+pub fn student_layer_valid(layer: StudentLayer) -> bool {
+    if layer.rank == 0 || layer.rank > layer.cols || layer.rank > layer.rows {
+        return false
+    }
+    let enc_len = layer.encoder.len()
+    let dec_len = layer.decoder.len()
+    let enc_ok = enc_len % layer.cols == 0 && enc_len / layer.cols == layer.rank
+    let dec_ok = dec_len % layer.rows == 0 && dec_len / layer.rows == layer.rank
+    enc_ok && dec_ok
+}
+
+pub fn predict(layer: StudentLayer, controls: [f64], out: Vec<f64>, derivative: bool) -> Vec<f64> fails { Error } {
+    if !student_layer_valid(layer) || controls.len() != layer.cols || out.len() != layer.rows {
+        fail Error { message: "Student input dimensions changed" }
+    }
+    let result = out.clone()
+    if layer.reference.is_some() && !derivative {
+        let refs = layer.reference ?? Vec.new<f64>()
+        if refs.len() != layer.rows {
+            fail Error { message: "Student input dimensions changed" }
+        }
+        for i in 0..layer.rows { result[i] = refs[i] }
+    } else if layer.bias.is_some() && !derivative {
+        let bias = layer.bias ?? Vec.new<f64>()
+        if bias.len() != layer.rows {
+            fail Error { message: "Student input dimensions changed" }
+        }
+        for i in 0..layer.rows { result[i] = bias[i] }
+    } else {
+        for i in 0..layer.rows { result[i] = 0.0 }
+    }
+    let centered = layer.center.is_some() && !derivative
+    let center = layer.center ?? Vec.new<f64>()
+    if centered && center.len() != layer.cols {
+        fail Error { message: "Student input dimensions changed" }
+    }
+    for k in 0..layer.rank {
+        let feature: f64 = 0.0
+        for j in 0..layer.cols {
+            let input = if centered { controls[j] - center[j] } else { controls[j] }
+            feature += input * layer.encoder[j * layer.rank + k]
+        }
+        if feature == 0.0 { continue }
+        let q = k * layer.rows
+        for i in 0..layer.rows {
+            result[i] += layer.decoder[q + i] * feature
+        }
+    }
+    result
+}
+
+pub fn jacobian(layer: StudentLayer, transpose: bool) -> Vec<f32> {
+    if !student_layer_valid(layer) {
+        return Vec.new<f32>()
+    }
+    let rows = layer.rows
+    let cols = layer.cols
+    if rows != 0 && cols > 16_000_000 / rows {
+        return Vec.new<f32>()
+    }
+    let y = Vec.filled<f64>(rows, 0.0)
+    let result = Vec.filled<f32>(rows * cols, 0.0)
+    for j in 0..cols {
+        for i in 0..rows { y[i] = 0.0 }
+        for k in 0..layer.rank {
+            let feature = layer.encoder[j * layer.rank + k]
+            if feature == 0.0 { continue }
+            let q = k * rows
+            for i in 0..rows {
+                y[i] += layer.decoder[q + i] * feature
+            }
+        }
+        if transpose {
+            for i in 0..rows {
+                result[j + i * cols] = y[i].to_f32()
+            }
+        } else {
+            for i in 0..rows {
+                result[j * rows + i] = y[i].to_f32()
+            }
+        }
+    }
+    result
+}
+
+pub fn jacobian_row(layer: StudentLayer, i: u64, out: Vec<f32>) -> Vec<f32> fails { Error } {
+    if !student_layer_valid(layer) || i >= layer.rows || out.len() < layer.cols {
+        fail Error { message: "Student input dimensions changed" }
+    }
+    let result = out.clone()
+    for j in 0..layer.cols {
+        let value: f64 = 0.0
+        for k in 0..layer.rank {
+            let feature = layer.encoder[j * layer.rank + k]
+            if feature != 0.0 {
+                value += layer.decoder[k * layer.rows + i] * feature
+            }
+        }
+        result[j] = value.to_f32()
+    }
+    result
+}
+
+pub fn patch_pca(mut patch: StudentPatch) -> Vec<f32> {
+    match patch.pca {
+        .Some(existing) => return existing.clone(),
+        .None => {}
+    }
+    let layer = match patch.student {
+        .Some(l) => l,
+        .None => return Vec.new<f32>(),
+    }
+    let pca = jacobian(layer, false)
+    patch.pca = .Some(pca.clone())
+    patch.pca_deferred = false
+    pca
+}
+
+pub fn set_patch_pca(mut patch: StudentPatch, value: Vec<f32>) {
+    patch.pca = .Some(value.clone())
+    patch.pca_deferred = false
+}
+
+pub fn predict_surface(mut body: StudentModel, raw: [f64], out: Vec<f32>) -> Vec<f32> fails { Error } {
+    let result = out.clone()
+    let first_biased = if body.student.len() > 0 { body.student[0].bias.is_some() } else { false }
+    if !first_biased && body.origin_raw.is_none() {
+        match body.base {
+            .Some(base) => {
+                if base.len() > result.len() {
+                    fail Error { message: "Student input dimensions changed" }
+                }
+                for i in 0..base.len() { result[i] = base[i] }
+            }
+            .None => fail Error { message: "Student input dimensions changed" },
+        }
+    }
+    let offsets = match body.basis_offsets {
+        .Some(v) => v,
+        .None => Vec.new<u32>(),
+    }
+    let ids = match body.basis_ids {
+        .Some(v) => v,
+        .None => Vec.new<u16>(),
+    }
+    for li in 0..body.student.len() {
+        let vlen = body.student[li].vertices.len()
+        if vlen == 0 {
+            fail Error { message: "Student input dimensions changed" }
+        }
+        let v0 = body.student[li].vertices[0]
+        if v0 >= offsets.len() {
+            fail Error { message: "Student input dimensions changed" }
+        }
+        let start = offsets[v0].to_u64()
+        let xlen = body.student[li].x.len()
+        for j in 0..xlen {
+            let at = start + j
+            if at >= ids.len() {
+                fail Error { message: "Student input dimensions changed" }
+            }
+            let raw_id = ids[at].to_u64()
+            if raw_id >= raw.len() {
+                fail Error { message: "Student input dimensions changed" }
+            }
+            body.student[li].x[j] = raw[raw_id]
+        }
+        let y = predict(body.student[li], body.student[li].x.view_of(),
+                        body.student[li].y.clone(), false)?
+        body.student[li].y = y
+        let uses_abs = body.student[li].bias.is_some() || body.student[li].reference.is_some()
+        let ys = body.student[li].y
+        for i in 0..vlen {
+            let raw_v = body.student[li].vertices[i]
+            if raw_v > (std.u64.MAX - 3) / 3 {
+                fail Error { message: "Student input dimensions changed" }
+            }
+            let v = 3 * raw_v
+            if v + 2 >= result.len() || 3 * i + 2 >= ys.len() {
+                fail Error { message: "Student input dimensions changed" }
+            }
+            for k in 0..3 {
+                let value = ys[3 * i + k]
+                if uses_abs {
+                    result[v + k] = value.to_f32()
+                } else {
+                    let sum = result[v + k].to_f64() + value
+                    result[v + k] = sum.to_f32()
+                }
+            }
+        }
+    }
+    result
+}
+
+priv fn student_starts_with(s: str, prefix: str) -> bool {
+    if s.len() < prefix.len() { return false }
+    for i in 0..prefix.len() {
+        if s.byte(i) != prefix.byte(i) { return false }
+    }
+    true
+}
+
+priv fn student_read_layer(id: str, group: str, cols: f64, rows: f64,
+                           bytes: [u8], spec: [StudentBlock],
+                           mut state: StudentReadState) -> StudentLayer fails { Error } {
+    let label = "Invalid student layer $group"
+    if state.index >= spec.len() {
+        fail Error { message: label }
+    }
+    let block = spec[state.index]
+    state.index += 1
+    let cols_u = match student_safe_u64(cols) {
+        .Some(v) => v,
+        .None => fail Error { message: label },
+    }
+    let rows_u = match student_safe_u64(rows) {
+        .Some(v) => v,
+        .None => fail Error { message: label },
+    }
+    let rank_ok = block.rank.is_finite() && block.rank == block.rank.trunc() &&
+        block.rank >= 1.0 && block.rank <= if cols < rows { cols } else { rows }
+    if block.group != group || block.cols != cols || block.rows != rows ||
+       block.offset != state.cursor.to_f64() || !rank_ok {
+        fail Error { message: label }
+    }
+    let rank_u = block.rank.to_u64()
+    let bias: Option<Vec<f64>> = if block.position {
+        let allowed = id == "body" && (student_starts_with(group, "surface") || group == "joints")
+        if !allowed {
+            fail Error { message: "Unexpected intercept" }
+        }
+        let read_bias = read_numeric_array(bytes, ArrayRef {
+            kind: "f4", start: state.cursor.to_f64(), count: rows_u.to_f64(),
+        })?
+        if !student_finite64(read_bias.values.view_of()) {
+            fail Error { message: "Invalid absolute position" }
+        }
+        state.cursor += read_bias.byte_length
+        .Some(read_bias.values)
+    } else {
+        .None
+    }
+    let enc_count = cols_u.to_f64() * rank_u.to_f64()
+    let dec_count = rows_u.to_f64() * rank_u.to_f64()
+    if !(enc_count <= 9007199254740991.0) || !(dec_count <= 9007199254740991.0) {
+        fail Error { message: label }
+    }
+    let enc = read_numeric_array(bytes, ArrayRef {
+        kind: if block.wide { "f8" } else { "f4" },
+        start: state.cursor.to_f64(),
+        count: enc_count,
+    })?
+    state.cursor += enc.byte_length
+    let dec = read_numeric_array(bytes, ArrayRef {
+        kind: if block.float { "f4" } else { "i2" },
+        start: state.cursor.to_f64(),
+        count: dec_count,
+    })?
+    state.cursor = ((state.cursor + dec.byte_length + 3) / 4) * 4
+    if !student_finite64(enc.values.view_of()) ||
+       (block.float && !student_finite64(dec.values.view_of())) {
+        fail Error { message: "Invalid student weights" }
+    }
+    StudentLayer {
+        encoder: enc.values,
+        decoder: dec.values,
+        rows: rows_u,
+        cols: cols_u,
+        rank: rank_u,
+        bias: bias,
+    }
+}
+
+pub fn bind_student(id: str, mut model: StudentModel, bytes: [u8],
+                    spec: [StudentBlock]) -> () fails { Error } {
+    let state = StudentReadState { index: 0, cursor: 0 }
+    if id == "body" {
+        let centered = model.origin_raw.is_some()
+        if centered {
+            restore_routing(mut model, spec)?
+        }
+        let offsets = match model.basis_offsets {
+            .Some(v) => v.clone(),
+            .None => Vec.new<u32>(),
+        }
+        let ids = match model.basis_ids {
+            .Some(v) => v.clone(),
+            .None => Vec.new<u16>(),
+        }
+        let n = match student_safe_u64(model.vertex_count) {
+            .Some(v) => v,
+            .None => fail Error { message: "Invalid body origin" },
+        }
+        if n > 2_000_000 {
+            fail Error { message: "Invalid body origin" }
+        }
+        let basis = Vec.filled<f32>(3 * ids.len(), 0.0)
+        let absolute = spec.len() > 0 && spec[0].position
+        if absolute || centered {
+            if model.base.is_some() || model.joint_base.is_some() {
+                fail Error { message: "Conflicting neutral geometry" }
+            }
+            model.base = .Some(Vec.filled<f32>(3 * n, student_f32_nan()))
+        }
+        model.student = Vec.new<StudentLayer>()
+        let groups = student_groups_inner(offsets.view_of(), ids.view_of())
+        for group in groups.view_of() {
+            let group_name = "surface${model.student.len()}"
+            let layer = student_read_layer(id, group_name, group.width.to_f64(),
+                (group.vertices.len() * 3).to_f64(), bytes, spec, mut state)?
+            if absolute != layer.bias.is_some() {
+                fail Error { message: "Mixed position formats" }
+            }
+            if centered {
+                let v0 = group.vertices[0]
+                if v0 >= offsets.len() {
+                    fail Error { message: "Invalid body origin" }
+                }
+                let start = offsets[v0].to_u64()
+                let width = group.width
+                let center = Vec.filled<f64>(width, 0.0)
+                let origin_raw = match model.origin_raw {
+                    .Some(v) => v.clone(),
+                    .None => fail Error { message: "Invalid body origin" },
+                }
+                for j in 0..width {
+                    let at = start + j
+                    if at >= ids.len() {
+                        fail Error { message: "Invalid body origin" }
+                    }
+                    let oid = ids[at].to_u64()
+                    if oid >= origin_raw.len() {
+                        fail Error { message: "Invalid body origin" }
+                    }
+                    center[j] = origin_raw[oid].to_f64()
+                }
+                let origin_mesh = match model.origin_mesh {
+                    .Some(v) => v.clone(),
+                    .None => fail Error { message: "Invalid body origin" },
+                }
+                let unfit_mesh = match model.unfit_mesh {
+                    .Some(v) => v.clone(),
+                    .None => fail Error { message: "Invalid body origin" },
+                }
+                center_predictor(mut layer, origin_mesh.view_of(), unfit_mesh.view_of(),
+                                 center, .Some(group.vertices.clone()))
+            }
+            let jac = jacobian(layer, false)
+            let width = group.width
+            layer.vertices = group.vertices.clone()
+            layer.x = Vec.filled<f64>(width, 0.0)
+            layer.y = Vec.filled<f64>(layer.rows, 0.0)
+            let rows_u = layer.rows
+            model.student.push(layer)
+            for i in 0..group.vertices.len() {
+                let v = group.vertices[i]
+                if absolute {
+                    let bias = match model.student[model.student.len() - 1].bias {
+                        .Some(b) => b.clone(),
+                        .None => Vec.new<f64>(),
+                    }
+                    let base = match model.base {
+                        .Some(b) => b.clone(),
+                        .None => Vec.new<f32>(),
+                    }
+                    if 3 * v + 2 >= base.len() || 3 * i + 2 >= bias.len() {
+                        fail Error { message: "Invalid student weights" }
+                    }
+                    for c in 0..3 {
+                        base[3 * v + c] = bias[3 * i + c].to_f32()
+                    }
+                    model.base = .Some(base)
+                }
+                if v >= offsets.len() {
+                    fail Error { message: "Invalid predictor output" }
+                }
+                let offset = offsets[v].to_u64()
+                for k in 0..width {
+                    for c in 0..3 {
+                        let at = 3 * (offset + k) + c
+                        if at >= basis.len() {
+                            fail Error { message: "Invalid predictor output" }
+                        }
+                        let jat = k * rows_u + 3 * i + c
+                        if jat >= jac.len() {
+                            fail Error { message: "Invalid predictor output" }
+                        }
+                        basis[at] = jac[jat]
+                    }
+                }
+            }
+        }
+        model.basis = basis
+        let zero = if centered {
+            Vec.filled<f64>(model.raw_names.len(), 0.0)
+        } else {
+            Vec.new<f64>()
+        }
+        if centered {
+            let base = match model.base {
+                .Some(v) => v.clone(),
+                .None => Vec.filled<f32>(3 * n, 0.0),
+            }
+            let predicted = predict_surface(mut model, zero.view_of(), base)?
+            model.base = .Some(predicted)
+        }
+        if absolute || centered {
+            let base = match model.base {
+                .Some(v) => v.clone(),
+                .None => Vec.new<f32>(),
+            }
+            let finite = true
+            for v in base.view_of() {
+                if !v.to_f64().is_finite() { finite = false }
+            }
+            if !finite { fail Error { message: "Incomplete neutral geometry" } }
+        }
+        let joint_rows = if absolute || centered {
+            (3 * model.joint_names.len()).to_f64()
+        } else {
+            match model.joint_base {
+                .Some(v) => v.len().to_f64(),
+                .None => fail Error { message: "Invalid joint position format" },
+            }
+        }
+        let joints = student_read_layer(id, "joints",
+            model.raw_names.len().to_f64() - model.shape_count,
+            joint_rows, bytes, spec, mut state)?
+        if absolute != joints.bias.is_some() {
+            fail Error { message: "Mixed joint position formats" }
+        }
+        if centered {
+            let origin_joints = match model.origin_joints {
+                .Some(v) => v.clone(),
+                .None => fail Error { message: "Invalid body origin" },
+            }
+            let unfit_joints = match model.unfit_joints {
+                .Some(v) => v.clone(),
+                .None => fail Error { message: "Invalid body origin" },
+            }
+            let origin_raw = match model.origin_raw {
+                .Some(v) => v.clone(),
+                .None => fail Error { message: "Invalid body origin" },
+            }
+            let shape_count = match student_safe_u64(model.shape_count) {
+                .Some(v) => v,
+                .None => fail Error { message: "Invalid body origin" },
+            }
+            let controls = if shape_count < origin_raw.len() {
+                origin_raw.slice(shape_count, origin_raw.len())
+            } else {
+                Vec.new<f32>()
+            }
+            let controls_f64 = Vec.with_capacity<f64>(controls.len())
+            for cv in controls.view_of() { controls_f64.push(cv.to_f64()) }
+            center_predictor(mut joints, origin_joints.view_of(), unfit_joints.view_of(),
+                             controls_f64, .None)
+            let joint_controls = if shape_count < zero.len() {
+                zero.slice(shape_count, zero.len())
+            } else {
+                Vec.new<f64>()
+            }
+            let y = predict(joints, joint_controls.view_of(),
+                            Vec.filled<f64>(joints.rows, 0.0), false)?
+            let jb = Vec.with_capacity<f32>(y.len())
+            for yv in y.view_of() { jb.push(yv.to_f32()) }
+            model.joint_base = .Some(jb)
+            model.joint_predictor = .Some(joints.clone())
+        } else if absolute {
+            let bias = joints.bias ?? Vec.new<f64>()
+            let jb = Vec.with_capacity<f32>(bias.len())
+            for bv in bias.view_of() { jb.push(bv.to_f32()) }
+            model.joint_base = .Some(jb)
+            model.joint_predictor = .Some(joints.clone())
+        }
+        model.joint_basis = jacobian(joints, true)
+        let globals = student_read_layer(id, "globals", model.global_count,
+            model.raw_names.len().to_f64(), bytes, spec, mut state)?
+        model.global_basis = jacobian(globals, true)
+    } else if id == "face" || id == "fitting" {
+        for i in 0..model.patches.len() {
+            let modes = model.patches[i].modes
+            let rows = model.patches[i].ids.len().to_f64() * 3.0
+            let group = "face$i"
+            let layer = student_read_layer(id, group, modes, rows, bytes, spec, mut state)?
+            model.patches[i].student = .Some(layer)
+            model.patches[i].pca = .None
+            model.patches[i].pca_deferred = true
+            if id == "face" {
+                let modes_u = match student_safe_u64(modes) {
+                    .Some(v) => v,
+                    .None => fail Error { message: "Invalid student layer $group" },
+                }
+                model.patches[i].pca_scale = .Some(Vec.filled<f32>(modes_u, 1.0))
+            }
+        }
+    } else if id == "skinning" {
+        let layer = student_read_layer(id, id, 16.0, model.joint_ids.len().to_f64(),
+                                       bytes, spec, mut state)?
+        model.predictor = .Some(layer)
+    } else if id == "pose" {
+        let layer = student_read_layer(id, id, 16.0, model.count, bytes, spec, mut state)?
+        model.predictor = .Some(layer.clone())
+        model.basis = jacobian(layer, true)
+    } else {
+        fail Error { message: "Unexpected student model" }
+    }
+    if state.index != spec.len() || state.cursor != bytes.len() {
+        fail Error { message: "Student file size mismatch" }
+    }
+}

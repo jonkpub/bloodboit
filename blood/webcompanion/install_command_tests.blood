@@ -1,0 +1,159 @@
+// Port of src/platform/web/install-command.js
+namespace humanoit.webcompanion
+
+priv fn sha256_hex(text: str) -> str {
+    let bytes = std.bytes.of_str(text)
+    let hash = std.crypto.sha256(bytes)
+    let hex = ""
+    std.enc.push_hex(mut hex, hash, 32)
+    hex
+}
+
+priv fn fx_sha() -> str {
+    "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+}
+
+priv fn fx_file() -> str {
+    "humanoit-companion-cli-0123456789abcdef.zip"
+}
+
+priv fn fx_item(platform: str, arch: str, installer: TextField, size: Option<f64>) -> ManifestDownload {
+    ManifestDownload {
+        platform: TextField.Value(platform.clone())
+        arch: TextField.Value(arch.clone())
+        file: TextField.Value(fx_file())
+        sha256: TextField.Value(fx_sha())
+        installer_sha256: installer.clone()
+        size
+    }
+}
+
+priv fn fx_manifest(item: ManifestDownload) -> CompanionManifest {
+    CompanionManifest { protocol: .Some(1.0), downloads_is_array: true, downloads: [item.clone()] }
+}
+
+priv fn fx_basic() -> CompanionManifest {
+    fx_manifest(fx_item("cli", "any", .Missing, .Some(15_000.0)))
+}
+
+priv fn fx_fails(manifest: CompanionManifest, origin: str, platform: str, want: InstallError) -> bool {
+    try {
+        let _ = companion_command(manifest, origin, platform)?
+        false
+    } catch {
+        InstallError.UntrustedOrigin => want == InstallError.UntrustedOrigin,
+        InstallError.InvalidManifest => want == InstallError.InvalidManifest,
+        InstallError.InvalidPackage => want == InstallError.InvalidPackage,
+    }
+}
+
+test "editor origin validation matches the URL check" {
+    assert valid_editor_origin("https://editor.test")
+    assert valid_editor_origin("http://localhost:5848")
+    assert valid_editor_origin("http://127.0.0.1:5848")
+    assert valid_editor_origin("https://127.0.0.1")
+    assert valid_editor_origin("https://a:0")
+    assert valid_editor_origin("https://a:65535")
+    assert valid_editor_origin("https://editor.example")
+    assert !valid_editor_origin("https://editor.example/")
+    assert !valid_editor_origin("https://editor.example/path")
+    assert !valid_editor_origin("http://editor.example")
+    assert !valid_editor_origin("https://example.org';exit")
+    assert !valid_editor_origin("http://localhost:5848\n")
+    assert !valid_editor_origin("file:///tmp")
+    assert !valid_editor_origin("https://a:443")
+    assert !valid_editor_origin("http://localhost:80")
+    assert !valid_editor_origin("https://a:65536")
+    assert !valid_editor_origin("https://a:00080")
+    assert !valid_editor_origin("https://0177.0.0.1")
+    assert !valid_editor_origin("https://127.000.0.1")
+    assert !valid_editor_origin("https://a.1")
+    assert !valid_editor_origin("https://Upper.example")
+    assert !valid_editor_origin("")
+}
+
+test "commands match the JavaScript generator byte for byte" {
+    let install = companion_command(fx_basic(), "https://editor.test", "macos")?
+    assert install.terminal == "Terminal"
+    assert install.size == 15_000
+    assert sha256_hex(install.command) == "d874afd0dea5abef469d043386102b23d98543dfb03dc64a5264009c5e3268d2"
+
+    let linux = companion_command(fx_basic(), "https://editor.test", "linux")?
+    assert linux.terminal == "Terminal"
+    assert sha256_hex(linux.command) == "1f9837ab44534762622e46d92e3e05812cf8d62589a82f753117ac1b9ad83009"
+
+    let win = companion_command(fx_basic(), "https://editor.test", "windows")?
+    assert win.terminal == "PowerShell"
+    assert sha256_hex(win.command) == "6cc675f51477152702b002160d672d4deb46a69e44c2351ef8eedc8feae01a5c"
+
+    let with_installer = fx_basic()
+    let pinned = fx_manifest(fx_item("cli", "any", TextField.Value("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"), .Some(15_000.0)))
+    let mac_pinned = companion_command(pinned, "https://editor.test", "macos")?
+    assert sha256_hex(mac_pinned.command) == "c363a447567ae46261e36229d3db3da8cb0d8b06acf712e111acd7d57c4e9bb4"
+    let win_pinned = companion_command(fx_manifest(fx_item("cli", "any", TextField.Value("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"), .Some(15_000.0))), "http://127.0.0.1:5848", "windows")?
+    assert sha256_hex(win_pinned.command) == "ed2522dbff735404b0529f65ebde2c9e227887dc5daf8b1cec26e4952f62192a"
+    let local = companion_command(fx_basic(), "http://localhost:5848", "linux")?
+    assert sha256_hex(local.command) == "7dc9843de31c801295c72a10a7c51e0df148d1a1fed040ee35fc653c6827160a"
+    let _ = with_installer
+}
+
+test "generated commands keep verification order and fixed pins" {
+    for platform in ["macos", "windows", "linux"] {
+        let install = companion_command(fx_basic(), "http://localhost:5848", platform)?
+        let command = install.command
+        let sha = fx_sha()
+        assert install.terminal == if platform == "windows" { "PowerShell" } else { "Terminal" }
+        assert command.contains("http://localhost:5848/companion/${fx_file()}")
+        assert !command.contains("unexpected")
+        assert !command.contains("\n")
+        assert command.contains("--proto-redir '=https' --max-redirs 1 --max-filesize 20000000")
+        let curl_at = command.find("curl")?
+        let sha_at = command.find(sha)?
+        let entry_at = command.find("install.mjs")?
+        assert curl_at < sha_at
+        assert sha_at < entry_at
+        let runtime_at = command.find("https://nodejs.org/dist/")?
+        assert runtime_at > sha_at
+        let tar_at = command.find(if platform == "windows" { "tar.exe -xf" } else { "tar -xzf" })?
+        assert runtime_at < tar_at
+        if platform == "windows" {
+            assert command.contains("$$env:HUMANOIT_HOME } else { Join-Path $$HOME 'Humanoit' }) 'Tools'")
+        } else {
+            assert command.contains("tools=\"$${HUMANOIT_HOME:-$${HOME:?}/Humanoit}/Tools\"")
+        }
+        let lower = command.ascii_lower_str()
+        assert !lower.contains("sudo")
+        assert !lower.contains("winget")
+        assert !lower.contains("brew")
+        assert !lower.contains("invoke-expression")
+        assert !lower.contains(" iex ")
+    }
+}
+
+test "manifest and package validation fails closed" {
+    let ok = companion_command(fx_basic(), "http://localhost:5848", "macos")?
+    assert ok.terminal == "Terminal"
+    assert ok.size == 15_000
+    assert fx_fails(fx_basic(), "https://example.org/path", "macos", .UntrustedOrigin)
+    assert fx_fails(CompanionManifest { protocol: .Some(2.0), downloads_is_array: true, downloads: [fx_item("cli", "any", .Missing, .Some(15_000.0))] }, "http://localhost:5848", "macos", .InvalidManifest)
+    assert fx_fails(CompanionManifest { protocol: .Some(1.0), downloads_is_array: false, downloads: [] }, "http://localhost:5848", "macos", .InvalidManifest)
+    assert fx_fails(CompanionManifest { protocol: .Some(1.0), downloads_is_array: true, downloads: [] }, "http://localhost:5848", "macos", .InvalidPackage)
+    assert fx_fails(fx_manifest(fx_item("cli", "x64", .Missing, .Some(15_000.0))), "http://localhost:5848", "macos", .InvalidPackage)
+    let bad_file = ManifestDownload { platform: TextField.Value("cli"), arch: TextField.Value("any"), file: TextField.Value("../bad"), sha256: TextField.Value(fx_sha()), installer_sha256: .Missing, size: .Some(15_000.0) }
+    assert fx_fails(fx_manifest(bad_file), "http://localhost:5848", "macos", .InvalidPackage)
+    let bad_hash = ManifestDownload { platform: TextField.Value("cli"), arch: TextField.Value("any"), file: TextField.Value(fx_file()), sha256: TextField.Value("abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"), installer_sha256: .Missing, size: .Some(15_000.0) }
+    assert fx_fails(fx_manifest(bad_hash), "http://localhost:5848", "macos", .InvalidPackage)
+    let bad_installer = fx_item("cli", "any", TextField.Value("not-a-hash"), .Some(15_000.0))
+    assert fx_fails(fx_manifest(bad_installer), "http://localhost:5848", "macos", .InvalidPackage)
+    let null_installer = fx_item("cli", "any", .Other, .Some(15_000.0))
+    assert fx_fails(fx_manifest(null_installer), "http://localhost:5848", "macos", .InvalidPackage)
+    let zero_size = fx_item("cli", "any", .Missing, .Some(0.0))
+    assert fx_fails(fx_manifest(zero_size), "http://localhost:5848", "macos", .InvalidPackage)
+    let big_size = fx_item("cli", "any", .Missing, .Some(50_000_000.0))
+    assert fx_fails(fx_manifest(big_size), "http://localhost:5848", "macos", .InvalidPackage)
+    let frac_size = fx_item("cli", "any", .Missing, .Some(1.5))
+    assert fx_fails(fx_manifest(frac_size), "http://localhost:5848", "macos", .InvalidPackage)
+    assert InstallError.message(.UntrustedOrigin) == "Untrusted editor address."
+    assert InstallError.message(.InvalidManifest) == "Invalid Companion manifest."
+    assert InstallError.message(.InvalidPackage) == "Invalid Companion package."
+}

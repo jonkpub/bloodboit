@@ -1,0 +1,242 @@
+// Port of src/presets/epic.js
+// Capture, frame conversion, athletic frame and blend-file construction.
+namespace humanoit.presets
+
+pub fn copy_skin(skin: Skin) -> Skin {
+    Skin {
+        offsets: skin.offsets.clone(),
+        weights: skin.weights.clone(),
+        joint_ids: skin.joint_ids.clone(),
+    }
+}
+
+priv fn fr_info() -> FrameInfo {
+    FrameInfo {
+        variant: "combined",
+        joints: BODY_JOINTS,
+        vertices: BODY_VERTICES,
+        lods: 1,
+        mesh: "combined_lod0_mesh",
+        fixed: .None,
+    }
+}
+
+pub fn capture_frame(
+    body: Body,
+    desc: FrameDescription,
+    data: CaptureData,
+    host: CaptureHost,
+) -> Frame fails { PresetError } {
+    let skin = if data.skin is .Some(value) {
+        copy_skin(value)
+    } else if host.skin is .Some(value) {
+        copy_skin(value)
+    } else {
+        fail .MissingHostSkin
+    }
+    let rest_positions = Vec.filled<f32>(data.positions.len(), 0.0)
+    for k in 0..data.positions.len() {
+        rest_positions[k] = (data.positions[k] * 0.01).to_f32()
+    }
+    let cm = Vec.filled<f32>(data.positions.len(), 0.0)
+    for k in 0..data.positions.len() {
+        cm[k] = data.positions[k].to_f32()
+    }
+    let n = mesh_normals(rest_positions, body.triangles)
+    let samples = tape_samples(body, cm, n)
+    let computed_values = read_measures(body, samples, cm, data.raw)
+    let (lo, hi) = extent_axis(cm, 1)
+    let values = if !host.values.is_empty() { host.values.clone() } else { computed_values }
+    let stature = if host.has_stature { host.stature } else { hi - lo }
+    Frame {
+        id: desc.id.clone(),
+        name: desc.name.clone(),
+        kind: desc.kind.clone(),
+        face_id: desc.face_id.clone(),
+        raw: data.raw.clone(),
+        rest_positions,
+        rest_joints: data.rest_joints.clone(),
+        rest_rotations: data.rest_rotations.clone(),
+        skin: .Some(skin),
+        scale: desc.scale,
+        floor: .Some(desc.floor),
+        blend_state: .None,
+        baseline_head: desc.head.clone(),
+        saved_targets: [],
+        source: .None,
+        values,
+        stature,
+        face_mixture: [],
+        prior: host.prior.clone(),
+        gui: [],
+        info: .Some(fr_info()),
+        exact_fit: false,
+    }
+}
+
+pub fn from_frame(
+    body: Body,
+    m: Frame,
+    options: FrameOptions,
+    host: CaptureHost,
+) -> Frame fails { PresetError } {
+    if m.rest_positions.len() != BODY_VERTICES * 3 ||
+        m.rest_joints.len() != BODY_JOINTS * 3 ||
+        m.rest_rotations.len() != BODY_JOINTS * 4 ||
+        m.raw.len() != BODY_RAW ||
+        m.skin is .None {
+        fail .CompleteModelRequired
+    }
+    let heel = if !body.contours.is_empty() && !body.contours[0].vertex.is_empty() {
+        body.contours[0].vertex[0] * 3 + 1
+    } else { 0 }
+    let id = options.id.clone()
+    let name = if options.name is .Some(value) { value.clone() } else { id.clone() }
+    let face_id: Option<str> = if options.face_id is .Some(value) {
+        Option.Some(value.clone())
+    } else if options.head is .Some(h) && h.preset is .Some(name) {
+        Option.Some(name.clone())
+    } else {
+        Option.None
+    }
+    let floor = if options.floor is .Some(value) {
+        value
+    } else if heel < m.rest_positions.len() {
+        m.rest_positions[heel].to_f64().abs() < 0.00001
+    } else {
+        false
+    }
+    let desc = FrameDescription {
+        id,
+        name,
+        kind: "frame",
+        face_id,
+        scale: options.scale,
+        floor,
+        head: options.head.clone(),
+    }
+    let positions = Vec.filled<f64>(m.rest_positions.len(), 0.0)
+    for i in 0..m.rest_positions.len() {
+        positions[i] = m.rest_positions[i].to_f64() * 100.0
+    }
+    let .Some(source_skin) = m.skin else { fail .CompleteModelRequired }
+    let data = CaptureData {
+        raw: m.raw.clone(),
+        positions,
+        rest_joints: m.rest_joints.clone(),
+        rest_rotations: m.rest_rotations.clone(),
+        skin: .Some(copy_skin(source_skin)),
+    }
+    return capture_frame(body, desc, data, host)?
+}
+
+pub fn athletic_frame(
+    body: Body,
+    head: Option<HeadSettings>,
+    host: CaptureHost,
+) -> Frame fails { PresetError } {
+    let .Some(athletic) = body.athletic else { fail .CompleteModelRequired }
+    let raw = athletic.raw.clone()
+    let offset = ResidualOffset {
+        raw: [],
+        v: athletic.v.clone(),
+        j: athletic.j.clone(),
+        seam: athletic.seam.clone(),
+        scale: athletic.scale,
+        floor: athletic.floor,
+    }
+    let frame = reconstruct_from(body, raw, offset)
+    let positions = Vec.filled<f64>(frame.positions.len(), 0.0)
+    for i in 0..frame.positions.len() {
+        positions[i] = frame.positions[i].to_f64()
+    }
+    let desc = FrameDescription {
+        id: "body:athletic",
+        name: "Athletic",
+        kind: "archive",
+        face_id: .None,
+        scale: offset.scale,
+        floor: offset.floor,
+        head: head.clone(),
+    }
+    let data = CaptureData {
+        raw: raw.clone(),
+        positions,
+        rest_joints: frame.rest_joints.clone(),
+        rest_rotations: body.joint_rotation.clone(),
+        skin: .None,
+    }
+    let mut_loaded = capture_frame(body, desc, data, host)?
+    mut_loaded.blend_state = .Some(offset)
+    return mut_loaded
+}
+
+pub fn build_blend_model(body: Body, build: BlendBuild) -> BlendModel fails { PresetError } {
+    let .Some(skin_value) = build.skin else { fail .MissingHostSkin }
+    let skin = copy_skin(skin_value)
+    let positions = Vec.filled<f32>(build.data_positions.len(), 0.0)
+    for i in 0..build.data_positions.len() {
+        positions[i] = (build.data_positions[i].to_f64() * 0.01).to_f32()
+    }
+    let n = mesh_normals(positions, body.triangles)
+    let samples: Vec<Vec<TapeSample>> = if body.native_measure is .Some(measured) {
+        measured.samples.clone()
+    } else {
+        tape_samples(body, build.data_positions, n)
+    }
+    let values: Vec<f64> = if body.native_measure is .Some(measured) {
+        measured.values.clone()
+    } else {
+        read_measures(body, samples, build.data_positions, build.data_raw)
+    }
+    let (lo, hi) = extent_axis(build.data_positions, 1)
+    let stature = hi - lo
+    let rest = RestSurface {
+        x: build.prior.clone(),
+        raw: build.data_raw.clone(),
+        positions: positions.clone(),
+        joints: build.data_rest_joints.clone(),
+        rotations: build.data_rest_rotations.clone(),
+        normals: n,
+        samples: samples.clone(),
+        values: values.clone(),
+        stature,
+        globals: build.globals.clone(),
+        head: .None,
+    }
+    let file = Frame {
+        id: build.desc.id.clone(),
+        name: build.desc.name.clone(),
+        kind: build.desc.kind.clone(),
+        face_id: build.desc.face_id.clone(),
+        raw: build.data_raw.clone(),
+        rest_positions: positions,
+        rest_joints: build.data_rest_joints.clone(),
+        rest_rotations: build.data_rest_rotations.clone(),
+        skin: .Some(copy_skin(skin)),
+        scale: build.desc.scale,
+        floor: .Some(build.desc.floor),
+        blend_state: .None,
+        baseline_head: build.desc.head.clone(),
+        saved_targets: [],
+        source: .None,
+        values: values.clone(),
+        stature,
+        face_mixture: build.composition.clone(),
+        prior: build.prior.clone(),
+        gui: [],
+        info: .Some(fr_info()),
+        exact_fit: false,
+    }
+    BlendModel {
+        file,
+        desc: build.desc.clone(),
+        rest,
+        cm: build.data_positions.clone(),
+        raw: build.data_raw.clone(),
+        joints: build.data_rest_joints.clone(),
+        rotations: build.data_rest_rotations.clone(),
+        skin: Option.Some(skin),
+        composition: build.composition.clone(),
+    }
+}

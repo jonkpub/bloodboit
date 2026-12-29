@@ -1,12 +1,17 @@
+import {request} from '../../blood.js'
+
 // The browser retains only an encrypted grant for this editor origin. The
 // running local service still decides whether it is valid on every request.
 const preference='humanoit.remember-companion'
-const duration=12*60*60*1000
 const encode=text=>new TextEncoder().encode(text)
 const params=({iv,id,expires})=>({name:'AES-GCM',iv,additionalData:encode(JSON.stringify([location.origin,id,expires]))})
-// Legacy services and temporary approvals still have a limited lifetime.
-export const newGrant=(token,permanent)=>({token,id:crypto.randomUUID(),expires:permanent?null:Date.now()+duration})
-export const validGrant=grant=>!!grant&&(grant.expires===null||grant.expires>Date.now())
+// Only clock values cross the engine boundary. Credentials, keys and
+// authenticated encryption stay inside this browser origin.
+const timing=expires=>request('webcompanion.grant.timing',{
+  now_ms:Date.now(),permanent:expires===null,expires:Number.isSafeInteger(expires)?expires:undefined,
+})
+export const newGrant=(token,permanent)=>({token,id:crypto.randomUUID(),expires:permanent?null:timing().deadline})
+export const validGrant=grant=>!!grant&&timing(grant.expires).active
 export function rememberPreference(value){
   try{
     if(value!==undefined)localStorage.setItem(preference,value?'yes':'no')
@@ -58,7 +63,7 @@ export async function loadGrant(){
   const record=await access('readonly',store=>store.get('grant'))
   if(!record)return
   const {key,id,expires,data}=record
-  if(id&&(expires===null||Number.isSafeInteger(expires)&&expires>Date.now()&&expires<=Date.now()+duration)&&!key?.extractable){
+  if(id&&!key?.extractable&&timing(expires).restorable){
     try{
       const bytes=await crypto.subtle.decrypt(params(record),key,data)
       const token=new TextDecoder().decode(bytes)

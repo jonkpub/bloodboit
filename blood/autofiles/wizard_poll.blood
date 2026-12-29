@@ -1,0 +1,404 @@
+// Port of src/automation/wizard.js
+// Poll masking, reference views, phase and schedule annotations. The pure
+// wizard status helpers it calls (src/wizard/status.js and model.js) are
+// translated here; body, apparel, hair and head hints arrive as typed patches.
+namespace humanoit.autofiles
+
+@derive(Eq, Show)
+pub struct PollSchedule {
+    pub group: str
+    pub blockers: Vec<str>
+    pub action: str
+    pub binding_ready: bool
+}
+
+pub fn poll_schedule_json(sched: PollSchedule) -> std.json.Value {
+    let out = Vec.new<(str, std.json.Value)>()
+    out.push(("group", std.json.Value.Str(sched.group.clone())))
+    out.push(("blockers", af_json_string_array(sched.blockers)))
+    out.push(("action", std.json.Value.Str(sched.action.clone())))
+    out.push(("bindingReady", std.json.Value.Bool(sched.binding_ready)))
+    af_json_object_from(out)
+}
+
+priv fn poll_str(value: std.json.Value, key: str) -> str {
+    if af_json_field(value, key) is .Some(field) {
+        if field.as_str() is .Some(s) { return s }
+    }
+    ""
+}
+
+priv fn poll_opt_str(value: std.json.Value, key: str) -> Option<str> {
+    if af_json_field(value, key) is .Some(field) {
+        if field.as_str() is .Some(s) { return .Some(s) }
+    }
+    .None
+}
+
+priv fn poll_obj_set(entries: Vec<(str, std.json.Value)>, key: str, value: std.json.Value) -> Vec<(str, std.json.Value)> {
+    let out = Vec.new<(str, std.json.Value)>()
+    let replaced = false
+    for (k, v) in entries {
+        if k == key && !replaced {
+            out.push((k.clone(), value.clone()))
+            replaced = true
+        } else {
+            out.push((k.clone(), v.clone()))
+        }
+    }
+    if !replaced { out.push((key.clone(), value.clone())) }
+    out
+}
+
+priv fn poll_obj_delete(entries: Vec<(str, std.json.Value)>, key: str) -> Vec<(str, std.json.Value)> {
+    let out = Vec.new<(str, std.json.Value)>()
+    for (k, v) in entries {
+        if k != key { out.push((k.clone(), v.clone())) }
+    }
+    out
+}
+
+priv fn poll_get_node(nodes: Vec<(str, std.json.Value)>, id: str) -> Option<std.json.Value> {
+    for i in 0..nodes.len() {
+        if nodes[i].0 == id { return .Some(nodes[i].1.clone()) }
+    }
+    .None
+}
+
+priv fn poll_set_node(nodes: Vec<(str, std.json.Value)>, id: str, value: std.json.Value) -> Vec<(str, std.json.Value)> {
+    let out = Vec.new<(str, std.json.Value)>()
+    for i in 0..nodes.len() {
+        if nodes[i].0 == id {
+            out.push((nodes[i].0.clone(), value.clone()))
+        } else {
+            out.push((nodes[i].0.clone(), nodes[i].1.clone()))
+        }
+    }
+    out
+}
+
+pub fn poll_work_activity(node: std.json.Value, now: u64) -> str {
+    if af_json_truthy_field(node, "job") { return "working" }
+    if af_json_truthy_field(node, "waiting") { return "queued" }
+    if af_json_field(node, "reportedAt") is .None { return "inactive" }
+    let reported = match af_json_field(node, "reportedAt") {
+        .Some(v) => v.as_f64() ?? 0.0,
+        .None => 0.0,
+    }
+    if reported == 0.0 { return "inactive" }
+    if now.to_f64() - reported >= 120000.0 { "inactive" } else { "working" }
+}
+
+pub fn poll_node_phase(state: std.json.Value, node: std.json.Value, now: u64) -> str {
+    let status = poll_str(node, "status")
+    let node_id = poll_str(node, "id")
+    if status == "approved" {
+        let draft = match af_json_field(node, "apparel") {
+            .Some(a) => af_json_truthy_field(a, "draft"),
+            .None => false,
+        }
+        if draft || af_json_truthy_field(node, "accepted") { return "acceptedDraft" }
+    }
+    let paused = af_json_truthy_field(state, "paused")
+    if paused && (status == "ready" || status == "working" || status == "review") {
+        return "paused"
+    }
+    if status == "working" { return poll_work_activity(node, now) }
+    if status == "ready" && poll_str(node, "decision") == "rejected" { return "rejected" }
+    if node_id == "ideation" && status == "ready" && poll_str(node, "summary").is_empty() {
+        let has_master = match af_json_field(node, "outputs") {
+            .Some(outputs) => af_json_truthy_field(outputs, "master"),
+            .None => false,
+        }
+        if !has_master {
+            let copied = af_json_truthy_field(state, "instructionsCopied")
+            let started = af_json_truthy_field(state, "started")
+            if copied {
+                if started { return "waiting" }
+                return "copied"
+            }
+            if started { return "handoff" }
+        }
+    }
+    status
+}
+
+pub fn poll_finished_node(node: std.json.Value) -> bool {
+    let status = poll_str(node, "status")
+    if status == "approved" { return true }
+    if status == "done" {
+        let id = poll_str(node, "id")
+        if id != "body" && id != "head" && id != "hair" && id != "clothing" { return true }
+    }
+    false
+}
+
+pub fn poll_dependencies(node_id: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    if node_id == "ideation" { return out }
+    if node_id == "previews" {
+        out.push("ideation")
+        return out
+    }
+    if node_id == "assembly" {
+        out.push("body")
+        out.push("head")
+        out.push("hair")
+        out.push("clothing")
+        return out
+    }
+    if node_id == "result" {
+        out.push("assembly")
+        return out
+    }
+    out.push("previews")
+    out
+}
+
+pub fn poll_pending_dependencies(nodes: std.json.Value, node: std.json.Value) -> Vec<str> {
+    let status = poll_str(node, "status")
+    let reason: Option<str> = match af_json_field(node, "wait") {
+        .Some(wait) => poll_opt_str(wait, "for"),
+        .None => .None,
+    }
+    let ids = Vec.new<str>()
+    if status == "locked" {
+        let deps = poll_dependencies(poll_str(node, "id"))
+        for i in 0..deps.len() { ids.push(deps[i].clone()) }
+    } else if reason is .Some(r) && r == "pieces" {
+        if nodes.is_object() {
+            let entries = af_json_entries(nodes) ?? []
+            for (key, _) in entries {
+                if wizard_is_piece_id(key) { ids.push(key.clone()) }
+            }
+        }
+    } else if reason is .Some(r) && (r == "body" || r == "head") {
+        ids.push(r.clone())
+    }
+    let out = Vec.new<str>()
+    for i in 0..ids.len() {
+        let dep = poll_get_node(af_json_entries(nodes) ?? [], ids[i].clone())
+        let done = match dep {
+            .Some(d) => poll_finished_node(d),
+            .None => false,
+        }
+        if !done { out.push(ids[i].clone()) }
+    }
+    out
+}
+
+pub fn poll_node_schedule(state: std.json.Value, node: std.json.Value, phase: str) -> PollSchedule {
+    let paused = af_json_truthy_field(state, "paused")
+    let group = if paused && phase != "approved" && phase != "acceptedDraft" && phase != "done" {
+        "paused"
+    } else if phase == "locked" || phase == "queued" { "blocked" }
+    else if phase == "approved" || phase == "acceptedDraft" || phase == "done" { "complete" }
+    else if phase == "rejected" || phase == "waiting" { "ready" }
+    else if phase == "handoff" || phase == "copied" { "blocked" }
+    else { phase.clone() }
+    let node_id = poll_str(node, "id")
+    let support: Option<str> = if wizard_is_apparel_id(node_id) { .Some("body") }
+        else if node_id == "hair" { .Some("head") }
+        else { .None }
+    let support_approved = false
+    let support_title = ""
+    if support is .Some(sid) {
+        if nodes_value_field(state, sid) is .Some(snode) {
+            support_approved = poll_str(snode, "status") == "approved"
+            support_title = poll_str(snode, "title")
+        }
+    }
+    let binding_ready = support is .Some(_) && support_approved && (group == "working" || group == "ready")
+    let nodes = af_json_field(state, "nodes") ?? std.json.Value.Null
+    let blockers = poll_pending_dependencies(nodes, node)
+    let wait_for: Option<str> = match af_json_field(node, "wait") {
+        .Some(w) => poll_opt_str(w, "for"),
+        .None => .None,
+    }
+    if group == "paused" {
+        let label = if paused { "wizard" } else { "user" }
+        let shifted = Vec.new<str>()
+        shifted.push(label)
+        for i in 0..blockers.len() { shifted.push(blockers[i].clone()) }
+        blockers = shifted
+    } else if group == "review" || (wait_for is .Some(r) && r == "user") {
+        blockers.push("user")
+    } else if group == "blocked" && blockers.is_empty() {
+        if phase == "queued" { blockers.push("coordinator") }
+        else { blockers.push("user") }
+    }
+    let action = ""
+    if group == "paused" {
+        action = if paused { "Resume the wizard." } else { "Resume this step." }
+    } else if phase == "waiting" {
+        action = "Start ideation from the submitted references."
+    } else if phase == "locked" {
+        action = if node_id == "assembly" { "Finish and approve each fit." }
+            else if node_id == "result" { "Complete final fitting." }
+            else { "Approve the reference images." }
+    } else if phase == "queued" {
+        let wait_action = match af_json_field(node, "wait") {
+            .Some(w) => poll_str(w, "action"),
+            .None => "",
+        }
+        if !wait_action.is_empty() { action = wait_action }
+        else {
+            let summary = poll_str(node, "summary")
+            action = if !summary.is_empty() { summary } else { "Coordinator to confirm the next assignment." }
+        }
+    } else if group == "blocked" {
+        action = if af_json_truthy_field(state, "started") {
+            "Send the wizard instructions to your assistant."
+        } else { "Add reference images." }
+    } else if group == "review" {
+        action = "Approve or request changes."
+    } else if group == "inactive" {
+        action = "Check the last result and confirm the worker before resuming."
+    } else if group == "error" {
+        action = "Check the last report and resolve the issue before retrying."
+    } else if phase == "rejected" {
+        action = "Read the feedback and revise this step."
+    } else if support is .Some(_) && !binding_ready && (group == "ready" || group == "working") {
+        action = "Design and draft now. Wait for ${support_title} approval before binding."
+    } else if group == "ready" {
+        let summary = poll_str(node, "summary")
+        action = if !summary.is_empty() { summary } else { "Coordinator to assign the next step." }
+    } else if group == "working" {
+        let summary = poll_str(node, "summary")
+        action = if !summary.is_empty() { summary } else { "Await the next progress report." }
+    }
+    PollSchedule { group, blockers, action, binding_ready }
+}
+
+priv fn nodes_value_field(state: std.json.Value, key: str) -> Option<std.json.Value> {
+    match af_json_field(state, "nodes") {
+        .Some(nodes) => af_json_field(nodes, key),
+        .None => .None,
+    }
+}
+
+pub fn poll_fit_references(nodes: std.json.Value, node_id: str) -> Option<std.json.Value> {
+    if !wizard_is_fitting_branch(node_id) { return .None }
+    let previews = af_json_field(nodes, "previews") ?? return .None
+    if !poll_finished_node(previews) { return .None }
+    let prefix = if node_id == "body" { "body" }
+        else if node_id == "head" { "face" }
+        else if node_id == "hair" { "hair" }
+        else { "dressed" }
+    let outputs = af_json_field(previews, "outputs") ?? return .None
+    let front = poll_opt_str(outputs, "${prefix}-front") ?? return .None
+    let side = poll_opt_str(outputs, "${prefix}-side") ?? return .None
+    if front.is_empty() || side.is_empty() { return .None }
+    let out = Vec.new<(str, std.json.Value)>()
+    out.push(("front", std.json.Value.Str(front)))
+    out.push(("side", std.json.Value.Str(side)))
+    .Some(af_json_object_from(out))
+}
+
+priv fn apply_node_patch(move nodes: Vec<(str, std.json.Value)>, id: str, patch: std.json.Value) -> Vec<(str, std.json.Value)> {
+    let current = poll_get_node(nodes, id) ?? return nodes
+    if !patch.is_object() { return nodes }
+    let patch_entries = af_json_entries(patch) ?? []
+    let entries = af_json_entries(current) ?? []
+    for (key, value) in patch_entries {
+        if value.is_null() {
+            entries = poll_obj_delete(entries, key)
+        } else {
+            entries = poll_obj_set(entries, key, value)
+        }
+    }
+    poll_set_node(nodes, id, af_json_object_from(entries))
+}
+
+pub fn transform_poll_result(poll: std.json.Value, files: bool, now: u64,
+    hints: std.json.Value) -> Option<std.json.Value> {
+    if !poll.is_object() { return .None }
+    let state_raw = match af_json_field(poll, "state") {
+        .Some(v) => v,
+        .None => return .Some(poll.clone()),
+    }
+    if state_raw.is_null() { return .Some(poll.clone()) }
+    if !state_raw.is_object() { return .None }
+    let nodes_raw = af_json_field(state_raw, "nodes") ?? return .None
+    if !nodes_raw.is_object() { return .None }
+    let source_nodes = af_json_entries(nodes_raw) ?? []
+    let nodes = Vec.new<(str, std.json.Value)>()
+    for (id, raw_node) in source_nodes {
+        if !raw_node.is_object() { return .None }
+        if files {
+            nodes.push((id.clone(), raw_node.clone()))
+        } else {
+            let entries = af_json_entries(raw_node) ?? []
+            let kept = Vec.new<(str, std.json.Value)>()
+            for (k, v) in entries {
+                if k != "scanFile" && k != "scanId" { kept.push((k.clone(), v.clone())) }
+            }
+            nodes.push((id.clone(), af_json_object_from(kept)))
+        }
+    }
+    let masked_nodes = af_json_object_from(nodes)
+    for i in 0..nodes.len() {
+        let id = nodes[i].0.clone()
+        let node0 = nodes[i].1.clone()
+        let node1 = if poll_fit_references(masked_nodes, id) is .Some(rv) {
+            af_json_object_from(poll_obj_set(af_json_entries(node0) ?? [], "referenceViews", rv))
+        } else { node0 }
+        let phase = poll_node_phase(state_raw, node1, now)
+        let sched = poll_node_schedule(state_raw, node1, phase)
+        let sched_value = poll_schedule_json(PollSchedule {
+            group: sched.group.clone(), blockers: sched.blockers.clone(),
+            action: sched.action.clone(), binding_ready: sched.binding_ready,
+        })
+        let node2 = af_json_object_from(poll_obj_set(af_json_entries(node1) ?? [], "schedule", sched_value))
+        let agents = if sched.group == "working" {
+            af_json_field(node2, "agents") ?? std.json.Value.List(std.buf.new<std.json.Value>())
+        } else {
+            std.json.Value.List(std.buf.new<std.json.Value>())
+        }
+        let node3 = af_json_object_from(poll_obj_set(af_json_entries(node2) ?? [], "agents", agents))
+        let node4 = if poll_str(node3, "status") == "working" {
+            let activity = if phase == "paused" { "queued" } else { phase.clone() }
+            af_json_object_from(poll_obj_set(af_json_entries(node3) ?? [], "activity", std.json.Value.Str(activity)))
+        } else { node3 }
+        nodes[i].1 = node4
+    }
+    if hints.is_object() {
+        if af_json_field(hints, "body") is .Some(patch) {
+            nodes = apply_node_patch(move nodes, "body", patch)
+        }
+        if af_json_field(hints, "apparel") is .Some(apparel) {
+            if apparel.is_object() {
+                let patches = af_json_entries(apparel) ?? []
+                for (node_id, patch) in patches {
+                    nodes = apply_node_patch(move nodes, node_id, patch)
+                }
+            }
+        }
+        if af_json_field(hints, "hairNextStep") is .Some(v) {
+            if !v.is_null() {
+                if poll_get_node(nodes, "hair") is .Some(hair) {
+                    let updated = af_json_object_from(poll_obj_set(af_json_entries(hair) ?? [], "nextStep", v))
+                    nodes = poll_set_node(nodes, "hair", updated)
+                }
+            }
+        }
+        if af_json_field(hints, "headNextStep") is .Some(v) {
+            if !v.is_null() {
+                if poll_get_node(nodes, "head") is .Some(head) {
+                    let next = if !files && af_json_truthy_field(state_raw, "tripo") {
+                        let fallback = Vec.new<(str, std.json.Value)>()
+                        fallback.push(("label", std.json.Value.Str("Project files needed")))
+                        fallback.push(("action", std.json.Value.Str("Ask for project file access to check the Head scan. Never generate a replacement.")))
+                        af_json_object_from(fallback)
+                    } else { v }
+                    let updated = af_json_object_from(poll_obj_set(af_json_entries(head) ?? [], "nextStep", next))
+                    nodes = poll_set_node(nodes, "head", updated)
+                }
+            }
+        }
+    }
+    let state_entries = af_json_entries(state_raw) ?? []
+    let updated_state = af_json_object_from(poll_obj_set(state_entries, "nodes", af_json_object_from(nodes)))
+    let poll_entries = af_json_entries(poll) ?? []
+    .Some(af_json_object_from(poll_obj_set(poll_entries, "state", updated_state)))
+}

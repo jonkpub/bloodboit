@@ -1,0 +1,600 @@
+// Port of src/hair-studio/design/fit.js (with the lock-curl.js path pass it invokes)
+namespace humanoit.groomdesign
+
+@derive(Copy)
+pub struct FitErrorRow {
+    pub y: f64,
+    pub left: Option<f64>,
+    pub right: Option<f64>,
+}
+
+pub struct CurlSettings {
+    pub roll: f64,
+    pub phase: f64,
+    pub direction: str,
+    pub keep_length: bool,
+    pub groups: Option<Vec<str>>,
+    pub radius: f64,
+    pub pitch: f64,
+    pub start: f64,
+    pub flatness: f64,
+    pub tip: f64,
+    pub variation: f64,
+}
+
+pub fn curlSettings(input: CurlInput) -> CurlSettings {
+    let preset: str = input.preset.clone() ?? "hollywood"
+    let mut_radius: f64 = 13.0
+    let mut_pitch: f64 = 126.0
+    let mut_start: f64 = 0.47
+    let mut_flatness: f64 = 0.24
+    let mut_tip: f64 = 0.92
+    let mut_variation: f64 = 0.2
+    if preset == "blowout" {
+        mut_radius = 17.0
+        mut_pitch = 155.0
+        mut_start = 0.64
+        mut_flatness = 0.35
+        mut_tip = 1.2
+        mut_variation = 0.12
+    } else if preset == "beach" {
+        mut_radius = 12.0
+        mut_pitch = 160.0
+        mut_start = 0.36
+        mut_flatness = 0.62
+        mut_tip = 0.32
+        mut_variation = 0.62
+    } else if preset == "ringlets" {
+        mut_radius = 12.0
+        mut_pitch = 90.0
+        mut_start = 0.35
+        mut_flatness = 0.08
+        mut_tip = 0.95
+        mut_variation = 0.25
+    } else if preset == "coils" {
+        mut_radius = 7.0
+        mut_pitch = 52.0
+        mut_start = 0.19
+        mut_flatness = 0.0
+        mut_tip = 1.0
+        mut_variation = 0.35
+    }
+    CurlSettings {
+        roll: input.roll ?? 0.0,
+        phase: input.phase ?? 125.0,
+        direction: input.direction.clone() ?? "mirror",
+        keep_length: input.keep_length ?? true,
+        groups: input.groups.clone(),
+        radius: input.radius ?? mut_radius,
+        pitch: input.pitch ?? mut_pitch,
+        start: input.start ?? mut_start,
+        flatness: input.flatness ?? mut_flatness,
+        tip: input.tip ?? mut_tip,
+        variation: input.variation ?? mut_variation,
+    }
+}
+
+priv fn curlJitter(name: str) -> f64 {
+    let clean = if name.starts_with("Left ") {
+        name[5..name.len()]
+    } else if name.starts_with("Right ") {
+        name[6..name.len()]
+    } else {
+        name
+    }
+    let mut_hash: u64 = 2166136261
+    for ch in clean.chars() {
+        mut_hash = ((mut_hash ^ ch.to_u64()) * 16777619) % 4294967296
+    }
+    mut_hash.to_f64() / 2147483648.0 - 1.0
+}
+
+priv fn curlCheckNames(names: Option<Vec<str>>, locks: Vec<LockPath>) -> Result<(), GroomError> {
+    if names is .Some(list) {
+        for name in list {
+            let mut_found = false
+            for lock in locks {
+                if lock.name == name {
+                    mut_found = true
+                }
+            }
+            if !mut_found {
+                return .Err(GroomError { message: "Unknown curl group: $name" })
+            }
+        }
+    }
+    .Ok(())
+}
+
+pub struct CurlBend {
+    pub out: Vec<V3>,
+    pub limited: bool,
+}
+
+priv fn curlBend(points: Vec<V3>, name: str, settings: CurlSettings) -> Option<CurlBend> {
+    let last = points.len() - 1
+    let arc = Vec.with_capacity<f64>(points.len())
+    arc.push(0.0)
+    for i in 1..=last {
+        arc.push(arc[i - 1] + v3Distance(points[i], points[i - 1]))
+    }
+    let total = arc[last]
+    let onset = std.num.max(12.0, total * settings.start)
+    if total - onset < 6.0 || (settings.groups is .None && points[last].y > -55.0) {
+        return .None
+    }
+    let pick = mdRound(last.to_f64() * 0.7).to_u64()
+    let sign_raw = mdSign(points[pick].x)
+    let sign = if sign_raw == 0.0 { 1.0 } else { sign_raw }
+    let hand = if settings.direction == "left" {
+        -1.0
+    } else if settings.direction == "right" {
+        1.0
+    } else if settings.direction == "reverse" {
+        -sign
+    } else {
+        sign
+    }
+    let noise = settings.variation * curlJitter(name)
+    let desired = settings.pitch * (1.0 + 0.13 * noise)
+    let pitch = std.num.max(desired, 4.0 * total / (hair_n - 1).to_f64() * 1.4)
+    let mut_plane = V3 { x: 1.0, y: 0.0, z: 0.0 }
+    let out = Vec.with_capacity<V3>(points.len())
+    out.push(points[0])
+    let mut_delta = V3 { x: 0.0, y: 0.0, z: 0.0 }
+    for i in 1..=last {
+        let p = points[i]
+        let s = arc[i]
+        if s <= onset {
+            out.push(p)
+            continue
+        }
+        let hi_i = std.num.min(i + 2, last)
+        let lo_i = if i > 2 { i - 2 } else { 0 }
+        let mut_axis = v3Sub(points[hi_i], points[lo_i])
+        if v3LengthSq(mut_axis) < 1e-8 {
+            mut_axis = V3 { x: 0.0, y: -1.0, z: 0.0 }
+        }
+        mut_axis = v3Normalize(mut_axis)
+        mut_plane = v3AddScaled(mut_plane, mut_axis, -v3Dot(mut_plane, mut_axis))
+        if v3LengthSq(mut_plane) < 1e-6 {
+            mut_plane = v3Cross(V3 { x: 0.0, y: 0.0, z: 1.0 }, mut_axis)
+        }
+        if v3LengthSq(mut_plane) < 1e-6 {
+            mut_plane = v3Cross(V3 { x: 0.0, y: 1.0, z: 0.0 }, mut_axis)
+        }
+        mut_plane = v3Normalize(mut_plane)
+        let v = (s - onset) / (total - onset)
+        let r = settings.radius * (1.0 + 0.18 * noise) * mdSmooth(0.0, std.num.min(pitch * 0.38, (total - onset) * 0.7), s - onset) *
+            (1.0 + (settings.tip - 1.0) * mdSmooth(0.55, 1.0, v))
+        let angle = settings.phase * pi / 180.0 + noise * 2.3 + 2.0 * pi * (s - total) / pitch
+        let normal = v3Cross(mut_axis, mut_plane)
+        let mut_offset = v3Add(v3Scale(mut_plane, sign * r * angle.cos()), v3Scale(normal, sign * hand * r * (1.0 - settings.flatness) * angle.sin()))
+        if settings.roll != 0.0 {
+            let end = points[last]
+            let depth = mdSmooth(0.0, 85.0, -end.z)
+            let amount = settings.roll * (0.25 + 0.75 * depth)
+            let reach = std.num.max(1.0, mdHypot2(end.x, end.z))
+            let turn = mdSmooth(0.68, 1.0, v) * amount
+            mut_offset.x -= turn * end.x / reach
+            mut_offset.z -= turn * end.z / reach
+            mut_offset.y += amount.abs() * mdSmooth(0.36, 1.0, v)
+        }
+        if settings.keep_length {
+            let mut_step = v3Sub(v3Add(v3Sub(p, points[i - 1]), mut_offset), mut_delta)
+            if v3LengthSq(mut_step) < 1e-12 {
+                mut_step = v3Sub(p, points[i - 1])
+            }
+            out.push(v3Add(out[i - 1], v3SetLength(mut_step, s - arc[i - 1])))
+        } else {
+            out.push(v3Add(p, mut_offset))
+        }
+        mut_delta = mut_offset
+    }
+    Option.Some(CurlBend { out, limited: pitch > desired })
+}
+
+pub fn curlPaths(mut locks: Vec<LockPath>, input: CurlInput) -> Result<CurlResult, GroomError> {
+    curlCheckNames(input.groups, locks)?
+    let settings = curlSettings(input)
+    let group_filter = settings.groups
+    let mut_changed: u64 = 0
+    let mut_limited: u64 = 0
+    for i in 0..locks.len() {
+        if group_filter is .Some(groups) {
+            let mut_keep = false
+            for name in groups {
+                if name == locks[i].name {
+                    mut_keep = true
+                }
+            }
+            if !mut_keep {
+                continue
+            }
+        }
+        let curve = curveNew(locks[i].points.clone())
+        let length = curveLength(curve)
+        let divisions = std.num.min(60.0, std.num.max(3.0, (length / 4.0).floor())).to_u64()
+        let points = curveSpacedPoints(curve, divisions)
+        if curlBend(points.clone(), locks[i].name.clone(), settings) is .Some(result) {
+            let path = Vec.new<V3>()
+            path.push(points[0])
+            for k in 1..result.out.len() {
+                let p = result.out[k]
+                if v3Distance(p, path[path.len() - 1]) >= 1.0 {
+                    path.push(p)
+                }
+            }
+            if path.len() < 2 {
+                continue
+            }
+            locks[i].points = path
+            locks[i].curled = .Some(true)
+            mut_changed += 1
+            if result.limited {
+                mut_limited += 1
+            }
+        }
+    }
+    if mut_changed == 0 {
+        return .Err(GroomError { message: "No curlable locks. Select a longer path or start earlier." })
+    }
+    .Ok(CurlResult { changed: mut_changed, limited: mut_limited })
+}
+
+priv fn fitErrors(locks: Vec<LockPath>, rows: Vec<EdgeRow>, axis: u64) -> Vec<FitErrorRow> {
+    let out = Vec.with_capacity<FitErrorRow>(rows.len())
+    for row in rows {
+        let y = row.y
+        let mut_lo: f64 = std.f64.INFINITY
+        let mut_hi: f64 = std.f64.NEG_INFINITY
+        for lock in locks {
+            let points = lock.points.clone()
+            for i in 1..points.len() {
+                let a = points[i - 1]
+                let b = points[i]
+                if (a.y - y) * (b.y - y) > 0.0 {
+                    continue
+                }
+                let denom_raw = b.y - a.y
+                let denom = if denom_raw == 0.0 { 1.0 } else { denom_raw }
+                let t = (y - a.y) / denom
+                let av = v3Axis(a, axis)
+                let bv = v3Axis(b, axis)
+                let x = av + t * (bv - av)
+                let base = if axis == 0 { lock.width * 0.32 } else { lock.depth * 0.55 }
+                let frac = (i - 1).to_f64() + t
+                let r = base * (1.0 - 0.65 * mdSmooth(0.62, 1.0, frac / (points.len() - 1).to_f64()))
+                mut_lo = std.num.min(mut_lo, x - r)
+                mut_hi = std.num.max(mut_hi, x + r)
+            }
+        }
+        if !std.f64.is_finite(mut_lo) {
+            out.push(FitErrorRow { y, left: .None, right: .None })
+        } else {
+            let left: Option<f64> = if row.left < 0.0 && mut_lo >= 0.0 { .None } else { .Some(mut_lo - row.left) }
+            let right: Option<f64> = if row.right > 0.0 && mut_hi <= 0.0 { .None } else { .Some(mut_hi - row.right) }
+            out.push(FitErrorRow { y, left, right })
+        }
+    }
+    out
+}
+
+priv fn fitLoss(rows: Vec<FitErrorRow>) -> f64 {
+    let mut_sum: f64 = 0.0
+    for row in rows {
+        let l = if row.left is .Some(v) { v.abs() } else { 50.0 }
+        let r = if row.right is .Some(v) { v.abs() } else { 50.0 }
+        mut_sum += l + r
+    }
+    let denom = if rows.len() == 0 { 1.0 } else { 2.0 * rows.len().to_f64() }
+    mut_sum / denom
+}
+
+priv fn fitRound1(n: f64) -> f64 {
+    let r = mdRound(n * 10.0) / 10.0
+    if r == 0.0 { 0.0 } else { r }
+}
+
+priv fn fitSummary(rows: Vec<FitErrorRow>) -> AxisSummary {
+    let mut_uncovered: u64 = 0
+    let out_rows = Vec.with_capacity<FitSummaryRow>(rows.len())
+    for row in rows {
+        if row.left is .None || row.right is .None {
+            mut_uncovered += 1
+        }
+        let l: Option<f64> = if row.left is .Some(v) { .Some(fitRound1(v)) } else { .None }
+        let r: Option<f64> = if row.right is .Some(v) { .Some(fitRound1(v)) } else { .None }
+        out_rows.push(FitSummaryRow { y: fitRound1(row.y), left: l, right: r })
+    }
+    let mean: Option<f64> = if rows.len() > 0 { .Some(fitRound1(fitLoss(rows))) } else { .None }
+    AxisSummary { mean_mm: mean, uncovered: mut_uncovered, rows: out_rows }
+}
+
+priv fn fitNameHasFree(name: str) -> bool {
+    name.contains(" tuck ") || name.contains(" fringe ")
+}
+
+priv fn fitNameHasPart(name: str) -> bool {
+    name.contains("frame") || name.contains("side") || name.contains("support") || name.contains("detail")
+}
+
+priv fn fitSmoothEdits(mut locks: Vec<LockPath>, fixed: Vec<bool>, axis: u64, prior: Vec<Vec<f64>>, straight: bool) {
+    for li in 0..locks.len() {
+        if fixed[li] {
+            continue
+        }
+        let free_fall = straight && !fitNameHasFree(locks[li].name)
+        let n = locks[li].points.len()
+        if n < 3 {
+            continue
+        }
+        for pass in 0..18 {
+            for k in 1..(n - 1) {
+                let i = if pass % 2 != 0 { k } else { n - 1 - k }
+                let a = locks[li].points[i - 1]
+                let b = locks[li].points[i]
+                let c = locks[li].points[i + 1]
+                let u = a.y - b.y
+                let v = b.y - c.y
+                if u < 3.0 || v < 3.0 {
+                    continue
+                }
+                let side = mdSign(v3Axis(b, axis))
+                let ax = v3Axis(a, axis)
+                let bx = v3Axis(b, axis)
+                let cx = v3Axis(c, axis)
+                let chord_a = (ax * v + cx * u) / (u + v)
+                let pa = prior[li][i - 1]
+                let pc = prior[li][i + 1]
+                let pb = prior[li][i]
+                let original = (pa * v + pc * u) / (u + v) - pb
+                let correction = chord_a - bx - original
+                let allowance = 0.036 * u * v / (u + v)
+                let clamped = std.num.max(-allowance, std.num.min(allowance, correction))
+                let mut_shift = correction - clamped
+                if free_fall && bx.abs() > 30.0 && b.y < 76.0 && b.y > -105.0 {
+                    let pinch = side * (chord_a - bx)
+                    mut_shift = side * (if pinch > 0.0 { pinch } else { pinch * 0.055 }) * (1.0 - mdSmooth(38.0, 76.0, b.y))
+                }
+                locks[li].points[i] = v3SetAxis(b, axis, bx + 0.8 * mut_shift)
+            }
+        }
+    }
+}
+
+pub fn fitAxis(mut locks: Vec<LockPath>, rows: Vec<EdgeRow>, axis: u64, fixed: Vec<bool>, straight: bool) -> FitAxisResult {
+    let before = fitErrors(locks, rows, axis)
+    let mut_current = before.clone()
+    if rows.len() > 0 {
+        let prior = Vec.with_capacity<Vec<f64>>(locks.len())
+        let release = Vec.with_capacity<Vec<f64>>(locks.len())
+        for li in 0..locks.len() {
+            let pts = locks[li].points.clone()
+            let vals = Vec.with_capacity<f64>(pts.len())
+            let rels = Vec.with_capacity<f64>(pts.len())
+            let end_y = if pts.len() > 0 { pts[pts.len() - 1].y } else { 0.0 }
+            for p in pts {
+                vals.push(v3Axis(p, axis))
+                rels.push(if straight { 0.14 + 0.86 * mdSmooth(0.0, 55.0, p.y - end_y) } else { 1.0 })
+            }
+            prior.push(vals)
+            release.push(rels)
+        }
+        let mut_ml: Vec<u64> = []
+        let mut_mp: Vec<u64> = []
+        for li in 0..locks.len() {
+            if fixed[li] {
+                continue
+            }
+            for pi in 1..locks[li].points.len() {
+                mut_ml.push(li)
+                mut_mp.push(pi)
+            }
+        }
+        for _pass in 0..8 {
+            let prev = Vec.with_capacity<f64>(mut_ml.len())
+            for mi in 0..mut_ml.len() {
+                let p = locks[mut_ml[mi]].points[mut_mp[mi]]
+                prev.push(v3Axis(p, axis))
+            }
+            for mi in 0..mut_ml.len() {
+                let li = mut_ml[mi]
+                let pi = mut_mp[mi]
+                let p = locks[li].points[pi]
+                let v = v3Axis(p, axis)
+                let mut_shift: f64 = 0.0
+                let mut_total: f64 = 0.0
+                for row in mut_current {
+                    let err = if v < 0.0 { row.left } else { row.right }
+                    if err is .Some(e) {
+                        let q = (row.y - p.y) / 36.0
+                        let w = (-(q * q)).exp()
+                        mut_shift += w * e
+                        mut_total += w
+                    }
+                }
+                let inner = if straight { mdSmooth(50.0, 84.0, p.z) * (1.0 - mdSmooth(5.0, 60.0, p.y)) } else { 0.0 }
+                let k = (1.0 - 0.94 * inner) * mdSmooth(30.0, 88.0, v.abs()) * (1.0 - mdSmooth(90.0, 116.0, p.y))
+                let delta = v - prior[li][pi] - 0.78 * k * mut_shift / (0.08 + mut_total)
+                let lower = -10.0 - 24.0 * mdSmooth(48.0, 118.0, -p.y)
+                let extent = release[li][pi]
+                let sign = mdSign(v)
+                let clamped = std.num.max(lower * extent, std.num.min(36.0 * extent, delta * sign))
+                locks[li].points[pi] = v3SetAxis(p, axis, prior[li][pi] + sign * clamped)
+            }
+            fitSmoothEdits(mut locks, fixed, axis, prior, straight)
+            let next = fitErrors(locks, rows, axis)
+            if fitLoss(next.clone()) >= fitLoss(mut_current) {
+                for mi in 0..mut_ml.len() {
+                    let li = mut_ml[mi]
+                    let pi = mut_mp[mi]
+                    locks[li].points[pi] = v3SetAxis(locks[li].points[pi], axis, prev[mi])
+                }
+                break
+            }
+            mut_current = next
+        }
+    }
+    FitAxisResult { before: fitSummary(before), after: fitSummary(mut_current) }
+}
+
+priv fn fitFixedFlag(fixed_names: Vec<str>, name: str) -> bool {
+    for n in fixed_names {
+        if n == name {
+            return true
+        }
+    }
+    false
+}
+
+pub struct DesignLocks {
+    pub locks: Vec<LockPath>,
+    pub fixed_names: Vec<str>,
+}
+
+pub fn designLocks(spec: DesignSpec) -> Result<DesignLocks, GroomError> {
+    let family: str = spec.family.clone()
+    let mut_fixed_names = Vec.new<str>()
+    for lock in spec.locks {
+        let mut_seen = false
+        for existing in mut_fixed_names {
+            if existing == lock.name {
+                mut_seen = true
+            }
+        }
+        if !mut_seen {
+            mut_fixed_names.push(lock.name.clone())
+        }
+    }
+    let base = if family == "reference" { Vec.new<LockPath>() } else { library(spec.clone()) }
+    for key in spec.omit {
+        let mut_found = false
+        for lock in base {
+            if lock.name == key {
+                mut_found = true
+            }
+        }
+        if !mut_found {
+            return .Err(GroomError { message: "Unknown omitted lock. Inspect the group list first." })
+        }
+    }
+    let locks = Vec.new<LockPath>()
+    for lock in base {
+        let omitted = fitFixedFlag(spec.omit, lock.name.clone()) || fitFixedFlag(mut_fixed_names, lock.name)
+        if !omitted {
+            locks.push(lock.clone())
+        }
+    }
+    for lock in spec.locks {
+        locks.push(LockPath {
+            name: lock.name.clone(),
+            points: lock.points.clone(),
+            width: lock.width,
+            depth: lock.depth,
+            weight: lock.weight ?? lock.width,
+            root_length: lock.root_length ?? 0.0,
+            stagger: lock.stagger ?? 8.0,
+            variation: lock.variation ?? 0.0,
+            tint: lock.tint ?? 0.0,
+            pin: lock.pin ?? 0.0,
+            curled: lock.curled,
+        })
+    }
+    if spec.cheek is .Some(cheek) && cheek != 0.0 {
+        for li in 0..locks.len() {
+            if fitFixedFlag(mut_fixed_names, locks[li].name) || !fitNameHasPart(locks[li].name) {
+                continue
+            }
+            for pi in 1..locks[li].points.len() {
+                let p = locks[li].points[pi]
+                let weight = mdSmooth(25.0, 70.0, p.z) * (1.0 - mdSmooth(78.0, 98.0, p.x.abs()))
+                let turn = cheek * weight * mdSmooth(-47.0, 34.0, -p.y) * (1.0 - mdSmooth(33.0, 110.0, -p.y))
+                locks[li].points[pi] = v3SetAxis(p, 0, p.x + mdSign(p.x) * turn)
+            }
+        }
+    }
+    .Ok(DesignLocks { locks, fixed_names: mut_fixed_names })
+}
+
+pub fn designHair(spec: DesignSpec) -> Result<DesignResult, GroomError> {
+    validateDesignSpec(spec.clone())?
+    let family: str = spec.family.clone()
+    let name: str = spec.name.clone() ?? family.clone()
+    let seed = spec.seed ?? 17
+    let color: str = spec.color.clone() ?? "#694636"
+    let root_color: str = spec.root_color.clone() ?? "#30201d"
+    let accent: str = spec.accent.clone() ?? "#a37352"
+    let resolved = designLocks(spec.clone())?
+    let locks = resolved.locks.clone()
+    let fixed_names = resolved.fixed_names.clone()
+    let straight = (family == "bob" || family == "straight") && (spec.wave ?? 1.0) <= 4.0
+    let fixed_flags = Vec.with_capacity<bool>(locks.len())
+    for lock in locks {
+        fixed_flags.push(fitFixedFlag(fixed_names, lock.name))
+    }
+    let mut_front = fitAxis(mut locks, spec.front.clone(), 0, fixed_flags.clone(), straight)
+    let mut_profile = fitAxis(mut locks, spec.profile.clone(), 2, fixed_flags.clone(), false)
+    let warnings = Vec.new<str>()
+    if family == "reference" {
+        warnings.push("Reference paths only. Check the part, fringe, turns and tips in both settled views. Shape settings and edge rows do not move these locks.")
+    } else if fixed_names.len() == locks.len() {
+        warnings.push("All locks are explicit. Family, wave, period, turnIn and outline fitting cannot change them. Use curl or edit the named paths.")
+    }
+    let curls = if spec.curl is .Some(curl_input) {
+        let c = curlPaths(mut locks, curl_input)?
+        if c.changed > 0 {
+            mut_front.after = fitSummary(fitErrors(locks.clone(), spec.front.clone(), 0))
+            mut_profile.after = fitSummary(fitErrors(locks.clone(), spec.profile.clone(), 2))
+            if c.limited > 0 {
+                warnings.push("Curl pitch increased on long locks to stay within the strand resolution.")
+            }
+        }
+        c
+    } else {
+        CurlResult { changed: 0, limited: 0 }
+    }
+    let recipe_locks = Vec.with_capacity<AuthorLock>(locks.len())
+    for lock in locks {
+        recipe_locks.push(AuthorLock {
+            name: lock.name.clone(),
+            mirror: .None,
+            points: lock.points.clone(),
+            width: .Some(lock.width),
+            depth: .Some(lock.depth),
+            weight: .Some(lock.weight),
+            stagger: .Some(lock.stagger),
+            root_length: .Some(lock.root_length),
+            tint: .Some(lock.tint),
+            pin: .Some(lock.pin),
+            variation: .Some(lock.variation),
+            curled: lock.curled,
+        })
+    }
+    let recipe = RecipeGroom { name, seed, color, root_color, accent, version: 1, locks: recipe_locks }
+    .Ok(DesignResult { recipe, front: mut_front, profile: mut_profile, warnings, curls })
+}
+pub fn finishDesign(mut groom: Groom, spec: DesignSpec) {
+    groom.width = spec.width ?? 42.0
+    groom.gloss = spec.gloss ?? 31.0
+    groom.tip_fullness = .Some(spec.tip_fullness ?? 43.0)
+    groom.root_fade = .Some(10.0)
+    groom.strand_depth = .Some(spec.strand_depth ?? 62.0)
+    groom.frizz = spec.frizz ?? 6.0
+    groom.strand_chroma = .Some(25.0)
+    groom.root_feather = .Some(19.0)
+    groom.stiffness = 86.0
+    groom.damping = 32.0
+}
+
+pub fn designToAuthorRecipe(move recipe: RecipeGroom) -> AuthorRecipe {
+    AuthorRecipe {
+        version: recipe.version,
+        name: recipe.name,
+        seed: .Some(recipe.seed),
+        color: .Some(recipe.color),
+        root_color: .Some(recipe.root_color),
+        accent: .Some(recipe.accent),
+        locks: recipe.locks,
+    }
+}

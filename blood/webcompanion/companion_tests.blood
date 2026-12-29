@@ -1,0 +1,843 @@
+// Port of src/platform/web/companion.js
+namespace humanoit.webcompanion
+
+priv fn cp_token() -> str {
+    "abcdefghijklmnopqrstuvwxyz0123456789_-ABCDE"
+}
+
+priv fn cp_grant(id: str, expires: Option<i64>, fresh: bool) -> ConnectionGrant {
+    ConnectionGrant { token: cp_token(), id: id.clone(), expires, fresh }
+}
+
+priv fn cp_feature(available: bool) -> Feature {
+    feature_basic(available)
+}
+
+priv fn cp_paired_data(feature: Feature) -> StatusData {
+    StatusData {
+        present: true
+        service: .Some("humanoit-companion")
+        protocol: .Some(1.0)
+        supports_remember: true
+        paired: .Some(true)
+        feature: .Some(feature.clone())
+        feature_available_is_bool: true
+    }
+}
+
+priv fn cp_must_feature(value: Option<Feature>) -> Feature {
+    match value {
+        .Some(feature) => feature.clone()
+        .None => feature_basic(false)
+    }
+}
+
+priv fn cp_bad_protocol_data() -> StatusData {
+    StatusData {
+        present: true
+        service: .Some("humanoit-companion")
+        protocol: .Some(2.0)
+        supports_remember: false
+        paired: .None
+        feature: .None
+        feature_available_is_bool: false
+    }
+}
+
+priv fn cp_manifest(extra_installer: TextField) -> CompanionManifest {
+    let item = ManifestDownload {
+        platform: TextField.Value("cli")
+        arch: TextField.Value("any")
+        file: TextField.Value("humanoit-companion-cli-0123456789abcdef.zip")
+        sha256: TextField.Value("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+        installer_sha256: extra_installer.clone()
+        size: .Some(15_000.0)
+    }
+    CompanionManifest { protocol: .Some(1.0), downloads_is_array: true, downloads: [item] }
+}
+
+test "feature metadata routes and platform detection match the editor" {
+    assert feature_keys().len() == 11
+    assert has_feature("packages")
+    assert has_feature("mcp")
+    assert !has_feature("other")
+    assert feature_title("packages").is_none()
+    assert feature_title("connection").is_none()
+    assert feature_title("cloth") == .Some("Cloth baking")
+    assert feature_title("mcp") == .Some("AI assistant (MCP)")
+    assert feature_description("packages") == .Some(COMPANION_PURPOSE)
+    assert feature_description("connection") == .Some(COMPANION_PURPOSE)
+    assert feature_description("motion") == .Some("Companion passes your prompts to a motion provider that you run on this computer. They are not sent to a Humanoit server.")
+    assert feature_description("missing").is_none()
+
+    assert route_path_allowed("cloth", "/api/clothing/bake")
+    assert !route_path_allowed("cloth", "/api/clothing/bake?x=1")
+    assert route_path_allowed("projects", "/api/humanoit/projects?file=A.humanoit")
+    assert route_path_allowed("projects", "/api/humanoit/projects/hairstyles?file=A.hair")
+    assert route_path_allowed("wizard", "/api/humanoit/wizard/poll")
+    assert route_path_allowed("hair", "/api/forma-hair/safe-setup")
+    assert !route_path_allowed("hair", "/api/forma-hair/other")
+    assert !route_path_allowed("unknown", "/api/clothing/bake")
+
+    let known: Vec<str> = ["/api/humanoit/packages/model/face"]
+    assert supports_package_route("/api/humanoit/packages", false, .None, known)
+    assert supports_package_route("/api/humanoit/packages/model/face", false, .None, known)
+    assert !supports_package_route("/api/humanoit/packages/model/lowerLeg", false, .None, known)
+    assert supports_package_route("/api/humanoit/packages/model/lowerLeg", true, .None, known)
+    assert supports_package_route("/api/humanoit/packages/file/Addons/anatomy/lower-leg.bin", true, .None, known)
+    assert !supports_package_route("/api/humanoit/packages/library", false, .None, known)
+    assert supports_package_route("/api/humanoit/packages/library", false, .Some(1.0), known)
+    assert !supports_package_route("/api/humanoit/packages/library/status", false, .Some(2.0), known)
+
+    assert normalize_companion_path("./api/clothing/bake") == "/api/clothing/bake"
+    assert normalize_companion_path("/api/clothing/nedo/metal") == "/api/clothing/nedo/garment"
+    assert normalize_companion_path("/api/clothing/bake") == "/api/clothing/bake"
+
+    assert detect_companion_platform(.Some("macOS"), .None) == "macos"
+    assert detect_companion_platform(.None, .Some("Win32")) == "windows"
+    assert detect_companion_platform(.Some(""), .Some("Linux x86_64")) == "linux"
+    assert detect_companion_platform(.None, .Some("Other")) == "unknown"
+    assert detect_companion_platform(.Some("Windows"), .Some("MacIntel")) == "windows"
+    assert offline_message(true) == COMPANION_OFFLINE_UNKNOWN
+    assert offline_message(false) == COMPANION_OFFLINE_KNOWN
+}
+
+test "fetch builders fix urls headers timeouts and credentials" {
+    let manifest = manifest_fetch_request()
+    assert manifest.url == "/companion/manifest.json"
+    assert manifest.cache == "no-store"
+    assert manifest.redirect == "error"
+    assert manifest.timeout_ms == 5_000
+
+    let status = status_fetch_request("cloth", .Some(cp_token()), 45_000, true)
+    assert status.method == "GET"
+    assert status.url == "http://127.0.0.1:5868/v1/status?feature=cloth"
+    assert status.credentials == "omit"
+    assert status.mode == "cors"
+    assert status.cache == "no-store"
+    assert status.redirect == "error"
+    assert status.referrer_policy == "no-referrer"
+    assert status.timeout_ms == .Some(45_000)
+    assert status.has_signal
+    assert status.headers.len() == 1
+    assert status.headers[0].name == "Authorization"
+    assert status.headers[0].value == "Bearer ${cp_token()}"
+
+    let motion = status_fetch_request("motion", .None, 2_500, false)
+    assert motion.url == "http://127.0.0.1:5868/v1/status?feature=connection"
+    assert motion.headers.len() == 0
+    assert status_asked_feature("motion") == "connection"
+    assert status_timeout_ms("cloth", true) == 45_000
+    assert status_timeout_ms("cloth", false) == 2_500
+    assert status_timeout_ms("packages", true) == 2_500
+    assert status_timeout_ms("motion", true) == 2_500
+
+    let saved = new_grant(cp_token(), "g1", true, 100)
+    let revoke = revoke_fetch_request(saved)
+    assert revoke.method == "POST"
+    assert revoke.url == "http://127.0.0.1:5868/v1/disconnect"
+    assert revoke.keepalive
+    assert revoke.timeout_ms == .Some(3_000)
+    assert revoke.headers[0].value == "Bearer ${cp_token()}"
+    let session = session_fetch_request(saved)
+    assert session.url == "http://127.0.0.1:5868/v1/session"
+    assert session.timeout_ms == .Some(3_000)
+    let update = update_fetch_request(saved, "deadbeef")
+    assert update.url == "http://127.0.0.1:5868/v1/update"
+    assert update.timeout_ms == .Some(65_000)
+    assert update.headers.len() == 2
+    assert update.headers[0].name == "X-Humanoit"
+    assert update.headers[0].value == "deadbeef"
+    assert update.headers[1].name == "Authorization"
+}
+
+test "installer swallows manifest and command failures" {
+    let good = companion_installer("macos", true, true, .Some(cp_manifest(.Missing)), "https://editor.test")
+    assert good.platform == "macos"
+    assert good.install.is_some()
+    assert good.sha256 == .Some("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+    let not_ok = companion_installer("linux", false, true, .Some(cp_manifest(.Missing)), "https://editor.test")
+    assert not_ok.platform == "linux"
+    assert not_ok.install.is_none()
+    assert not_ok.sha256.is_none()
+    let bad_json = companion_installer("windows", true, false, .None, "https://editor.test")
+    assert bad_json.install.is_none()
+    let bad_origin = companion_installer("macos", true, true, .Some(cp_manifest(.Missing)), "https://bad.test/path")
+    assert bad_origin.install.is_none()
+    assert bad_origin.sha256.is_none()
+    let none = companion_installer("macos", true, true, .None, "https://editor.test")
+    assert none.install.is_none()
+}
+
+test "approval helpers encode connect urls and filter popup messages" {
+    assert url_form_encode("a b:c/d") == "a+b%3Ac%2Fd"
+    assert approval_connect_url("https://editor.test", "n-1", false) ==
+        "http://127.0.0.1:5868/connect?origin=https%3A%2F%2Feditor.test&nonce=n-1"
+    assert approval_connect_url("https://editor.test", "n-1", true) ==
+        "http://127.0.0.1:5868/connect?origin=https%3A%2F%2Feditor.test&nonce=n-1&remember=1"
+    assert approval_status_navigation("https://editor.test", "n", true, false, true, true).is_none()
+    assert approval_status_navigation("https://editor.test", "n", true, true, false, true).is_none()
+    let url = approval_status_navigation("https://editor.test", "n", true, true, true, true)
+    assert url == .Some("http://127.0.0.1:5868/connect?origin=https%3A%2F%2Feditor.test&nonce=n&remember=1")
+    let temp = approval_status_navigation("https://editor.test", "n", true, true, true, false)
+    assert temp == .Some("http://127.0.0.1:5868/connect?origin=https%3A%2F%2Feditor.test&nonce=n")
+    let ignored = approval_status_navigation("https://editor.test", "n", false, true, true, true)
+    assert ignored == .Some("http://127.0.0.1:5868/connect?origin=https%3A%2F%2Feditor.test&nonce=n")
+
+    assert approval_message_valid("http://127.0.0.1:5868", true, "humanoit-connected", "n", "n", cp_token())
+    assert !approval_message_valid("http://127.0.0.1:5869", true, "humanoit-connected", "n", "n", cp_token())
+    assert !approval_message_valid("http://127.0.0.1:5868", false, "humanoit-connected", "n", "n", cp_token())
+    assert !approval_message_valid("http://127.0.0.1:5868", true, "other", "n", "n", cp_token())
+    assert !approval_message_valid("http://127.0.0.1:5868", true, "humanoit-connected", "x", "n", cp_token())
+    assert !approval_message_valid("http://127.0.0.1:5868", true, "humanoit-connected", "n", "n", "bad")
+    assert approval_finish_reason(.None) == COMPANION_APPROVAL_DEFAULT_REASON
+    assert approval_finish_reason(.Some("")) == COMPANION_APPROVAL_DEFAULT_REASON
+    assert approval_finish_reason(.Some("offline")) == "offline"
+    let spec = approval_popup_spec("nonce")
+    assert spec.url == "about:blank"
+    assert spec.name == "nonce"
+    assert spec.features == "popup,width=490,height=515"
+    assert spec.title == "Humanoit Companion"
+    assert spec.body == COMPANION_POPUP_BODY
+}
+
+test "status transitions connect populate services and store backend" {
+    let state = connection_new(false, false)
+    state.grant = .Some(cp_grant("g1", .None, false))
+    let feature = cp_feature(true)
+    feature.backend = .Some("cuda")
+    let data = cp_paired_data(feature)
+    let step = state.apply_status("cloth", .Some(status_reply_ok(200, data)), false, 1_000, false, false)
+    assert step.outcome.kind == .Connected
+    assert step.outcome.running
+    assert step.outcome.connected
+    assert step.outcome.available
+    assert step.outcome.backend == .Some("cuda")
+    assert step.effects.changed
+    assert !step.effects.persist
+    assert step.effects.save_backend_key == .Some("humanoit.last-backend.cloth")
+    assert step.effects.checked_key == .Some("cloth")
+    assert state.enabled("cloth", 1_000)
+    assert state.checked_at("cloth") == .Some(1_000)
+    let same_feature = cp_feature(true)
+    same_feature.backend = .Some("cuda")
+    let again = state.apply_status("cloth", .Some(status_reply_ok(200, cp_paired_data(same_feature))), false, 1_100, false, false)
+    assert again.outcome.kind == .Connected
+    assert !again.effects.changed
+    assert again.effects.save_backend_key == .Some("humanoit.last-backend.cloth")
+}
+
+test "status connection feature populates motion and projects" {
+    let state = connection_new(false, false)
+    state.grant = .Some(cp_grant("g1", .None, false))
+    let connection_feature = cp_feature(true)
+    connection_feature.motion = .Some(2.0)
+    connection_feature.projects = .Some("companion-0123456789abcdef")
+    let data = cp_paired_data(connection_feature)
+    let step = state.apply_status("connection", .Some(status_reply_ok(200, data)), false, 50, false, false)
+    assert step.outcome.kind == .Connected
+    let motion = cp_must_feature(state.services.get("motion"))
+    assert motion.api == .Some(2.0)
+    assert motion.available
+    let projects = cp_must_feature(state.services.get("projects"))
+    assert projects.available
+    assert projects.projects == .Some("companion-0123456789abcdef")
+    assert !valid_project_folder_id("companion-0123456789ABCDEF")
+    assert !valid_project_folder_id("companion-0123456789abcde")
+    assert valid_project_folder_id("companion-0123456789abcdef")
+
+    let state2 = connection_new(false, false)
+    state2.grant = .Some(cp_grant("g2", .None, false))
+    let bad_feature = cp_feature(true)
+    bad_feature.motion = .None
+    bad_feature.projects = .Some("not-a-folder")
+    let data2 = cp_paired_data(bad_feature)
+    let step2 = state2.apply_status("connection", .Some(status_reply_ok(200, data2)), false, 50, false, false)
+    assert step2.outcome.kind == .Connected
+    assert cp_must_feature(state2.services.get("motion")).api == .Some(0.0)
+    assert state2.services.get("projects").is_none()
+}
+
+test "status errors clear services or grant according to probe and 401 rules" {
+    let state = connection_new(false, false)
+    state.grant = .Some(cp_grant("g1", .None, false))
+    let data = cp_paired_data(cp_feature(true))
+    let ok_step = state.apply_status("connection", .Some(status_reply_ok(200, data)), false, 10, false, false)
+    assert ok_step.outcome.kind == .Connected
+    assert state.services.connection.is_some()
+
+    let failed = state.apply_status("connection", .Some(status_reply_ok(200, cp_bad_protocol_data())), false, 20, false, false)
+    assert failed.outcome.kind == .Failed
+    assert !failed.outcome.running
+    assert failed.outcome.reason == .Some(COMPANION_OFFLINE_UNKNOWN)
+    assert failed.effects.cleared
+    assert failed.effects.cleared_offline
+    assert state.grant.is_some()
+    assert state.services.connection.is_none()
+
+    let state_p = connection_new(false, false)
+    state_p.grant = .Some(cp_grant("g2", .None, false))
+    state_p.apply_status("connection", .Some(status_reply_ok(200, cp_paired_data(cp_feature(true)))), false, 10, false, false)
+    let probe_failed = state_p.apply_status("connection", .Some(status_reply_ok(200, cp_bad_protocol_data())), true, 20, false, false)
+    assert probe_failed.outcome.kind == .Failed
+    assert !probe_failed.effects.cleared
+    assert state_p.services.connection.is_some()
+
+    let state401 = connection_new(false, false)
+    state401.grant = .Some(cp_grant("g3", .None, false))
+    let step401 = state401.apply_status("connection", .Some(status_reply_http_error(401)), false, 30, false, false)
+    assert step401.outcome.kind == .Disconnected
+    assert step401.outcome.running
+    assert !step401.outcome.connected
+    assert step401.effects.cleared
+    assert step401.effects.forget_id == .Some("g3")
+    assert state401.grant.is_none()
+
+    let state_unpaired = connection_new(false, false)
+    let unpaired_data = StatusData {
+        present: true
+        service: .Some("humanoit-companion")
+        protocol: .Some(1.0)
+        supports_remember: true
+        paired: .Some(false)
+        feature: .None
+        feature_available_is_bool: false
+    }
+    state_unpaired.grant = .Some(cp_grant("g4", .Some(50_000), false))
+    let unpaired = state_unpaired.apply_status("cloth", .Some(status_reply_ok(200, unpaired_data)), false, 40, false, false)
+    assert unpaired.outcome.kind == .Disconnected
+    assert unpaired.outcome.supports_remember
+    assert unpaired.effects.forget_id == .Some("g4")
+    assert state_unpaired.grant.is_none()
+}
+
+test "status quiet stale and fresh persist rules" {
+    let state = connection_new(false, true)
+    state.grant = .Some(cp_grant("g1", .None, true))
+    let (prompted, _) = state.access.apply_status(.Prompt)
+    state.access = prompted
+    let quiet = state.apply_status("cloth", .None, false, 1, false, false)
+    assert quiet.outcome.kind == .Quiet
+    assert state.grant.is_some()
+
+    let state2 = connection_new(false, true)
+    state2.grant = .Some(cp_grant("g2", .None, true))
+    let data2 = cp_paired_data(cp_feature(true))
+    let fresh_step = state2.apply_status("connection", .Some(status_reply_ok(200, data2)), false, 100, false, false)
+    assert fresh_step.outcome.kind == .Connected
+    assert fresh_step.effects.persist
+    assert state2.enabled("connection", 100)
+    if state2.grant is .Some(grant) {
+        assert !grant.fresh
+    }
+
+    let state3 = connection_new(false, false)
+    state3.grant = .Some(cp_grant("g3", .None, true))
+    let data3 = cp_paired_data(cp_feature(true))
+    let quiet_stale = state3.apply_status("connection", .Some(status_reply_ok(200, data3)), false, 100, true, false)
+    assert quiet_stale.outcome.kind == .Quiet
+    assert state3.grant.is_some()
+    let net_stale = state3.apply_status("connection", .None, false, 100, true, false)
+    assert net_stale.outcome.kind == .Failed
+    assert !net_stale.effects.cleared
+    let net_aborted = state3.apply_status("connection", .None, false, 100, false, true)
+    assert net_aborted.outcome.kind == .Failed
+    assert !net_aborted.effects.cleared
+    let parsed_fail = state3.apply_status("connection", .Some(status_reply_unparsed(200)), false, 100, false, false)
+    assert parsed_fail.outcome.kind == .Failed
+}
+
+test "disconnect request and session transitions follow async settlement" {
+    let state = connection_new(false, false)
+    state.grant = .Some(cp_grant("g1", .None, false))
+    state.apply_status("connection", .Some(status_reply_ok(200, cp_paired_data(cp_feature(true)))), false, 1, false, false)
+    let session_before = state.session
+    let plan = state.disconnect()
+    assert plan.had_grant
+    assert plan.revoke.is_some()
+    assert plan.forget_id == .Some("g1")
+    assert plan.events.changed
+    assert plan.events.disconnected
+    assert state.grant.is_none()
+    assert state.session == session_before + 1
+    assert state.services.connection.is_none()
+    let empty = state.disconnect()
+    assert !empty.had_grant
+    assert empty.revoke.is_none()
+    assert empty.forget_id.is_none()
+
+    let temp_grant = cp_grant("g2", .Some(1000), false)
+    assert state.session_only_fetch(temp_grant).is_none()
+    state.grant = .Some(temp_grant)
+    let saved_grant = cp_grant("g3", .None, false)
+    state.grant = .Some(cp_grant("g3", .None, false))
+    let request = state.session_only_fetch(saved_grant)
+    assert request.is_some()
+    let ok = state.apply_session_only_result(cp_token(), "g3", true, false, "g3b", 500)
+    assert ok.is_ok()
+    if state.grant is .Some(grant) {
+        assert grant.id == "g3b"
+        assert grant.expires == .Some(500 + 43_200_000)
+    }
+    let failed = state.apply_session_only_result(cp_token(), "g3b", false, false, "g4", 500)
+    assert failed.is_err()
+    let stale = state.apply_session_only_result(cp_token(), "g3b", true, true, "g5", 500)
+    assert stale.is_ok()
+    if state.grant is .Some(grant) {
+        assert grant.id == "g3b"
+    }
+}
+
+priv fn cp_install_command() -> CompanionCommand {
+    CompanionCommand { terminal: "Terminal", command: "echo ok", size: 7 }
+}
+
+priv fn cp_ready_state(remember: bool) -> ConnectionState {
+    let state = connection_new(false, remember)
+    state.grant = .Some(cp_grant("g1", .None, false))
+    let feature = cp_feature(true)
+    state.services.put("connection", feature)
+    state
+}
+
+test "companion requests enforce routes and preserve POST non-replay" {
+    let state = cp_ready_state(false)
+    state.services.put("cloth", cp_feature(true))
+    let returned = state.companion_request("cloth", "/api/clothing/bake", 100, [], false, .Some(200), false, false)
+    assert returned.decision == .Returned
+    assert returned.status == .Some(200)
+    assert state.grant.is_some()
+
+    let network = state.companion_request("cloth", "/api/clothing/bake", 100, [], true, .None, false, false)
+    assert network.decision == .Disconnected
+    assert network.cleared
+    assert network.cleared_offline
+    assert network.changed
+    assert state.grant.is_some()
+    assert state.services.cloth.is_none()
+    assert companion_request_error(.Returned).is_none()
+    assert companion_request_error(.Unavailable) == .Some(COMPANION_UNAVAILABLE_ERROR)
+    assert companion_request_error(.Disconnected) == .Some(COMPANION_DISCONNECTED_ERROR)
+    assert companion_request_error(.Aborted).is_none()
+
+    let state_401 = cp_ready_state(false)
+    state_401.services.put("cloth", cp_feature(true))
+    let unauthorized = state_401.companion_request("cloth", "/api/clothing/bake", 100, [], false, .Some(401), false, false)
+    assert unauthorized.decision == .Disconnected
+    assert unauthorized.forget_id == .Some("g1")
+    assert unauthorized.cleared
+    assert state_401.grant.is_none()
+
+    let state_stale = cp_ready_state(false)
+    state_stale.services.put("cloth", cp_feature(true))
+    let stale = state_stale.companion_request("cloth", "/api/clothing/bake", 100, [], false, .Some(401), false, true)
+    assert stale.decision == .Disconnected
+    assert stale.forget_id.is_none()
+    assert !stale.cleared
+    assert state_stale.grant.is_some()
+
+    let state_abort = cp_ready_state(false)
+    state_abort.services.put("cloth", cp_feature(true))
+    let aborted = state_abort.companion_request("cloth", "/api/clothing/bake", 100, [], true, .None, true, false)
+    assert aborted.decision == .Aborted
+    assert !aborted.cleared
+    let unavailable = state_abort.companion_request("cloth", "/api/other", 100, [], false, .Some(200), false, false)
+    assert unavailable.decision == .Unavailable
+    let unknown = state_abort.companion_request("nope", "/api/clothing/bake", 100, [], false, .Some(200), false, false)
+    assert unknown.decision == .Unavailable
+
+    let state_pkg = cp_ready_state(false)
+    let packages = cp_feature(true)
+    packages.lower_leg = true
+    packages.updates = .None
+    state_pkg.services.put("packages", packages)
+    let package_call = state_pkg.companion_request("packages", "/api/humanoit/packages/model/lowerLeg", 100, [], false, .Some(200), false, false)
+    assert package_call.decision == .Returned
+}
+
+test "persist and set-remember policies follow storage failures" {
+    let state = cp_ready_state(true)
+    let plan = state.persist_plan(100)
+    assert plan.should_save
+    assert plan.grant.is_some()
+    let failure = state.apply_persist_failure(fx_token_ref(), "g1", .None, false)
+    assert failure.changed
+    assert failure.session_request.is_some()
+    assert failure.forget_id == .Some("g1")
+    assert !state.remember
+
+    let state_temp = cp_ready_state(true)
+    let temp_failure = state_temp.apply_persist_failure(fx_token_ref(), "g1", .Some(99_000), false)
+    assert temp_failure.changed
+    assert temp_failure.session_request.is_none()
+    let stale_failure = state_temp.apply_persist_failure(fx_token_ref(), "g1", .None, true)
+    assert !stale_failure.changed
+    assert stale_failure.session_request.is_none()
+    assert stale_failure.forget_id == .Some("g1")
+
+    let state_off = connection_new(false, true)
+    state_off.grant = .Some(cp_grant("g2", .None, false))
+    state_off.services.put("connection", cp_feature(true))
+    state_off.supports_remember = true
+    let plan_off = state_off.set_remember_plan(false, 100)
+    assert !plan_off.same
+    assert plan_off.need_session_only
+    assert !plan_off.need_disconnect
+    assert plan_off.previous_id == .Some("g2")
+    assert !state_off.set_remember_plan(false, 100).same
+    state_off.remember = false
+    assert state_off.set_remember_plan(false, 100).same
+
+    let state_on = connection_new(false, false)
+    state_on.grant = .Some(cp_grant("g3", .Some(100_000), false))
+    state_on.services.put("connection", cp_feature(true))
+    state_on.supports_remember = true
+    let promote = state_on.set_remember_plan(true, 100)
+    assert promote.need_approval
+    let finish = state_on.finish_set_remember(.Some("g3"), true, 100)
+    assert finish.changed
+    assert finish.persist_requested
+    assert finish.forget_id.is_none()
+    assert state_on.remember
+    let finish_off = state_on.finish_set_remember(.Some("g3"), false, 100)
+    assert finish_off.forget_id == .Some("g3")
+    assert !finish_off.persist_requested
+
+    let state_dis = connection_new(false, true)
+    state_dis.grant = .Some(cp_grant("g4", .Some(100_000), false))
+    let disconnect_plan = state_dis.set_remember_plan(false, 100)
+    assert disconnect_plan.need_disconnect
+    assert !disconnect_plan.need_session_only
+
+    let next = new_grant(fx_token_ref(), "new-id", true, 100)
+    let promoted = state_on.apply_promotion(fx_token_ref(), "g3", next, 100)
+    assert !promoted.stale
+    assert promoted.grant_changed
+    assert promoted.revoke.is_some()
+    if state_on.grant is .Some(grant) {
+        assert grant.id == "new-id"
+        assert !grant.fresh
+    }
+    let next2 = new_grant(fx_token_ref(), "newer-id", true, 100)
+    let stale_promotion = state_on.apply_promotion(fx_token_ref(), "g3", next2, 100)
+    assert stale_promotion.stale
+    assert stale_promotion.revoke.is_some()
+    assert !stale_promotion.grant_changed
+}
+
+priv fn fx_token_ref() -> str {
+    cp_token()
+}
+
+test "restore and dialog transitions preserve capability gating" {
+    let state = connection_new(false, true)
+    assert state.restore_should_start()
+    let saved = new_grant(fx_token_ref(), "saved-id", true, 100)
+    assert state.restore_accept(.Some(saved), false)
+    assert state.grant.is_some()
+    assert !state.restore_should_start()
+    assert !state.restore_accept(.Some(new_grant(fx_token_ref(), "x", true, 100)), false)
+    let state_fail = connection_new(false, true)
+    assert state_fail.restore_accept(.None, false) == false
+    assert state_fail.restore_failed()
+    assert !state_fail.remember
+    let state_abort = connection_new(false, true)
+    assert !state_abort.restore_accept(.Some(new_grant(fx_token_ref(), "y", true, 100)), true)
+
+    let state_dialog = connection_new(false, true)
+    state_dialog.grant = .Some(cp_grant("g9", .None, false))
+    let installation = InstallerResult { platform: "macos", install: .Some(cp_install_command()), sha256: .Some("abc") }
+    let props = state_dialog.dialog_props("packages", false, installation, 100)
+    assert props.is_some()
+    if props is .Some(value) {
+        assert value.key == "packages"
+        assert value.title.is_none()
+        assert value.description == .Some(COMPANION_PURPOSE)
+        assert value.platform == "macos"
+        assert value.sha256 == .Some("abc")
+        assert value.returning == .Some("saved")
+        assert value.has_set_remember
+    }
+    let migration = state_dialog.dialog_props("packages", true, installation, 100)
+    if migration is .Some(value) {
+        assert value.title == .Some("Open older project")
+        assert value.description == .Some(COMPANION_MIGRATION_DESCRIPTION)
+    }
+    let temp_state = connection_new(false, true)
+    temp_state.grant = .Some(cp_grant("g10", .Some(100_000), false))
+    let temp_props = temp_state.dialog_props("cloth", false, installation, 100)
+    if temp_props is .Some(value) {
+        assert value.title == .Some("Cloth baking")
+        assert value.returning == .Some("session")
+        assert value.has_set_remember
+    }
+    assert state_dialog.dialog_props("nope", false, installation, 100).is_none()
+
+    let connect_state = connection_new(false, false)
+    let approved = new_grant(fx_token_ref(), "approved", true, 100)
+    let aborted_connect = connect_state.apply_connect_grant(approved, true)
+    assert aborted_connect.reject_empty
+    assert aborted_connect.revoke.is_some()
+    assert connect_state.grant.is_none()
+    let approved2 = new_grant(fx_token_ref(), "approved2", true, 100)
+    let connected = connect_state.apply_connect_grant(approved2, false)
+    assert connected.grant_ready
+    assert connected.changed
+    assert connect_state.grant.is_some()
+    if connect_state.grant is .Some(grant) {
+        assert grant.fresh
+        assert grant.id == "approved2"
+    }
+    let already = connect_state.apply_connect_grant(new_grant(fx_token_ref(), "z", true, 100), true)
+    assert already.grant_ready
+    assert already.revoke.is_none()
+}
+
+test "approval flow transitions settle once and filter messages" {
+    let blocked = approve_flow_start("https://editor.test", "n", true, false)
+    let blocked_message = match blocked { .Err(message) => message, .Ok(_) => "" }
+    assert blocked_message == COMPANION_POPUP_ERROR
+    let started = approve_flow_start("https://editor.test", "nonce", true, true)
+    let flow = match started { .Ok(value) => value, .Err(_) => ApproveFlow { origin: "", nonce: "", remember_pref: false, query_remember: false, popup_open: false, finished: true } }
+    assert flow.popup_open
+    let nav = flow.on_event(ApproveEvent.StatusChecked { service_ok: true, protocol_is_one: true, supports_remember: true }, "new-id", 100, "offline")
+    assert nav.kind == .Navigate
+    assert nav.url == .Some("http://127.0.0.1:5868/connect?origin=https%3A%2F%2Feditor.test&nonce=nonce&remember=1")
+    assert flow.query_remember
+    let invalid = flow.on_event(ApproveEvent.ConnectedMessage { event_origin: "http://127.0.0.1:5868", source_matches_popup: true, kind: "humanoit-connected", event_nonce: "wrong", token: fx_token_ref() }, "new-id", 100, "offline")
+    assert invalid.kind == .Pending
+    let approved = flow.on_event(ApproveEvent.ConnectedMessage { event_origin: "http://127.0.0.1:5868", source_matches_popup: true, kind: "humanoit-connected", event_nonce: "nonce", token: fx_token_ref() }, "new-id", 100, "offline")
+    assert approved.kind == .Approved
+    if approved.grant is .Some(grant) {
+        assert grant.id == "new-id"
+        assert grant.expires == .None
+        assert grant.token == fx_token_ref()
+    }
+    let ignored = flow.on_event(ApproveEvent.Aborted, "x", 100, "offline")
+    assert ignored.kind == .Ignored
+
+    let temp_start = approve_flow_start("https://editor.test", "n2", false, true)
+    let temp_flow = match temp_start { .Ok(value) => value, .Err(_) => ApproveFlow { origin: "", nonce: "", remember_pref: false, query_remember: false, popup_open: false, finished: true } }
+    let temp_nav = temp_flow.on_event(ApproveEvent.StatusChecked { service_ok: true, protocol_is_one: true, supports_remember: true }, "id2", 100, "offline")
+    assert temp_nav.url == .Some("http://127.0.0.1:5868/connect?origin=https%3A%2F%2Feditor.test&nonce=n2")
+    let temp_ok = temp_flow.on_event(ApproveEvent.ConnectedMessage { event_origin: "http://127.0.0.1:5868", source_matches_popup: true, kind: "humanoit-connected", event_nonce: "n2", token: fx_token_ref() }, "id2", 500, "offline")
+    if temp_ok.grant is .Some(grant) {
+        assert grant.expires == .Some(500 + 43_200_000)
+    }
+
+    let reject_start = approve_flow_start("https://editor.test", "n3", true, true)
+    let reject_flow = match reject_start { .Ok(value) => value, .Err(_) => ApproveFlow { origin: "", nonce: "", remember_pref: false, query_remember: false, popup_open: false, finished: true } }
+    let bad_status = reject_flow.on_event(ApproveEvent.StatusChecked { service_ok: true, protocol_is_one: false, supports_remember: true }, "x", 100, "offline-msg")
+    assert bad_status.kind == .Rejected
+    assert bad_status.reason == .Some("offline-msg")
+    let tick_start = approve_flow_start("https://editor.test", "n4", true, true)
+    let tick_flow = match tick_start { .Ok(value) => value, .Err(_) => ApproveFlow { origin: "", nonce: "", remember_pref: false, query_remember: false, popup_open: false, finished: true } }
+    assert tick_flow.on_event(ApproveEvent.Tick { popup_closed: false, past_deadline: false }, "x", 100, "off").kind == .Pending
+    let closed = tick_flow.on_event(ApproveEvent.Tick { popup_closed: true, past_deadline: false }, "x", 100, "off")
+    assert closed.kind == .Rejected
+    assert closed.reason == .Some(COMPANION_APPROVAL_DEFAULT_REASON)
+    let abort_start = approve_flow_start("https://editor.test", "n5", true, true)
+    let abort_flow = match abort_start { .Ok(value) => value, .Err(_) => ApproveFlow { origin: "", nonce: "", remember_pref: false, query_remember: false, popup_open: false, finished: true } }
+    assert abort_flow.on_event(ApproveEvent.Aborted, "x", 100, "off").kind == .Rejected
+    let fail_start = approve_flow_start("https://editor.test", "n6", true, true)
+    let fail_flow = match fail_start { .Ok(value) => value, .Err(_) => ApproveFlow { origin: "", nonce: "", remember_pref: false, query_remember: false, popup_open: false, finished: true } }
+    let status_failed = fail_flow.on_event(ApproveEvent.StatusFailed, "x", 100, "network")
+    assert status_failed.reason == .Some("network")
+}
+
+test "ensure preflight cached pending and upgrade decisions" {
+    let base = connection_new(false, false)
+    assert base.ensure_preflight("nope", true, false, 100) == .Reject
+    assert base.ensure_preflight("cloth", true, true, 100) == .Reject
+    assert base.ensure_preflight("cloth", false, false, 100) == .Reject
+    assert base.ensure_preflight("mcp", false, false, 100) == .AfterStatus
+
+    let expired = connection_new(false, false)
+    expired.grant = .Some(cp_grant("old", .Some(50), false))
+    assert expired.ensure_preflight("cloth", true, false, 100) == .ForgetExpired
+    assert expired.expired_grant_id(100) == .Some("old")
+
+    let cached = cp_ready_state(false)
+    cached.services.put("cloth", cp_feature(true))
+    cached.set_checked("cloth", 1_000)
+    assert cached.ensure_preflight("cloth", false, false, 2_000) == .Cached
+    assert cached.ensure_preflight("cloth", false, false, 50_000) == .CheckStatus
+    assert cached.ensure_preflight("mcp", false, false, 2_000) == .CheckStatus
+
+    let pending = cp_ready_state(false)
+    pending.services.put("cloth", cp_feature(true))
+    pending.pending = true
+    assert pending.ensure_preflight("cloth", false, false, 2_000) == .PendingNonInteractive
+    assert pending.ensure_preflight("cloth", true, false, 2_000) == .WaitPending
+
+    let no_grant = connection_new(false, false)
+    assert no_grant.ensure_preflight("cloth", true, false, 100) == .AfterStatus
+
+    let after = cp_ready_state(false)
+    assert after.ensure_after_status("cloth", true, false, 100) == .Prompt
+    assert after.ensure_after_status("cloth", false, false, 100) == .StopFalse
+    after.services.put("cloth", cp_feature(true))
+    assert after.ensure_after_status("cloth", false, false, 100) == .ReturnEnabled
+    assert after.ensure_after_status("cloth", false, true, 100) == .StopFalse
+
+    let upgrade = cp_ready_state(false)
+    let old_pkg = cp_feature(true)
+    old_pkg.api = .Some(0.0)
+    upgrade.services.put("cloth", old_pkg)
+    assert upgrade.ensure_after_status("cloth", false, false, 100) == .StopFalse
+    assert upgrade.ensure_after_status("cloth", true, false, 100) == .NeedPackagesStatus
+    upgrade.services.put("packages", cp_feature(true))
+    assert upgrade.ensure_after_status("cloth", true, false, 100) == .UpdateLoop
+    assert upgrade.ensure_after_update("cloth", false, 100) == .ReturnEnabled
+    assert upgrade.ensure_after_update("cloth", true, 100) == .Loop
+    let upgraded = cp_ready_state(false)
+    upgraded.services.put("cloth", cp_feature(true))
+    assert upgraded.ensure_after_update("cloth", true, 100) == .ReturnEnabled
+    let gone = connection_new(false, false)
+    assert gone.ensure_after_update("cloth", true, 100) == .Stop
+}
+
+test "update plans report busy reconnect and verification states" {
+    let state = cp_ready_state(false)
+    let packages = cp_feature(true)
+    packages.updates = .Some("local")
+    packages.release = .Some("oldrelease")
+    state.services.put("packages", packages)
+    let install = cp_install_command()
+    let sha = "0123456789abcdeffedcba9876543210000000000000000000000000000000000"
+    let installation = InstallerResult { platform: "macos", install: .Some(install), sha256: .Some(sha.clone()) }
+    let plan = state.update_start(installation, false, false, "http:", "https://editor.test")
+    assert !plan.skipped
+    assert plan.request.is_some()
+    assert !plan.show_update
+    assert plan.reports.len() == 1
+    assert plan.reports[0] == COMPANION_UPDATE_START_REPORT
+
+    let busy = state.update_reconnect_after_request(.Some(409), false)
+    assert busy.stop
+    assert !busy.clear_services
+    assert busy.reports[0] == COMPANION_UPDATE_BUSY_REPORT
+
+    let changed = state.update_reconnect_after_request(.Some(500), true)
+    assert changed.stop
+    assert !changed.clear_services
+
+    let reconnect = state.update_reconnect_after_request(.Some(500), false)
+    assert !reconnect.stop
+    assert reconnect.clear_services
+    assert reconnect.status_packages
+    assert reconnect.reports[0] == COMPANION_UPDATE_RECONNECT_REPORT
+    assert state.services.packages.is_none()
+
+    let same_release = update_finish_after_status(.Some(cp_install_command()), sha, .Some("0123456789abcdef"))
+    assert !same_release.show_update
+    let failed_update = update_finish_after_status(.Some(cp_install_command()), sha, .Some("other"))
+    assert failed_update.show_update
+    assert failed_update.reason == COMPANION_UPDATE_FAILED_REASON
+
+    let direct_state = cp_ready_state(false)
+    let direct_pkg = cp_feature(true)
+    direct_pkg.updates = .Some("other")
+    direct_state.services.put("packages", direct_pkg)
+    let direct = direct_state.update_start(installation, false, false, "http:", "https://editor.test")
+    assert direct.show_update
+    assert direct.request.is_none()
+    assert direct.reason == COMPANION_UPDATE_DEFAULT_REASON
+
+    let standalone_state = cp_ready_state(false)
+    let standalone = cp_feature(true)
+    standalone.updates = .Some("standalone")
+    standalone_state.services.put("packages", standalone)
+    assert standalone_state.update_start(installation, false, false, "http:", "https://editor.test").skipped
+
+    let release_state = cp_ready_state(false)
+    let current = cp_feature(true)
+    current.updates = .Some("local")
+    current.release = .Some("0123456789abcdef")
+    release_state.services.put("packages", current)
+    assert release_state.update_start(installation, false, false, "http:", "https://editor.test").skipped
+
+    let no_install = InstallerResult { platform: "macos", install: .None, sha256: .Some(sha.clone()) }
+    assert state.update_start(no_install, false, false, "http:", "https://editor.test").skipped
+    assert state.update_start(installation, true, false, "http:", "https://editor.test").skipped
+    assert state.update_start(installation, false, true, "http:", "https://editor.test").skipped
+    assert release_matches_short(.Some("0123456789abcdef"), sha)
+    assert !release_matches_short(.None, sha)
+}
+
+test "monitor banner probe and backend transitions" {
+    let state = cp_ready_state(false)
+    assert state.monitor_banner(true) == .Prepend
+    assert state.banner_present
+    assert state.monitor_banner(true) == .Keep
+    assert state.monitor_banner(false) == .Remove
+    assert !state.banner_present
+    assert state.monitor_banner(false) == .None
+
+    assert state.monitor_probe_allowed(false, false)
+    assert !state.monitor_probe_allowed(true, false)
+    assert !state.monitor_probe_allowed(false, true)
+    state.pending = true
+    assert !state.monitor_probe_allowed(false, false)
+    state.pending = false
+    assert state.monitor_after_probe(false, false, false, true, false, false) == .ConfirmStatus
+    assert state.monitor_after_probe(true, false, false, true, false, false) == .Idle
+    assert state.monitor_after_probe(false, true, false, true, false, false) == .Idle
+    assert state.monitor_after_probe(false, false, false, true, true, false) == .Connected
+    assert state.monitor_after_probe(false, false, false, true, false, true) == .Unaffected
+    state.pause_current_grant()
+    assert state.paused_matches_current()
+    assert state.monitor_after_probe(false, false, false, false, false, false) == .Unaffected
+    state.clear_paused()
+    assert !state.paused_matches_current()
+
+    let no_grant_state = connection_new(false, false)
+    assert no_grant_state.monitor_after_probe(false, false, false, true, false, false) == .EnsureConnection
+    assert monitor_confirm_needs_ensure(false, false, false, false, false)
+    assert !monitor_confirm_needs_ensure(true, false, false, false, false)
+    assert !monitor_confirm_needs_ensure(false, true, false, false, false)
+    assert !monitor_confirm_needs_ensure(false, false, true, false, false)
+    assert !monitor_confirm_needs_ensure(false, false, false, true, false)
+    assert !monitor_confirm_needs_ensure(false, false, false, false, true)
+    assert monitor_should_pause(false)
+    assert !monitor_should_pause(true)
+    assert monitor_schedule_delay(false, false, 12_000) == .Some(12_000)
+    assert monitor_schedule_delay(true, false, 12_000) == .None
+    assert monitor_schedule_delay(false, true, 0) == .None
+    assert monitor_visibility_should_schedule(no_grant_state, false) == false
+    assert monitor_visibility_should_schedule(state, false) == false
+    let no_connection = connection_new(false, false)
+    no_connection.grant = .Some(cp_grant("g1", .None, false))
+    assert monitor_visibility_should_schedule(no_connection, false)
+    assert !monitor_visibility_should_schedule(no_connection, true)
+
+    assert last_backend_from(.None).is_none()
+    assert last_backend_from(.Some("metal")) == .Some("metal")
+    assert last_backend_from(.Some("cuda")) == .Some("cuda")
+    assert last_backend_from(.Some("cpu")) == .Some("cpu")
+    assert last_backend_from(.Some("gpu")).is_none()
+    assert state.backend_for("cloth", .Some("metal")) == .Some("metal")
+    state.services.put("cloth", cp_feature(true))
+    assert state.backend_for("cloth", .Some("cuda")) == .Some("cuda")
+    let with_backend = cp_feature(true)
+    with_backend.backend = .Some("cuda")
+    state.services.put("cloth", with_backend)
+    assert state.backend_for("cloth", .Some("metal")) == .Some("cuda")
+    assert native_probe_keys(.None) == ["cloth", "garment", "voice"]
+    let custom: Vec<str> = ["keys"]
+    assert native_probe_keys(.Some(custom)) == ["keys"]
+    assert companion_event_name(.Disconnected) == "humanoit-companion-disconnected"
+    assert companion_event_name(.Changed) == "humanoit-companion-changed"
+    assert companion_event_name(.BannerPrepend) == "prepend-access-banner"
+    assert companion_event_name(.BannerRemove) == "remove-access-banner"
+
+    let a = cp_feature(true)
+    let b = cp_feature(true)
+    a.raw_json = .Some("{\"a\":1}")
+    b.raw_json = .Some("{\"b\":2}")
+    assert features_equal(a, b)
+    let c = cp_feature(false)
+    assert !features_equal(a, c)
+    a.api = .Some(1.0)
+    assert !features_equal(a, b)
+}

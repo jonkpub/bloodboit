@@ -1,0 +1,96 @@
+// Port of src/dynamics/calf-load.js tests (synthetic stance and ankle)
+namespace humanoit.calf
+
+test "stance shares support between planted feet and rejects incomplete rigs" {
+    let names = ["foot_l", "foot_r", "thigh_l", "thigh_r"]
+    let anchor: Vec<f64> = [0.01, 0.0, 0.0, -0.01, 0.0, 0.0, 0.01, 0.0, 0.0]
+    let binding = bind_stance(anchor, names)
+    assert binding.active
+    let positions = Vec.filled<f64>(9, 0.0)
+    let joints = Vec.filled<f64>(12, 0.0)
+    let pair = stance_sample(binding, positions, joints, false) ?? (-1.0, -1.0)
+    assert (pair.0 - 1.0).abs() < 1e-12 && (pair.1 - 1.0).abs() < 1e-12
+    positions[1] = 0.05
+    // The other left sole sample still carries load.
+    assert stance_sample(binding, positions, joints, false) == .Some((1.0, 1.0))
+    positions[7] = 0.05
+    let loaded_right = stance_sample(binding, positions, joints, false) ?? (-1.0, -1.0)
+    assert loaded_right.0 == 0.0 && (loaded_right.1 - 2.0).abs() < 1e-12
+    positions[4] = 0.05
+    let flight = stance_sample(binding, positions, joints, false) ?? (-1.0, -1.0)
+    assert flight.0 == 0.0 && flight.1 == 0.0
+    let broken = bind_stance(anchor, ["foot_l", "foot_r"])
+    assert !broken.active
+    assert stance_sample(broken, positions, joints, false).is_none()
+    let seated = stance_sample(binding, Vec.filled<f64>(9, 0.0), joints, true) ?? (-1.0, -1.0)
+    assert (seated.0 - 0.18).abs() < 1e-12 && (seated.1 - 0.18).abs() < 1e-12
+}
+
+test "fitted ankle units scale strength with section area" {
+    let rows: Vec<Sec4> = [
+        Sec4 { cx: 0.0, cz: 0.0, rx: 0.075, rz: 0.05 },
+        Sec4 { cx: 0.0, cz: 0.0, rx: 0.075, rz: 0.05 },
+    ]
+    let units = fitted_ankle_units(0.4, rows, AnkleOffsets {})
+    assert units.len() == 4
+    assert (units[0].max - 3116.0).abs() < 1e-9
+    assert units[0].posterior && units[0].biarticular
+    assert units[2].posterior && !units[2].biarticular
+    assert !units[3].posterior
+    let offsets = AnkleOffsets { medial: .Some(0.1), soleus: .Some(0.1), ..AnkleOffsets {} }
+    let shifted = fitted_ankle_units(0.4, rows, offsets)
+    assert shifted[0].l0 < units[0].l0
+    assert shifted[2].l0 < units[2].l0
+}
+
+test "solve ankle validates finite input and pedal rejects bad steps" {
+    let rows: Vec<Sec4> = [
+        Sec4 { cx: 0.0, cz: 0.0, rx: 0.075, rz: 0.05 },
+        Sec4 { cx: 0.0, cz: 0.0, rx: 0.075, rz: 0.05 },
+    ]
+    let units = fitted_ankle_units(0.4, rows, AnkleOffsets {})
+    let state = solve_ankle(units, 0.1, 0.2, 0.0, 0.0, 0.0, true, 0.0, false, no_ankle_last())?
+    assert state.fibres.len() == 4
+    assert state.torque.is_finite() && state.residual.is_finite()
+    // Zero drive still leaves passive tissue torque and a balancing residual.
+    assert (state.torque + 0.6982303480292573).abs() < 1e-8
+    assert (state.residual + state.torque - state.moment).abs() < 1e-12
+    let failed = try pedal_step(units, state.clone(), 0.0, 0.0, 0.0, 0.9, 9.0, 0.45, 0.0, 0.0)
+    assert failed is .Err(AnkleError.InvalidPedalStep)
+}
+
+test "calf load infers force arm and moment from the transverse axis" {
+    let rows: Vec<Sec4> = [
+        Sec4 { cx: 0.0, cz: 0.0, rx: 0.075, rz: 0.05 },
+        Sec4 { cx: 0.0, cz: 0.0, rx: 0.075, rz: 0.05 },
+    ]
+    let rest_joints: Vec<f64> = [0.0, 0.14, 0.0, 0.0, 0.14, 0.14]
+    let rest_rotations: Vec<f64> = [0.0, 0.0, 0.0, 1.0]
+    let anchor: Vec<f64> = [-0.01, 0.0, 0.04, 0.01, 0.0, 0.04, 0.0, 0.0, 0.07]
+    let binding = bind_calf_load(
+        rest_joints, rest_rotations, anchor, [0, 1, 2], [0, 1, 2],
+        rows, 0.4, 0.0, 0.0, Vec3 { x: 1.0, y: 0.0, z: 0.0 },
+        AnkleOffsets {}, 0, 1, 0,
+    )
+    let frame_joints: Vec<f64> = [0.0, 0.14, 0.0, 0.0, 0.14, 0.14]
+    let frame_positions = Vec.filled<f64>(9, 0.0)
+    let frame_rotations: Vec<f64> = [0.0, 0.0, 0.0, 1.0]
+    let space = LoadSpace {
+        ankle: Vec3 { x: 0.0, y: 0.14, z: 0.0 },
+        knee: Vec3 { x: 0.0, y: 0.54, z: 0.0 },
+        out: Vec3 { x: 1.0, y: 0.0, z: 0.0 },
+        pitch: 0.0, flexion: 0.0,
+    }
+    let result = calf_load_sample(
+        binding, frame_joints, frame_positions, frame_rotations, true,
+        space, 1.0, false, [], 0.0, true,
+        LoadSettings { weight: .None, gravity: .Some(0.0) }, true,
+        empty_calf_load_previous(),
+    )?
+    assert (result.force - 0.5 * 70.0 * 9.81).abs() < 1e-9
+    assert (result.arm - 0.34 * 0.14).abs() < 1e-12
+    assert result.medial_arm == 0.0
+    assert (result.balance.ankle_load.moment - result.force * result.arm).abs() < 1e-8
+    assert result.gravity == 0.0
+    assert result.muscle.fibres.len() == 4
+}

@@ -1,0 +1,205 @@
+// Port of src/presets/epic.js
+// Host-bound loading transitions for creator preset files and libraries.
+namespace humanoit.presets
+
+pub fn capture_state(
+    body: Body,
+    desc: FrameDescription,
+    data: CaptureData,
+    host: CaptureHost,
+) -> Frame fails { PresetError } {
+    capture_frame(body, desc, data, host)?
+}
+
+pub fn retired_preset() -> () fails { PresetError } {
+    fail .Retired
+}
+
+priv fn loader_info(entry: PresetEntry, fixed: Option<str>, with_state: bool) -> FrameInfo {
+    if with_state {
+        FrameInfo {
+            variant: "combined",
+            joints: BODY_JOINTS,
+            vertices: BODY_VERTICES,
+            lods: 1,
+            mesh: "combined_lod0_mesh",
+            fixed: fixed.clone(),
+            version: entry.version,
+            model: entry.model.clone(),
+            counts: [BODY_VERTICES],
+            has_state: true,
+        }
+    } else {
+        FrameInfo {
+            variant: "combined",
+            joints: BODY_JOINTS,
+            vertices: BODY_VERTICES,
+            lods: 1,
+            mesh: "combined_lod0_mesh",
+            fixed: fixed.clone(),
+            version: 0,
+            model: "",
+            counts: [],
+            has_state: false,
+        }
+    }
+}
+
+priv fn loader_read_deltas(
+    entry: PresetEntry,
+    host: LoadHost,
+) -> Option<ResidualOffset> fails { PresetError } {
+    if entry.delta_size == 0 { return .None }
+    if host.deltas_error is .Some(message) { fail .Host(message.clone()) }
+    let .Some(compressed) = host.deltas_gzip else {
+        let missing = std.text.concat("Character package file unavailable · ", std.text.concat(entry.name, ".delta.bin"))
+        fail .Host(missing)
+    }
+    let filename = std.text.concat(entry.name, ".delta.bin")
+    let bytes = verify_archive(
+        compressed,
+        filename,
+        entry.delta_size,
+        entry.delta_sha256,
+        host.check_hash,
+    )?
+    return Option.Some(read_deltas(bytes, entry.floor, entry.scale)?)
+}
+
+pub fn load_epic_preset_file(
+    body: Body,
+    entry: PresetEntry,
+    host: LoadHost,
+) -> Frame fails { PresetError } {
+    check_compatible(body)?
+    validate_entry(entry)?
+    let deltas = loader_read_deltas(entry, host)?
+    let id = std.text.concat("ue:", entry.name)
+    let saved = saved_targets(body, entry)?
+    let source: Option<str> = if entry.source.is_empty() {
+        Option.None
+    } else {
+        Option.Some(entry.source.clone())
+    }
+    if entry.kind == "fixed" {
+        let .Some(fixed) = host.fixed.clone() else { fail .MissingHostResult }
+        let fixed_name = fixed.fixed ?? ""
+        if fixed_name != entry.name { fail .IncorrectCompatibilityBody }
+        let raw = if fixed.raw.is_empty() {
+            Vec.filled<f32>(0, 0.0)
+        } else {
+            fixed.raw.clone()
+        }
+        let values = if !fixed.values.is_empty() { fixed.values.clone() } else { host.values.clone() }
+        let stature = if fixed.stature != 0.0 { fixed.stature } else { host.stature }
+        let baseline_head = if fixed.baseline_head is .Some(value) {
+            Option.Some(value)
+        } else {
+            entry.head.clone()
+        }
+        let mut_loaded = Frame {
+            id: id.clone(),
+            name: entry.name.clone(),
+            kind: "fixed",
+            face_id: Option.None,
+            raw,
+            rest_positions: fixed.rest_positions.clone(),
+            rest_joints: fixed.rest_joints.clone(),
+            rest_rotations: fixed.rest_rotations.clone(),
+            skin: fixed.skin.clone(),
+            scale: entry.scale,
+            floor: Option.Some(entry.floor),
+            blend_state: deltas,
+            baseline_head,
+            saved_targets: saved,
+            source,
+            values,
+            stature,
+            face_mixture: [],
+            prior: host.prior.clone(),
+            gui: [],
+            info: Option.Some(loader_info(entry, Option.Some(fixed_name), false)),
+            exact_fit: false,
+        }
+        return mut_loaded
+    }
+    if host.snapshot_error is .Some(message) { fail .Host(message.clone()) }
+    let .Some(compressed) = host.snapshot_gzip else {
+        let missing = std.text.concat("Character package file unavailable · ", std.text.concat(entry.name, ".bin"))
+        fail .Host(missing)
+    }
+    let filename = std.text.concat(entry.name, ".bin")
+    let bytes = verify_archive(
+        compressed,
+        filename,
+        entry.size,
+        entry.sha256,
+        host.check_hash,
+    )?
+    let state = unpack_snapshot(bytes)?
+    let .Some(source_skin) = host.source_skin.clone() else { fail .MissingHostSkin }
+    let skin = copy_skin(source_skin)
+    let rest_positions = Vec.filled<f32>(state.positions.len(), 0.0)
+    for i in 0..state.positions.len() {
+        rest_positions[i] = (state.positions[i].to_f64() * 0.01).to_f32()
+    }
+    let n = mesh_normals(rest_positions, body.triangles)
+    let samples = tape_samples(body, state.positions, n)
+    let computed_values = read_measures(body, samples, state.positions, state.raw)
+    let (lo, hi) = extent_axis(state.positions, 1)
+    let values = if !host.values.is_empty() { host.values.clone() } else { computed_values }
+    let stature = if host.stature != 0.0 { host.stature } else { hi - lo }
+    let mut_loaded = Frame {
+        id: id.clone(),
+        name: entry.name.clone(),
+        kind: "preset",
+        face_id: Option.Some(id),
+        raw: state.raw.clone(),
+        rest_positions,
+        rest_joints: state.rest_joints.clone(),
+        rest_rotations: state.rest_rotations.clone(),
+        skin: Option.Some(skin),
+        scale: entry.scale,
+        floor: Option.Some(entry.floor),
+        blend_state: deltas,
+        baseline_head: entry.head.clone(),
+        saved_targets: saved,
+        source,
+        values,
+        stature,
+        face_mixture: [],
+        prior: host.prior.clone(),
+        gui: state.gui.clone(),
+        info: Option.Some(loader_info(entry, Option.None, true)),
+        exact_fit: false,
+    }
+    return mut_loaded
+}
+
+pub fn load_epic_presets(body: Body, host: LibraryHost) -> PresetLibrary fails { PresetError } {
+    check_compatible(body)?
+    let masks = if host.profile_only {
+        if host.profile_regions is .Some(value) { value.clone() } else { RegionMasks {} }
+    } else {
+        if host.mask_error is .Some(message) { fail .Host(message.clone()) }
+        let .Some(compressed) = host.mask_gzip else {
+            fail .Host("Character package file unavailable · presets/regions-v1.bin")
+        }
+        let unpacked = std.compress.gzip.decompress(compressed, std.u64.MAX) catch {
+            _ => fail .DecompressFailed,
+        }
+        read_regions(unpacked)?
+    }
+    let regions = masks.keys.clone()
+    let landmarks = editor_landmarks(masks)
+    let groups = editor_groups()
+    return PresetLibrary {
+        entries: [],
+        presets: [],
+        fixed: [],
+        masks: Option.Some(masks),
+        regions,
+        landmarks,
+        groups,
+    }
+}

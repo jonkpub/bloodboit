@@ -1,0 +1,255 @@
+// Port of src/motion/performance-take.js
+namespace humanoit.motioncapture
+
+pub const PERFORMANCE_FPS: f64 = 30.0
+pub const MAX_PERFORMANCE_SECONDS: f64 = 180.0
+pub const MAX_PERFORMANCE_BYTES: u64 = 16 * 1024 * 1024
+
+@derive(Eq, Show)
+pub enum PerformanceError {
+    InvalidPerformance
+    ShortTake
+    InvalidSample
+    InvalidControl
+    NoChanges
+    InvalidSize
+    Timing
+    InvalidCsv
+    InvalidLandmarks
+}
+
+pub struct PerformanceItem {
+    pub id: str
+    pub name: str
+    pub source: str
+    pub duration: f64
+    pub peaks: Vec<f64>
+}
+
+pub struct PerformanceSample {
+    pub time: f64
+    pub raw: Vec<f32>
+}
+
+pub struct PerformanceMeta {
+    pub peaks: Vec<u8>
+    pub duration: f64
+    pub source: str
+}
+
+pub struct PerformanceTake {
+    pub bytes: Vec<u8>
+    pub meta: PerformanceMeta
+}
+
+pub struct PerformanceClip {
+    pub frames: u64
+    pub fps: f64
+    pub length: f64
+    pub id: str
+    pub performance: bool
+    pub csv: FaceCsv
+}
+
+pub struct LandmarkSample {
+    pub time: f64
+    pub input: Option<FaceMeasures>
+}
+
+pub struct LandmarkData {
+    pub frames: Vec<Option<Vec<FacePoint3>>>
+    pub fps: f64
+    pub width: Option<f64>
+    pub height: Option<f64>
+}
+
+priv fn perf_is_hex_lower(b: u8) -> bool {
+    b >= '0' && b <= '9' || b >= 'a' && b <= 'f'
+}
+
+pub fn performance_slot(key: str) -> bool {
+    if key.len() != 76 || !key.starts_with("performance_") { return false }
+    for i in 12..76 {
+        if !perf_is_hex_lower(key.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn perf_integral(value: f64) -> bool {
+    value.is_finite() && value.floor() == value
+}
+
+pub fn check_performance(slot: str, item: PerformanceItem) -> () fails { PerformanceError } {
+    if slot != "performance_${item.id}" { fail .InvalidPerformance }
+    if item.name.trim().is_empty() || item.name.len() > 144 { fail .InvalidPerformance }
+    let source_ok = item.source == "video" || item.source == "camera" ||
+        item.source == "landmarks" || item.source == "depth"
+    if !source_ok { fail .InvalidPerformance }
+    if !item.duration.is_finite() || item.duration < 1.0 / PERFORMANCE_FPS ||
+       item.duration > MAX_PERFORMANCE_SECONDS { fail .InvalidPerformance }
+    if item.peaks.len() != 96 { fail .InvalidPerformance }
+    for peak in item.peaks {
+        if !perf_integral(peak) || peak < 0.0 || peak > 100.0 { fail .InvalidPerformance }
+    }
+}
+
+priv fn perf_round_nonneg(x: f64) -> f64 {
+    (x + 0.5).floor()
+}
+
+priv fn perf_push_number(mut b: std.bytes.Bytes, x: f64) {
+    let text = ""
+    std.text.push_f64_shortest(mut text, x)
+    b.push_str(text)
+}
+
+priv fn perf_rounded_value(x: f64) -> f64 {
+    perf_round_nonneg(x * 100000.0) / 100000.0
+}
+
+pub fn performance_take(
+    samples: [PerformanceSample],
+    names: [str],
+    source: str,
+    end: Option<f64>
+) -> PerformanceTake fails { PerformanceError } {
+    let end_value = match end {
+        .Some(v) => v,
+        .None => if samples.len() > 0 { samples[samples.len() - 1].time } else { std.f64.NAN },
+    }
+    if samples.len() < 2 || !end_value.is_finite() ||
+       end_value < 1.0 / PERFORMANCE_FPS || end_value > MAX_PERFORMANCE_SECONDS {
+        fail .ShortTake
+    }
+    let active: Set<u64> = Set.new()
+    let previous: f64 = -1.0
+    for sample in samples {
+        if !sample.time.is_finite() || sample.time <= previous || sample.time < 0.0 ||
+           sample.raw.len() != FACE_CHANNELS { fail .InvalidSample }
+        previous = sample.time
+        for i in 0..sample.raw.len() {
+            let value = sample.raw[i].to_f64()
+            if !(value >= 0.0 && value <= 1.0) { fail .InvalidControl }
+            if value != 0.0 && i < names.len() && !names[i].is_empty() {
+                active.insert(i)
+            }
+        }
+    }
+    if active.len() == 0 { fail .NoChanges }
+    let indices: Vec<u64> = []
+    for i in 0..FACE_CHANNELS { if active.contains(i) { indices.push(i) } }
+    let out = std.bytes.Bytes.new()
+    out.push_str("time")
+    for index in indices {
+        out.push_str(",")
+        out.push_str(names[index])
+    }
+    let peaks = Vec.filled<u8>(96, 0)
+    let last = perf_round_nonneg(end_value * PERFORMANCE_FPS).to_u64()
+    let j: u64 = 0
+    for frame in 0..=last {
+        let time = frame.to_f64() / PERFORMANCE_FPS
+        while j + 2 < samples.len() && samples[j + 1].time < time { j += 1 }
+        let a = samples[j]
+        let b = samples[j + 1]
+        let span = b.time - a.time
+        let raw_f = if span == 0.0 { 0.0 } else { (time - a.time) / span }
+        let f = std.num.clamp(raw_f, 0.0, 1.0)
+        let values: Vec<f64> = []
+        out.push_str("\r\n")
+        perf_push_number(mut out, time)
+        let max_value: f64 = 0.0
+        for index in indices {
+            let value = perf_rounded_value(
+                a.raw[index].to_f64() * (1.0 - f) + b.raw[index].to_f64() * f)
+            values.push(value)
+            out.push_str(",")
+            perf_push_number(mut out, value)
+            if value > max_value { max_value = value }
+        }
+        let bin = (frame * 96) / (last + 1)
+        let peak = perf_round_nonneg(100.0 * max_value).to_u64()
+        if peak > peaks[bin].to_u64() { peaks[bin] = peak.to_u8() }
+    }
+    out.push_str("\r\n")
+    let bytes = std.bytes.Bytes.into_vec(move out)
+    PerformanceTake {
+        bytes,
+        meta: PerformanceMeta { peaks, duration: last.to_f64() / PERFORMANCE_FPS, source: source.clone() },
+    }
+}
+
+pub fn read_performance(bytes: [u8], names: [str], item: PerformanceItem) -> PerformanceClip fails { PerformanceError } {
+    if bytes.len() == 0 || bytes.len() > MAX_PERFORMANCE_BYTES { fail .InvalidSize }
+    let text = std.text.from_utf8_slice(bytes) catch { _ => fail .InvalidCsv }
+    let csv = face_csv(text, names, item.name) catch { _ => fail .InvalidCsv }
+    if csv.face.length != .Some(item.duration) ||
+       (csv.face.fps - PERFORMANCE_FPS).abs() > 0.0001 ||
+       csv.face.length > .Some(MAX_PERFORMANCE_SECONDS) {
+        fail .Timing
+    }
+    PerformanceClip {
+        frames: csv.face.frames,
+        fps: PERFORMANCE_FPS,
+        length: item.duration,
+        id: "Face performance",
+        performance: true,
+        csv,
+    }
+}
+
+pub fn PerformanceClip.sample(clip: PerformanceClip, t: f64) -> Vec<f32> {
+    clip.csv.sample(t)
+}
+
+pub fn landmark_sequence(data: LandmarkData) -> Vec<LandmarkSample> fails { PerformanceError } {
+    if data.frames.len() < 2 || !data.fps.is_finite() || data.fps < 1.0 || data.fps > 120.0 ||
+       (data.frames.len() - 1).to_f64() / data.fps > MAX_PERFORMANCE_SECONDS {
+        fail .InvalidLandmarks
+    }
+    let normalized = data.width.is_some() || data.height.is_some()
+    if normalized {
+        let w = match data.width { .Some(v) => v, .None => std.f64.NAN }
+        let h = match data.height { .Some(v) => v, .None => std.f64.NAN }
+        if !w.is_finite() || !h.is_finite() || !(w > 0.0) || !(h > 0.0) {
+            fail .InvalidLandmarks
+        }
+    }
+    let aspect = if normalized {
+        match data.width {
+            .Some(w) => w / (match data.height { .Some(h) => h, .None => 1.0 }),
+            .None => 1.0,
+        }
+    } else { 1.0 }
+    let expected: Option<u64> = .None
+    for frame in data.frames {
+        if frame is .Some(points) {
+            expected = .Some(points.len())
+            break
+        }
+    }
+    let out: Vec<LandmarkSample> = []
+    for i in 0..data.frames.len() {
+        let time = i.to_f64() / data.fps
+        match data.frames[i] {
+            .None => out.push(LandmarkSample { time, input: .None }),
+            .Some(points) => {
+                let expected_len = match expected { .Some(v) => v, .None => 0 }
+                if points.len() != expected_len || points.len() != 468 && points.len() != 478 {
+                    fail .InvalidLandmarks
+                }
+                for p in points {
+                    if !p.x.is_finite() || !p.y.is_finite() || !p.z.is_finite() {
+                        fail .InvalidLandmarks
+                    }
+                }
+                let measures = match face_measures(points, aspect) {
+                    .Some(v) => v,
+                    .None => fail .InvalidLandmarks,
+                }
+                out.push(LandmarkSample { time, input: .Some(measures) })
+            },
+        }
+    }
+    out
+}

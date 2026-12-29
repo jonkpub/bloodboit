@@ -1,0 +1,105 @@
+// Port of src/platform/web/companion-grant.js
+namespace humanoit.webcompanion
+
+test "grant tokens are exactly 43 URL-safe word characters" {
+    let good = "abcdefghijklmnopqrstuvwxyz0123456789_-ABCDE"
+    assert good.len() == 43
+    assert valid_token(good)
+    assert valid_token("-------------------------------------------")
+    assert !valid_token("short")
+    assert !valid_token("abcdefghijklmnopqrstuvwxyz0123456789_-ABCDEFG")
+    assert !valid_token("abcdefghijklmnopqrstuvwxyz0123456789_-ABC.DEF")
+    assert !valid_token("abcdefghijklmnopqrstuvwxyz0123456789_-ABC DEF")
+}
+
+test "grants are permanent or twelve hours from now" {
+    let temporary = new_grant("t", "id-1", false, 1_000)
+    assert temporary.expires == .Some(43_201_000)
+    assert valid_grant(temporary, 1_000)
+    assert valid_grant(temporary, 43_200_999)
+    assert !valid_grant(temporary, 43_201_000)
+    let saved = new_grant("t", "id-2", true, 1_000)
+    assert saved.expires == .None
+    assert valid_grant(saved, 9_999_999_999)
+}
+
+test "additional data matches JSON.stringify array form" {
+    assert grant_additional_data("http://localhost:5848", "id-1", .Some(123)) ==
+        "[\"http://localhost:5848\",\"id-1\",123]"
+    assert grant_additional_data("https://a.example", "x", .None) ==
+        "[\"https://a.example\",\"x\",null]"
+    let control = "a\"b\\c\n${std.text.from_scalar(1)}"
+    assert grant_additional_data(control, "i", .None) ==
+        "[\"a\\\"b\\\\c\\n\\u0001\",\"i\",null]"
+    let params = grant_parameters("http://127.0.0.1:5868", "id", .None)
+    assert params.algorithm == "AES-GCM"
+    assert params.iv_bytes == 12
+    assert params.key_bits == 256
+}
+
+test "remember preference mirrors localStorage failures and values" {
+    assert remember_preference(.None, true, .None).value
+    assert !remember_preference(.None, true, .Some("no")).value
+    assert remember_preference(.None, true, .Some("yes")).value
+    assert remember_preference(.Some(false), true, .None) == PreferenceResult { value: false, write: .Some(false), available: true }
+    assert remember_preference(.Some(true), true, .Some("no")).value
+    let failed = remember_preference(.Some(true), false, .None)
+    assert !failed.value
+    assert failed.write == .None
+    assert !failed.available
+    assert preference_text(true) == "yes"
+    assert preference_text(false) == "no"
+}
+
+test "stored grant expiry and encryption gates" {
+    let now = 1_000_000
+    assert stored_expiry_in_range(.Null, now)
+    assert stored_expiry_in_range(.Integer(now + 1), now)
+    assert stored_expiry_in_range(.Integer(now + GRANT_DURATION_MS), now)
+    assert !stored_expiry_in_range(.Integer(now), now)
+    assert !stored_expiry_in_range(.Integer(now + GRANT_DURATION_MS + 1), now)
+    assert !stored_expiry_in_range(.Missing, now)
+    assert !stored_expiry_in_range(.Invalid, now)
+    assert can_attempt_decrypt("id", .Null, .Some(false), now)
+    assert can_attempt_decrypt("id", .Null, .None, now)
+    assert !can_attempt_decrypt("id", .Null, .Some(true), now)
+    assert !can_attempt_decrypt("", .Null, .Some(false), now)
+    assert !can_attempt_decrypt("id", .Integer(now), .Some(false), now)
+    let token = "abcdefghijklmnopqrstuvwxyz0123456789_-ABCDE"
+    let loaded = loaded_grant("id", .Integer(now + 100), token, true, .Some(false), now)
+    assert loaded.is_some()
+    if loaded is .Some(grant) {
+        assert grant.token == token
+        assert grant.id == "id"
+        assert grant.expires == .Some(now + 100)
+    }
+    assert loaded_grant("id", .Null, token, false, .Some(false), now).is_none()
+    assert loaded_grant("id", .Null, "bad", true, .Some(false), now).is_none()
+    assert loaded_grant("id", .Null, token, true, .Some(true), now).is_none()
+}
+
+test "stale tab deletion only removes the matching approval" {
+    assert should_delete_grant(.None, .Some("new"))
+    assert should_delete_grant(.Some(""), .Some("new"))
+    assert should_delete_grant(.Some("same"), .Some("same"))
+    assert !should_delete_grant(.Some("old"), .Some("new"))
+    assert !should_delete_grant(.Some("old"), .None)
+    assert loaded_forget_id(false, false, .None).is_none()
+    assert loaded_forget_id(true, true, .Some("id")).is_none()
+    assert loaded_forget_id(true, false, .Some("id")) == .Some(.Some("id"))
+    assert loaded_forget_id(true, false, .None) == .Some(.None)
+}
+
+test "save record carries encryption policy" {
+    let grant = new_grant("t", "id", true, 10)
+    let record = grant_save_record("https://editor.test", grant)
+    assert record.algorithm == "AES-GCM"
+    assert record.iv_bytes == 12
+    assert record.key_bits == 256
+    assert !record.key_extractable
+    assert record.id == "id"
+    assert record.expires == .None
+    assert record.additional_data == "[\"https://editor.test\",\"id\",null]"
+    assert save_should_store(true)
+    assert !save_should_store(false)
+}

@@ -1,0 +1,153 @@
+// Port of src/character/scan-geometry.js tests (with synthetic fixtures)
+namespace humanoit.scan
+
+priv fn geom_test_f64(xs: [f64]) -> Vec<f64> {
+    let v = Vec.with_capacity<f64>(xs.len())
+    for x in xs { v.push(x) }
+    v
+}
+
+priv fn geom_test_surface() -> ScanMesh {
+    ScanMesh {
+        origin_mesh: geom_test_f64([
+            0.0, 0.0, 0.0, 0.004, 0.0, 0.0, 0.0, 0.003, 0.0,
+            0.0, 0.0, 0.1, 0.02, 0.0, 0.1, 0.0, 0.02, 0.1,
+        ]),
+        triangles: geom_test_f64([0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 0.0, 3.0, 1.0]),
+        vertex_count: 6.0,
+    }
+}
+
+priv fn geom_test_point(index: f64, name: str, label: str, area: str) -> AnchorInput {
+    AnchorInput { index: index, anchor: .None, name: name.clone(), label: label.clone(), region_name: area.clone() }
+}
+
+priv fn geom_test_mark_error(body: ScanMesh, head: f64, points: Vec<AnchorInput>) -> str {
+    match try fit_anchors(body, head, points.view_of()) {
+        .Ok(_) => "ok",
+        .Err(e) => e.message,
+    }
+}
+
+test "scan geometry: distance validates the calibration mesh" {
+    let good = geom_test_surface()
+    let metric = scan_distance(good)?
+    assert (scan_distance_at(metric, 0, 1) - 0.004).abs() < 1e-12
+    let short = ScanMesh {
+        origin_mesh: geom_test_f64([0.0, 0.0, 0.0, 1.0, 0.0, 0.0]),
+        triangles: geom_test_f64([0.0, 1.0, 0.0]),
+        vertex_count: 2.0,
+    }
+    match try scan_distance(short) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.message == "Invalid scan calibration mesh",
+    }
+    let nan = geom_test_surface()
+    nan.origin_mesh[0] = 0.0 / 0.0
+    match try scan_distance(nan) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.message == "Invalid scan calibration mesh",
+    }
+    let bad_tri = geom_test_surface()
+    bad_tri.triangles[1] = 6.0
+    match try scan_distance(bad_tri) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.message == "Invalid scan calibration mesh",
+    }
+}
+
+test "scan geometry: anchors follow triangles and reject duplicates or bad supports" {
+    let body = geom_test_surface()
+    let points = Vec.with_capacity<AnchorInput>(2)
+    points.push(geom_test_point(0.0, "tip", "Tip", "head"))
+    points.push(geom_test_point(3.0, "toe", "Toe", "body"))
+    let fit = fit_anchors(body, 3.0, points.view_of())?
+    assert fit.summary.count == 2.0
+    assert fit.summary.max_mm > 0.0
+    assert (fit.summary.max_mm - 0.09).abs() < 1e-9
+    assert fit.marks.len() == 2
+    assert fit.marks[0].index == 0.0 && fit.marks[0].anchor.len() == 4
+    let rows = Vec.with_capacity<AnchorRow>(2)
+    for mark in fit.marks.view_of() {
+        rows.push(AnchorRow { index: mark.index, anchor: .Some(mark.anchor.clone()) })
+    }
+    let table = anchor_table(rows.view_of(), 6.0, 3.0)?
+    assert table.len() == 2
+    let anchor = table.get(0)?
+    let (qx, qy, qz) = scan_point(body.origin_mesh.view_of(), 0, .Some(anchor))?
+    assert (geom_hypot3(qx, qy, qz) - 0.00002).abs() < 1e-12
+
+    let duplicate = Vec.with_capacity<AnchorInput>(2)
+    duplicate.push(geom_test_point(3.0, "a", "A", "body"))
+    duplicate.push(geom_test_point(3.0, "b", "B", "body"))
+    assert geom_test_mark_error(body, 3.0, duplicate) == "Invalid scan point inventory"
+    let missing = Vec.with_capacity<AnchorInput>(1)
+    missing.push(geom_test_point(10.0, "x", "X", "body"))
+    assert geom_test_mark_error(body, 3.0, missing) == "Missing or duplicate scan anchor"
+    let already = Vec.with_capacity<AnchorInput>(1)
+    already.push(AnchorInput { index: 3.0, anchor: .Some(geom_test_f64([0.0, 1.0, 0.1, 0.1])), name: "x", label: "X", region_name: "body" })
+    assert geom_test_mark_error(body, 3.0, already) == "Missing or duplicate scan anchor"
+
+    let bad_rows = Vec.with_capacity<AnchorRow>(1)
+    bad_rows.push(AnchorRow { index: 0.0, anchor: .Some(geom_test_f64([1.0, 3.0, 0.1, 0.2])) })
+    match try anchor_table(bad_rows.view_of(), 6.0, 3.0) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.message == "Invalid scan support",
+    }
+    let nan_rows = Vec.with_capacity<AnchorRow>(1)
+    nan_rows.push(AnchorRow { index: 0.0, anchor: .Some(geom_test_f64([1.0, 2.0, 0.1, 0.0 / 0.0])) })
+    match try anchor_table(nan_rows.view_of(), 6.0, 3.0) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.message == "Invalid scan support",
+    }
+}
+
+test "scan geometry: arc spacing moves interior knots and keeps corners fixed" {
+    let body = geom_test_surface()
+    let indices = Vec.with_capacity<f64>(3)
+    indices.push(0.0)
+    indices.push(1.0)
+    indices.push(2.0)
+    let curves = Vec.with_capacity<ScanCurve>(1)
+    curves.push(ScanCurve { name: "path", indices: indices, arc: Vec.new<f64>() })
+    let result = fit_scan_curves(body, mut curves, 3.0)?
+    assert result.paths == 1.0 && result.knots == 3.0 && result.moved == 1.0
+    assert (result.max_mm - 0.04).abs() < 1e-9
+    assert curves[0].arc.len() == 3
+    assert curves[0].arc[0] == 0.0 && curves[0].arc[2] == 0.0
+    assert curves[0].arc[1] > 0.0
+
+    let short = Vec.with_capacity<ScanCurve>(1)
+    short.push(ScanCurve { name: "bad", indices: geom_test_f64([0.0, 1.0]), arc: Vec.new<f64>() })
+    match try fit_scan_curves(body, mut short, 3.0) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.message == "Invalid scan curve",
+    }
+    let empty = Vec.with_capacity<ScanCurve>(1)
+    empty.push(ScanCurve { name: "bad", indices: geom_test_f64([0.0, 1.0, 1.0]), arc: Vec.new<f64>() })
+    match try fit_scan_curves(body, mut empty, 3.0) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.message == "Empty scan curve segment",
+    }
+}
+
+test "scan geometry: fitted stations pick least elongated triangle and reject missing ids" {
+    let body = geom_test_surface()
+    let ids = geom_test_f64([0.0])
+    let table = fitted_stations(body, ids.view_of())?
+    assert table.len() == 1
+    let row = station_row(table, 0, false)?
+    assert row.len() == 3 && row[0] == 0.0
+    assert row[1] > 0.0 && row[2] > 0.0
+    let fixed = station_row(table, 0, true)?
+    assert fixed[0] == 0.0 && fixed[1] == 0.0 && fixed[2] == 0.0
+    match try station_row(table, 99, false) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.message == "No supporting triangle for tape station",
+    }
+    let bad = ScanMesh { triangles: geom_test_f64([0.0, 1.0]), origin_mesh: body.origin_mesh.clone(), vertex_count: 6.0 }
+    match try fitted_stations(bad, ids.view_of()) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.message == "Invalid tape mesh",
+    }
+}

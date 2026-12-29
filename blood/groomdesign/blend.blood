@@ -1,0 +1,232 @@
+// Port of src/hair-studio/blend.js
+namespace humanoit.groomdesign
+
+@derive(std.Json)
+pub struct GroupWeight {
+    pub name: str,
+    pub weight: f64,
+}
+
+pub fn groupWeights(groom: Groom, weights: Vec<GroupWeight>) -> Result<Vec<ValueHit>, GroomError> {
+    if weights.len() == 0 {
+        return .Err(GroomError { message: "Provide a JSON object of base group names and weights." })
+    }
+    let selected = Vec.new<ValueHit>()
+    let mut_protected = Vec.new<u64>()
+    for entry in weights {
+        let mut_group: Option<u64> = .None
+        for gi in 0..groom.lock_groups.len() {
+            if groom.lock_groups[gi].name == entry.name {
+                mut_group = .Some(gi)
+                break
+            }
+        }
+        if mut_group is .None || !std.f64.is_finite(entry.weight) || entry.weight < 0.0 || entry.weight > 1.0 {
+            return .Err(GroomError { message: "Expected a saved base group and weight in [0,1] for ${entry.name}" })
+        }
+        let group_idx = mut_group ?? 0
+        for id in groom.lock_groups[group_idx].guides {
+            if entry.weight == 0.0 {
+                mut_protected.push(id)
+            } else {
+                let mut_found: i64 = -1
+                for si in 0..selected.len() {
+                    if selected[si].id == id {
+                        mut_found = si.to_i64()
+                        break
+                    }
+                }
+                if mut_found >= 0 {
+                    let si = mut_found.to_u64()
+                    if selected[si].value != entry.weight {
+                        selected[si].value = std.f64.NAN
+                    }
+                } else {
+                    selected.push(ValueHit { id, value: entry.weight })
+                }
+            }
+        }
+    }
+    let kept = Vec.with_capacity<ValueHit>(selected.len())
+    for hit in move selected {
+        let mut_removed = false
+        for pid in mut_protected {
+            if pid == hit.id {
+                mut_removed = true
+                break
+            }
+        }
+        if !mut_removed {
+            kept.push(hit)
+        }
+    }
+    for hit in kept {
+        if !std.f64.is_finite(hit.value) {
+            return .Err(GroomError { message: "Conflicting weights on guide ${hit.id}" })
+        }
+    }
+    .Ok(kept)
+}
+
+priv fn blendGet(vec: Vec<f64>, id: u64, fallback: f64) -> f64 {
+    if id < vec.len() { vec[id] } else { fallback }
+}
+
+priv fn blendAddChanged(mut changed: Vec<u64>, id: u64) {
+    for existing in changed {
+        if existing == id {
+            return
+        }
+    }
+    changed.push(id)
+}
+
+pub fn mixFinish(mut groom: Groom, other: Groom, selected: Vec<ValueHit>, mut changed: Vec<u64>) -> Vec<u64> {
+    let a = accentMask(groom.clone())
+    let b = accentMask(other.clone())
+    let tints = Vec.new<ValueHit>()
+    let untints = Vec.new<ValueHit>()
+    for hit in selected {
+        let id = hit.id
+        if id >= hair_guides {
+            continue
+        }
+        let w = hit.value
+        let width = if groom.guide_widths is .Some(ws) { blendGet(ws, id, 100.0) } else { 100.0 }
+        let other_width = if other.guide_widths is .Some(ws) { blendGet(ws, id, 100.0) } else { 100.0 }
+        let offset = blendGet(groom.root_offsets, id, 0.0)
+        let other_offset = blendGet(other.root_offsets, id, 0.0)
+        let next = mdRound(width + w * (other_width - width))
+        let root = offset + w * (other_offset - offset)
+        if width != next {
+            let mut_ws = groom.guide_widths.clone() ?? Vec.filled<f64>(hair_guides, 100.0)
+            if id < mut_ws.len() {
+                mut_ws[id] = next
+            }
+            groom.guide_widths = .Some(mut_ws)
+        }
+        if offset != root {
+            let mut_offsets = groom.root_offsets.clone()
+            if mut_offsets.len() < hair_guides {
+                let old_len = mut_offsets.len()
+                let fresh = Vec.filled<f64>(hair_guides, 0.0)
+                for k in 0..old_len {
+                    fresh[k] = mut_offsets[k]
+                }
+                mut_offsets = fresh
+            }
+            if id < mut_offsets.len() {
+                mut_offsets[id] = root
+            }
+            groom.root_offsets = mut_offsets
+        }
+        let av = a[id]
+        let bv = b[id]
+        if av < bv {
+            tints.push(ValueHit { id, value: w * (bv - av) / (1.0 - av) })
+        }
+        if av > bv {
+            untints.push(ValueHit { id, value: w * (av - bv) / av })
+        }
+        if width != next || offset != root || av != bv {
+            blendAddChanged(mut changed, id)
+        }
+    }
+    if tints.len() > 0 {
+        groom.edits.push(editAdditive("Tint", tints))
+    }
+    if untints.len() > 0 {
+        groom.edits.push(editAdditive("Untint", untints))
+    }
+    changed.clone()
+}
+
+priv fn blendPaths(src: Vec<f64>, groom: Groom, roots: Vec<f64>) -> Vec<f64> {
+    let base = StrandData {
+        strand_only: true,
+        positions: [],
+        indices: [],
+        src: src.clone(),
+        fibers: [],
+        links: [],
+        guide_lock_id: [],
+        render_lock_id: [],
+        follicle_ids: [],
+    }
+    style(base, groom, roots).out
+}
+
+pub fn planBlend(asset: StrandData, base: Groom, other: Groom, selected: Vec<ValueHit>, finish: bool) -> Result<BlendResult, GroomError> {
+    if !asset.strand_only || !base.strand_only || !other.strand_only {
+        return .Err(GroomError { message: "Choose two saves of the same strand-only hairstyle." })
+    }
+    let mut_groom = base.clone()
+    let mut_changed = Vec.new<u64>()
+    let cut = cutSource(asset.clone(), base.clone())
+    let roots = Vec.with_capacity<f64>(cut.src.len() / 3)
+    for i in 0..cut.src.len() {
+        if i % hair_stride < 3 {
+            roots.push(cut.src[i])
+        }
+    }
+    let from = blendPaths(cut.src.clone(), base.clone(), roots.clone())
+    let to = blendPaths(cut.src.clone(), other.clone(), roots.clone())
+    let hits = Vec.new<ShapeHit>()
+    for hit in selected {
+        let id = hit.id
+        let amount = hit.value
+        if id >= hair_guides || !std.f64.is_finite(amount) || amount <= 0.0 || amount > 1.0 {
+            return .Err(GroomError { message: "Invalid guide or blend weight." })
+        }
+        let offset = id * hair_stride
+        let shift = Vec.new<i64>()
+        shift.push(1)
+        let mut_nonzero = false
+        for j in (offset + 3)..(offset + hair_stride) {
+            let value = mdRound((to[j] - from[j]) * amount * 100000.0).to_i64()
+            if value != 0 {
+                mut_nonzero = true
+            }
+            shift.push(value)
+        }
+        if mut_nonzero {
+            hits.push(ShapeHit { id, path: shift })
+            blendAddChanged(mut mut_changed, id)
+        }
+    }
+    if hits.len() > 0 {
+        let stroke = Edit { op: "Shape", t: 0.5, delta: V3 { x: 0.0, y: 0.0, z: 0.0 }, shape_hits: hits, hits: [], cuts: [] }
+        commitShape(mut mut_groom, stroke)?
+    }
+    if finish {
+        mut_changed = mixFinish(mut mut_groom, other.clone(), selected.clone(), mut mut_changed)
+    }
+    if mut_changed.len() == 0 {
+        return .Err(GroomError { message: "No guide changes in this selection at the requested weights." })
+    }
+    validateGroom(mut_groom.clone(), true, false)?
+    let result = blendPaths(cut.src.clone(), mut_groom.clone(), roots)
+    for j in 0..result.len() {
+        let mut_weight: f64 = 0.0
+        if j % hair_stride >= 3 {
+            let gid = j / hair_stride
+            for sel in selected {
+                if sel.id == gid {
+                    mut_weight = sel.value
+                }
+            }
+        }
+        let expected = from[j] + (to[j] - from[j]) * mut_weight
+        let ok = if !std.f64.is_finite(result[j]) {
+            false
+        } else if mut_weight != 0.0 {
+            (result[j] - expected).abs() <= 0.000006
+        } else {
+            result[j] == from[j]
+        }
+        if !ok {
+            return .Err(GroomError { message: "Unexpected guide movement. Check the source edits." })
+        }
+    }
+    .Ok(BlendResult { groom: mut_groom, changed: mut_changed.len() })
+}

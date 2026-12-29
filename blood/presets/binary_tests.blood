@@ -1,0 +1,268 @@
+// Port of src/presets/epic.js
+namespace humanoit.presets
+
+priv fn bt_set_u32_be(mut out: Vec<u8>, at: u64, value: u32) {
+    out[at] = ((value >> 24) & 255).to_u8()
+    out[at + 1] = ((value >> 16) & 255).to_u8()
+    out[at + 2] = ((value >> 8) & 255).to_u8()
+    out[at + 3] = (value & 255).to_u8()
+}
+
+priv fn bt_set_u32_le(mut out: Vec<u8>, at: u64, value: u32) {
+    out[at] = (value & 255).to_u8()
+    out[at + 1] = ((value >> 8) & 255).to_u8()
+    out[at + 2] = ((value >> 16) & 255).to_u8()
+    out[at + 3] = ((value >> 24) & 255).to_u8()
+}
+
+priv fn bt_set_u16_le(mut out: Vec<u8>, at: u64, value: u16) {
+    let wide = value.to_u32()
+    out[at] = (wide & 255).to_u8()
+    out[at + 1] = ((wide >> 8) & 255).to_u8()
+}
+
+priv fn bt_set_f32_le(mut out: Vec<u8>, at: u64, value: f32) {
+    bt_set_u32_le(mut out, at, std.f32.to_bits(value))
+}
+
+priv fn bt_region_keys() -> Vec<str> {
+    [
+        "back", "gluteus", "groin", "pelvis", "shoulders", "spine_03", "spine_04",
+        "bicep_l", "bicep_r", "elbow_l", "forearm_r", "hand_l", "wrist_r",
+        "calf_l", "calf_r", "foot_l", "knee_r", "thigh_l", "thigh_r",
+        "neck_01", "head",
+        "face_0", "face_1", "face_2", "face_3", "face_4", "face_5",
+    ]
+}
+
+priv fn bt_region_bytes() -> Vec<u8> {
+    let keys = bt_region_keys()
+    let mut_json = "{"
+    for i in 0..keys.len() {
+        if i > 0 { mut_json.push(",") }
+        mut_json.push(std.json.encode(keys[i]))
+        mut_json.push(":{\"shape\":[0],\"skeleton\":[1],\"joints\":[0],\"offset\":0,\"count\":1,\"landmark\":")
+        if keys[i] == "bicep_l" {
+            mut_json.push("5}")
+        } else {
+            mut_json.push("-1}")
+        }
+    }
+    mut_json.push("}")
+    let json_bytes = std.bytes.of_str(mut_json)
+    let size = json_bytes.len().to_u32()
+    let n: u32 = 3
+    let padded = ((size.to_u64() + 3) / 4) * 4
+    let start = 12 + padded
+    let out = Vec.filled<u8>(start + 6 * n.to_u64(), 0)
+    bt_set_u32_be(mut out, 0, REGION_MAGIC)
+    bt_set_u32_le(mut out, 4, size)
+    bt_set_u32_le(mut out, 8, n)
+    for i in 0..json_bytes.len() {
+        out[12 + i] = json_bytes[i]
+    }
+    bt_set_f32_le(mut out, start, 0.25)
+    bt_set_f32_le(mut out, start + 4, 1.0)
+    bt_set_f32_le(mut out, start + 8, 0.5)
+    bt_set_u16_le(mut out, start + 12, 0)
+    bt_set_u16_le(mut out, start + 14, 54411)
+    bt_set_u16_le(mut out, start + 16, 42)
+    return out
+}
+
+test "binary: compatible validates engine, vertices and channel counts" {
+    let body = Body {
+        engine: "epic",
+        vertex_count: 54412,
+        joint_names: Vec.filled<str>(342, ""),
+        raw_names: Vec.filled<str>(429, ""),
+    }
+    assert compatible(body)
+    let wrong_engine = Body {
+        engine: "momentum",
+        vertex_count: 54412,
+        joint_names: Vec.filled<str>(342, ""),
+        raw_names: Vec.filled<str>(429, ""),
+    }
+    assert !compatible(wrong_engine)
+    let wrong_count = Body {
+        engine: "epic",
+        vertex_count: 54411,
+        joint_names: Vec.filled<str>(342, ""),
+        raw_names: Vec.filled<str>(429, ""),
+    }
+    assert !compatible(wrong_count)
+    assert (try check_compatible(wrong_count)).is_err()
+}
+
+test "binary: unpack snapshot checks magic, length, finiteness and scaling" {
+    let bytes = Vec.filled<u8>(SNAPSHOT_BYTES, 0)
+    bt_set_u32_be(mut bytes, 0, SNAPSHOT_MAGIC)
+    bt_set_f32_le(mut bytes, 4, 1.5)
+    bt_set_f32_le(mut bytes, 8, -2.5)
+    bt_set_f32_le(mut bytes, 4 + 4 * 163236, 1.234)
+    bt_set_f32_le(mut bytes, 4 + 4 * 164262, 7.5)
+    bt_set_f32_le(mut bytes, 4 + 4 * 165630, 0.25)
+    bt_set_f32_le(mut bytes, 4 + 4 * 166210, -3.5)
+    bt_set_f32_le(mut bytes, 4 + 4 * 166638, 9.25)
+    let snapshot = unpack_snapshot(bytes)?
+    assert snapshot.positions.len() == 54412 * 3
+    assert snapshot.rest_joints.len() == 342 * 3
+    assert snapshot.rest_rotations.len() == 342 * 4
+    assert snapshot.gui.len() == 580
+    assert snapshot.raw.len() == 429
+    assert snapshot.positions[0] == 1.5
+    assert snapshot.positions[1] == -2.5
+    assert snapshot.rest_joints[0] == 0.01233999989926815
+    assert snapshot.rest_rotations[0] == 7.5
+    assert snapshot.gui[0] == 0.25
+    assert snapshot.raw[0] == -3.5
+    assert snapshot.raw[428] == 9.25
+    assert (try unpack_snapshot(bytes[0..bytes.len() - 1])).is_err()
+    let bad_magic = bytes.clone()
+    bt_set_u32_be(mut bad_magic, 0, 0)
+    assert (try unpack_snapshot(bad_magic)).is_err()
+    let nonfinite = bytes.clone()
+    bt_set_u32_le(mut nonfinite, 4, 0x7fc00000)
+    assert (try unpack_snapshot(nonfinite)).is_err()
+}
+
+test "binary: read regions parses tables, payloads and rejects corruption" {
+    let bytes = bt_region_bytes()
+    let masks = read_regions(bytes)?
+    assert masks.keys.len() == 27
+    assert masks.keys[0] == "back"
+    assert masks.weights.len() == 3
+    assert masks.weights[0] == 0.25
+    assert masks.weights[1] == 1.0
+    assert masks.weights[2] == 0.5
+    assert masks.ids[0] == 0
+    assert masks.ids[1] == 54411
+    assert masks.ids[2] == 42
+    let row_value = region_row(masks, "bicep_l") ?? RegionRow {}
+    assert row_value.name == "bicep_l"
+    assert row_value.shape.len() == 1 && row_value.shape[0] == 0
+    assert row_value.skeleton.len() == 1 && row_value.skeleton[0] == 1
+    assert row_value.joints.len() == 1 && row_value.joints[0] == 0
+    assert row_value.offset == 0 && row_value.count == 1
+    assert row_value.landmark == 5
+
+    let arms = select_region(masks, "Arms", true)?
+    assert !arms.global
+    assert arms.regions.len() == 6
+    assert arms.regions[0] == "bicep_l"
+    assert arms.regions[1] == "bicep_r"
+    assert arms.regions[2] == "elbow_l"
+    assert arms.regions[5] == "wrist_r"
+    let legs = select_region(masks, "Legs", true)?
+    assert legs.regions.len() == 6
+    assert legs.regions[0] == "calf_l"
+    assert legs.regions[5] == "thigh_r"
+    let torso = select_region(masks, "Torso", false)?
+    assert torso.regions.len() == 7
+    let neck = select_region(masks, "Neck", false)?
+    assert neck.regions.len() == 2 && neck.regions[0] == "neck_01" && neck.regions[1] == "head"
+    let one_side = select_region(masks, "bicep_l", false)?
+    assert one_side.regions.len() == 1 && one_side.regions[0] == "bicep_l"
+    let both_sides = select_region(masks, "bicep_l", true)?
+    assert both_sides.regions.len() == 2
+    let whole = select_region(masks, "Whole", true)?
+    assert whole.global && whole.regions.len() == 27
+    assert (try select_region(masks, "UnknownRegion", true)).is_err()
+
+    let bad_magic = bytes.clone()
+    bt_set_u32_be(mut bad_magic, 0, 1)
+    assert (try read_regions(bad_magic)).is_err()
+    assert (try read_regions(bytes[0..bytes.len() - 1])).is_err()
+    let bad_weight = bytes.clone()
+    let json_size = ((bytes[4].to_u64()) | (bytes[5].to_u64() << 8) |
+        (bytes[6].to_u64() << 16) | (bytes[7].to_u64() << 24))
+    let payload = 12 + ((json_size + 3) / 4) * 4
+    bt_set_f32_le(mut bad_weight, payload + 4, 1.5)
+    assert (try read_regions(bad_weight)).is_err()
+    let bad_id = bytes.clone()
+    bt_set_u16_le(mut bad_id, payload + 12 + 2, 54412)
+    assert (try read_regions(bad_id)).is_err()
+}
+
+test "binary: read deltas validates layout, finiteness and seam variants" {
+    let n = BODY_VERTICES * 3
+    let j = BODY_JOINTS * 3
+    let plain = Vec.filled<u8>(4 + 4 * (n + j), 0)
+    bt_set_u32_be(mut plain, 0, DELTA_MAGIC)
+    bt_set_f32_le(mut plain, 4, 1.25)
+    bt_set_f32_le(mut plain, 4 + 4 * n, -0.5)
+    bt_set_f32_le(mut plain, 4 + 4 * (n + j - 1), 2.0)
+    let deltas = read_deltas(plain, true, 1.07)?
+    assert deltas.v.len() == n
+    assert deltas.j.len() == j
+    assert deltas.seam.len() == 0
+    assert deltas.v[0] == 1.25
+    assert deltas.j[0] == -0.5
+    assert deltas.j[j - 1] == 2.0
+    assert deltas.floor && deltas.scale == 1.07
+    let seam_bytes = Vec.filled<u8>(4 + 4 * (2 * n + j), 0)
+    bt_set_u32_be(mut seam_bytes, 0, DELTA_MAGIC)
+    bt_set_f32_le(mut seam_bytes, 4 + 4 * (n + j), 0.75)
+    let with_seam = read_deltas(seam_bytes, false, 1.0)?
+    assert with_seam.seam.len() == n
+    assert with_seam.seam[0] == 0.75
+    let bad_magic = plain.clone()
+    bt_set_u32_be(mut bad_magic, 0, 0)
+    assert (try read_deltas(bad_magic, false, 1.0)).is_err()
+    assert (try read_deltas(plain[0..plain.len() - 4], false, 1.0)).is_err()
+    let nonfinite = plain.clone()
+    bt_set_u32_le(mut nonfinite, 4 + 4 * 10, 0x7fc00000)
+    assert (try read_deltas(nonfinite, false, 1.0)).is_err()
+}
+
+test "binary: saved targets map Chest to Bust, round non-semantic and sort keys" {
+    let body = Body {
+        contours: [
+            Contour { name: "Height", kind: "Length" },
+            Contour { name: "Bust", kind: "Length" },
+            Contour { name: "Waist", kind: "Semantic" },
+        ],
+    }
+    let entry = PresetEntry {
+        scale: 1.07,
+        targets: [
+            NamedTarget { name: "Height", value: 170.0 },
+            NamedTarget { name: "Chest", value: 70.0 },
+            NamedTarget { name: "Waist", value: 30.0 },
+        ],
+    }
+    let pins = saved_targets(body, entry)?
+    assert pins.len() == 3
+    assert pins[0].key == 0 && pins[0].value == 181.89999389648438
+    assert pins[1].key == 1 && pins[1].value == 74.9000015258789
+    assert pins[2].key == 2 && pins[2].value == 30.0
+    let duplicate = PresetEntry {
+        scale: 1.0,
+        targets: [
+            NamedTarget { name: "Height", value: 160.0 },
+            NamedTarget { name: "Height", value: 175.0 },
+        ],
+    }
+    let overwritten = saved_targets(body, duplicate)?
+    assert overwritten.len() == 1 && overwritten[0].value == 175.0
+    let unknown = PresetEntry {
+        scale: 1.0,
+        targets: [NamedTarget { name: "Tail", value: 10.0 }],
+    }
+    assert (try saved_targets(body, unknown)).is_err()
+}
+
+test "binary: verify archive checks size, digest and gzip compression" {
+    let plain: Vec<u8> = [1, 2, 3, 4, 5]
+    let compressed = std.compress.gzip.compress(plain)
+    let digest = std.enc.hex_32(std.crypto.sha256(compressed))
+    let out = verify_archive(compressed, "sample.bin", compressed.len(), digest, true)?
+    assert out.len() == 5
+    assert out[0] == 1 && out[4] == 5
+    assert (try verify_archive(compressed, "sample.bin", compressed.len() + 1, digest, true)).is_err()
+    assert (try verify_archive(compressed, "sample.bin", compressed.len(), "00", true)).is_err()
+    let corrupt = compressed.clone()
+    corrupt[10] = corrupt[10] ^ 255
+    assert (try verify_archive(corrupt, "sample.bin", corrupt.len(), "", false)).is_err()
+}

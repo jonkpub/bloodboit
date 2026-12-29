@@ -1,0 +1,191 @@
+// Port of src/platform/web/companion-projects.js
+namespace humanoit.webcompanion
+
+priv fn fx_headers(req: ProjectRequest, name: str) -> Option<str> {
+    project_headers_value(req.headers, name)
+}
+
+test "project requests build paths headers and bodies like the adapter" {
+    assert project_folder() == "Companion Projects/"
+    assert encode_project_component("a b/c?d=e&f.gif") == "a%20b%2Fc%3Fd%3De%26f.gif"
+    assert encode_project_component("~*'()-_.!é") == "~*'()-_.!%C3%A9"
+
+    let list = project_list_request()
+    assert list.method == "GET"
+    assert list.path == "/api/humanoit/projects"
+    assert list.headers.len() == 1
+    assert list.headers[0].name == "X-Humanoit"
+    assert list.headers[0].value == "projects"
+    assert list.body_len.is_none()
+
+    let read = project_read_request("My Project.humanoit", true)
+    assert read.method == "GET"
+    assert read.path == "/api/humanoit/projects?file=My%20Project.humanoit"
+    assert read.has_signal
+    assert fx_headers(read, "x-humanoit") == .Some("projects")
+
+    let mesh = project_read_mesh_request("a b.glb", false)
+    assert mesh.path == "/api/humanoit/projects?file=a%20b.glb&mesh=1"
+
+    let bytes: Vec<u8> = [1, 2, 3]
+    let save = project_save_request("A.humanoit", bytes.len(), .Some("v7"), false)
+    assert save.method == "POST"
+    assert save.path == "/api/humanoit/projects?file=A.humanoit"
+    assert save.headers.len() == 3
+    assert save.headers[0].name == "X-Humanoit"
+    assert save.headers[1].name == "Content-Type"
+    assert save.headers[1].value == "application/octet-stream"
+    assert save.headers[2].name == "X-Project-Version"
+    assert save.headers[2].value == "v7"
+    assert save.body_len == .Some(3)
+
+    let no_version: Vec<u8> = [9]
+    let save2 = project_save_request("A.humanoit", no_version.len(), .Some(""), true)
+    assert save2.headers.len() == 2
+    assert save2.has_signal
+
+    let glb_bytes: Vec<u8> = [7]
+    let glb = project_save_glb_request("mesh.glb", glb_bytes.len(), false)
+    assert glb.method == "POST"
+    assert glb.path == "/api/humanoit/projects?file=mesh.glb"
+    assert glb.headers.len() == 2
+
+    assert project_size_allowed(256_000_000)
+    assert !project_size_allowed(256_000_001)
+
+    let hs_list = project_hairstyles_request()
+    assert hs_list.method == "GET"
+    assert hs_list.path == "/api/humanoit/projects/hairstyles"
+    assert hs_list.headers.len() == 1
+}
+
+test "project and hairstyle reads parse versions and timestamps" {
+    let ok = project_read_result(.Some("v3"), .Some("123.5"), 3)
+    let file = match ok {
+        .Ok(value) => value
+        .Err(_) => ProjectFile { version: "", updated: .None, byte_length: 0 }
+    }
+    assert file.version == "v3"
+    assert file.updated == .Some(123.5)
+    assert file.byte_length == 3
+    let missing = project_read_result(.None, .None, 0)
+    assert missing is .Err(ProjectError { message: "Companion did not return a project version.", .. })
+    let empty = project_read_result(.Some(""), .None, 0)
+    assert empty is .Err(ProjectError { message: "Companion did not return a project version.", .. })
+
+    assert project_updated_from_header(.None) == .None
+    assert project_updated_from_header(.Some("")) == .None
+    assert project_updated_from_header(.Some("0")) == .None
+    assert project_updated_from_header(.Some("-0")) == .None
+    assert project_updated_from_header(.Some("0x0")) == .None
+    assert project_updated_from_header(.Some("abc")) == .None
+    assert project_updated_from_header(.Some("NaN")) == .None
+    assert project_updated_from_header(.Some(" 12 ")) == .Some(12.0)
+    assert project_updated_from_header(.Some("-2")) == .Some(-2.0)
+    assert project_updated_from_header(.Some("0x10")) == .Some(16.0)
+    assert project_updated_from_header(.Some("1e3")) == .Some(1000.0)
+    assert project_updated_from_header(.Some("Infinity")).is_none()
+
+    let mesh = project_mesh_file("Mesh.glb", move [4, 5])
+    assert mesh.name == "Mesh.glb"
+    assert mesh.bytes.len() == 2
+}
+
+test "HTTP errors prefer a JSON error message and fall back cleanly" {
+    assert project_response_error(200, true, .Some("{}")).is_none()
+    let specific = project_response_error(404, false, .Some("{\"error\":\"No folder\"}"))
+    let value = match specific {
+        .Some(error) => error
+        .None => ProjectError.plain("")
+    }
+    assert value.status == .Some(404)
+    assert value.message == "No folder"
+    let empty = project_response_error(500, false, .Some("{\"error\":\"\"}"))
+    assert match empty { .Some(error) => error.message == PROJECT_DEFAULT_ERROR, .None => false }
+    let broken = project_response_error(502, false, .Some("not json"))
+    assert match broken { .Some(error) => error.status == .Some(502) && error.message == PROJECT_DEFAULT_ERROR, .None => false }
+    let absent = project_response_error(503, false, .None)
+    assert match absent { .Some(error) => error.message == PROJECT_DEFAULT_ERROR, .None => false }
+}
+
+test "hairstyle validation mirrors the browser store checks" {
+    assert valid_hairstyle("Style.hair")
+    assert valid_hairstyle("STYLE.HAIR")
+    assert valid_hairstyle("com10.hair")
+    assert !valid_hairstyle("")
+    assert !valid_hairstyle("style.hair ")
+    assert !valid_hairstyle(" style.hair")
+    assert !valid_hairstyle(".style.hair")
+    assert !valid_hairstyle("style.txt")
+    assert !valid_hairstyle("con.hair")
+    assert !valid_hairstyle("PRN.hair")
+    assert !valid_hairstyle("aux.hair")
+    assert !valid_hairstyle("nul.hair")
+    assert !valid_hairstyle("com1.hair")
+    assert !valid_hairstyle("lpt9.hair")
+    assert !valid_hairstyle("a/b.hair")
+    assert !valid_hairstyle("a|b.hair")
+    assert !valid_hairstyle("a${std.text.from_scalar(1)}.hair")
+    let long = "a"
+    for i in 0..249 { long.push("a") }
+    assert long.len() == 250
+    assert valid_hairstyle("${long}.hair")
+    let longer = "a"
+    for i in 0..250 { longer.push("a") }
+    assert !valid_hairstyle("${longer}.hair")
+
+    let hs = project_read_hairstyle_request("My Style.hair", .Some("v1"), true, false)
+    let req = match hs {
+        .Ok(value) => value
+        .Err(_) => project_list_request()
+    }
+    assert req.path == "/api/humanoit/projects/hairstyles?file=My%20Style.hair&thumbnail=1"
+    assert req.headers.len() == 2
+    assert req.headers[1].name == "X-Project-Version"
+    assert req.headers[1].value == "v1"
+    let no_version = project_read_hairstyle_request("My Style.hair", .None, false, false)
+    assert no_version is .Err(ProjectError { message: "Choose a hairstyle from the Projects folder.", .. })
+    let empty_version = project_read_hairstyle_request("My Style.hair", .Some(""), false, false)
+    assert empty_version is .Err(ProjectError { message: "Choose a hairstyle from the Projects folder.", .. })
+    let bad_name = project_read_hairstyle_request("../bad.hair", .Some("v1"), false, false)
+    assert bad_name is .Err(ProjectError { message: "Choose a hairstyle from the Projects folder.", .. })
+}
+
+test "hairstyle bytes enforce magic headers and size limits" {
+    assert hairstyle_byte_limit(true) == 512_000
+    assert hairstyle_byte_limit(false) == 130_000_000
+    let preview: Vec<u8> = [255, 216, 0]
+    assert hairstyle_bytes(move preview, true).is_ok()
+    let bad_preview: Vec<u8> = [255, 0]
+    let wrong_preview = hairstyle_bytes(move bad_preview, true)
+    assert match wrong_preview { .Err(error) => error.status == .Some(400) && error.message == HAIRSTYLE_THUMBNAIL_ERROR, .Ok(_) => false }
+    let short_preview: Vec<u8> = [255]
+    assert hairstyle_bytes(move short_preview, true).is_err()
+    let archive: Vec<u8> = [80, 75, 3, 4, 9]
+    assert hairstyle_bytes(move archive, false).is_ok()
+    let bad_archive: Vec<u8> = [80, 75, 3, 5]
+    let wrong_archive = hairstyle_bytes(move bad_archive, false)
+    assert match wrong_archive { .Err(error) => error.status == .Some(400) && error.message == HAIRSTYLE_ARCHIVE_ERROR, .Ok(_) => false }
+    let huge_preview = Vec.filled<u8>(512_001, 0)
+    let over = hairstyle_bytes(move huge_preview, true)
+    assert match over { .Err(error) => error.status == .Some(413) && error.message == HAIRSTYLE_TOO_LARGE_ERROR, .Ok(_) => false }
+}
+
+test "list and hairstyle JSON rows parse and gain folder ids" {
+    let rows = project_list_rows("{\"projects\":[{\"file\":\"a.humanoit\",\"name\":\"A\"},{\"file\":\"b.humanoit\"}]}")
+    let list = match rows { .Some(value) => value, .None => [] }
+    assert list.len() == 2
+    assert list[0].contains("a.humanoit")
+    assert project_list_rows("{\"projects\":\"nope\"}").is_none()
+    assert project_list_rows("bad").is_none()
+    let styles = hairstyle_rows("{\"hairstyles\":[{\"file\":\"x.hair\",\"size\":10}]}")
+    let style_list = match styles { .Some(value) => value, .None => [] }
+    assert style_list.len() == 1
+    assert style_list[0].contains("x.hair")
+    let with_folder = hairstyle_row_with_folder("{\"file\":\"x.hair\",\"folderId\":\"old\",\"size\":10}", "folder-7")
+    let merged = match with_folder { .Some(value) => value, .None => "" }
+    assert merged.contains("\"folder\":\"folder-7\"") || merged.contains("\"folderId\":\"folder-7\"")
+    assert !merged.contains("\"old\"")
+    assert merged.contains("\"size\":10")
+    assert hairstyle_row_with_folder("[]", "id").is_none()
+}

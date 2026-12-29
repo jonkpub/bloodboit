@@ -1,0 +1,415 @@
+// Port of src/motion/face-player.js
+namespace humanoit.motioncapture
+
+pub const PL_HEAD: u64 = 24049
+pub const PL_TEETH: u64 = 4246
+pub const PL_EYE: u64 = 770
+pub const PL_LASH: u64 = 2144
+pub const PL_LEFT: u64 = PL_HEAD + PL_TEETH
+pub const PL_RIGHT: u64 = PL_LEFT + PL_EYE
+pub const PL_LIDS: u64 = PL_RIGHT + PL_EYE
+pub const PL_FRAME_VERTICES: [u64; 4] = [9958, 15954, 2949, 2970]
+
+pub struct PlayerBaseHead {
+    pub raw: Vec<f32>
+    pub face_fidelity: bool
+    pub anchor: Vec<f32>
+    pub teeth: Vec<f32>
+    pub eye_left: Vec<f32>
+    pub eye_right: Vec<f32>
+    pub lashes: Vec<f32>
+}
+
+pub struct PlayerSkin {
+    pub offsets: Vec<u32>
+    pub joint_ids: Vec<u32>
+    pub weights: Vec<f32>
+    pub palette: Vec<f32>
+}
+
+pub struct PlayerModel {
+    pub base: PlayerBaseHead
+    pub positions: Vec<f32>
+    pub rest_positions: Vec<f32>
+    pub anchor: Vec<f32>
+    pub head_projection: Option<[f64; 16]>
+    pub attachment_transform: Option<[f64; 16]>
+    pub rest_teeth: Option<Vec<f32>>
+    pub rest_eye_left: Option<Vec<f32>>
+    pub rest_eye_right: Option<Vec<f32>>
+    pub skin: Option<PlayerSkin>
+}
+
+pub struct FaceSettings {
+    pub face_fidelity: bool
+}
+
+pub struct PlayerFrame {
+    pub raw: Vec<f32>
+    pub anchor: Vec<f32>
+    pub teeth: Vec<f32>
+    pub eye_left: Vec<f32>
+    pub eye_right: Vec<f32>
+    pub lashes: Vec<f32>
+}
+
+pub struct FaceApplyResult {
+    pub positions: Vec<f32>
+    pub head: PlayerFrame
+}
+
+pub struct FacePlayer {
+    pub base: PlayerBaseHead
+    pub frames: Vec<PlayerFrame>
+    pub index: u32
+    pub first: Vec<f32>
+    pub vertices: Vec<f32>
+    pub transform: [f64; 16]
+    pub source: Vec<f32>
+    pub rest_positions: Vec<f32>
+    pub posed: Vec<f32>
+    pub unposed: Vec<f32>
+    pub detached: bool
+    pub body_moves: bool
+    pub palette_active: bool
+    pub offsets: Vec<u32>
+    pub joint_ids: Vec<u32>
+    pub weights: Vec<f32>
+    pub palette: Vec<f32>
+    pub rest_teeth: Vec<f32>
+    pub rest_eye_left: Vec<f32>
+    pub rest_eye_right: Vec<f32>
+    pub attachment_transform: Option<[f64; 16]>
+    pub head_projection: Option<[f64; 16]>
+    pub deform: fn(([f32], f64, bool, bool)) -> Vec<f32>
+    pub fidelity: bool
+}
+
+priv fn pl_v3_sub(a: (f64, f64, f64), b: (f64, f64, f64)) -> (f64, f64, f64) {
+    (a.0 - b.0, a.1 - b.1, a.2 - b.2)
+}
+
+priv fn pl_v3_cross(a: (f64, f64, f64), b: (f64, f64, f64)) -> (f64, f64, f64) {
+    (a.1 * b.2 - a.2 * b.1, a.2 * b.0 - a.0 * b.2, a.0 * b.1 - a.1 * b.0)
+}
+
+priv fn pl_v3_length(a: (f64, f64, f64)) -> f64 {
+    (a.0 * a.0 + a.1 * a.1 + a.2 * a.2).sqrt()
+}
+
+priv fn pl_v3_normalize(a: (f64, f64, f64)) -> (f64, f64, f64) {
+    let l = pl_v3_length(a)
+    (a.0 / l, a.1 / l, a.2 / l)
+}
+
+priv fn pl_read_point(points: [f32], id: u64) -> (f64, f64, f64) {
+    let i = 3 * id
+    (points[i].to_f64(), points[i + 1].to_f64(), points[i + 2].to_f64())
+}
+
+priv fn pl_identity() -> [f64; 16] {
+    [
+        1.0, 0.0, 0.0, 0.0,
+        0.0, 1.0, 0.0, 0.0,
+        0.0, 0.0, 1.0, 0.0,
+        0.0, 0.0, 0.0, 1.0,
+    ]
+}
+
+priv fn pl_head_frame(points: [f32]) -> [f64; 16] {
+    for id in PL_FRAME_VERTICES {
+        if 3 * id + 2 >= points.len() { return pl_identity() }
+    }
+    let left = pl_read_point(points, PL_FRAME_VERTICES[0])
+    let right = pl_read_point(points, PL_FRAME_VERTICES[1])
+    let brow = pl_read_point(points, PL_FRAME_VERTICES[2])
+    let nose = pl_read_point(points, PL_FRAME_VERTICES[3])
+    let x = pl_v3_sub(left, right)
+    let scale = pl_v3_length(x)
+    let xn = pl_v3_normalize(x)
+    let z = pl_v3_normalize(pl_v3_cross(xn, pl_v3_sub(brow, nose)))
+    let y = pl_v3_cross(z, xn)
+    [
+        xn.0 * scale, xn.1 * scale, xn.2 * scale, 0.0,
+        y.0 * scale, y.1 * scale, y.2 * scale, 0.0,
+        z.0 * scale, z.1 * scale, z.2 * scale, 0.0,
+        0.0, 0.0, 0.0, 1.0,
+    ]
+}
+
+priv fn pl_mat_mul(a: [f64; 16], b: [f64; 16]) -> [f64; 16] {
+    let out = Vec.filled<f64>(16, 0.0)
+    for c in 0..4u64 {
+        for r in 0..4u64 {
+            let sum: f64 = 0.0
+            for k in 0..4u64 {
+                sum += a[r + 4 * k] * b[k + 4 * c]
+            }
+            out[r + 4 * c] = sum
+        }
+    }
+    [
+        out[0], out[1], out[2], out[3], out[4], out[5], out[6], out[7],
+        out[8], out[9], out[10], out[11], out[12], out[13], out[14], out[15],
+    ]
+}
+
+priv fn pl_mat_invert(m: [f64; 16]) -> [f64; 16] {
+    let a00 = m[0]
+    let a01 = m[1]
+    let a02 = m[2]
+    let a03 = m[3]
+    let a10 = m[4]
+    let a11 = m[5]
+    let a12 = m[6]
+    let a13 = m[7]
+    let a20 = m[8]
+    let a21 = m[9]
+    let a22 = m[10]
+    let a23 = m[11]
+    let a30 = m[12]
+    let a31 = m[13]
+    let a32 = m[14]
+    let a33 = m[15]
+    let b00 = a00 * a11 - a01 * a10
+    let b01 = a00 * a12 - a02 * a10
+    let b02 = a00 * a13 - a03 * a10
+    let b03 = a01 * a12 - a02 * a11
+    let b04 = a01 * a13 - a03 * a11
+    let b05 = a02 * a13 - a03 * a12
+    let b06 = a20 * a31 - a21 * a30
+    let b07 = a20 * a32 - a22 * a30
+    let b08 = a20 * a33 - a23 * a30
+    let b09 = a21 * a32 - a22 * a31
+    let b10 = a21 * a33 - a23 * a31
+    let b11 = a22 * a33 - a23 * a32
+    let det = b00 * b11 - b01 * b10 + b02 * b09 + b03 * b08 - b04 * b07 + b05 * b06
+    if det == 0.0 { return pl_identity() }
+    let inv_det = 1.0 / det
+    [
+        (a11 * b11 - a12 * b10 + a13 * b09) * inv_det,
+        (a02 * b10 - a01 * b11 - a03 * b09) * inv_det,
+        (a31 * b05 - a32 * b04 + a33 * b03) * inv_det,
+        (a22 * b04 - a21 * b05 - a23 * b03) * inv_det,
+        (a12 * b08 - a10 * b11 - a13 * b07) * inv_det,
+        (a00 * b11 - a02 * b08 + a03 * b07) * inv_det,
+        (a32 * b02 - a30 * b05 - a33 * b01) * inv_det,
+        (a20 * b05 - a22 * b02 + a23 * b01) * inv_det,
+        (a10 * b10 - a11 * b08 + a13 * b06) * inv_det,
+        (a01 * b08 - a00 * b10 - a03 * b06) * inv_det,
+        (a30 * b04 - a31 * b02 + a33 * b00) * inv_det,
+        (a21 * b02 - a20 * b04 - a23 * b00) * inv_det,
+        (a11 * b07 - a10 * b09 - a12 * b06) * inv_det,
+        (a00 * b09 - a01 * b07 + a02 * b06) * inv_det,
+        (a31 * b01 - a30 * b03 - a32 * b00) * inv_det,
+        (a20 * b03 - a21 * b01 + a22 * b00) * inv_det,
+    ]
+}
+
+priv fn pl_basis(points: [f32]) -> [f64; 16] {
+    let pivot_a = pl_read_point(points, PL_FRAME_VERTICES[0])
+    let pivot_b = pl_read_point(points, PL_FRAME_VERTICES[1])
+    let pivot = ((pivot_a.0 + pivot_b.0) / 2.0, (pivot_a.1 + pivot_b.1) / 2.0, (pivot_a.2 + pivot_b.2) / 2.0)
+    let matrix = pl_head_frame(points)
+    [
+        matrix[0], matrix[1], matrix[2], 0.0,
+        matrix[4], matrix[5], matrix[6], 0.0,
+        matrix[8], matrix[9], matrix[10], 0.0,
+        pivot.0, pivot.1, pivot.2, 1.0,
+    ]
+}
+
+pub fn face_player(
+    has_preview_pose: bool,
+    model: PlayerModel,
+    settings: FaceSettings,
+    body_moves: bool,
+    deform: fn(([f32], f64, bool, bool)) -> Vec<f32>
+) -> Option<FacePlayer> {
+    if !has_preview_pose || model.base.raw.len() == 0 { return .None }
+    let fidelity = model.base.face_fidelity || settings.face_fidelity
+    let first = deform((model.base.raw.clone(), 0.0, fidelity, true))
+    let vertices = first.clone()
+    let mut_frame = PlayerFrame {
+        raw: model.base.raw.clone(),
+        anchor: model.base.anchor.clone(),
+        teeth: model.base.teeth.clone(),
+        eye_left: model.base.eye_left.clone(),
+        eye_right: model.base.eye_right.clone(),
+        lashes: model.base.lashes.clone(),
+    }
+    let mut_frame2 = PlayerFrame {
+        raw: model.base.raw.clone(),
+        anchor: model.base.anchor.clone(),
+        teeth: model.base.teeth.clone(),
+        eye_left: model.base.eye_left.clone(),
+        eye_right: model.base.eye_right.clone(),
+        lashes: model.base.lashes.clone(),
+    }
+    let source = if body_moves { model.rest_positions.clone() } else { model.positions.clone() }
+    let transform: [f64; 16] = match model.head_projection {
+        .Some(v) => v,
+        .None => {
+            let rest_frame = pl_head_frame(model.rest_positions)
+            let anchor_frame = pl_head_frame(model.anchor)
+            pl_mat_mul(rest_frame, pl_mat_invert(anchor_frame))
+        },
+    }
+    let skin_active = !body_moves && model.skin is .Some(_)
+    let detached = model.attachment_transform is .Some(_)
+    let mut_joint_ids: Vec<u32> = []
+    let mut_weights: Vec<f32> = []
+    let mut_palette: Vec<f32> = []
+    let mut_offsets: Vec<u32> = []
+    if skin_active {
+        match model.skin {
+            .Some(skin) => {
+                mut_offsets = skin.offsets.clone()
+                mut_joint_ids = skin.joint_ids.clone()
+                mut_weights = skin.weights.clone()
+                mut_palette = skin.palette.clone()
+            },
+            .None => {},
+        }
+    }
+    let posed = source.clone()
+    let unposed = if detached && !body_moves {
+        Vec.filled<f32>(PL_HEAD * 3, 0.0)
+    } else {
+        posed.clone()
+    }
+    let rest_teeth = match model.rest_teeth { .Some(v) => v.clone(), .None => model.base.teeth.clone() }
+    let rest_eye_left = match model.rest_eye_left { .Some(v) => v.clone(), .None => model.base.eye_left.clone() }
+    let rest_eye_right = match model.rest_eye_right { .Some(v) => v.clone(), .None => model.base.eye_right.clone() }
+    let frames: Vec<PlayerFrame> = [mut_frame, mut_frame2]
+    .Some(FacePlayer {
+        base: model.base.clone(), frames, index: 0,
+        first, vertices, transform, source, rest_positions: model.rest_positions.clone(),
+        posed, unposed, detached, body_moves, palette_active: skin_active,
+        offsets: mut_offsets, joint_ids: mut_joint_ids, weights: mut_weights, palette: mut_palette,
+        rest_teeth, rest_eye_left, rest_eye_right,
+        attachment_transform: model.attachment_transform,
+        head_projection: model.head_projection,
+        deform, fidelity,
+    })
+}
+
+priv fn pl_update_frame_array(mut frame_array: Vec<f32>, base: [f32], vertices: [f32],
+    first: [f32], offset: u64) {
+    let j0 = 3 * offset
+    for i in 0..frame_array.len() {
+        let j = j0 + i
+        frame_array[i] = (base[i].to_f64() + vertices[j].to_f64() - first[j].to_f64()).to_f32()
+    }
+}
+
+pub fn FacePlayer.apply(mut player: FacePlayer, raw: [f32], seal: f64) -> FaceApplyResult {
+    let next_index = player.index ^ 1
+    player.index = next_index
+    let frame_index = next_index.to_u64()
+    let raw_vec = Vec.filled<f32>(raw.len(), 0.0)
+    for ri in 0..raw.len() { raw_vec[ri] = raw[ri] }
+    let deform_fn = player.deform
+    let deform_input: Vec<f32> = raw_vec.clone()
+    let deformed = deform_fn((deform_input, seal, player.fidelity, false)).clone()
+    player.vertices = deformed
+    let vertices = player.vertices.clone()
+    // Update the double-buffered frame's raw and offset arrays.
+    let old = player.frames[frame_index].clone()
+    let mut_frame = PlayerFrame {
+        raw: raw_vec.clone(),
+        anchor: old.anchor.clone(),
+        teeth: old.teeth.clone(),
+        eye_left: old.eye_left.clone(),
+        eye_right: old.eye_right.clone(),
+        lashes: old.lashes.clone(),
+    }
+    let top_names = ["anchor", "teeth", "eye_left", "eye_right", "lashes"]
+    let offsets = [0u64, PL_HEAD, PL_LEFT, PL_RIGHT, PL_LIDS]
+    for oi in 0..5u64 {
+        let offset = offsets[oi]
+        if player.detached && offset > 0 && offset < PL_LIDS { continue }
+        match oi {
+            0 => pl_update_frame_array(mut mut_frame.anchor, player.base.anchor, vertices, player.first, offset),
+            1 => pl_update_frame_array(mut mut_frame.teeth, player.base.teeth, vertices, player.first, offset),
+            2 => pl_update_frame_array(mut mut_frame.eye_left, player.base.eye_left, vertices, player.first, offset),
+            3 => pl_update_frame_array(mut mut_frame.eye_right, player.base.eye_right, vertices, player.first, offset),
+            _ => pl_update_frame_array(mut mut_frame.lashes, player.base.lashes, vertices, player.first, offset),
+        }
+    }
+    let _ = top_names
+    let f = player.transform
+    let mut_posed = player.source.clone()
+    let mut_unposed = player.unposed.clone()
+    let separate_unposed = player.detached && !player.body_moves
+    let triangles = PL_HEAD
+    for t in 0..triangles {
+        let j = 3 * t
+        let x = vertices[j].to_f64() - player.first[j].to_f64()
+        let y = vertices[j + 1].to_f64() - player.first[j + 1].to_f64()
+        let z = vertices[j + 2].to_f64() - player.first[j + 2].to_f64()
+        let a = f[0] * x + f[4] * y + f[8] * z
+        let b = f[1] * x + f[5] * y + f[9] * z
+        let c = f[2] * x + f[6] * y + f[10] * z
+        if separate_unposed {
+            mut_unposed[j] = (player.rest_positions[j].to_f64() + a).to_f32()
+            mut_unposed[j + 1] = (player.rest_positions[j + 1].to_f64() + b).to_f32()
+            mut_unposed[j + 2] = (player.rest_positions[j + 2].to_f64() + c).to_f32()
+        }
+        if player.palette_active {
+            let mut_dx: f64 = 0.0
+            let mut_dy: f64 = 0.0
+            let mut_dz: f64 = 0.0
+            let start = player.offsets[t]
+            let end = player.offsets[t + 1]
+            for ti in start..end {
+                let k = player.joint_ids[ti] * 12
+                let w = player.weights[ti].to_f64()
+                mut_dx += w * (player.palette[k].to_f64() * a + player.palette[k + 1].to_f64() * b +
+                    player.palette[k + 2].to_f64() * c)
+                mut_dy += w * (player.palette[k + 4].to_f64() * a + player.palette[k + 5].to_f64() * b +
+                    player.palette[k + 6].to_f64() * c)
+                mut_dz += w * (player.palette[k + 8].to_f64() * a + player.palette[k + 9].to_f64() * b +
+                    player.palette[k + 10].to_f64() * c)
+            }
+            mut_posed[j] = (player.source[j].to_f64() + mut_dx).to_f32()
+            mut_posed[j + 1] = (player.source[j + 1].to_f64() + mut_dy).to_f32()
+            mut_posed[j + 2] = (player.source[j + 2].to_f64() + mut_dz).to_f32()
+        } else {
+            mut_posed[j] = (player.source[j].to_f64() + a).to_f32()
+            mut_posed[j + 1] = (player.source[j + 1].to_f64() + b).to_f32()
+            mut_posed[j + 2] = (player.source[j + 2].to_f64() + c).to_f32()
+        }
+    }
+    if player.detached {
+        let attach = match player.attachment_transform { .Some(v) => v, .None => pl_identity() }
+        let projection = match player.head_projection { .Some(v) => v, .None => pl_identity() }
+        let back = pl_mat_mul(pl_basis(mut_frame.anchor), pl_mat_invert(pl_basis(mut_unposed)))
+        let seat = pl_mat_mul(back, attach)
+        let move_mat = pl_mat_mul(back, projection)
+        pl_preview_attachments(mut mut_frame.teeth, player.rest_teeth, vertices, player.first, PL_HEAD, seat, move_mat)
+        pl_preview_attachments(mut mut_frame.eye_left, player.rest_eye_left, vertices, player.first, PL_LEFT, seat, move_mat)
+        pl_preview_attachments(mut mut_frame.eye_right, player.rest_eye_right, vertices, player.first, PL_RIGHT, seat, move_mat)
+    }
+    player.posed = mut_posed.clone()
+    player.unposed = mut_unposed
+    player.frames[frame_index] = mut_frame.clone()
+    FaceApplyResult { positions: mut_posed, head: mut_frame }
+}
+
+priv fn pl_preview_attachments(mut out: Vec<f32>, src: [f32], vertices: [f32],
+    first: [f32], offset: u64, seat: [f64; 16], move_mat: [f64; 16]) {
+    let j0 = 3 * offset
+    for i in 0..out.len() {
+        let j = j0 + i
+        let x = vertices[j].to_f64() - first[j].to_f64()
+        let y = vertices[j + 1].to_f64() - first[j + 1].to_f64()
+        let z = vertices[j + 2].to_f64() - first[j + 2].to_f64()
+        let c = i % 3
+        let sx = i - c
+        let value = seat[c] * src[sx].to_f64() + seat[c + 4] * src[sx + 1].to_f64() +
+            seat[c + 8] * src[sx + 2].to_f64() + seat[c + 12] +
+            move_mat[c] * x + move_mat[c + 4] * y + move_mat[c + 8] * z
+        out[i] = value.to_f32()
+    }
+}

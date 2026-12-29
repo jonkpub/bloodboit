@@ -1,0 +1,236 @@
+// Port of services/safe-hair-package.mjs
+namespace humanoit.assets
+
+priv fn pkg_test_w32(mut data: [u8], at: u64, value: u32) {
+    data[at] = (value & 255).to_u8()
+    data[at + 1] = ((value >> 8) & 255).to_u8()
+    data[at + 2] = ((value >> 16) & 255).to_u8()
+    data[at + 3] = ((value >> 24) & 255).to_u8()
+}
+
+priv fn pkg_test_strand(n: u32, steps: u32, seed: u32) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(n)
+    b.push_u32_le(steps)
+    b.push_u32_le(seed)
+    b.push_u32_le(0x31464853)
+    for i in 0..n { b.push_u32_le(i + 1) }
+    for i in 0..(n * steps * 3) { b.push_u32_le(0) }
+    b.into_vec()
+}
+
+priv fn pkg_test_pigment_strand() -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(480)
+    b.push_u32_le(48)
+    b.push_u32_le(0x123456)
+    b.push_u32_le(0x31464853)
+    for i in 0..480u32 { b.push_u32_le(i + 1) }
+    for i in 0..(480 * 48 * 3) { b.push_u32_le(0) }
+    b.push_u32_le(0x31474950)
+    b.push_u32_le(0xe5cfbe)
+    b.push_u32_le(0x33261b)
+    b.push_u32_le(0)
+    b.push_u16_le(480)
+    b.push_byte(18)
+    b.push_byte(24)
+    for i in 0..480u64 {
+        b.push_byte(18)
+        b.push_byte(0)
+    }
+    b.into_vec()
+}
+
+test "safe hair package terms, recipe and revision match the shipped package" {
+    assert hair_package_id() == "safe-hair"
+    assert hair_package_templates().len() == 2
+    let terms = hair_package_terms_for("darwin")
+    assert terms.len() == 8
+    assert terms[0].name == "USC-HairSalon" && terms[0].host == "www.dropbox.com"
+    assert terms[0].bytes == 21584772 && terms[0].files == 3
+    assert terms[1].bytes == 338582795 && terms[1].files == 3
+    assert terms[2].bytes == 802583193 && terms[2].files == 2
+    assert terms[3].bytes == 149339 && terms[3].files == 25
+    assert terms[4].bytes == 56548 && terms[4].files == 13
+    assert terms[5].bytes == 3758596 && terms[5].files == 1
+    assert terms[6].name == "Python" && terms[7].name == "uv"
+    assert hair_package_terms_for("win32").len() == 11
+    assert hair_package_terms_for("win32")[8].name == "Visual C++ runtime"
+    let recipe = hair_package_recipe_json("darwin", "arm64")
+    assert recipe.starts_with("{\"format\":1,\"notice\":\"For internal, noncommercial research only.")
+    assert recipe.contains("\"outputs\":[\"assets/usc_template.npz\",\"assets/usc_template_landmarks.npz\"]}")
+    assert hair_package_sha256_text(recipe) == hair_package_revision("darwin", "arm64")
+    assert hair_package_revision("darwin", "arm64") == "02d90d27757033dd5ef3583ef9ee3708f2c7d9cb51e66e14fffd5ab6adcbf6d9"
+    assert hair_package_download_bytes() == 1166715243
+    assert hair_package_python_download_bytes("darwin", "arm64") == 365000000
+    assert hair_package_python_download_bytes("linux", "x64") == 0
+    let missing = hair_package_recipe_json("linux", "x64")
+    assert missing.contains("\"python\":null")
+}
+
+test "safe hair package managed files and receipt validation reject links and stale terms" {
+    let revision = hair_package_revision("darwin", "arm64")
+    let ok_info = HairPackageFileInfo { resolved_path: "/h/a", expected_path: "/h/a", is_file: true, size: 10 }
+    assert hair_package_check_file(ok_info) is .None
+    let linked = HairPackageFileInfo { resolved_path: "/other", expected_path: "/h/a", is_file: true, size: 10 }
+    assert hair_package_check_file(linked) == .Some(.Link)
+    let empty = HairPackageFileInfo { resolved_path: "/h/a", expected_path: "/h/a", is_file: true, size: 0 }
+    assert hair_package_check_file(empty) == .Some(.Missing)
+    let old = hair_package_read_receipt("{\"backend\":\"cpu\"}", revision) ?? HairReceipt { backend: "", revision: .None, hashes: Vec.new<str>(), key_count: 0 }
+    assert old.backend == "cpu" && old.key_count == 1
+    let h1 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let h2 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    let full_raw = hair_package_receipt_json("metal", revision, [h1.clone(), h2.clone()])
+    let full = hair_package_read_receipt(full_raw, revision) ?? old
+    assert full.backend == "metal" && full.hashes.len() == 2 && full.hashes[0] == h1
+    assert hair_package_receipt_temp_name("abc") == ".ready-abc.tmp"
+    let bad_backend = try hair_package_read_receipt("{\"backend\":\"directml\"}", revision)
+    assert bad_backend.is_err()
+    let stale = try hair_package_read_receipt("{\"backend\":\"cpu\",\"revision\":\"old\",\"hashes\":[]}", revision)
+    assert stale.is_err()
+    let bad_hashes = hair_package_receipt_json("cpu", revision, [h1.clone()])
+    let bad_result = try hair_package_read_receipt(bad_hashes, revision)
+    assert bad_result.is_err()
+    let malformed = try hair_package_read_receipt("not json", revision)
+    assert malformed.is_err()
+    let writes = hair_package_receipt_write_decision(false, false, false, true)
+    assert writes is .Written
+    assert hair_package_receipt_write_decision(true, false, false, true) is .AbortedBefore
+    assert hair_package_receipt_write_decision(false, true, false, true) is .WriteFailed
+    assert hair_package_receipt_write_decision(false, false, true, true) is .AbortedAfter
+    assert hair_package_receipt_write_decision(false, false, false, false) is .RenameFailed
+    let template_hashes = hair_package_template_hashes([ok_info.clone(), ok_info.clone()], [h1.clone(), h2.clone()])?
+    assert template_hashes.len() == 2
+    let linked_hashes = try hair_package_template_hashes([linked.clone(), ok_info.clone()], [h1.clone(), h2.clone()])
+    assert linked_hashes.is_err()
+}
+
+test "safe hair package stamps and verifier preserve cached and failed checks" {
+    let entries = [
+        HairFileStamp { ino: 1, size: 2, mtime_ms: 3, ctime_ms: 4 },
+        HairFileStamp { ino: 5, size: 6, mtime_ms: 7, ctime_ms: 8 },
+    ]
+    assert hair_package_stamp(entries) == "1/2/3/4;5/6/7/8"
+    assert hair_package_stamp_keys().len() == 50
+    assert hair_package_stamp_keys()[0] == "ready.json"
+    assert hair_package_stamp_keys()[1] == "assets/usc_template.npz"
+    let h1 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let h2 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    let receipt = HairReceipt { backend: "metal", revision: .Some("r"), hashes: [h1.clone(), h2.clone()], key_count: 3 }
+    let verifier = HairPackageVerifier { verified: .Some("stamp") }
+    let skipped = hair_package_verify_step(verifier, "stamp", receipt, Vec.new<str>(), false, "stamp")
+    assert skipped is .Skipped { .. }
+    let empty = HairPackageVerifier { verified: .None }
+    let mismatch = hair_package_verify_step(empty, "a", receipt, [h2.clone(), h1.clone()], true, "a")
+    assert mismatch is .Failed { error: .InvalidTemplate }
+    let source_bad = hair_package_verify_step(empty, "a", receipt, [h1.clone(), h2.clone()], false, "a")
+    assert source_bad is .Failed { error: .InvalidSource }
+    let changed = hair_package_verify_step(empty, "a", receipt, [h1.clone(), h2.clone()], true, "b")
+    assert changed is .Failed { error: .ChangedDuringVerification }
+    let ok = hair_package_verify_step(empty, "a", receipt, [h1.clone(), h2.clone()], true, "a")
+    assert ok is .Verified { .. }
+    let legacy = HairReceipt { backend: "cpu", revision: .None, hashes: Vec.new<str>(), key_count: 1 }
+    let legacy_ok = hair_package_verify_step(empty, "a", legacy, Vec.new<str>(), true, "a")
+    assert legacy_ok is .Verified { .. }
+}
+
+test "safe hair portrait parser accepts only bounded JPEG and PNG data URLs" {
+    let jpeg = hair_package_read_portrait(.Some("data:image/jpeg;base64,/9j/AQ==")) ?? Vec.new<u8>()
+    assert jpeg.len() == 4 && jpeg[0] == 255 && jpeg[1] == 216 && jpeg[2] == 255 && jpeg[3] == 1
+    let png = hair_package_read_portrait(.Some("data:image/png;base64,iVBORw0KGgo=")) ?? Vec.new<u8>()
+    assert png.len() == 8 && png[0] == 137 && png[7] == 10
+    let cases: Vec<Option<str>> = [
+        .None,
+        .Some("https://example.invalid/photo.jpg"),
+        .Some("data:image/png;base64,/9j/"),
+        .Some("data:image/jpeg;base64,AA=="),
+        .Some("data:image/jpeg;base64,/9j/AQ==?"),
+        .Some("data:image/jpeg;base64,/9j/AQ="),
+    ]
+    for image in cases {
+        let result = try hair_package_read_portrait(image)
+        assert result.is_err()
+        let error = result.err() ?? .InvalidStrand
+        assert hair_package_error_message(error) == "Choose a JPEG or PNG up to 12 MiB."
+    }
+    assert hair_package_write_portrait(false, false) is .Write
+    assert hair_package_write_portrait(true, false) is .Aborted
+    assert hair_package_write_portrait(false, true) is .Exists
+}
+
+test "safe hair strand validation tracks ids, finite coordinates and optional pigment" {
+    let data = pkg_test_strand(1, 48, 0x123456)
+    let file = HairStrandFile { is_file: true, size: data.len() }
+    let record = hair_package_read_strand(file.clone(), data, .Some(-131.0), false) ?? HairStrandRecord {
+        n: 0, steps: 0, seed: 0, bytes: Vec.new<u8>(), legacy_size: 0, has_pigment: false, pigment: .None, edge: .None,
+    }
+    assert record.n == 1 && record.steps == 48 && record.seed == 0x123456
+    assert record.legacy_size == 596 && record.bytes.len() == 596
+    assert record.edge == .Some(-131.0)
+    let bad_edge = hair_package_read_strand(file.clone(), data.clone(), .Some(std.f64.NAN), false) ?? record.clone()
+    assert bad_edge.edge is .None
+    let no_id = try hair_package_read_strand(file.clone(), data.clone(), .None, false)
+    assert no_id.is_ok()
+    let mut_data = data.clone()
+    pkg_test_w32(mut mut_data, 8, 0x1000000)
+    let bad_seed = try hair_package_read_strand(file.clone(), mut_data, .None, false)
+    assert bad_seed.is_err()
+    let nan_data = data.clone()
+    pkg_test_w32(mut nan_data, 24, 0x7f800000)
+    let bad_nan = try hair_package_read_strand(file.clone(), nan_data, .None, false)
+    assert bad_nan.is_err()
+    let dup = pkg_test_strand(2, 48, 1)
+    pkg_test_w32(mut dup, 20, 1)
+    let dup_result = try hair_package_read_strand(HairStrandFile { is_file: true, size: dup.len() }, dup, .None, false)
+    assert dup_result.is_err()
+    let linked = try hair_package_read_strand(HairStrandFile { is_file: false, size: 596 }, data.clone(), .None, false)
+    assert linked.is_err()
+
+    let pig = pkg_test_pigment_strand()
+    let pig_file = HairStrandFile { is_file: true, size: pig.len() }
+    let record2 = hair_package_read_strand(pig_file.clone(), pig.clone(), .Some(2.0), true) ?? record.clone()
+    assert record2.has_pigment
+    let info = match record2.pigment {
+        .Some(value) => value,
+        .None => { assert false; return }
+    }
+    assert info.color == "#e5cfbe" && info.root_color == "#33261b"
+    assert info.accent_color is .None && info.length == 18 && info.feather == 24
+    assert info.rows.len() == 960
+    let no_colors = try hair_package_read_strand(pig_file.clone(), pig.clone(), .None, false)
+    assert no_colors.is_err()
+    let bad_magic = pig.clone()
+    pkg_test_w32(mut bad_magic, 278416, 0x31474951)
+    let bad_pigment = try hair_package_read_strand(pig_file, bad_magic, .None, true)
+    assert bad_pigment.is_err()
+}
+
+test "safe hair package request JSON returns metadata, receipt and strand views" {
+    let meta = request("safe_hair_package.meta", "{\"platform\":\"darwin\",\"arch\":\"arm64\"}") ?? ""
+    let cursor = std.json.Cursor.new(meta)
+    assert cursor.field("id")?.as_str()? == "safe-hair"
+    assert cursor.field("revision")?.as_str()? == "02d90d27757033dd5ef3583ef9ee3708f2c7d9cb51e66e14fffd5ab6adcbf6d9"
+    assert cursor.field("downloadBytes")?.as_u64()? == 1166715243
+    assert cursor.field("pythonDownloadBytes")?.as_u64()? == 365000000
+    assert cursor.field("terms")?.index(0)?.field("host")?.as_str()? == "www.dropbox.com"
+    let portrait = request("safe_hair_package.portrait", "{\"image\":\"data:image/jpeg;base64,/9j/AQ==\"}") ?? ""
+    assert std.json.Cursor.new(portrait).field("ok")?.as_bool()?
+    assert std.json.Cursor.new(portrait).field("length")?.as_u64()? == 4
+    assert std.json.Cursor.new(portrait).field("prefixHex")?.as_str()? == "ffd8ff01"
+    let bad_portrait = request("safe_hair_package.portrait", "{\"image\":\"data:image/jpeg;base64,AA==\"}") ?? ""
+    assert !(std.json.Cursor.new(bad_portrait).field("ok")?.as_bool()?)
+    let receipt_out = request("safe_hair_package.receipt", "{\"raw\":\"{\\\"backend\\\":\\\"cpu\\\"}\",\"revision\":\"r\"}") ?? ""
+    assert std.json.Cursor.new(receipt_out).field("ok")?.as_bool()?
+    assert std.json.Cursor.new(receipt_out).field("legacy")?.as_bool()?
+    let data = pkg_test_strand(1, 48, 7)
+    let encoded = std.enc.base64_str(data, .Standard)
+    let strand_input = "{\"bytesBase64\":\"${encoded}\",\"edge\":-131}"
+    let strand_out = request("safe_hair_package.strand", strand_input) ?? ""
+    assert std.json.Cursor.new(strand_out).field("ok")?.as_bool()?
+    assert std.json.Cursor.new(strand_out).field("n")?.as_u64()? == 1
+    assert std.json.Cursor.new(strand_out).field("legacySize")?.as_u64()? == 596
+    assert std.json.Cursor.new(strand_out).field("edge")?.as_f64()? == -131.0
+    assert request("safe_hair_package.meta", "{} {}").is_none()
+    assert request("safe_hair_package.meta", "{\"platform\":\"\"}").is_none()
+    assert request("safe_hair_package.strand", "{\"bytesBase64\":\"***\"}").is_none()
+}

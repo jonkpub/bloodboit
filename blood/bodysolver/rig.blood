@@ -1,0 +1,509 @@
+// Port of src/body/rig.js
+// JS evaluation of the Momentum Human Rig v1.2.2 (Meta Platforms, Apache-2.0).
+// This port uses sparse rows, reduced-precision direction vectors, and an affine
+// skinning palette. The raw solver operates in centimetres to match MHR units.
+namespace humanoit.bodysolver
+
+@derive(Copy, Eq)
+pub enum RigSlot {
+    Rest
+    Posed
+}
+
+@derive(Copy, Eq)
+pub enum EulerOutput {
+    Keep
+    Write
+}
+
+@derive(Eq, Show)
+pub enum RigError {
+    InvalidData
+    PackedLength { key: str, computed: u64, actual: u64 }
+}
+
+pub fn RigError.message(e: RigError) -> str {
+    match e {
+        .InvalidData => "Invalid body or rig arrays",
+        .PackedLength { .. } => "Unexpected packed vector length"
+    }
+}
+
+pub struct JointAngles {
+    pub name: str
+    pub degrees: [f64; 3]
+}
+
+@derive(std.Json)
+pub struct RigState {
+    pub joints: Vec<f64>
+    pub rotations: Vec<f64>
+    pub scales: Vec<f64>
+}
+
+priv struct Packed {
+    ranges: Vec<u32>
+    offsets: Vec<u32>
+    scales: Vec<f32>
+    data: Vec<i16>
+    start: Vec<u32>
+}
+
+pub struct Rig {
+    pub rest: RigState
+    pub posed: RigState
+    priv base: Vec<f32>
+    priv weights: Vec<f32>
+    priv joint_ids: Vec<u8>
+    priv inverse: Vec<f32>
+    priv joint_names: Vec<str>
+    priv parents: Vec<i16>
+    priv offset: Vec<f32>
+    priv pre_rot: Vec<f32>
+    priv param_row: Vec<u16>
+    priv param_col: Vec<u16>
+    priv param_data: Vec<f32>
+    priv nn_row: Vec<u16>
+    priv nn_col: Vec<u16>
+    priv nn_data: Vec<f32>
+    priv shapes: Packed
+    priv pose: Packed
+    priv local: Vec<f64>
+    priv features: Vec<f64>
+    priv hidden: Vec<f64>
+    priv matrices: Vec<f64>
+    priv corrected: Vec<f32>
+    priv identity_mesh: Vec<f32>
+    priv last_identity: Vec<f32>
+}
+
+priv fn states() -> RigState {
+    RigState {
+        joints: Vec.filled<f64>(127 * 3, 0.0),
+        rotations: Vec.filled<f64>(127 * 4, 0.0),
+        scales: Vec.filled<f64>(127, 0.0),
+    }
+}
+
+priv fn mul_q(a: f64, b: f64, c: f64, d: f64, x: f64, y: f64, z: f64, w: f64) -> [f64; 4] {
+    let s = d * x + a * w + b * z - c * y
+    let t = d * y - a * z + b * w + c * x
+    let u = d * z + a * y - b * x + c * w
+    let v = d * w - a * x - b * y - c * z
+    let norm = 1.0 / (s * s + t * t + u * u + v * v).sqrt()
+    [s * norm, t * norm, u * norm, v * norm]
+}
+
+priv fn packed_from(key: str, ranges: [u32], offsets: [u32], scales: [f32], values: [i16], out_len: u64) -> Packed fails { RigError } {
+    if offsets.len() != scales.len() + 1 || offsets[0] != 0 ||
+       offsets[scales.len()].to_u64() != ranges.len() { fail RigError.InvalidData }
+    let start = Vec.filled<u32>(scales.len(), 0)
+    let p: u64 = 0
+    for j in 0..scales.len() {
+        start[j] = p.to_u32()
+        let i = offsets[j].to_u64()
+        let end = offsets[j + 1].to_u64()
+        if i > end || end > ranges.len() || end % 2 != 0 { fail RigError.InvalidData }
+        while i < end {
+            let a = ranges[i].to_u64()
+            let b = ranges[i + 1].to_u64()
+            if b < a || b > out_len || p > std.u32.MAX.to_u64() - (b - a) { fail RigError.InvalidData }
+            p += b - a
+            i += 2
+        }
+    }
+    if p != values.len() {
+        fail RigError.PackedLength { key: key.clone(), computed: p, actual: values.len() }
+    }
+    Packed {
+        ranges: ranges.to_vec(),
+        offsets: offsets.to_vec(),
+        scales: scales.to_vec(),
+        data: values.to_vec(),
+        start,
+    }
+}
+
+priv fn apply_packed_f64(packed: Packed, coefficients: [f64], mut out: [f32], from: u64) {
+    for row in 0..coefficients.len() {
+        let c = coefficients[row]
+        if c == 0.0 || c.is_nan() { continue }
+        let j = row + from
+        if j >= packed.scales.len() { continue }
+        let weight = c * packed.scales[j].to_f64()
+        let at: u64 = packed.start[j].to_u64()
+        let idx = packed.offsets[j].to_u64()
+        let end_idx = packed.offsets[j + 1].to_u64()
+        let i = idx
+        while i < end_idx {
+            let end = packed.ranges[i + 1].to_u64()
+            let q = packed.ranges[i].to_u64()
+            let k = q
+            while k < end {
+                out[k] = (out[k].to_f64() + packed.data[at].to_f64() * weight).to_f32()
+                at += 1
+                k += 1
+            }
+            i += 2
+        }
+    }
+}
+
+priv fn apply_packed_f32(packed: Packed, coefficients: [f32], mut out: [f32], from: u64) {
+    for row in 0..coefficients.len() {
+        let c = coefficients[row].to_f64()
+        if c == 0.0 || c.is_nan() { continue }
+        let j = row + from
+        if j >= packed.scales.len() { continue }
+        let weight = c * packed.scales[j].to_f64()
+        let at: u64 = packed.start[j].to_u64()
+        let idx = packed.offsets[j].to_u64()
+        let end_idx = packed.offsets[j + 1].to_u64()
+        let i = idx
+        while i < end_idx {
+            let end = packed.ranges[i + 1].to_u64()
+            let q = packed.ranges[i].to_u64()
+            let k = q
+            while k < end {
+                out[k] = (out[k].to_f64() + packed.data[at].to_f64() * weight).to_f32()
+                at += 1
+                k += 1
+            }
+            i += 2
+        }
+    }
+}
+
+priv fn angle_for(angles: [JointAngles], name: str) -> Option<[f64; 3]> {
+    let found: Option<[f64; 3]> = .None
+    for i in 0..angles.len() {
+        if angles[i].name == name { found = .Some(angles[i].degrees) }
+    }
+    found
+}
+
+priv fn joint_state(
+    params: [f32],
+    mut joints: [f64],
+    mut rotations: [f64],
+    mut scales: [f64],
+    pre_rot: [f32],
+    parents: [i16],
+    offset: [f32],
+    param_row: [u16],
+    param_col: [u16],
+    param_data: [f32],
+    joint_names: [str],
+    mut local: [f64],
+    mut features: [f64],
+    compute_features: bool,
+    head_scale: f64,
+    angles: [JointAngles],
+    mut pose_euler: [f64],
+    write_euler: bool,
+) {
+    for x in mut local { x = 0.0 }
+    for i in 0..param_data.len() {
+        local[param_row[i].to_u64()] += param_data[i].to_f64() * params[param_col[i].to_u64()].to_f64()
+    }
+    // Keep face, jaw, tongue and eyes attached throughout proportional edits.
+    if head_scale != 1.0 {
+        local[113 * 7 + 6] += head_scale.log2()
+    }
+    for j in 0..127 {
+        let i = j * 7
+        let k = j * 3
+        let q = j * 4
+        let parent = parents[j].to_i64()
+        let x = offset[k].to_f64() + local[i]
+        let y = offset[k + 1].to_f64() + local[i + 1]
+        let z = offset[k + 2].to_f64() + local[i + 2]
+        if angle_for(angles, joint_names[j]) is .Some(manual) {
+            for c in 0..3 {
+                local[i + 3 + c] += manual[c] * std.f64.PI / 180.0
+            }
+        }
+        if write_euler {
+            for c in 0..3 { pose_euler[k + c] = local[i + 3 + c] }
+        }
+        let ax = local[i + 3]
+        let ay = local[i + 4]
+        let az = local[i + 5]
+        let ar = (ax * 0.5).cos()
+        let br = (ax * 0.5).sin()
+        let ap = (ay * 0.5).cos()
+        let bp = (ay * 0.5).sin()
+        let aw = (az * 0.5).cos()
+        let bw = (az * 0.5).sin()
+        let rot = mul_q(
+            pre_rot[q].to_f64(),
+            pre_rot[q + 1].to_f64(),
+            pre_rot[q + 2].to_f64(),
+            pre_rot[q + 3].to_f64(),
+            br * ap * aw - ar * bp * bw,
+            ar * bp * aw + br * ap * bw,
+            ar * ap * bw - br * bp * aw,
+            ar * ap * aw + br * bp * bw,
+        )
+        rotations[q] = rot[0]
+        rotations[q + 1] = rot[1]
+        rotations[q + 2] = rot[2]
+        rotations[q + 3] = rot[3]
+        let two: f64 = 2.0
+        let scale = two.pow(local[i + 6])
+        if parent < 0 {
+            joints[k] = x
+            joints[k + 1] = y
+            joints[k + 2] = z
+            scales[j] = scale
+        } else {
+            let pj = parent.to_u64()
+            let q0 = pj * 4
+            let k0 = pj * 3
+            let a = rotations[q0]
+            let b = rotations[q0 + 1]
+            let c = rotations[q0 + 2]
+            let d = rotations[q0 + 3]
+            let s = scales[pj]
+            let e = b * z - c * y
+            let f = c * x - a * z
+            let g = a * y - b * x
+            joints[k] = joints[k0] + s * (x + 2.0 * (d * e + b * g - c * f))
+            joints[k + 1] = joints[k0 + 1] + s * (y + 2.0 * (d * f + c * e - a * g))
+            joints[k + 2] = joints[k0 + 2] + s * (z + 2.0 * (d * g + a * f - b * e))
+            scales[j] = s * scale
+            let child = mul_q(a, b, c, d, rotations[q], rotations[q + 1], rotations[q + 2], rotations[q + 3])
+            rotations[q] = child[0]
+            rotations[q + 1] = child[1]
+            rotations[q + 2] = child[2]
+            rotations[q + 3] = child[3]
+        }
+        // First two columns of Rz @ Ry @ Rx, centred at identity.
+        if compute_features && j > 1 {
+            let n = (j - 2) * 6
+            let cx = ax.cos()
+            let cy = ay.cos()
+            let cz = az.cos()
+            let sx = ax.sin()
+            let sy = ay.sin()
+            let sz = az.sin()
+            features[n] = cy * cz - 1.0
+            features[n + 1] = cy * sz
+            features[n + 2] = -sy
+            features[n + 3] = sx * sy * cz - cx * sz
+            features[n + 4] = cx * cz + sx * sy * sz - 1.0
+            features[n + 5] = sx * cy
+        }
+    }
+}
+
+priv fn palette(
+    joints: [f64],
+    rotations: [f64],
+    scales: [f64],
+    inv: [f32],
+    mut matrices: [f64],
+) {
+    for j in 0..127 {
+        let i = j * 8
+        let k = j * 3
+        let q = j * 4
+        let m = j * 12
+        let x = inv[i].to_f64()
+        let y = inv[i + 1].to_f64()
+        let z = inv[i + 2].to_f64()
+        let a = rotations[q]
+        let b = rotations[q + 1]
+        let c = rotations[q + 2]
+        let d = rotations[q + 3]
+        let e = b * z - c * y
+        let f = c * x - a * z
+        let g = a * y - b * x
+        let s = scales[j]
+        let quad = mul_q(a, b, c, d, inv[i + 3].to_f64(), inv[i + 4].to_f64(), inv[i + 5].to_f64(), inv[i + 6].to_f64())
+        let u = quad[0]
+        let v = quad[1]
+        let w = quad[2]
+        let h = quad[3]
+        let t = s * inv[i + 7].to_f64()
+        matrices[m] = (1.0 - 2.0 * (v * v + w * w)) * t
+        matrices[m + 1] = 2.0 * (u * v - w * h) * t
+        matrices[m + 2] = 2.0 * (u * w + v * h) * t
+        matrices[m + 3] = joints[k] + s * (x + 2.0 * (d * e + b * g - c * f))
+        matrices[m + 4] = 2.0 * (u * v + w * h) * t
+        matrices[m + 5] = (1.0 - 2.0 * (u * u + w * w)) * t
+        matrices[m + 6] = 2.0 * (v * w - u * h) * t
+        matrices[m + 7] = joints[k + 1] + s * (y + 2.0 * (d * f + c * e - a * g))
+        matrices[m + 8] = 2.0 * (u * w - v * h) * t
+        matrices[m + 9] = 2.0 * (v * w + u * h) * t
+        matrices[m + 10] = (1.0 - 2.0 * (u * u + v * v)) * t
+        matrices[m + 11] = joints[k + 2] + s * (z + 2.0 * (d * g + a * f - b * e))
+    }
+}
+
+priv fn skin_loop(input: [f32], weights: [f32], joint_ids: [u8], matrices: [f64], mut out: [f32]) {
+    let v: u64 = 0
+    let h: u64 = 0
+    while v < input.len() {
+        let x = input[v].to_f64()
+        let y = input[v + 1].to_f64()
+        let z = input[v + 2].to_f64()
+        let sum_x: f64 = 0.0
+        let sum_y: f64 = 0.0
+        let sum_z: f64 = 0.0
+        let i = h
+        while i < h + 8 {
+            let w = weights[i].to_f64()
+            if w <= 1e-5 { break }
+            let m = joint_ids[i].to_u64() * 12
+            sum_x += w * (matrices[m] * x + matrices[m + 1] * y + matrices[m + 2] * z + matrices[m + 3])
+            sum_y += w * (matrices[m + 4] * x + matrices[m + 5] * y + matrices[m + 6] * z + matrices[m + 7])
+            sum_z += w * (matrices[m + 8] * x + matrices[m + 9] * y + matrices[m + 10] * z + matrices[m + 11])
+            i += 1
+        }
+        out[v] = sum_x.to_f32()
+        out[v + 1] = sum_y.to_f32()
+        out[v + 2] = sum_z.to_f32()
+        v += 3
+        h += 8
+    }
+}
+
+pub fn create_rig(data: humanoit.body.Model) -> Rig fails { RigError } {
+    if !valid_rig(data) { fail RigError.InvalidData }
+    let shapes = packed_from("shapes", data.shapes_ranges, data.shapes_offsets, data.shapes_scales, data.shapes_data, data.base.len())?
+    let pose = packed_from("pose", data.pose_ranges, data.pose_offsets, data.pose_scales, data.pose_data, data.base.len())?
+    let base = data.base.clone()
+    let corrected = Vec.filled<f32>(base.len(), 0.0)
+    let identity_mesh = data.base.clone()
+    Rig {
+        rest: states(),
+        posed: states(),
+        base,
+        weights: data.weights.clone(),
+        joint_ids: data.joint_ids.clone(),
+        inverse: data.inverse.clone(),
+        joint_names: clone_texts(data.joint_names),
+        parents: data.parents.clone(),
+        offset: data.offset.clone(),
+        pre_rot: data.pre_rot.clone(),
+        param_row: data.param_row.clone(),
+        param_col: data.param_col.clone(),
+        param_data: data.param_data.clone(),
+        nn_row: data.nn_row.clone(),
+        nn_col: data.nn_col.clone(),
+        nn_data: data.nn_data.clone(),
+        shapes,
+        pose,
+        local: Vec.filled<f64>(127 * 7, 0.0),
+        features: Vec.filled<f64>(750, 0.0),
+        hidden: Vec.filled<f64>(3000, 0.0),
+        matrices: Vec.filled<f64>(127 * 12, 0.0),
+        corrected,
+        identity_mesh,
+        last_identity: Vec.filled<f32>(45, 0.0),
+    }
+}
+
+pub fn Rig.blend(mut rig: Rig, identity: [f32], expression: Option<Vec<f64>>, mut output: [f32]) {
+    // The 45 identity components are independent of movement and expression.
+    let dirty = for i in 0..45 {
+        if rig.last_identity[i] != identity[i] { break true }
+    } else { false }
+    if dirty {
+        for i in 0..45 { rig.last_identity[i] = identity[i] }
+        for i in 0..rig.base.len() { rig.identity_mesh[i] = rig.base[i] }
+        let coeffs = rig.last_identity.clone()
+        apply_packed_f32(rig.shapes, coeffs, mut rig.identity_mesh, 0)
+    }
+    for i in 0..rig.identity_mesh.len() { output[i] = rig.identity_mesh[i] }
+    if expression is .Some(values) {
+        apply_packed_f64(rig.shapes, values, mut output, 45)
+    }
+}
+
+pub fn Rig.state(
+    mut rig: Rig,
+    slot: RigSlot,
+    params: [f32],
+    correctives: bool,
+    head_scale: f64,
+    angles: [JointAngles],
+    mut pose_euler: [f64],
+    euler: EulerOutput,
+) {
+    let write_euler = euler is .Write
+    let joints = if slot is .Rest { rig.rest.joints.clone() } else { rig.posed.joints.clone() }
+    let rotations = if slot is .Rest { rig.rest.rotations.clone() } else { rig.posed.rotations.clone() }
+    let scales = if slot is .Rest { rig.rest.scales.clone() } else { rig.posed.scales.clone() }
+    joint_state(
+        params,
+        mut joints,
+        mut rotations,
+        mut scales,
+        rig.pre_rot,
+        rig.parents,
+        rig.offset,
+        rig.param_row,
+        rig.param_col,
+        rig.param_data,
+        rig.joint_names,
+        mut rig.local,
+        mut rig.features,
+        correctives,
+        head_scale,
+        angles,
+        mut pose_euler,
+        write_euler,
+    )
+    if correctives {
+        for x in mut rig.hidden { x = 0.0 }
+        for i in 0..rig.nn_data.len() {
+            rig.hidden[rig.nn_row[i].to_u64()] += rig.features[rig.nn_col[i].to_u64()] * rig.nn_data[i].to_f64()
+        }
+        for i in 0..rig.hidden.len() {
+            if rig.hidden[i] < 0.0 { rig.hidden[i] = 0.0 }
+        }
+    }
+    if slot is .Rest {
+        rig.rest.joints = joints
+        rig.rest.rotations = rotations
+        rig.rest.scales = scales
+    } else {
+        rig.posed.joints = joints
+        rig.posed.rotations = rotations
+        rig.posed.scales = scales
+    }
+}
+
+pub fn Rig.skin(
+    mut rig: Rig,
+    slot: RigSlot,
+    input: [f32],
+    mut out: [f32],
+    correctives: bool,
+    override_inverse: Option<[f32]>,
+) {
+    let joints = if slot is .Rest { rig.rest.joints.clone() } else { rig.posed.joints.clone() }
+    let rotations = if slot is .Rest { rig.rest.rotations.clone() } else { rig.posed.rotations.clone() }
+    let scales = if slot is .Rest { rig.rest.scales.clone() } else { rig.posed.scales.clone() }
+    if correctives {
+        for i in 0..input.len() { rig.corrected[i] = input[i] }
+        let coeffs = rig.hidden.clone()
+        apply_packed_f64(rig.pose, coeffs, mut rig.corrected, 0)
+    }
+    let inverse = rig.inverse.clone()
+    if override_inverse is .Some(custom) {
+        palette(joints, rotations, scales, custom, mut rig.matrices)
+    } else {
+        palette(joints, rotations, scales, inverse, mut rig.matrices)
+    }
+    // Keep all up to eight original influences. Four-weight versions are
+    // exported separately for renderers which implement only JOINTS_0.
+    if correctives {
+        let corrected = rig.corrected.clone()
+        skin_loop(corrected, rig.weights, rig.joint_ids, rig.matrices, mut out)
+    } else {
+        skin_loop(input, rig.weights, rig.joint_ids, rig.matrices, mut out)
+    }
+}

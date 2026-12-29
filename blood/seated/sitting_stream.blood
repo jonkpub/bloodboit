@@ -1,0 +1,569 @@
+// Port of src/motion/sitting-stream.js
+namespace humanoit.seated
+
+pub const STREAM_TAKE_SPAN: u64 = 15
+pub const STREAM_SITTING_SPAN: u64 = 10
+pub const STREAM_DEFAULT_STRIDE: u64 = 3
+
+priv fn stream_js_round(x: f64) -> f64 {
+    if !x.is_finite() { x } else { (x + 0.5).floor() }
+}
+
+priv fn stream_js_remainder_i64(value: i64, divisor: i64) -> i64 {
+    if divisor == 0 { return 0 }
+    value - (value / divisor) * divisor
+}
+
+@derive(std.Json, Copy)
+pub struct StreamSizes {
+    pub stride: u64
+    pub span: u64
+    pub count: u64
+    pub fps: f64
+    pub length: f64
+    pub chunks: u64
+}
+
+pub fn stream_sizes(take: bool, take_stride: Option<u64>, take_span: Option<u64>,
+                    take_count: Option<u64>, take_fps: Option<f64>, take_length: Option<f64>) -> StreamSizes {
+    let stride = take_stride ?? STREAM_DEFAULT_STRIDE
+    let span = take_span ?? if take { STREAM_TAKE_SPAN } else { STREAM_SITTING_SPAN }
+    let count = take_count ?? SITTING_FRAMES
+    let fps = take_fps ?? SITTING_FPS
+    let length = take_length ?? SITTING_LENGTH
+    let unit = span * stride
+    let chunks = if count <= 1 || unit == 0 {
+        0
+    } else {
+        let raw = (count - 1).to_f64() / unit.to_f64()
+        raw.ceil().to_u64()
+    }
+    StreamSizes { stride, span, count, fps, length, chunks }
+}
+
+pub fn stream_locate(index: u64, sizes: StreamSizes) -> u64 {
+    let unit = sizes.span * sizes.stride
+    if sizes.chunks == 0 || unit == 0 { return 0 }
+    std.num.min(sizes.chunks - 1, index / unit)
+}
+
+pub fn stream_wrap(k: i64, chunks: u64) -> u64 {
+    if chunks == 0 { return 0 }
+    let divisor = chunks.to_i64()
+    let rem = stream_js_remainder_i64(k, divisor) + divisor
+    let wrapped = stream_js_remainder_i64(rem, divisor)
+    wrapped.to_u64()
+}
+
+pub fn stream_initial_cursor(start_time: Option<f64>, sizes: StreamSizes) -> u64 {
+    let base = match start_time {
+        .Some(v) if v != 0.0 && !v.is_nan() => v,
+        _ => 0.0,
+    }
+    if sizes.count == 0 { return 0 }
+    let max_frame = (sizes.count - 1).to_f64()
+    let value = stream_js_round(base * sizes.fps)
+    let clamped = if !value.is_finite() {
+        0.0
+    } else {
+        std.num.min(max_frame, std.num.max(0.0, value))
+    }
+    stream_locate(clamped.to_u64(), sizes)
+}
+
+pub fn stream_direction(direction: Option<i64>) -> i64 {
+    match direction {
+        .Some(v) if v != 0 => v,
+        _ => 1,
+    }
+}
+
+pub fn stream_lanes(sizes: StreamSizes, take: bool, hardware: Option<u64>) -> u64 {
+    let hc = match hardware {
+        .Some(v) if v != 0 => v,
+        _ => 4,
+    }
+    let half = hc / 2
+    let available = if half < 1 { 1 } else { half }
+    let take_cap = if take { 4 } else { 2 }
+    std.num.min(sizes.chunks, std.num.min(take_cap, available))
+}
+
+@derive(std.Json, Copy)
+pub struct StreamStored {
+    pub id: u64
+    pub bytes: u64
+}
+
+@derive(std.Json, Copy)
+pub struct StreamCoverage {
+    pub full_take: bool
+    pub done: u64
+    pub total: u64
+    pub bytes: u64
+    pub estimate: u64
+}
+
+pub fn stream_coverage(stored: [StreamStored], chunks: u64, full_take: bool) -> StreamCoverage {
+    let bytes: u64 = 0
+    for entry in stored { bytes += entry.bytes }
+    let done = stored.len()
+    let estimate = if done == 0 {
+        0
+    } else {
+        let raw = chunks.to_f64() * bytes.to_f64() / done.to_f64()
+        raw.ceil().to_u64()
+    }
+    StreamCoverage { full_take, done, total: chunks, bytes, estimate }
+}
+
+@derive(Eq, Copy)
+pub enum StreamFallback {
+    NoFallback
+    Uncached
+    Error
+}
+
+pub fn stream_fallback_decision(full_take: bool, take: bool, has_feet: bool,
+                                offline: bool, estimate: u64, room: f64) -> StreamFallback {
+    if !full_take { return .NoFallback }
+    let over = offline || estimate.to_f64() > room
+    if !over { return .NoFallback }
+    if take && !has_feet { return .Error }
+    .Uncached
+}
+
+@derive(std.Json)
+pub struct StreamDigestPlan {
+    pub channels: Vec<str>
+    pub includes_feet: bool
+}
+
+/// SHA-256 itself is host IO; this plan fixes channel order and the optional
+/// Footsie revision slot without implementing ad-hoc cryptographic code.
+pub fn stream_digest_plan(feet_present: bool) -> StreamDigestPlan {
+    let channels = Vec.with_capacity<str>(6)
+    channels.push("raw")
+    channels.push("motion")
+    channels.push("bytes")
+    channels.push("sitting")
+    channels.push("skinMatrices")
+    if feet_present { channels.push("feet") }
+    StreamDigestPlan { channels, includes_feet: feet_present }
+}
+
+@derive(std.Json)
+pub struct StreamKeys {
+    pub key: str
+    pub hair_key: Option<str>
+}
+
+pub fn stream_keys(rig: bool, body_key: str, preview_key: str, hair_digest: str) -> StreamKeys {
+    if rig {
+        let key = "locks:${body_key}"
+        StreamKeys { key, hair_key: .Some("L1-support:${hair_digest}") }
+    } else {
+        StreamKeys { key: preview_key.clone(), hair_key: .None }
+    }
+}
+
+pub fn stream_layouts_compatible(header: [PreviewLayout], layouts: [PreviewLayout]) -> bool {
+    if header.len() != layouts.len() { return false }
+    for i in 0..header.len() {
+        if !same_preview_layout(header[i].clone(), layouts[i].clone()) { return false }
+    }
+    true
+}
+
+@derive(std.Json)
+pub struct StreamReadyPage {
+    pub id: u64
+    pub sample_count: u64
+    pub checkpoint: Option<HairCheckpoint>
+}
+
+pub struct StreamState {
+    pub sizes: StreamSizes
+    pub take: bool
+    pub feet: bool
+    pub rig: bool
+    pub rebuild: bool
+    pub full_take: bool
+    pub offline: bool
+    pub cursor: u64
+    pub direction: i64
+    pub lanes: u64
+    pub active: bool
+    pub started: bool
+    pub updater: bool
+    pub request_index: Option<u64>
+    pub stored: Vec<StreamStored>
+    pub ready: Vec<StreamReadyPage>
+    pub pending: Vec<u64>
+    pub busy: Vec<bool>
+    pub header: Option<Vec<PreviewLayout>>
+    pub published: bool
+    pub restored: bool
+    pub progress: u64
+    pub error: Option<str>
+}
+
+pub fn stream_has_stored(stored: [StreamStored], id: u64) -> bool {
+    for entry in stored {
+        if entry.id == id { return true }
+    }
+    false
+}
+
+pub fn stream_has_ready(ready: [StreamReadyPage], id: u64) -> bool {
+    for page in ready {
+        if page.id == id { return true }
+    }
+    false
+}
+
+pub fn stream_ready_page(ready: [StreamReadyPage], id: u64) -> Option<StreamReadyPage> {
+    for page in ready {
+        if page.id == id { return .Some(page.clone()) }
+    }
+    .None
+}
+
+pub fn stream_state(sizes: StreamSizes, take: bool, feet: bool, rig: bool, rebuild: bool,
+                    full_take: bool, offline: bool, cursor: u64, direction: i64,
+                    hardware: Option<u64>, stored: Vec<StreamStored>,
+                    header: Option<Vec<PreviewLayout>>) -> StreamState {
+    let lanes = stream_lanes(sizes, take, hardware)
+    StreamState {
+        sizes,
+        take,
+        feet,
+        rig,
+        rebuild,
+        full_take,
+        offline,
+        cursor,
+        direction,
+        lanes,
+        active: false,
+        started: false,
+        updater: false,
+        request_index: .None,
+        restored: stored.len() == sizes.chunks,
+        stored: stored.clone(),
+        ready: Vec.new(),
+        pending: Vec.new(),
+        busy: Vec.filled<bool>(lanes, false),
+        header: header.clone(),
+        published: false,
+        progress: 0,
+        error: .None,
+    }
+}
+
+pub fn stream_window(cursor: u64, direction: i64, lanes: u64, chunks: u64) -> Vec<u64> {
+    let out = Vec.with_capacity<u64>(lanes + 2)
+    for i in 0..lanes + 2 {
+        let offset = i.to_i64() * direction
+        out.push(stream_wrap(cursor.to_i64() + offset, chunks))
+    }
+    out
+}
+
+pub fn stream_prune_ready(mut state: StreamState) {
+    let window = stream_window(state.cursor, state.direction, state.lanes, state.sizes.chunks)
+    let inverse = stream_wrap(state.cursor.to_i64() - state.direction, state.sizes.chunks)
+    let kept = Vec.with_capacity<StreamReadyPage>(state.ready.len())
+    for page in state.ready.clone() {
+        let in_window = window.contains(page.id)
+        if in_window || page.id == inverse { kept.push(page.clone()) }
+    }
+    state.ready = kept
+}
+
+/// Choose the next section id exactly as the browser scheduler does:
+/// playback-order window first (unless a full bake is chronological), then
+/// scan the whole take for an unrequested missing page.
+pub fn stream_next_job(state: StreamState) -> Option<u64> {
+    let chunks = state.sizes.chunks
+    let chronological = state.rig && state.full_take && state.stored.len() < chunks
+    let window = stream_window(state.cursor, state.direction, state.lanes, chunks)
+    let next: Option<u64> = .None
+    if !chronological {
+        for id in window {
+            if !state.pending.contains(id) && !stream_has_ready(state.ready.view_of(), id) {
+                next = .Some(id)
+                break
+            }
+        }
+    }
+    if next.is_none() && state.full_take && (!state.active || chronological) {
+        for i in 0..chunks {
+            let id = if chronological {
+                i
+            } else {
+                stream_wrap(state.cursor.to_i64() + state.direction * i.to_i64(), chunks)
+            }
+            if !stream_has_stored(state.stored.view_of(), id) && !state.pending.contains(id) {
+                next = .Some(id)
+                break
+            }
+        }
+    }
+    next
+}
+
+pub fn stream_schedule(mut state: StreamState) -> Vec<(u64, u64)> {
+    stream_prune_ready(mut state)
+    let out = Vec.new<(u64, u64)>()
+    for lane in 0..state.lanes {
+        if state.busy[lane] { continue }
+        let next = stream_next_job(state)
+        let .Some(id) = next else { break }
+        state.busy[lane] = true
+        state.pending.push(id)
+        out.push((lane, id))
+    }
+    out
+}
+
+pub fn stream_job_finished(mut state: StreamState, lane: u64, id: u64) {
+    let kept = Vec.with_capacity<u64>(state.pending.len())
+    for p in state.pending.clone() {
+        if p != id { kept.push(p) }
+    }
+    state.pending = kept
+    if lane < state.busy.len() { state.busy[lane] = false }
+}
+
+@derive(std.Json, Eq, Copy)
+pub enum StreamDecodeStatus {
+    Decoded
+    Waiting
+    Queued
+}
+
+@derive(std.Json)
+pub struct StreamDecodeOutcome {
+    pub status: StreamDecodeStatus
+    pub id: u64
+    pub local: u64
+    pub decode_index: Option<u64>
+    pub boundary_page: Option<u64>
+    pub update_start: Option<u64>
+    pub update_end: Option<u64>
+    pub frame_index: Option<u64>
+    pub waiting_posted: bool
+}
+
+pub fn stream_request_decode(mut state: StreamState, data_index: u64) -> StreamDecodeOutcome {
+    let sizes = state.sizes
+    let id = stream_locate(data_index, sizes)
+    let unit = sizes.span * sizes.stride
+    let local = if unit == 0 { 0 } else { data_index - id * unit }
+    let slot = stream_ready_page(state.ready.view_of(), id)
+    let .Some(page) = slot else {
+        state.request_index = .Some(data_index)
+        let waiting = state.started
+        let status: StreamDecodeStatus = if waiting { .Waiting } else { .Queued }
+        return StreamDecodeOutcome {
+            status,
+            id,
+            local,
+            decode_index: .None,
+            boundary_page: .None,
+            update_start: .None,
+            update_end: .None,
+            frame_index: .None,
+            waiting_posted: waiting,
+        }
+    }
+    state.started = true
+    state.request_index = .None
+    let update_start: Option<u64> = .None
+    let update_end: Option<u64> = .None
+    if state.updater {
+        let i = if sizes.stride == 0 { 0 } else { local / sizes.stride }
+        update_start = .Some(i)
+        update_end = .Some(i + 1)
+    }
+    let decode_index = if !state.take && data_index == sizes.count - 1 {
+        (page.sample_count - 1) * sizes.stride
+    } else {
+        local
+    }
+    let boundary: Option<u64> = if state.take {
+        let next_id = id + 1
+        match stream_ready_page(state.ready.view_of(), next_id) {
+            .Some(next) if next.sample_count > 0 => .Some(next_id),
+            _ => .None,
+        }
+    } else { .None }
+    StreamDecodeOutcome {
+        status: .Decoded,
+        id,
+        local,
+        decode_index: .Some(decode_index),
+        boundary_page: boundary,
+        update_start,
+        update_end,
+        frame_index: .Some(data_index),
+        waiting_posted: false,
+    }
+}
+
+pub fn stream_handle_face(mut state: StreamState) -> u64 {
+    state.updater = true
+    state.cursor
+}
+
+pub fn stream_handle_frame(mut state: StreamState, data_index: u64, direction: Option<i64>) -> StreamDecodeOutcome {
+    state.cursor = stream_locate(data_index, state.sizes)
+    if direction is .Some(d) && d != 0 { state.direction = d }
+    let _assignments = stream_schedule(mut state)
+    stream_request_decode(mut state, data_index)
+}
+
+pub fn stream_publish_allowed(state: StreamState) -> bool {
+    if state.active { return false }
+    if state.full_take && state.stored.len() < state.sizes.chunks { return false }
+    stream_has_ready(state.ready.view_of(), state.cursor)
+}
+
+@derive(std.Json)
+pub struct StreamCoverageFields {
+    pub full_take: bool
+    pub done: u64
+    pub total: u64
+    pub bytes: u64
+    pub estimate: u64
+}
+
+@derive(std.Json)
+pub struct StreamPublishEvent {
+    pub ready: bool
+    pub streamed: bool
+    pub seated: bool
+    pub footsie: bool
+    pub restored: bool
+    pub count: u64
+    pub fps: f64
+    pub length: f64
+    pub coverage: StreamCoverageFields
+    pub progress: u64
+    pub stats_cached: bool
+}
+
+pub fn stream_publish(mut state: StreamState) -> Option<StreamPublishEvent> {
+    if !stream_publish_allowed(state) { return .None }
+    if state.full_take {
+        for lane in 0..state.busy.len() { state.busy[lane] = false }
+    }
+    state.active = true
+    state.published = true
+    let cov = stream_coverage(state.stored.view_of(), state.sizes.chunks, state.full_take)
+    .Some(StreamPublishEvent {
+        ready: true,
+        streamed: true,
+        seated: !state.take,
+        footsie: state.feet,
+        restored: state.restored,
+        count: state.sizes.count,
+        fps: state.sizes.fps,
+        length: state.sizes.length,
+        coverage: StreamCoverageFields {
+            full_take: cov.full_take,
+            done: cov.done,
+            total: cov.total,
+            bytes: cov.bytes,
+            estimate: cov.estimate,
+        },
+        progress: state.progress,
+        stats_cached: state.restored,
+    })
+}
+
+@derive(std.Json)
+pub struct StreamLoadGate {
+    pub saved: bool
+    pub need_read: bool
+    pub repair: bool
+    pub cached: bool
+    pub delete_id: bool
+    pub require_bake: bool
+    pub fit_hair: bool
+    pub retry_prefix: bool
+    pub delete_before: Option<u64>
+    pub fallback_uncached: bool
+    pub fallback_error: bool
+    pub layout_error: bool
+    pub header_set: bool
+}
+
+pub fn stream_load_gate(state: StreamState, id: u64, read_present: bool, read_compatible: bool,
+                        read_checkpoint: Option<HairCheckpoint>, before_prior: Option<HairCheckpoint>,
+                        bake_layout_compatible: bool) -> StreamLoadGate {
+    let saved = stream_has_stored(state.stored.view_of(), id)
+    let need_read = saved || (state.rig && !state.rebuild)
+    let data_available = need_read && read_present
+    let invalidated = data_available && state.header is .Some(_) && !read_compatible
+    let data_ok = if invalidated { false } else { data_available }
+    let repair = saved && !data_ok
+    let cached = if !data_ok {
+        false
+    } else if !state.rig {
+        true
+    } else {
+        match read_checkpoint {
+            .Some(cp) => !state.full_take || cp.anchored,
+            .None => false,
+        }
+    }
+    let delete_id = !cached && saved
+    let require_bake = !cached && !data_ok
+    let fit_hair = !cached && state.rig
+    let retry_prefix = false
+    let delete_before: Option<u64> = .None
+    let fallback_uncached = false
+    let fallback_error = false
+    if !cached && state.rig && id > 0 && state.full_take {
+        let prior_anchored = match before_prior {
+            .Some(cp) => cp.anchored,
+            .None => false,
+        }
+        if !prior_anchored {
+            if state.offline {
+                if state.take && !state.feet {
+                    fallback_error = true
+                } else {
+                    fallback_uncached = true
+                }
+            } else {
+                retry_prefix = true
+                delete_before = .Some(id - 1)
+            }
+            fit_hair = false
+        }
+    }
+    let layout_error = if !cached && require_bake && state.header is .Some(_) {
+        !bake_layout_compatible
+    } else {
+        false
+    }
+    let header_set = state.header.is_none() && (data_ok || require_bake)
+    StreamLoadGate {
+        saved,
+        need_read,
+        repair,
+        cached,
+        delete_id,
+        require_bake,
+        fit_hair,
+        retry_prefix,
+        delete_before,
+        fallback_uncached,
+        fallback_error,
+        layout_error,
+        header_set,
+    }
+}

@@ -1,0 +1,334 @@
+// Port of src/presets/epic.js
+// Blend editor orchestration: regional mixing, face composition, blend frames
+// and typed host transitions for pose rendering.
+namespace humanoit.presets
+
+pub const POSE_IDS: [str; 11] = [
+    "a", "t", "relaxed", "stride", "squat", "contrapposto",
+    "reach", "asianReference", "asianFitted", "kawaii", "sitting",
+]
+
+pub fn valid_pose_id(id: str) -> bool {
+    for candidate in POSE_IDS {
+        if candidate == id { return true }
+    }
+    false
+}
+
+pub fn editor_regions(masks: RegionMasks) -> Vec<str> {
+    masks.keys.clone()
+}
+
+pub fn editor_landmarks(masks: RegionMasks) -> Vec<Landmark> {
+    let out: Vec<Landmark> = []
+    for row in masks.table {
+        out.push(Landmark { name: row.name.clone(), index: row.landmark })
+    }
+    return out
+}
+
+pub fn editor_groups() -> Vec<str> {
+    ["Whole", "Torso", "Arms", "Legs", "Neck"]
+}
+
+pub fn blend_mix(
+    body: Body,
+    masks: RegionMasks,
+    source: Frame,
+    sources: [BlendSourceRow],
+    options: BlendOptions,
+    capture_host: CaptureHost,
+) -> Option<MixResult> fails { PresetError } {
+    let mut_source = source.clone()
+    let active: Vec<ActiveSource> = []
+    for row in sources {
+        let weight = if row.weight is .Some(value) { value } else { continue }
+        if weight == 0.0 { continue }
+        if !(weight.is_finite() && weight > 0.0 && weight <= 1.0) { fail .InvalidWeights }
+        if !(row.file.raw.len() == BODY_RAW && row.file.rest_positions.len() > 0) {
+            fail .InvalidSource
+        }
+        let offset = residuals(body, row.file)?
+        active.push(ActiveSource {
+            file: row.file.clone(),
+            alpha: weight.to_f32(),
+            offset,
+        })
+    }
+    if active.is_empty() { return .None }
+    if !(options.kind == "Both" || options.kind == "Shape" || options.kind == "Skeleton") {
+        fail .UnexpectedBlendType(options.kind.clone())
+    }
+    let selection = select_region(masks, options.region, options.symmetry)?
+    if selection.regions.is_empty() { return .None }
+    if options.source_frame is .Some(source_frame) {
+        let frame_options = FrameOptions {
+            id: mut_source.id.clone(),
+            name: Option.Some(mut_source.name.clone()),
+            face_id: mut_source.face_id.clone(),
+            head: options.head.clone(),
+            scale: mut_source.scale,
+            floor: .None,
+        }
+        mut_source = from_frame(body, source_frame, frame_options, capture_host)?
+    }
+    let base = residuals(body, mut_source)?
+    let result = blend_fields(masks, mut_source.raw, base, active, selection, options.kind)
+    let shape = options.kind != "Skeleton"
+    return Option.Some(MixResult {
+        source: mut_source,
+        active,
+        raw: result.raw.clone(),
+        result,
+        shape,
+        selection,
+    })
+}
+
+priv fn editor_regions_contains(regions: [str], want: str) -> bool {
+    for name in regions {
+        if name == want { return true }
+    }
+    false
+}
+
+pub fn blend(
+    body: Body,
+    masks: RegionMasks,
+    base: Frame,
+    sources: [BlendSourceRow],
+    options: BlendOptions,
+    host: BlendHost,
+) -> Option<BlendOutcome> fails { PresetError } {
+    let capture_host = if host.capture is .Some(value) {
+        value
+    } else {
+        CaptureHost {}
+    }
+    let mixed_option = blend_mix(body, masks, base, sources, options, capture_host)?
+    let .Some(mixed) = mixed_option else { return Option.None }
+    let reconstructed = reconstruct_from(body, mixed.raw, mixed.result)
+    let head = if options.head is .Some(value) {
+        Option.Some(value.clone())
+    } else {
+        mixed.source.baseline_head.clone()
+    }
+    let desc = FrameDescription {
+        id: mixed.source.id.clone(),
+        name: mixed.source.name.clone(),
+        kind: "blend",
+        face_id: mixed.source.face_id.clone(),
+        scale: mixed.result.scale,
+        floor: mixed.result.floor,
+        head,
+    }
+    let enabled = mixed.shape && editor_regions_contains(mixed.selection.regions, "head")
+    let composition = mix_faces(mixed.source, mixed.active, enabled)
+    let build = BlendBuild {
+        desc,
+        data_raw: mixed.raw.clone(),
+        data_positions: reconstructed.positions,
+        data_rest_joints: reconstructed.rest_joints,
+        data_rest_rotations: mixed.source.rest_rotations.clone(),
+        prior: host.prior.clone(),
+        globals: host.globals.clone(),
+        skin: host.skin.clone(),
+        composition: composition.clone(),
+    }
+    let mut_model = build_blend_model(body, build)?
+    mut_model.file.face_mixture = composition
+    mut_model.file.blend_state = .Some(mixed.result.clone())
+    return Option.Some(BlendOutcome {
+        file: mut_model.file.clone(),
+        model: mut_model,
+    })
+}
+
+pub fn preview_blend_plan(
+    body: Body,
+    masks: RegionMasks,
+    base: Frame,
+    file: Frame,
+    frame: EvaluatedFrame,
+    donors: [Frame],
+    op: DragOperation,
+    strength: f64,
+) -> BlendPreviewPlan fails { PresetError } {
+    let fields = drag_fields(body, masks, base, donors, op, strength)?
+    let pose_state = drag_pose_state(body, file, frame, strength)?
+    let use_targets = fields.linear && op.region != "Whole"
+    return BlendPreviewPlan { fields, pose_state, use_targets }
+}
+
+priv fn editor_h(
+    body: Body,
+    desc: FrameDescription,
+    options: PoseOptions,
+) -> Option<HeadSettings> {
+    if options.head is .Some(value) { return Option.Some(value.clone()) }
+    if desc.head is .Some(value) { return Option.Some(value.clone()) }
+    let .Some(head_host) = body.head else { return .None }
+    let .Some(face_id) = desc.face_id else { return .None }
+    for preset in head_host.native_presets {
+        if preset == face_id {
+            return Option.Some(HeadSettings { preset: Option.Some(face_id.clone()) })
+        }
+    }
+    .None
+}
+
+priv fn editor_detail_differs(detail: [NamedValue]) -> bool {
+    for item in detail {
+        if item.value != 0.0 { return true }
+    }
+    false
+}
+
+priv fn editor_digits_differ(digits: Option<DigitsSettings>) -> bool {
+    let .Some(settings) = digits else { return false }
+    for item in settings.values {
+        if item.value != 0.0 { return true }
+    }
+    false
+}
+
+pub fn blend_requires_regular(
+    body: Body,
+    desc: FrameDescription,
+    regular_present: bool,
+    targets: [NamedValue],
+    options: PoseOptions,
+) -> bool {
+    let h = editor_h(body, desc, options)
+    let joined = options.coupled_face && h.is_some() &&
+        body.head is .Some(host) && host.direct
+    if regular_present && !joined && !options.body_state_only { return true }
+    if !targets.is_empty() { return true }
+    if options.solved { return true }
+    let delta = if options.body_delta is .Some(value) { value } else { 1.0 }
+    if delta != 1.0 { return true }
+    if options.clean { return true }
+    if editor_detail_differs(options.detail) { return true }
+    if editor_digits_differ(options.digits) { return true }
+    if !joined && !options.body_state_only &&
+        (options.inspect_teeth || !is_base_head(h, desc)) {
+        return true
+    }
+    false
+}
+
+priv fn editor_attachment_equal(a: AttachmentSet, b: AttachmentSet) -> bool {
+    str_vec_eq(a.anchor, b.anchor) && str_vec_eq(a.teeth, b.teeth) &&
+        str_vec_eq(a.eye_left, b.eye_left) && str_vec_eq(a.eye_right, b.eye_right) &&
+        str_vec_eq(a.lashes, b.lashes)
+}
+
+priv fn str_vec_eq(a: [f32], b: [f32]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn editor_attach_head(
+    body: Body,
+    model: BlendModel,
+    desc: FrameDescription,
+    edited: Option<AttachmentSet>,
+) -> Option<AttachmentSet> fails { PresetError } {
+    if body.head is .None { return edited.clone() }
+    let base_preset = if desc.face_id is .Some(id) && !id.is_empty() { id } else { "neutral" }
+    let blender_option = attachment_blend(body, base_preset, model.composition.clone())?
+    let .Some(blender) = blender_option else { return Option.None }
+    let edited_is_base = if edited is .Some(value) {
+        editor_attachment_equal(value, blender.base)
+    } else { false }
+    let mixed_is_base = editor_attachment_equal(blender.mixed, blender.base)
+    attach_edit(blender, true, edited, edited_is_base, mixed_is_base)
+}
+
+pub fn evaluate_blend(
+    body: Body,
+    model: BlendModel,
+    targets: [NamedValue],
+    pose_id: str,
+    options: PoseOptions,
+    host: BlendEvalHost,
+) -> BlendEvaluated fails { PresetError } {
+    if !valid_pose_id(pose_id) { fail .UnknownBodyPose(pose_id.clone()) }
+    let desc = model.desc.clone()
+    let h = editor_h(body, desc, options)
+    let joined = options.coupled_face && h.is_some() &&
+        body.head is .Some(head_host) && head_host.direct
+    let regular_present = host.regular is .Some(_)
+    if blend_requires_regular(body, desc, regular_present, targets, options) {
+        let .Some(mut_frame) = host.regular.clone() else { fail .MissingHostResult }
+        if host.regular_head_coupled || options.body_state_only {
+            return BlendEvaluated {
+                frame: mut_frame,
+                used_regular: true,
+                head_coupled: host.regular_head_coupled,
+                body_state_only: options.body_state_only,
+            }
+        }
+        let edited = mut_frame.head.clone()
+        let attached = editor_attach_head(body, model, desc, edited)?
+        mut_frame.head = attached.clone()
+        mut_frame.rest.head = attached
+        return BlendEvaluated {
+            frame: mut_frame,
+            used_regular: true,
+            head_coupled: false,
+            body_state_only: options.body_state_only,
+        }
+    }
+    let projected = if joined {
+        let .Some(rest) = host.coupled_rest.clone() else { fail .MissingHostResult }
+        rest
+    } else {
+        model.rest.clone()
+    }
+    let head: Option<AttachmentSet> = if joined {
+        projected.head.clone()
+    } else if options.body_state_only {
+        Option.None
+    } else {
+        let edited: Option<AttachmentSet> = if desc.head is .Some(_) && body.head is .Some(_) {
+            host.applied_head.clone()
+        } else {
+            Option.None
+        }
+        editor_attach_head(body, model, desc, edited)?
+    }
+    let out = host.pose_frame.clone()
+    let world = out.positions.clone()
+    let normals = mesh_normals(world, body.triangles)
+    let mut_rest_surface = projected.clone()
+    mut_rest_surface.head = head.clone()
+    let frame = EvaluatedFrame {
+        positions: world,
+        joints: out.joints.clone(),
+        rotations: out.rotations.clone(),
+        normals,
+        rest_positions: projected.positions.clone(),
+        rest_joints: projected.joints.clone(),
+        rest_rotations: model.rotations.clone(),
+        skin: model.skin.clone(),
+        rest: mut_rest_surface,
+        head,
+        values: model.rest.values.clone(),
+        samples: model.rest.samples.clone(),
+        stature: model.rest.stature,
+        raw: model.raw.clone(),
+        globals: model.rest.globals.clone(),
+        digits: options.digits.clone(),
+        blend_preview: false,
+    }
+    return BlendEvaluated {
+        frame,
+        used_regular: false,
+        head_coupled: joined,
+        body_state_only: options.body_state_only,
+    }
+}

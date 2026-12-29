@@ -1,0 +1,264 @@
+// Port of src/dynamics/pad-contact.js
+namespace humanoit.footloads
+
+pub fn patch_name(i: u64) -> str {
+    match i {
+        0 => "bigtoe", 1 => "indextoe", 2 => "middletoe", 3 => "ringtoe",
+        4 => "littletoe", 5 => "heel", 6 => "arch", _ => "ball",
+    }
+}
+
+pub enum PadError {
+    SurfaceMismatch
+}
+
+@derive(std.Json)
+pub struct ContactSurface {
+    pub side: str
+    pub rest: Vec<f64>
+    pub regions: Vec<Vec<u64>>
+    pub freedom: Vec<f64>
+    pub heel_weight: Option<Vec<f64>>
+}
+
+@derive(Copy, std.Json)
+pub struct PadContactOptions {
+    pub share: f64
+    pub classic: Option<f64> = .None
+    pub floor: f64 = 0.0
+    pub previous: Option<f64> = .None
+    pub dt: f64 = 0.075
+    pub heel: f64 = 0.0
+    pub whole: f64 = 0.0
+    pub softness: f64 = 1.0
+}
+
+pub struct PadContact {
+    pub surface_id: str
+    pub surface: ContactSurface,
+    pub field: PlantarField,
+    pub groups: Vec<Vec<u64>>,
+}
+
+@derive(std.Json)
+pub struct PadContactResult {
+    pub chambers: Option<Vec<Chamber>>
+    pub positions: Vec<f64>
+    pub pressure: Vec<f64>
+}
+
+// Offsets address packed XYZ samples on one sole, never the render mesh.
+pub fn create_pad_contact(surface_id: str, surface: ContactSurface) -> PadContact {
+    let groups: Vec<Vec<u64>> = Vec.new()
+    let i: u64 = 0
+    while i < 8 {
+        if i < surface.regions.len() {
+            groups.push(surface.regions[i].clone())
+        } else {
+            groups.push(Vec.new())
+        }
+        i += 1
+    }
+    let field = create_plantar_field(surface.rest, groups.clone(), surface.freedom, surface.heel_weight.clone())
+    PadContact { surface_id: surface_id.clone(), surface: surface.clone(), field, groups }
+}
+
+pub fn pad_contact_apply(
+    contact: PadContact,
+    frame_surface_id: str,
+    positions: Vec<f64>,
+    pressure: Vec<f64>,
+    settings: DigitValues,
+    options: PadContactOptions
+) -> PadContactResult fails { PadError } {
+    if frame_surface_id != contact.surface_id {
+        fail PadError.SurfaceMismatch
+    }
+    let mut_positions = positions.clone()
+    let mut_pressure = pressure.clone()
+    let i: u64 = 0
+    while i < mut_pressure.len() {
+        mut_pressure[i] = 0.0
+        i += 1
+    }
+    let response = pad_strength(settings)
+    let mut_chambers: Option<Vec<Chamber>> = Option.None
+    if response != 0.0 {
+        let params = PlantarParams {
+            floor: options.floor
+            share: options.share
+            previous: options.previous
+            dt: options.dt
+            heel: options.heel
+            whole: options.whole
+            softness: options.softness
+        }
+        let chambers = plantar_apply(contact.field, mut mut_positions, mut mut_pressure, settings, params)
+        mut_chambers = Option.Some(chambers)
+    }
+    let classic = options.classic ?? options.share
+    let amount = clamp(classic, 0.0, 1.0) * (1.0 - response)
+    if amount != 0.0 {
+        spread_contact(mut mut_positions, mut mut_pressure, contact.groups, contact.surface.freedom, options.floor, amount)
+    }
+    PadContactResult { chambers: mut_chambers, positions: mut_positions, pressure: mut_pressure }
+}
+
+priv fn spread_contact(
+    mut p: [f64],
+    mut pressure: [f64],
+    groups: Vec<Vec<u64>>,
+    freedom: [f64],
+    floor: f64,
+    amount: f64
+) {
+    let id: u64 = 0
+    while id < groups.len() {
+        let group = groups[id]
+        let pad = if id == 5 { 0.019 } else if id >= 6 { 0.013 } else if id == 0 { 0.010 } else { 0.0075 }
+        let mut_sx: f64 = 0.0
+        let mut_sz: f64 = 0.0
+        let mut_n: f64 = 0.0
+        let gi: u64 = 0
+        while gi < group.len() {
+            let k = group[gi]
+            let w = smooth_range(pad, 0.0, p[k + 1] - floor)
+            mut_sx += w * p[k]
+            mut_sz += w * p[k + 2]
+            mut_n += w
+            gi += 1
+        }
+        if mut_n >= 1e-6 {
+            mut_sx /= mut_n
+            mut_sz /= mut_n
+            let gj: u64 = 0
+            while gj < group.len() {
+                let k = group[gj]
+                let y = p[k + 1] - floor
+                if y < pad * 1.3 {
+                    let weight = amount * smooth_range(pad, 0.0, y)
+                    let pi = k / 3
+                    if pi < pressure.len() {
+                        pressure[pi] += weight
+                    }
+                    // Compress the soft bottom band and distribute the lost height
+                    // laterally around the local centre of the loaded patch.
+                    let expansion = amount * smooth_range(0.0, pad * 0.42, y) * smooth_range(pad * 1.3, pad * 0.45, y)
+                    let dx = p[k] - mut_sx
+                    let dz = p[k + 2] - mut_sz
+                    let mobility = if id < 5 {
+                        if k / 3 < freedom.len() { freedom[k / 3] } else { 1.0 }
+                    } else {
+                        1.0
+                    }
+                    let bulge = expansion * mobility * 0.069f64.min(pad * 0.052 / 0.001f64.max(hypot2(dx, dz)))
+                    p[k] += dx * bulge
+                    p[k + 2] += dz * bulge
+                    p[k + 1] = floor + 0.0f64.max(y) * (1.0 - 0.55 * weight)
+                }
+                gj += 1
+            }
+        }
+        id += 1
+    }
+}
+
+@derive(Copy, std.Json)
+pub struct ContactStepParams {
+    pub floor: f64 = 0.0
+    pub load: f64 = 1.0
+    pub left: f64
+    pub right: f64
+    pub previous_left: Option<f64> = .None
+    pub previous_right: Option<f64> = .None
+    pub compression_left: Option<f64> = .None
+    pub compression_right: Option<f64> = .None
+    pub classic_left: Option<f64> = .None
+    pub classic_right: Option<f64> = .None
+}
+
+pub struct ContactStep {
+    pub left: PadContact
+    pub right: PadContact
+}
+
+@derive(std.Json)
+pub struct ContactFrame {
+    pub surface_id: str
+    pub positions: Vec<f64>
+    pub pressure: Vec<f64>
+}
+
+@derive(std.Json)
+pub struct ContactStepResult {
+    pub left: ContactFrame
+    pub right: ContactFrame
+}
+
+pub fn create_contact_step(left: PadContact, right: PadContact) -> ContactStep {
+    ContactStep { left: left.clone(), right: right.clone() }
+}
+
+pub fn contact_step_apply(
+    step: ContactStep,
+    left_frame: ContactFrame,
+    right_frame: ContactFrame,
+    digits: Digits,
+    params: ContactStepParams
+) -> ContactStepResult fails { PadError } {
+    let left_share = clamp(params.left, 0.0, 1.0)
+    let right_share = clamp(params.right, 0.0, 1.0)
+    let settings_left = digits.left
+    let settings_right = digits.right
+    let mut_left = left_frame.clone()
+    let mut_right = right_frame.clone()
+    let lprev = params.previous_left
+    let lskip = left_share == 0.0 && !(lprev is .Some(p) && p > 0.0 && pad_strength(settings_left) != 0.0)
+    if !lskip {
+        let classic: Option<f64> = if left_share != 0.0 && params.classic_left is .Some(c) {
+            Option.Some(c)
+        } else {
+            Option.None
+        }
+        let result = pad_contact_apply(
+            step.left,
+            mut_left.surface_id,
+            mut_left.positions,
+            mut_left.pressure,
+            settings_left,
+            PadContactOptions {
+                share: left_share
+                classic
+                floor: params.floor
+                previous: params.previous_left
+                heel: params.compression_left ?? 0.0
+            }
+        )?
+        mut_left = ContactFrame { surface_id: mut_left.surface_id.clone(), positions: result.positions, pressure: result.pressure }
+    }
+    let rprev = params.previous_right
+    let rskip = right_share == 0.0 && !(rprev is .Some(p) && p > 0.0 && pad_strength(settings_right) != 0.0)
+    if !rskip {
+        let classic: Option<f64> = if right_share != 0.0 && params.classic_right is .Some(c) {
+            Option.Some(c)
+        } else {
+            Option.None
+        }
+        let result = pad_contact_apply(
+            step.right,
+            mut_right.surface_id,
+            mut_right.positions,
+            mut_right.pressure,
+            settings_right,
+            PadContactOptions {
+                share: right_share
+                classic
+                floor: params.floor
+                previous: params.previous_right
+                heel: params.compression_right ?? 0.0
+            }
+        )?
+        mut_right = ContactFrame { surface_id: mut_right.surface_id.clone(), positions: result.positions, pressure: result.pressure }
+    }
+    ContactStepResult { left: mut_left.clone(), right: mut_right.clone() }
+}

@@ -1,0 +1,439 @@
+// Port of src/character/scan-locations.js tests (synthetic fixtures)
+namespace humanoit.scan
+
+struct LocCylinder {
+    body: ScanMesh
+    head_count: f64
+    n: u64
+}
+
+priv fn loc_test_id(i: u64, j: u64, n: u64) -> u64 {
+    i * n + ((j + n) % n)
+}
+
+priv fn loc_test_triangulate(quads: [u64], diagonal: [u64]) -> Vec<f64> {
+    let out = Vec.new<f64>()
+    let q: u64 = 0
+    while q < quads.len() / 4 {
+        let a = quads[4 * q]
+        let b = quads[4 * q + 1]
+        let c = quads[4 * q + 2]
+        let d = quads[4 * q + 3]
+        if diagonal[q] == 0 {
+            out.push(a.to_f64()); out.push(b.to_f64()); out.push(c.to_f64())
+            out.push(a.to_f64()); out.push(c.to_f64()); out.push(d.to_f64())
+        } else {
+            out.push(a.to_f64()); out.push(b.to_f64()); out.push(d.to_f64())
+            out.push(b.to_f64()); out.push(c.to_f64()); out.push(d.to_f64())
+        }
+        q += 1
+    }
+    out
+}
+
+priv fn loc_test_cylinder(n: u64) -> LocCylinder {
+    let p = Vec.with_capacity<f64>(9 * n * 3)
+    for i in 0..9 {
+        for j in 0..n {
+            let t = 2.0 * std.f64.PI * j.to_f64() / n.to_f64()
+            p.push(0.06 * t.cos())
+            p.push(0.03 * i.to_f64())
+            p.push(0.05 * t.sin())
+        }
+    }
+    let quads = Vec.new<u64>()
+    let diagonal = Vec.new<u64>()
+    for i in 0..8 {
+        for j in 0..n {
+            quads.push(loc_test_id(i, j, n))
+            quads.push(loc_test_id(i, j + 1, n))
+            quads.push(loc_test_id(i + 1, j + 1, n))
+            quads.push(loc_test_id(i + 1, j, n))
+            diagonal.push((i * n + j) % 2)
+        }
+    }
+    let triangles = loc_test_triangulate(quads.view_of(), diagonal.view_of())
+    LocCylinder {
+        body: ScanMesh { triangles: triangles, origin_mesh: p, vertex_count: (9 * n).to_f64() },
+        head_count: (6 * n).to_f64(),
+        n: n,
+    }
+}
+
+priv fn loc_test_vec3(t: (f64, f64, f64)) -> Vec<f64> {
+    let v = Vec.with_capacity<f64>(3)
+    v.push(t.0)
+    v.push(t.1)
+    v.push(t.2)
+    v
+}
+
+priv fn loc_test_round(x: f64) -> f64 {
+    if !x.is_finite() || x == 0.0 { return x }
+    let f = x.floor()
+    if x - f >= 0.5 { f + 1.0 } else { f }
+}
+
+priv fn loc_test_mark(name: str, label: str, area: str, index: f64) -> AnchorInput {
+    AnchorInput { index: index, anchor: .None, name: name.clone(), label: label.clone(), region_name: area.clone() }
+}
+
+priv fn loc_test_curve(name: str, indices: Vec<u64>) -> ScanCurve {
+    let ids = Vec.with_capacity<f64>(indices.len())
+    for i in indices.view_of() { ids.push(i.to_f64()) }
+    ScanCurve { name: name.clone(), indices: ids, arc: Vec.new<f64>() }
+}
+
+priv fn loc_test_heading(indices: [f64], p: [f64], is_loop: bool) -> Vec<f64> {
+    let first = indices[0].to_u64()
+    let span = indices.len() - 1 - if is_loop { 1 } else { 0 }
+    let pos = if span < 3 { span } else { 3 }
+    let near = indices[pos].to_u64()
+    let dx = p[3 * near] - p[3 * first]
+    let dy = p[3 * near + 1] - p[3 * first + 1]
+    let dz = p[3 * near + 2] - p[3 * first + 2]
+    let length = geom_hypot3(dx, dy, dz)
+    let out = Vec.with_capacity<f64>(3)
+    out.push(loc_test_round(100.0 * dx / length) / 100.0)
+    out.push(loc_test_round(100.0 * dy / length) / 100.0)
+    out.push(loc_test_round(100.0 * dz / length) / 100.0)
+    out
+}
+
+priv fn loc_test_guide(name: str, curve: ScanCurve, p: [f64], head: ScanFrame) -> ScanGuide fails { Error } {
+    let first = curve.indices[0].to_u64()
+    let last = curve.indices[curve.indices.len() - 1].to_u64()
+    let is_loop = first == last
+    let start = scan_frame_observe(head, loc_test_vec3(scan_point(p, first, .None)?).view_of())
+    let end: Option<Vec<f64>> = if is_loop {
+        .None
+    } else {
+        .Some(scan_frame_observe(head, loc_test_vec3(scan_point(p, last, .None)?).view_of()))
+    }
+    ScanGuide {
+        name: name.clone(),
+        start: start,
+        end: end,
+        heading: loc_test_heading(curve.indices.view_of(), p, is_loop),
+        indices: curve.indices.clone(),
+        is_loop: is_loop,
+    }
+}
+
+priv fn loc_test_fixture() -> (LocCylinder, Vec<FittedPoint>, Vec<FittedPoint>, Vec<ScanCurve>) fails { Error } {
+    let cyl = loc_test_cylinder(12)
+    let body = cyl.body
+    let top_id = loc_test_id(2, 0, cyl.n).to_f64()
+    let bottom_id = loc_test_id(7, 4, cyl.n).to_f64()
+    let occ_id = loc_test_id(4, 6, cyl.n).to_f64()
+    let kp = Vec.with_capacity<AnchorInput>(2)
+    kp.push(loc_test_mark("Top", "Top", "head", top_id))
+    kp.push(loc_test_mark("Bottom", "Bottom", "body", bottom_id))
+    let key_fit = fit_anchors(body, cyl.head_count, kp.view_of())?
+    let fl = Vec.with_capacity<AnchorInput>(2)
+    fl.push(loc_test_mark("Visible", "Visible", "", top_id))
+    fl.push(loc_test_mark("Occluded", "Occluded", "", occ_id))
+    let face_fit = fit_anchors(body, cyl.head_count, fl.view_of())?
+    let curves = Vec.with_capacity<ScanCurve>(4)
+    let front = loc_test_curve("front", loc_test_curve_cols(1, 0, 7, cyl.n, 1))
+    let back = loc_test_curve("back", loc_test_curve_cols(1, 0, 7, cyl.n, -1))
+    let rim = loc_test_curve("rim", loc_test_curve_cols(2, 0, 13, cyl.n, 1))
+    let line = loc_test_curve("vertical", loc_test_curve_rows(3, 1, 4, cyl.n))
+    curves.push(front); curves.push(back); curves.push(rim); curves.push(line)
+    fit_scan_curves(body, mut curves, cyl.head_count)?
+    (cyl, key_fit.marks, face_fit.marks, curves)
+}
+
+// Constant-row paths vary their column, forward or backward around the ring.
+priv fn loc_test_curve_cols(row: u64, col_start: u64, count: u64, n: u64,
+                            direction: i64) -> Vec<u64> {
+    let out = Vec.with_capacity<u64>(count)
+    for k in 0..count {
+        let col = if direction < 0 {
+            (col_start + n - (k % n)) % n
+        } else {
+            (col_start + k) % n
+        }
+        out.push(loc_test_id(row, col, n))
+    }
+    out
+}
+
+// Constant-column paths vary their row.
+priv fn loc_test_curve_rows(col: u64, row_start: u64, count: u64, n: u64) -> Vec<u64> {
+    let out = Vec.with_capacity<u64>(count)
+    for k in 0..count {
+        out.push(loc_test_id(row_start + k, col, n))
+    }
+    out
+}
+
+priv fn loc_test_locations(cyl: LocCylinder, curves: [ScanCurve]) -> ScanLocationsSpec fails { Error } {
+    let p = cyl.body.origin_mesh
+    let whole = scan_frame(p.view_of(), cyl.body.vertex_count)?
+    let head = scan_frame(p.view_of(), cyl.head_count)?
+    let top = loc_test_vec3(scan_point(p.view_of(), loc_test_id(2, 0, cyl.n), .None)?)
+    let bottom = loc_test_vec3(scan_point(p.view_of(), loc_test_id(7, 4, cyl.n), .None)?)
+    let occ = loc_test_vec3(scan_point(p.view_of(), loc_test_id(4, 6, cyl.n), .None)?)
+    let features = Vec.with_capacity<ScanSurveyFeature>(2)
+    features.push(ScanSurveyFeature {
+        name: "Top", label: "Top", region_name: "head",
+        target: scan_frame_observe(whole, top.view_of()),
+    })
+    features.push(ScanSurveyFeature {
+        name: "Bottom", label: "Bottom", region_name: "body",
+        target: scan_frame_observe(whole, bottom.view_of()),
+    })
+    let face = Vec.with_capacity<ScanSurveyFeature>(2)
+    face.push(ScanSurveyFeature {
+        name: "Visible", label: "Visible", region_name: "",
+        target: scan_frame_observe(head, top.view_of()),
+    })
+    face.push(ScanSurveyFeature {
+        name: "Occluded", label: "Occluded", region_name: "",
+        target: scan_frame_observe(head, occ.view_of()),
+    })
+    let guides = Vec.with_capacity<ScanGuide>(curves.len())
+    for curve in curves {
+        guides.push(loc_test_guide(curve.name, curve, p.view_of(), head)?)
+    }
+    ScanLocationsSpec { version: 1.0, body: features, face: face, guides: guides }
+}
+
+priv fn loc_test_surface_input() -> (ScanSurfaceSpec, Vec<u8>, Vec<u8>, ScanMesh) {
+    let vertices: u64 = 8
+    let quads: Vec<u64> = [0u64, 1, 2, 3, 4, 7, 6, 5, 0, 4, 5, 1, 1, 5, 6, 2,
+        2, 6, 7, 3, 3, 7, 4, 0].to_vec()
+    let diag: Vec<u64> = [0u64, 1, 0, 1, 0, 1].to_vec()
+    let t = loc_test_triangulate(quads.view_of(), diag.view_of())
+    let n = vertices
+    let rows = n + 2
+    let layout_vals = Vec.with_capacity<u32>(t.len() + rows * 3)
+    for v in t.view_of() { layout_vals.push(v.to_u32()) }
+    for v in 0..vertices { layout_vals.push(v.to_u32()) }
+    layout_vals.push(0); layout_vals.push(4)
+    for _ in 0..rows * 3 - (vertices + 2) { layout_vals.push(0) }
+    layout_vals[0] = 8
+    layout_vals[6] = 9
+    let layout_bytes = Vec.new<u8>()
+    for v in layout_vals.view_of() {
+        layout_bytes.push((v & 0xff).to_u8())
+        layout_bytes.push(((v >> 8) & 0xff).to_u8())
+        layout_bytes.push(((v >> 16) & 0xff).to_u8())
+        layout_bytes.push(((v >> 24) & 0xff).to_u8())
+    }
+    let p = Vec.with_capacity<f64>(vertices * 3)
+    for i in 0..vertices * 3 {
+        let value = i.to_f64() / 10.0
+        p.push(value.to_f32().to_f64())
+    }
+    let calib = f64_to_f32_le_bytes(p.view_of())
+    let spec = ScanSurfaceSpec {
+        vertex_count: vertices.to_f64(),
+        bind: ArrayRef { kind: "f4", start: 0.0, count: (vertices * 3).to_f64() },
+    }
+    let expected = ScanMesh { triangles: t, origin_mesh: p, vertex_count: vertices.to_f64() }
+    (spec, calib, layout_bytes, expected)
+}
+
+test "scan locations: survey replaces pins and recovers the same curves and tape supports" {
+    let (cyl, orig_kp, orig_lm, orig_curves) = loc_test_fixture()?
+    let spec = loc_test_locations(cyl, orig_curves.view_of())?
+    let input = ScanLocationsInput {
+        locations: .Some(spec.clone()),
+        face_vertex_count: .Some(cyl.head_count),
+        anchor_fit: .Some(1.0),
+    }
+    let live = scan_locations(input, cyl.body)?
+    assert live.had_locations
+    let kp = live.custom_keypoints ?? Vec.new<FittedPoint>()
+    let lm = live.custom_face_landmarks ?? Vec.new<FittedPoint>()
+    let curves = live.custom_face_curves ?? Vec.new<ResolvedCurve>()
+    assert kp.len() == 2 && lm.len() == 2 && curves.len() == 4
+    assert kp[0].index == loc_test_id(2, 0, cyl.n).to_f64()
+    assert kp[1].index == loc_test_id(7, 4, cyl.n).to_f64()
+    assert lm[0].index == loc_test_id(2, 0, cyl.n).to_f64()
+    assert lm[1].index == loc_test_id(4, 6, cyl.n).to_f64()
+    for i in 0..4 {
+        assert curves[i].indices == orig_curves[i].indices
+        assert curves[i].arc.len() == orig_curves[i].arc.len()
+    }
+    assert curves[2].is_loop
+    let shape = ScanShape {
+        head_count: cyl.head_count,
+        surface_flow: .Some(2.0),
+        measurement_fit: .Some(1.0),
+    }
+    let measured = scan_measurements(shape, live, cyl.body)?
+    let fit = measured.landmark_fit ?? Vec.new<Vec<f64>>()
+    assert fit.len() == 2
+    let conflict = ScanShape {
+        head_count: cyl.head_count,
+        surface_flow: .Some(2.0),
+        measurement_fit: .Some(1.0),
+        landmark_fit: .Some(fit.clone()),
+    }
+    match try scan_measurements(conflict, live, cyl.body) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.message == "Conflicting scan tape calibration",
+    }
+}
+
+test "scan locations: translation scaling and renumbering preserve located indices" {
+    let (cyl, _kp, _lm, orig_curves) = loc_test_fixture()?
+    let spec = loc_test_locations(cyl, orig_curves.view_of())?
+    let n = cyl.body.vertex_count.to_u64()
+    let h = cyl.head_count.to_u64()
+    let reorder = loc_test_reorder(h, n)
+    let origin = Vec.filled<f64>(cyl.body.origin_mesh.len(), 0.0)
+    for i in 0..n {
+        for d in 0..3 {
+            let target = reorder[i]
+            origin[3 * target + d] = 1.3 * cyl.body.origin_mesh[3 * i + d] + d.to_f64() - 1.0
+        }
+    }
+    let triangles = Vec.with_capacity<f64>(cyl.body.triangles.len())
+    for tv in cyl.body.triangles.view_of() {
+        triangles.push(reorder[tv.to_u64()].to_f64())
+    }
+    let surface = ScanMesh {
+        triangles: triangles, origin_mesh: origin, vertex_count: cyl.body.vertex_count,
+    }
+    let input = ScanLocationsInput {
+        locations: .Some(spec.clone()), face_vertex_count: .Some(cyl.head_count), anchor_fit: .Some(1.0),
+    }
+    let live_original = scan_locations(input, cyl.body)?
+    let input2 = ScanLocationsInput {
+        locations: .Some(spec), face_vertex_count: .Some(cyl.head_count), anchor_fit: .Some(1.0),
+    }
+    let live = scan_locations(input2, surface)?
+    let kp = live.custom_keypoints ?? Vec.new<FittedPoint>()
+    assert kp[0].index == reorder[loc_test_id(2, 0, cyl.n)].to_f64()
+    assert kp[1].index == reorder[loc_test_id(7, 4, cyl.n)].to_f64()
+    let old_curves = live_original.custom_face_curves ?? Vec.new<ResolvedCurve>()
+    let new_curves = live.custom_face_curves ?? Vec.new<ResolvedCurve>()
+    for ci in 0..old_curves.len() {
+        assert new_curves[ci].indices.len() == old_curves[ci].indices.len()
+        for k in 0..old_curves[ci].indices.len() {
+            let old_id = old_curves[ci].indices[k].to_u64()
+            assert new_curves[ci].indices[k] == reorder[old_id].to_f64()
+        }
+    }
+}
+
+priv fn loc_test_reorder(h: u64, n: u64) -> Vec<u64> {
+    let out = Vec.with_capacity<u64>(n)
+    for i in 0..n {
+        if i < h {
+            out.push((i * 5 + 7) % h)
+        } else {
+            out.push(h + (i * 5 + 7) % (n - h))
+        }
+    }
+    out
+}
+
+test "scan locations: frame location is ambiguous for tied vertices and rejects bad input" {
+    let frame = scan_frame([0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0], 3.0)?
+    match try scan_frame_locate_in(frame, [1.0, 1.0, 1.0]) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.message == "Ambiguous or distant scan measurement",
+    }
+    match try scan_frame_locate_in(frame, [2.0, 0.0, 0.0]) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.message == "Invalid scan measurement",
+    }
+    match try scan_frame([0.0, 0.0, 0.0], 2.0) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.message == "Invalid scan frame",
+    }
+    match try scan_frame([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], 3.0) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.message == "Degenerate scan frame",
+    }
+}
+
+test "scan locations: worker recovers welded corners and rejects bad charts" {
+    let (spec, calib, layout, expected) = loc_test_surface_input()
+    let result = scan_surface(spec, calib.view_of(), layout.view_of())?
+    assert result.vertex_count == 8.0
+    assert result.origin_mesh == expected.origin_mesh
+    let tris = Vec.with_capacity<u32>(expected.triangles.len())
+    for tv in expected.triangles.view_of() { tris.push(tv.to_u32()) }
+    assert result.triangles == tris
+    let short_layout = layout.slice(0, 48)
+    match try scan_surface(spec, calib.view_of(), short_layout.view_of()) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.message == "Invalid scan chart dimensions",
+    }
+    let bad_layout = layout.clone()
+    bad_layout[0] = 10
+    bad_layout[1] = 0
+    bad_layout[2] = 0
+    bad_layout[3] = 0
+    match try scan_surface(spec, calib.view_of(), bad_layout.view_of()) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.message == "Invalid scan chart corner",
+    }
+}
+
+test "scan locations: older cards pass through and malformed surveys fail closed" {
+    let old = ScanLocationsInput { locations: .None, face_vertex_count: .None, anchor_fit: .None }
+    let (cyl, _kp, _lm, orig_curves) = loc_test_fixture()?
+    let out = scan_locations(old, cyl.body)?
+    assert !out.had_locations
+    let base_spec = loc_test_locations(cyl, orig_curves.view_of())?
+    let broken = base_spec.clone()
+    broken.version = 4.0
+    let bad = ScanLocationsInput { locations: .Some(broken), face_vertex_count: .Some(cyl.head_count), anchor_fit: .Some(1.0) }
+    match try scan_locations(bad, cyl.body) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.message == "Invalid scan survey",
+    }
+    let dup = base_spec.clone()
+    dup.guides[1].name = dup.guides[0].name.clone()
+    let bad_names = ScanLocationsInput { locations: .Some(dup), face_vertex_count: .Some(cyl.head_count), anchor_fit: .Some(1.0) }
+    match try scan_locations(bad_names, cyl.body) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.message == "Invalid scan feature names",
+    }
+    let dup_target = base_spec.clone()
+    dup_target.face[1].target = dup_target.face[0].target.clone()
+    let bad_target = ScanLocationsInput { locations: .Some(dup_target), face_vertex_count: .Some(cyl.head_count), anchor_fit: .Some(1.0) }
+    match try scan_locations(bad_target, cyl.body) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.message == "Invalid scan point inventory",
+    }
+    let nan_target = base_spec.clone()
+    nan_target.body[0].target[0] = 0.0 / 0.0
+    let bad_nan = ScanLocationsInput { locations: .Some(nan_target), face_vertex_count: .Some(cyl.head_count), anchor_fit: .Some(1.0) }
+    match try scan_locations(bad_nan, cyl.body) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.message == "Invalid scan measurement",
+    }
+    let heading = base_spec.clone()
+    heading.guides[0].heading = Vec.filled<f64>(3, 0.0)
+    let bad_heading = ScanLocationsInput { locations: .Some(heading), face_vertex_count: .Some(cyl.head_count), anchor_fit: .Some(1.0) }
+    match try scan_locations(bad_heading, cyl.body) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.message == "Invalid scan heading",
+    }
+    let collapsed = base_spec.clone()
+    collapsed.guides[1].end = .Some(collapsed.guides[1].start.clone())
+    let bad_collapsed = ScanLocationsInput { locations: .Some(collapsed), face_vertex_count: .Some(cyl.head_count), anchor_fit: .Some(1.0) }
+    match try scan_locations(bad_collapsed, cyl.body) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.message == "Collapsed scan contour",
+    }
+    let disconnected = base_spec.clone()
+    disconnected.guides[1].end = disposed_guide_end(disconnected.guides[3])
+    let bad_disc = ScanLocationsInput { locations: .Some(disconnected), face_vertex_count: .Some(cyl.head_count), anchor_fit: .Some(1.0) }
+    match try scan_locations(bad_disc, cyl.body) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.message == "Disconnected scan contour",
+    }
+}
+
+priv fn disposed_guide_end(g: ScanGuide) -> Option<Vec<f64>> {
+    g.end.clone()
+}

@@ -1,0 +1,705 @@
+// Port of src/dynamics/ankle-mechanics.js
+namespace humanoit.footloads
+
+// Sagittal plane. SI, +x anterior, +y up, positive ankle angle and
+// internal moment in plantar flexion. Ground moments are signed CCW.
+// Winter, Biomechanics and Motor Control of Human Movement, table 4.1.
+// Segment lengths: lateral malleolus to metatarsal II, knee to malleolus.
+
+const pi: f64 = 3.141592653589793
+const ankle_core: f64 = 0.15
+
+@derive(Copy, std.Json)
+pub struct Link {
+    pub mass: f64
+    pub center: f64
+    pub length: f64
+    pub inertia: f64
+}
+
+@derive(Copy, std.Json)
+pub struct LegLinks {
+    pub foot: Link
+    pub shank: Link
+}
+
+@derive(Copy, std.Json)
+pub struct Forward {
+    pub c: f64
+    pub s: f64
+}
+
+@derive(Copy, std.Json)
+pub struct ContactForce {
+    pub p: Vec3
+    pub x: f64
+    pub y: f64
+    pub spin: f64 = 0.0
+    pub is_shank: bool = false
+}
+
+@derive(Copy)
+priv struct Pair {
+    pub x: f64
+    pub y: f64
+}
+
+@derive(Copy, std.Json)
+pub struct SegmentState {
+    pub p: Vec3
+    pub world: Vec3
+    pub v: Vec3
+    pub accel: Vec3
+    pub angle: f64
+    pub omega: f64
+    pub dt: f64
+    pub x: f64
+    pub y: f64
+    pub spin: f64
+}
+
+@derive(Copy, std.Json)
+pub struct LoadState {
+    pub x: f64
+    pub y: f64
+    pub moment: f64
+}
+
+@derive(std.Json)
+pub struct LegBalance {
+    pub time: f64
+    pub distal: SegmentState
+    pub proximal: SegmentState
+    pub ankle_load: LoadState
+    pub knee_load: LoadState
+}
+
+@derive(Copy, std.Json)
+pub struct AnkleOffsets {
+    pub medial: f64 = 0.0
+    pub lateral: f64 = 0.0
+    pub soleus: f64 = 0.0
+    pub anterior: f64 = 0.0
+}
+
+@derive(std.Json)
+pub struct AnkleUnit {
+    pub name: str
+    pub l0: f64
+    pub width: f64
+    pub tendon: f64
+    pub scale: f64
+    pub max: f64
+    pub posterior: bool
+    pub biarticular: bool
+}
+
+@derive(Copy, std.Json)
+pub struct AnklePath {
+    pub arm: f64
+    pub knee_arm: f64
+    pub projection: f64
+    pub engaged: f64 = 0.0
+    pub reserve: f64 = 0.0
+}
+
+@derive(Copy, std.Json)
+pub struct AnkleInput {
+    pub angle: f64
+    pub knee: f64 = 0.0
+    pub moment: f64 = 0.0
+    pub time: f64
+    pub brace: f64 = 0.0
+    pub command: Option<f64> = .None
+}
+
+@derive(std.Json)
+pub struct AnkleResult {
+    pub time: f64
+    pub angle: f64
+    pub knee: f64
+    pub input: f64
+    pub torque: f64
+    pub moment: f64
+    pub residual: f64
+    pub achilles: f64
+    pub knee_moment: f64
+    pub energy: f64
+    pub fibres: Vec<FibreResult>
+    pub omega: f64 = 0.0
+    pub net: f64 = 0.0
+    pub stop: f64 = 0.0
+}
+
+@derive(Copy, std.Json)
+pub struct PedalInput {
+    pub dt: f64
+    pub command: f64
+    pub load: f64
+    pub inertia: f64 = 0.22
+    pub damping: f64 = 3.0
+    pub limit: f64 = 0.45
+    pub minimum: f64 = 0.0
+    pub knee: f64 = 0.0
+}
+
+@derive(Copy)
+pub enum AnkleError {
+    InvalidInput
+    InvalidStep
+}
+
+pub fn segments(mass: f64, foot: f64, shin: f64) -> LegLinks {
+    let fm = mass * 0.0145
+    let sm = mass * 0.0465
+    let fi = mass * 0.0145
+    let si = mass * 0.0465
+    let fl = foot * 0.475
+    let sl = shin * 0.302
+    LegLinks {
+        foot: Link { mass: fm, center: 0.5, length: foot, inertia: fi * fl * fl }
+        shank: Link { mass: sm, center: 0.433, length: shin, inertia: si * sl * sl }
+    }
+}
+
+priv fn project_pair(p: Vec3, forward: Option<Forward>) -> Pair {
+    if forward is .Some(f) {
+        Pair { x: f.c * p.x + f.s * p.z, y: p.y }
+    } else {
+        Pair { x: p.x, y: p.y }
+    }
+}
+
+priv fn torque_about(pivot: Pair, p: Pair, x: f64, y: f64) -> f64 {
+    (p.x - pivot.x) * y - (p.y - pivot.y) * x
+}
+
+priv fn segment_state(
+    link: Link,
+    a: Vec3,
+    b: Vec3,
+    previous: Option<SegmentState>,
+    continuous: bool,
+    dt: f64,
+    gravity: f64,
+    forward: Option<Forward>
+) -> SegmentState {
+    let world = a.add(b.sub(a).scale(link.center))
+    let p = project_pair(world, forward)
+    let start = project_pair(a, forward)
+    let end = project_pair(b, forward)
+    let angle = (end.y - start.y).atan2(end.x - start.x)
+    let prev_angle = if previous is .Some(pr) { pr.angle } else { 0.0 }
+    let prev_world = if previous is .Some(pr) { pr.world } else { vec3_zero() }
+    let prev_v = if previous is .Some(pr) { pr.v } else { vec3_zero() }
+    let prev_omega = if previous is .Some(pr) { pr.omega } else { 0.0 }
+    let prev_dt = if previous is .Some(pr) { pr.dt } else { 0.0 }
+    let da = if continuous { angle - prev_angle } else { 0.0 }
+    let omega = if continuous { da.sin().atan2(da.cos()) / dt } else { 0.0 }
+    let v = if continuous { world.sub(prev_world).scale(1.0 / dt) } else { vec3_zero() }
+    let span = if continuous && prev_dt != 0.0 { (dt + prev_dt) * 0.5 } else { 0.0 }
+    let accel = if span != 0.0 { v.sub(prev_v).scale(1.0 / span) } else { vec3_zero() }
+    let angular = if span != 0.0 { (omega - prev_omega) / span } else { 0.0 }
+    let pa = project_pair(accel, forward)
+    let x = -link.mass * pa.x
+    let y = -link.mass * (accel.y + gravity)
+    SegmentState {
+        p: vec3(p.x, p.y, 0.0)
+        world
+        v
+        accel
+        angle
+        omega
+        dt: if continuous { dt } else { 0.0 }
+        x
+        y
+        spin: -link.inertia * angular
+    }
+}
+
+pub fn leg_balance(
+    links: LegLinks,
+    ankle: Vec3,
+    knee: Vec3,
+    ball: Vec3,
+    contacts: [ContactForce],
+    gravity: f64,
+    time: f64,
+    forward: Option<Forward>,
+    last: Option<LegBalance>
+) -> LegBalance {
+    let continuous = false
+    let dt: f64 = 0.0
+    if last is .Some(prior) {
+        let d = time - prior.time
+        if d > 0.0 && d <= 0.12 {
+            continuous = true
+            dt = d
+        }
+    }
+    let prev_distal: Option<SegmentState> = if last is .Some(prior) { Option.Some(prior.distal) } else { Option.None }
+    let prev_proximal: Option<SegmentState> = if last is .Some(prior) { Option.Some(prior.proximal) } else { Option.None }
+    let distal = segment_state(links.foot, ankle, ball, prev_distal, continuous, dt, gravity, forward)
+    let proximal = segment_state(links.shank, knee, ankle, prev_proximal, continuous, dt, gravity, forward)
+
+    let pivot_ankle = project_pair(ankle, forward)
+    let pivot_knee = project_pair(knee, forward)
+    let al = balance_load(pivot_ankle, [distal], contacts, false)
+    let kl = balance_load(pivot_knee, [distal, proximal], contacts, true)
+    LegBalance {
+        time
+        distal
+        proximal
+        ankle_load: al
+        knee_load: kl
+    }
+}
+
+priv fn balance_load(
+    pivot: Pair,
+    links: [SegmentState],
+    contacts: [ContactForce],
+    shank_contacts: bool
+) -> LoadState {
+    let x: f64 = 0.0
+    let y: f64 = 0.0
+    let moment: f64 = 0.0
+    let ci: u64 = 0
+    while ci < contacts.len() {
+        let f = contacts[ci]
+        if !shank_contacts && f.is_shank {
+            ci += 1
+            continue
+        }
+        x += f.x
+        y += f.y
+        let fp = project_pair(f.p, .None)
+        moment += torque_about(pivot, fp, f.x, f.y) + f.spin
+        ci += 1
+    }
+    let li: u64 = 0
+    while li < links.len() {
+        let f = links[li]
+        x += f.x
+        y += f.y
+        let lp = Pair { x: f.p.x, y: f.p.y }
+        moment += torque_about(pivot, lp, f.x, f.y) + f.spin
+        li += 1
+    }
+    LoadState { x: -x, y: -y, moment }
+}
+
+// Nominal strength, optimal fibre length, slack length, pennation (SI
+// except degrees). Rajagopal et al. 2016, table II. These are not EMG
+// measurements or a patient-specific fit. Each head has its own series
+// element; the reported Achilles load is the sum of the three branches.
+priv struct MuscleRow {
+    pub name: str
+    pub force: f64
+    pub optimal: f64
+    pub slack: f64
+    pub angle: f64
+}
+
+priv fn muscle_rows() -> Vec<MuscleRow> {
+    let rows: Vec<MuscleRow> = Vec.new()
+    rows.push(MuscleRow { name: "medial", force: 3116.0, optimal: 0.051, slack: 0.399, angle: 9.5 })
+    rows.push(MuscleRow { name: "lateral", force: 1575.0, optimal: 0.059, slack: 0.376, angle: 12.0 })
+    rows.push(MuscleRow { name: "soleus", force: 6195.0, optimal: 0.044, slack: 0.277, angle: 21.9 })
+    rows.push(MuscleRow { name: "anterior", force: 1227.0, optimal: 0.068, slack: 0.241, angle: 11.2 })
+    rows
+}
+
+priv fn muscle_offset(offsets: AnkleOffsets, name: str) -> f64 {
+    match name {
+        "medial" => offsets.medial,
+        "lateral" => offsets.lateral,
+        "soleus" => offsets.soleus,
+        "anterior" => offsets.anterior,
+        _ => 0.0,
+    }
+}
+
+priv fn as_path(p: AnklePath) -> FibrePath {
+    FibrePath { projection: p.projection, arm: p.arm, knee_arm: p.knee_arm }
+}
+
+priv fn as_fibre(u: AnkleUnit) -> FibreUnit {
+    FibreUnit { name: u.name.clone(), l0: u.l0, width: u.width, tendon: u.tendon, max: u.max }
+}
+
+pub fn ankle_units(length: f64, area_scale: f64, offsets: AnkleOffsets) -> Vec<AnkleUnit> {
+    let scale = length / 0.40
+    let rows = muscle_rows()
+    let out: Vec<AnkleUnit> = Vec.new()
+    let i: u64 = 0
+    while i < rows.len() {
+        let row = rows[i]
+        let denom = if i == 2 { 0.72 } else { 0.54 }
+        let span = 1.0 - muscle_offset(offsets, row.name) / denom
+        let l0 = row.optimal * scale * span
+        let rad = row.angle * pi / 180.0
+        let width = l0 * rad.sin()
+        let tendon = row.slack * scale + (row.optimal * scale - l0) * rad.cos()
+        out.push(AnkleUnit {
+            name: row.name.clone()
+            l0
+            width
+            tendon
+            scale
+            max: row.force * area_scale
+            posterior: i < 3
+            biarticular: i < 2
+        })
+        i += 1
+    }
+    out
+}
+
+// Length and moment arms are conjugate: r = -dL/dq. Use a monotone ankle
+// pulley and a wrapping path across the back of the knee for the two heads.
+pub fn ankle_path(unit: AnkleUnit, q: f64, knee: f64) -> AnklePath {
+    let posterior = unit.posterior
+    let biarticular = unit.biarticular
+    let l0 = unit.l0
+    let width = unit.width
+    let scale = unit.scale
+    let arm = scale * (if posterior { 0.048 + 0.013 * q } else { -0.033 + 0.003 * q })
+    let ankle = scale * q * (if posterior { 0.048 + 0.0065 * q } else { -0.033 + 0.0015 * q })
+    // Continue the sinusoidal wrap with its tangent exponential beyond
+    // 100 degrees. The posterior path must not become a knee extensor.
+    let u = 0.6 * knee
+    let edge = pi / 3.0
+    let tail = if u > edge { (-(3.0f64).sqrt() * (u - edge)).exp() } else { 1.0 }
+    let knee_arm = if biarticular {
+        0.019 * scale * (if u > edge { 0.5 * tail } else { u.cos() })
+    } else {
+        0.0
+    }
+    let arc = if u > edge {
+        (3.0f64).sqrt() / 2.0 + (1.0 - tail) / (2.0 * (3.0f64).sqrt())
+    } else {
+        u.sin()
+    }
+    let over_knee = if biarticular { 0.019 * scale * arc / 0.6 } else { 0.0 }
+    let l1 = 1.075 * l0
+    let projection = (l1 * l1 - width * width).sqrt() - ankle - over_knee
+    AnklePath { arm, knee_arm, projection, engaged: 0.0, reserve: 0.0 }
+}
+
+priv fn sign_of(x: f64) -> f64 {
+    if x > 0.0 { 1.0 } else if x < 0.0 { -1.0 } else { 0.0 }
+}
+
+priv fn attempt_ankle(
+    units: [AnkleUnit],
+    paths: [AnklePath],
+    input: f64,
+    dt: f64,
+    on: f64,
+    off: f64,
+    base: f64,
+    last: Option<AnkleResult>,
+    time: f64,
+    angle: f64,
+    knee: f64,
+    moment: f64
+) -> AnkleResult {
+    // Increasing demand cannot reduce recruitment. Start with the
+    // effective heads; recruit any remaining pull near saturation.
+    let extra = smooth_range(0.58, 1.0, input)
+    let torque: f64 = 0.0
+    let achilles: f64 = 0.0
+    let energy: f64 = 0.0
+    let knee_moment: f64 = 0.0
+    let fibres: Vec<FibreResult> = Vec.new()
+    let i: u64 = 0
+    while i < units.len() {
+        let u = units[i]
+        let strength = paths[i].engaged
+        let cap = strength + (paths[i].reserve - strength) * extra
+        let pos_input = if input > 0.0 { input } else { 0.0 }
+        let neg_input = if input < 0.0 { -input } else { 0.0 }
+        let target = if u.posterior {
+            cap * pos_input
+        } else {
+            base + (1.0 - base) * neg_input
+        }
+        let prev_activation = if last is .Some(pri) && i < pri.fibres.len() {
+            pri.fibres[i].activation
+        } else {
+            0.0
+        }
+        let prev_fibre = if last is .Some(pri) && i < pri.fibres.len() {
+            pri.fibres[i].fibre
+        } else {
+            0.0
+        }
+        let a = if dt != 0.0 {
+            let toward = if target > prev_activation { on } else { off }
+            prev_activation + (target - prev_activation) * toward
+        } else {
+            target
+        }
+        let fibre = equilibrium(as_fibre(u), as_path(paths[i]), a, prev_fibre, dt)
+        torque += fibre.moment
+        knee_moment += fibre.knee_moment
+        if u.posterior {
+            achilles += fibre.force
+            energy += fibre.energy
+        }
+        fibres.push(fibre)
+        i += 1
+    }
+    AnkleResult {
+        time
+        angle
+        knee
+        input
+        torque
+        moment
+        residual: moment - torque
+        achilles
+        knee_moment
+        energy
+        fibres
+        omega: 0.0
+        net: 0.0
+        stop: 0.0
+    }
+}
+
+priv fn finish_ankle(
+    mut state: AnkleResult,
+    units: [AnkleUnit],
+    paths: [AnklePath],
+    dt: f64,
+    off: f64,
+    last: Option<AnkleResult>
+) -> AnkleResult {
+    let i: u64 = 0
+    while i < state.fibres.len() {
+        let f = state.fibres[i].clone()
+        if !units[i].posterior || f.activation == 0.0 {
+            i += 1
+            continue
+        }
+        let cue = smooth_range(0.0, 0.049 * 0.05, f.strain)
+        let prev_conf: Option<f64> = if last is .Some(pri) && i < pri.fibres.len() {
+            if pri.fibres[i].belly is .Some(b) {
+                Option.Some(b.confidence)
+            } else if pri.fibres[i].activation != 0.0 {
+                Option.Some(1.0)
+            } else {
+                Option.None
+            }
+        } else {
+            Option.None
+        }
+        let old = prev_conf ?? cue
+        let confidence = if dt != 0.0 { old + (cue - old) * off } else { cue }
+        if confidence > 0.9999 {
+            i += 1
+            continue
+        }
+        let prev_fibre = if last is .Some(pri) && i < pri.fibres.len() {
+            pri.fibres[i].fibre
+        } else {
+            0.0
+        }
+        let rest = equilibrium(as_fibre(units[i]), as_path(paths[i]), 0.0, prev_fibre, dt)
+        state.fibres[i].belly = Option.Some(Belly {
+            confidence
+            activation: f.activation * confidence
+            ratio: fn_mix(rest.ratio, f.ratio, confidence)
+            fibre: fn_mix(rest.fibre, f.fibre, confidence)
+            slack: fn_mix(rest.slack, f.slack, confidence)
+        })
+        i += 1
+    }
+    state.clone()
+}
+
+priv fn fn_mix(a: f64, b: f64, confidence: f64) -> f64 { a + confidence * (b - a) }
+
+// A common neural command to the plantar flexors, plus an antagonist.
+// Command can be prescribed (forward dynamics), or inferred by matching
+// the net ankle moment. Never silently assign residual torque to a tendon.
+pub fn solve_ankle(
+    units: [AnkleUnit],
+    input: AnkleInput,
+    last: Option<AnkleResult>
+) -> AnkleResult fails { AnkleError } {
+    let angle = input.angle
+    let knee = input.knee
+    let moment = input.moment
+    let brace = input.brace
+    let command_value = input.command ?? 0.0
+    if !(angle + knee + moment + brace + command_value).is_finite() {
+        fail AnkleError.InvalidInput
+    }
+    let time = input.time
+    let dt: f64 = 0.0
+    if last is .Some(prior) {
+        let elapsed = time - prior.time
+        if elapsed > 0.0 && elapsed <= 0.12 {
+            dt = elapsed
+        }
+    }
+    let base = clamp(brace, 0.0, 1.0)
+    let on = if dt != 0.0 { 1.0 - (-dt / 0.02).exp() } else { 1.0 }
+    let off = if dt != 0.0 { 1.0 - (-dt / 0.06).exp() } else { 1.0 }
+    let paths: Vec<AnklePath> = Vec.new()
+    let i: u64 = 0
+    while i < units.len() {
+        let u = units[i]
+        let p0 = ankle_path(u, angle, knee)
+        // A slack belly can shorten voluntarily. For the inverse, admit
+        // heads with isometric capacity even if taking up slack takes more
+        // than one tick. Gating on just one tick prevents recruitment at
+        // high frame rates. Include any remaining transient pull as well.
+        let available: f64 = 1.0
+        if input.command is .None && u.posterior && p0.projection < 0.65 * u.l0 {
+            let av = availability(as_fibre(u), FibrePath { projection: p0.projection, arm: p0.arm, knee_arm: p0.knee_arm }, 1.0, 0.0, 0.0)
+            if dt != 0.0 && av < 0.006 && last is .Some(pri) && i < pri.fibres.len() {
+                let f = pri.fibres[i]
+                let max_a = f.activation + (1.0 - f.activation) * on
+                let av2 = availability(
+                    as_fibre(u),
+                    FibrePath { projection: p0.projection, arm: p0.arm, knee_arm: p0.knee_arm },
+                    max_a,
+                    f.fibre,
+                    dt
+                )
+                available = if av2 > av { av2 } else { av }
+            } else {
+                available = av
+            }
+        }
+        paths.push(AnklePath {
+            arm: p0.arm
+            knee_arm: p0.knee_arm
+            projection: p0.projection
+            engaged: smooth_range(0.0, 0.006, available)
+            reserve: smooth_range(0.0, 1e-7, available)
+        })
+        i += 1
+    }
+    if input.command is .Some(cmd) {
+        let bounded = clamp(cmd, -1.0, 1.0)
+        return attempt_ankle(units, paths, bounded, dt, on, off, base, last, time, angle, knee, moment)
+    }
+    let zero = attempt_ankle(units, paths, 0.0, dt, on, off, base, last, time, angle, knee, moment)
+    if zero.residual.abs() < 0.0001 {
+        return finish_ankle(mut zero, units, paths, dt, off, last)
+    }
+    let sign = sign_of(zero.residual)
+    let a = zero.clone()
+    let b = attempt_ankle(units, paths, sign, dt, on, off, base, last, time, angle, knee, moment)
+    let lo: f64 = 0.0
+    let hi: f64 = 1.0
+    // At the speed limit a motor may need more than one interval
+    // before it pulls. Let it start unless every agonist is released.
+    let torque_same = (b.torque - zero.torque).abs() < 1e-8
+    let any_up = false
+    if dt != 0.0 {
+        let fi: u64 = 0
+        while fi < b.fibres.len() && fi < zero.fibres.len() {
+            if b.fibres[fi].activation > zero.fibres[fi].activation {
+                any_up = true
+            }
+            fi += 1
+        }
+    }
+    if torque_same && (dt == 0.0 || !any_up) {
+        return finish_ankle(mut zero, units, paths, dt, off, last)
+    }
+    if sign * b.residual >= 0.0 {
+        return finish_ankle(mut b, units, paths, dt, off, last)
+    }
+    let j: u64 = 0
+    while j < 28 {
+        let denom = a.residual - b.residual
+        let frac = if denom == 0.0 { 0.5 } else { a.residual / denom }
+        let t = clamp(frac, 0.16, 0.84)
+        let x = lo + t * (hi - lo)
+        let r = attempt_ankle(units, paths, sign * x, dt, on, off, base, last, time, angle, knee, moment)
+        if r.residual.abs() < 0.0001 {
+            return finish_ankle(mut r, units, paths, dt, off, last)
+        }
+        if sign * r.residual > 0.0 {
+            a = r
+            lo = x
+        } else {
+            b = r
+            hi = x
+        }
+        j += 1
+    }
+    let best = if a.residual.abs() < b.residual.abs() { a.clone() } else { b.clone() }
+    finish_ankle(mut best, units, paths, dt, off, last)
+}
+
+priv fn pedal_sample(
+    units: [AnkleUnit],
+    last: AnkleResult,
+    input: PedalInput,
+    time: f64,
+    q: f64
+) -> AnkleResult fails { AnkleError } {
+    let omega = (q - last.angle) / input.dt
+    let solved = solve_ankle(
+        units,
+        AnkleInput {
+            angle: q
+            knee: input.knee
+            moment: input.load
+            time
+            brace: 0.0
+            command: .Some(input.command)
+        },
+        .Some(last.clone())
+    )?
+    let net = solved.torque - input.load - input.damping * omega - input.inertia * (omega - last.omega) / input.dt
+    let out = solved
+    out.omega = omega
+    out.net = net
+    out
+}
+
+// Isolated plantar-flexion against a rotary load. Implicit angular step:
+// the new joint angle changes fibre velocity and hence available torque.
+// A hard stop can react a moment; it is not extra muscle strength.
+pub fn pedal_step(
+    units: [AnkleUnit],
+    last: AnkleResult,
+    input: PedalInput
+) -> AnkleResult fails { AnkleError } {
+    if !(input.dt > 0.0 && input.dt <= 0.04 && input.inertia > 0.0 && input.limit > input.minimum) {
+        fail AnkleError.InvalidStep
+    }
+    let time = last.time + input.dt
+    let lo = input.minimum
+    let hi = input.limit
+    let i: u64 = 0
+    while i < 25 {
+        let q = (lo + hi) / 2.0
+        let sample = pedal_sample(units, last, input, time, q)?
+        if sample.net > 0.0 {
+            lo = q
+        } else {
+            hi = q
+        }
+        i += 1
+    }
+    let angle = if lo == input.minimum {
+        input.minimum
+    } else if hi == input.limit {
+        input.limit
+    } else {
+        (lo + hi) / 2.0
+    }
+    let state = pedal_sample(units, last, input, time, angle)?
+    state.stop = if angle == input.minimum || angle == input.limit { -state.net } else { 0.0 }
+    state
+}

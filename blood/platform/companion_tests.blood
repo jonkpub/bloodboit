@@ -1,0 +1,303 @@
+// Port of src/platform/companion.js
+// Tests for the port of src/platform/companion.js
+namespace humanoit.platform
+
+priv fn cpt_strings(items: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for item in items {
+        out.push(item.clone())
+    }
+    out
+}
+
+priv fn cpt_client(enabled: [str], cloth_backend: Option<str>, mcp: Option<McpLauncher>,
+        connected: bool) -> CompanionClient {
+    let backends: Vec<CompanionKeyValue> = []
+    if cloth_backend is .Some(name) {
+        backends.push(CompanionKeyValue { key: "cloth", value: name.clone() })
+    }
+    CompanionClient {
+        connected,
+        enabled_keys: cpt_strings(enabled),
+        backends,
+        services: CompanionServices { mcp: mcp.clone(), packages_library: .Some(1), lower_leg: true },
+    }
+}
+
+priv fn cpt_slot_state(key: str, available: bool, backend: Option<str>) -> CompanionSlotState {
+    CompanionSlotState { key: key.clone(), available, backend: backend.clone() }
+}
+
+priv fn cpt_reply(ok: bool, error: Option<str>, cancelled: bool) -> CompanionAskReply {
+    let state: Vec<CompanionSlotState> = []
+    state.push(cpt_slot_state("cloth", ok, .None))
+    CompanionAskReply {
+        state,
+        ok,
+        error: error.clone(),
+        cancelled,
+        body: .None,
+        status: 200,
+        headers: Vec.new<CompanionHeaderPair>(),
+    }
+}
+
+test "companion state selects worker snapshots or installed clients" {
+    let desktop = CompanionState.new(false, false)
+    assert companion_enabled(desktop, "cloth")
+    assert companion_backend(desktop, "cloth").is_none()
+    let desktop_snapshot = companion_snapshot(desktop)
+    assert desktop_snapshot.len() == 2 && desktop_snapshot[0].available
+
+    let web = CompanionState.new(true, false)
+    assert !companion_enabled(web, "cloth")
+    let web_state = CompanionState.new(true, false)
+    install_companion(mut web_state, .Some(cpt_client(["cloth"], .Some("cpu"), .None, true)))
+    assert companion_enabled(web_state, "cloth")
+    assert !companion_enabled(web_state, "garment")
+    assert companion_backend(web_state, "cloth") == .Some("cpu")
+    assert companion_backend(web_state, "garment").is_none()
+    match current_companion(web_state) {
+        .Some(connection) => assert connection.connected,
+        .None => assert false,
+    }
+    let web_snapshot = companion_snapshot(web_state)
+    assert web_snapshot[0].available && web_snapshot[0].backend == .Some("cpu")
+    assert !web_snapshot[1].available && web_snapshot[1].backend.is_none()
+
+    let worker = CompanionState.new(true, true)
+    let slots: Vec<CompanionSlotState> = []
+    slots.push(cpt_slot_state("garment", true, .Some("cuda")))
+    let updated = companion_worker_message(mut worker.clone(), COMPANION_TAG, .Some(slots))
+    assert updated.consumed && updated.worker_state.len() == 1
+    let worker_state = CompanionState { worker_state: updated.worker_state.clone(), ..worker.clone() }
+    assert !companion_enabled(worker_state, "cloth")
+    assert companion_enabled(worker_state, "garment")
+    assert companion_backend(worker_state, "garment") == .Some("cuda")
+    assert companion_backend(worker_state, "cloth").is_none()
+    let ignored = companion_worker_message(mut worker_state, "other", .None)
+    assert !ignored.consumed
+    let cleared = companion_worker_message(mut CompanionState.new(true, true), COMPANION_TAG, .None)
+    assert cleared.consumed && cleared.worker_state.len() == 0
+    assert !companion_enabled(CompanionState { worker_state: cleared.worker_state, ..CompanionState.new(true, true) }, "cloth")
+}
+
+test "companion ensure and local fetch preserve cancellation ordering" {
+    let desktop = CompanionState.new(false, false)
+    let options = EnsureOptions { aborted: true, interactive: true, migration: false, report: .None }
+    match ensure_companion_plan(desktop, "packages", options) {
+        .Resolved { value } => assert value,
+        _ => assert false,
+    }
+    let web = CompanionState.new(true, false)
+    match ensure_companion_plan(web, "packages", options) {
+        .Resolved { value } => assert !value,
+        _ => assert false,
+    }
+    let worker = CompanionState.new(true, true)
+    let enabled_options = EnsureOptions { aborted: false, interactive: true, migration: false, report: .None }
+    let plan = ensure_companion_plan(worker, "packages", enabled_options)
+    match plan.clone() {
+        .AskWorker { key, interactive } => assert key == "packages" && interactive,
+        _ => assert false,
+    }
+    let none_result: Result<bool, CompanionError> = .Err(CompanionError.Message { text: "offline" })
+    match complete_ensure(plan, none_result, none_result) {
+        .Ok(value) => assert !value,
+        .Err(_) => assert false,
+    }
+    let plan2 = ensure_companion_plan(CompanionState.new(true, false), "packages", enabled_options)
+    assert plan2 is .ClientMissing
+    let client_state = CompanionState.new(true, false)
+    install_companion(mut client_state, .Some(cpt_client([], .None, .None, true)))
+    let migrate_options = EnsureOptions { aborted: false, interactive: false, migration: true, report: .Some("r") }
+    let plan3 = ensure_companion_plan(client_state, "packages", migrate_options)
+    match plan3.clone() {
+        .ClientEnsure { migration, report, interactive, .. } => {
+            assert migration && !interactive && report == .Some("r")
+        },
+        _ => assert false,
+    }
+    match complete_ensure(plan3, .Ok(false), .Ok(true)) {
+        .Ok(value) => assert value,
+        .Err(_) => assert false,
+    }
+
+    let desktop_stage = local_fetch_stage(desktop, true)?
+    assert desktop_stage is .NativeFetch
+    let aborted_stage = try { let _ = local_fetch_stage(web, true)?; false } catch {
+        e => e == CompanionError.Aborted
+    }
+    assert aborted_stage
+    let worker_stage = local_fetch_stage(CompanionState.new(true, true), false)?
+    assert worker_stage is .AskWorker
+    let client_stage = local_fetch_stage(web, false)?
+    assert client_stage is .NeedClientEnsure
+
+    match local_fetch_after_ensure(.NativeFetch, "cloth", "/x", .Some("POST"), false, true, false)? {
+        .NativeFetch { url, method } => assert url == "/x" && method == .Some("POST"),
+        _ => assert false,
+    }
+    match local_fetch_after_ensure(.AskWorker, "cloth", "/x", .None, false, false, true)? {
+        .AskWorker { key, interactive, .. } => assert key == "cloth" && interactive,
+        _ => assert false,
+    }
+    let cancelled = try {
+        let _ = local_fetch_after_ensure(.NeedClientEnsure, "cloth", "/x", .None, false, false, true)?
+        false
+    } catch { e => e == CompanionError.Cancelled }
+    assert cancelled
+    let aborted_after = try {
+        let _ = local_fetch_after_ensure(.NeedClientEnsure, "cloth", "/x", .None, true, true, true)?
+        false
+    } catch { e => e == CompanionError.Aborted }
+    assert aborted_after
+    match local_fetch_after_ensure(.NeedClientEnsure, "cloth", "/x", .None, true, false, true)? {
+        .ClientRequest { key, url, .. } => assert key == "cloth" && url == "/x",
+        _ => assert false,
+    }
+}
+
+test "companion mcp, attach plans and worker events map replies and failures" {
+    assert mcp_launcher_after_ensure(CompanionState.new(false, false), .Ok(true), false) == .Ok(.None)
+    let reach = try {
+        let _ = mcp_launcher_after_ensure(CompanionState.new(true, false),
+            .Err(CompanionError.Cancelled), false)?
+        false
+    } catch { e => e == CompanionError.Reach }
+    assert reach
+    let web = CompanionState.new(true, false)
+    install_companion(mut web, .Some(cpt_client([], .None, .Some(McpLauncher {
+        available: true,
+        reason: .None,
+    }), true)))
+    let aborted_mcp = try { let _ = mcp_launcher_after_ensure(web, .Ok(true), true)?; false } catch {
+        e => e == CompanionError.Aborted
+    }
+    assert aborted_mcp
+    let ready = mcp_launcher_after_ensure(web, .Ok(true), false)?
+    match ready {
+        .Some(launcher) => assert launcher.available,
+        .None => assert false,
+    }
+    let off_state = CompanionState.new(true, false)
+    install_companion(mut off_state, .Some(cpt_client([], .None, .Some(McpLauncher {
+        available: false,
+        reason: .Some("Offline companion"),
+    }), true)))
+    let off = try { let _ = mcp_launcher_after_ensure(off_state, .Ok(false), false)?; false } catch {
+        e => e == CompanionError.McpOff { reason: .Some("Offline companion") }
+    }
+    assert off
+    let no_launcher_state = CompanionState.new(true, false)
+    install_companion(mut no_launcher_state, .Some(cpt_client([], .None, .None, true)))
+    let no_launcher_ready = (try {
+        let _ = mcp_launcher_after_ensure(no_launcher_state, .Ok(true), false)?
+    }).is_err()
+    assert no_launcher_ready
+    let default_off = try { let _ = mcp_launcher_after_ensure(no_launcher_state, .Ok(false), false)?; false } catch {
+        e => e.message() == "MCP is off. Connect Companion and try again."
+    }
+    assert default_off
+
+    assert !attach_companion_worker_plan(CompanionState.new(false, false), false).attached
+    assert !attach_companion_worker_plan(CompanionState.new(true, false), true).attached
+    let plan = attach_companion_worker_plan(CompanionState.new(true, false), false)
+    assert plan.attached
+    match plan.initial_update {
+        .Some(update) => assert update.message_type == COMPANION_TAG && update.state.len() == 2,
+        .None => assert false,
+    }
+    let ask = companion_ask_request("cloth", .None, true)
+    assert ask.message_type == COMPANION_TAG && ask.key == "cloth" && ask.interactive
+    let cancelled_ask = companion_ask_complete(true, .Some(cpt_reply(true, .None, false)), false)
+    match cancelled_ask {
+        .Err(e) => assert e == CompanionError.Cancelled,
+        .Ok(_) => assert false,
+    }
+    match companion_ask_complete(false, .Some(cpt_reply(false, .Some("boom"), false)), false) {
+        .Err(e) => assert e.message() == "boom",
+        .Ok(_) => assert false,
+    }
+    match companion_ask_complete(false, .Some(cpt_reply(false, .Some("ignored"), true)), false) {
+        .Err(e) => assert e == CompanionError.Cancelled,
+        .Ok(_) => assert false,
+    }
+    match companion_ask_complete(false, .Some(cpt_reply(false, .None, false)), false) {
+        .Ok(.Bool { value }) => assert !value,
+        _ => assert false,
+    }
+    let with_body = cpt_reply(true, .None, false)
+    with_body.body = .Some(Vec.filled<u8>(2, 7))
+    match companion_ask_complete(false, .Some(with_body), true) {
+        .Ok(.Response { status, body, .. }) => assert status == 200 && body.len() == 2,
+        _ => assert false,
+    }
+
+    let call = CompanionWorkerRequest {
+        event_type: COMPANION_TAG.clone(),
+        key: "other",
+        url: .None,
+        init_method: .None,
+        interactive: true,
+        port_present: true,
+        port_cancelled: false,
+        parent_aborted: false,
+    }
+    let ignored = companion_worker_event(web, CompanionWorkerRequest {
+        event_type: "wrong", ..call.clone()
+    }, true, .Ok(true), .Ok(CompanionFetchResult { status: 200, body: .None, headers: Vec.new<CompanionHeaderPair>() }))
+    assert !ignored.consumed
+    let invalid_key = companion_worker_event(web, call, true, .Ok(true),
+        .Ok(CompanionFetchResult { status: 200, body: .None, headers: Vec.new<CompanionHeaderPair>() }))
+    assert invalid_key.consumed && invalid_key.port_closed
+    match invalid_key.message {
+        .Some(.ErrorReply { cancelled, error, .. }) => {
+            assert cancelled && error == "Companion connection cancelled."
+        },
+        _ => assert false,
+    }
+    let ensure_call = CompanionWorkerRequest { key: "cloth", ..call.clone() }
+    let ensured = companion_worker_event(web, ensure_call, false, .Ok(true), .Ok(CompanionFetchResult { status: 200, body: .None, headers: Vec.new<CompanionHeaderPair>() }))
+    assert ensured.consumed && ensured.port_closed && !ensured.interactive
+    match ensured.message {
+        .Some(.EnsureReply { ok, state }) => assert ok && state.len() == 2,
+        _ => assert false,
+    }
+    let ensure_failed = companion_worker_event(web, ensure_call, true,
+        .Err(CompanionError.Reach), .Ok(CompanionFetchResult { status: 200, body: .None, headers: Vec.new<CompanionHeaderPair>() }))
+    match ensure_failed.message {
+        .Some(.ErrorReply { error, cancelled, .. }) => {
+            assert !cancelled && error == "Could not reach Companion. Check that it is running and try again."
+        },
+        _ => assert false,
+    }
+    let aborted_ensure = companion_worker_event(web, CompanionWorkerRequest {
+        parent_aborted: true, ..ensure_call.clone()
+    }, true, .Ok(true), .Ok(CompanionFetchResult { status: 200, body: .None, headers: Vec.new<CompanionHeaderPair>() }))
+    match aborted_ensure.message {
+        .Some(.EnsureReply { ok, .. }) => assert !ok,
+        _ => assert false,
+    }
+    let fetch_call = CompanionWorkerRequest { url: .Some("/data"), ..ensure_call.clone() }
+    let fetched = companion_worker_event(web, fetch_call, true, .Ok(true),
+        .Ok(CompanionFetchResult { status: 201, body: .Some(Vec.filled<u8>(3, 4)), headers: Vec.new<CompanionHeaderPair>() }))
+    match fetched.message {
+        .Some(.FetchReply { status, body, .. }) => {
+            assert status == 201
+            match body { .Some(bytes) => assert bytes.len() == 3, .None => assert false }
+        },
+        _ => assert false,
+    }
+    let failed_fetch = companion_worker_event(web, fetch_call, true, .Ok(true),
+        .Err(CompanionError.Cancelled))
+    match failed_fetch.message {
+        .Some(.ErrorReply { cancelled, error, .. }) => {
+            assert cancelled && error == "Companion connection cancelled."
+        },
+        _ => assert false,
+    }
+    let no_port = companion_worker_event(web, CompanionWorkerRequest { port_present: false, ..fetch_call }, true,
+        .Ok(true), .Ok(CompanionFetchResult { status: 200, body: .None, headers: Vec.new<CompanionHeaderPair>() }))
+    assert no_port.consumed && !no_port.port_closed && no_port.message is .None
+}

@@ -29,15 +29,25 @@ pub enum PendingWait {
     Guide { seq: u64, mcp_id: std.json.Value, kind: GuideWaitKind, uri: str, guide_name: str }
 }
 
+pub struct PendingInputValidation {
+    pub validation_id: str
+    pub mcp_id: std.json.Value
+    pub name: str
+    pub call_id: str
+    pub progress_token: Option<std.json.Value>
+}
+
 pub struct ServerState {
     pub bridge: BridgeState
     pub guides: GuideStore
     pub version: str
     pub instructions: str
+    pub client_name: Option<str>
     pub initialized: bool
     pub debug: bool
     pub open_calls: Vec<OpenCall>
     pub waits: Vec<PendingWait>
+    pub input_validations: Vec<PendingInputValidation>
     pub next_seq: u64
 }
 
@@ -68,10 +78,12 @@ pub fn server_new(
         guides: GuideStore { base: base_guides.clone(), fallback_hair_brief: fallback_hair_brief.clone() },
         version: version.clone(),
         instructions: instructions.clone(),
+        client_name: .None,
         initialized: false,
         debug,
         open_calls: Vec.new<OpenCall>(),
         waits: Vec.new<PendingWait>(),
+        input_validations: Vec.new<PendingInputValidation>(),
         next_seq: 1,
     }
 }
@@ -82,10 +94,12 @@ pub fn server_new_with_bridge(bridge: BridgeState, base_guides: Vec<(str, str)>,
         guides: GuideStore { base: base_guides.clone(), fallback_hair_brief: fallback_hair_brief.clone() },
         version: version.clone(),
         instructions: instructions.clone(),
+        client_name: .None,
         initialized: false,
         debug,
         open_calls: Vec.new<OpenCall>(),
         waits: Vec.new<PendingWait>(),
+        input_validations: Vec.new<PendingInputValidation>(),
         next_seq: 1,
     }
 }
@@ -489,6 +503,34 @@ pub fn server_listener_error(mut state: ServerState, kind: ListenerError) -> Ser
     out
 }
 
+priv fn server_start_call(
+    mut state: ServerState,
+    name: str,
+    input: std.json.Value,
+    mcp_id: std.json.Value,
+    progress_token: Option<std.json.Value>,
+    now: u64,
+    new_call_id: str,
+    mut out: ServerOutput,
+) {
+    let started = try {
+        bridge_call_start(mut state.bridge, name, input, new_call_id, now, false)?
+    } catch {
+        McpError { message } => {
+            out.outputs.push(tool_error_message(mcp_id, message))
+            return
+        }
+    }
+    state.open_calls.push(OpenCall {
+        mcp_id: mcp_id.clone(),
+        bridge_id: new_call_id.clone(),
+        progress_token: progress_token.clone(),
+        progress_count: 0,
+        cancelled: false,
+    })
+    server_apply_effects(mut state, started.effects, mut out)
+}
+
 pub fn server_pair_or_call(
     mut state: ServerState,
     name: str,
@@ -519,22 +561,66 @@ pub fn server_pair_or_call(
         server_apply_effects(mut state, started, mut out)
         return
     }
-    let started = try {
-        bridge_call_start(mut state.bridge, name, input, new_call_id, now, false)?
+    let tool = try {
+        bridge_call_precheck(state.bridge, name)?
     } catch {
         McpError { message } => {
             out.outputs.push(tool_error_message(mcp_id, message))
             return
         }
     }
-    state.open_calls.push(OpenCall {
-        mcp_id: mcp_id.clone(),
-        bridge_id: new_call_id.clone(),
-        progress_token: progress_token.clone(),
-        progress_count: 0,
-        cancelled: false,
-    })
-    server_apply_effects(mut state, started.effects, mut out)
+    if tool.input_rule == .HostValidated {
+        let seq = state.next_seq
+        state.next_seq += 1
+        let validation_id: str = "input-"
+        std.text.push_u64(mut validation_id, seq)
+        state.input_validations.push(PendingInputValidation {
+            validation_id: validation_id.clone(),
+            mcp_id: mcp_id.clone(),
+            name: name.clone(),
+            call_id: new_call_id.clone(),
+            progress_token: progress_token.clone(),
+        })
+        out.effects.push(BridgeEffect.HostValidateInput {
+            validation_id,
+            name: name.clone(),
+            input_json: std.json.Value.encode(input),
+        })
+        return
+    }
+    server_start_call(mut state, name, input, mcp_id, progress_token, now, new_call_id, mut out)
+}
+
+pub fn server_validation_input_result(
+    mut state: ServerState,
+    validation_id: str,
+    ok: bool,
+    value: std.json.Value,
+    error_message: str,
+    now: u64,
+) -> ServerOutput {
+    let out = server_output()
+    let found = Vec.new<PendingInputValidation>()
+    let kept = Vec.new<PendingInputValidation>()
+    for i in 0..state.input_validations.len() {
+        let item = state.input_validations[i].clone()
+        if item.validation_id == validation_id { found.push(item) } else { kept.push(item) }
+    }
+    state.input_validations = kept
+    let pending = found.get_cloned(0) ?? return out
+    if !ok {
+        out.outputs.push(tool_error_message(pending.mcp_id, error_message))
+        return out
+    }
+    server_start_call(mut state, pending.name, value, pending.mcp_id, pending.progress_token, now, pending.call_id, mut out)
+    out
+}
+
+pub fn server_validation_output_result(mut state: ServerState, request_id: str, ok: bool, value: std.json.Value) -> ServerOutput {
+    let out = server_output()
+    let effects = bridge_on_output_validation_result(mut state.bridge, request_id, ok, value)
+    server_apply_effects(mut state, effects, mut out)
+    out
 }
 
 pub fn server_list_resources(mut state: ServerState) -> std.json.Value {
@@ -583,6 +669,45 @@ pub fn server_shutdown(mut state: ServerState) -> ServerOutput {
 
 pub fn server_cancel(mut state: ServerState, request_id: std.json.Value) -> ServerOutput {
     let out = server_output()
+    // A call waiting for host validation has not reached the bridge yet.
+    let kept_validations = Vec.new<PendingInputValidation>()
+    let cancelled_validation: Option<PendingInputValidation> = .None
+    for i in 0..state.input_validations.len() {
+        let item = state.input_validations[i].clone()
+        if json_deep_equal(item.mcp_id, request_id) && cancelled_validation is .None {
+            cancelled_validation = .Some(item)
+        } else {
+            kept_validations.push(item)
+        }
+    }
+    if cancelled_validation is .Some(item) {
+        state.input_validations = kept_validations
+        out.outputs.push(tool_error_message(item.mcp_id, COMMAND_CANCELLED.clone()))
+        return out
+    }
+    // Cancelling a pending pair closes its listener without touching saved pairings.
+    let kept_waits = Vec.new<PendingWait>()
+    let cancelled_pair = false
+    for i in 0..state.waits.len() {
+        let wait = state.waits[i].clone()
+        match wait {
+            .Pair { mcp_id, .. } => {
+                if !cancelled_pair && json_deep_equal(mcp_id, request_id) {
+                    cancelled_pair = true
+                } else {
+                    kept_waits.push(wait)
+                }
+            }
+            _ => kept_waits.push(wait),
+        }
+    }
+    if cancelled_pair {
+        state.waits = kept_waits
+        out.outputs.push(tool_error_message(request_id, "Pairing cancelled."))
+        let effects = bridge_close(mut state.bridge, "Pairing cancelled.")
+        server_apply_effects(mut state, effects, mut out)
+        return out
+    }
     for i in 0..state.open_calls.len() {
         if json_deep_equal(state.open_calls[i].mcp_id, request_id) {
             state.open_calls[i].cancelled = true
@@ -671,7 +796,17 @@ pub fn server_handle_message(mut state: ServerState, message_text: str, now: u64
     let params = json_field(value, "params") ?? json_object_from(Vec.new<(str, std.json.Value)>())
     if method == "initialize" {
         let requested = json_field(params, "protocolVersion") ?? std.json.Value.Null
-        let protocol = if requested.as_str() is .Some(s) { s } else { "2025-06-18" }
+        let supported = if requested.as_str() is .Some(s) {
+            s == "2025-11-25" || s == "2025-06-18" || s == "2025-03-26" || s == "2024-11-05" || s == "2024-10-07"
+        } else { false }
+        let protocol = if supported { requested.as_str() ?? "2025-11-25" } else { "2025-11-25" }
+        if json_field(params, "clientInfo") is .Some(client_info) {
+            if json_field(client_info, "name") is .Some(name_value) {
+                if name_value.as_str() is .Some(name_text) {
+                    state.client_name = .Some(name_text.clone())
+                }
+            }
+        }
         let tools_cap = Vec.new<(str, std.json.Value)>()
         tools_cap.push(("listChanged", std.json.Value.Bool(true)))
         let resources_cap = Vec.new<(str, std.json.Value)>()

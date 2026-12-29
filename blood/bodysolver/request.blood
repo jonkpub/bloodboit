@@ -1,0 +1,259 @@
+// Port of src/body/index.js
+// Port of src/body/pose-data.js
+// Port of src/body/regions.js
+// Port of src/body/rig.js
+namespace humanoit.bodysolver
+
+@derive(Copy, std.Json)
+pub struct EmptyInput {}
+
+@derive(std.Json)
+pub struct NameInput {
+    pub name: str
+}
+
+@derive(std.Json)
+pub struct RegionMasksInput {
+    pub base: Vec<f32>
+    pub weights: Vec<f32>
+    pub joint_ids: Vec<u8>
+    pub base_index: Vec<u32>
+}
+
+@derive(std.Json)
+pub struct LandmarksInput {
+    pub anchor: Vec<f32>
+}
+
+@derive(std.Json)
+pub struct ExpandInput {
+    pub src: Vec<f32>
+    pub indices: Vec<u32>
+    pub scale: f64 = 1.0
+    pub dy: f64 = 0.0
+}
+
+@derive(std.Json)
+pub struct NormalsInput {
+    pub v: Vec<f32>
+    pub tri: Vec<u32>
+}
+
+@derive(std.Json)
+pub struct BoundsInput {
+    pub v: Vec<f32>
+    pub crown_only: bool = false
+    pub base: Option<Vec<f32>> = .None
+}
+
+@derive(std.Json)
+pub struct CoeffInput {
+    pub values: Vec<f64>
+    pub length: u64
+    pub name: str
+    pub partial: bool = false
+}
+
+@derive(std.Json)
+pub struct RigBlendInput {
+    pub data: humanoit.body.Model
+    pub identity: Vec<f32>
+    pub expression: Option<Vec<f64>> = .None
+}
+
+@derive(std.Json)
+pub struct AngleInput {
+    pub name: str
+    pub degrees: Vec<f64>
+}
+
+@derive(std.Json)
+pub struct MoveInput {
+    pub name: str
+    pub offset: Vec<f64>
+}
+
+@derive(Copy, std.Json)
+pub struct PreviewInput {
+    pub roll: Option<f64> = .None
+}
+
+@derive(std.Json)
+pub struct BodyEvalInput {
+    pub data: humanoit.body.Model
+    pub values: Vec<NamedValue> = []
+    pub pose: str = "a"
+    pub correctives: bool = true
+    pub expressions: Option<Vec<f64>> = .None
+    pub pose_deltas: Option<Vec<f64>> = .None
+    pub identity_delta: Option<Vec<f64>> = .None
+    pub compute_normals: bool = true
+    pub angles: Vec<AngleInput> = []
+    pub translations: Vec<MoveInput> = []
+    pub pose_preview: Option<PreviewInput> = .None
+}
+
+@derive(std.Json)
+pub struct BodyRawInput {
+    pub data: humanoit.body.Model
+    pub identity: Option<Vec<f64>> = .None
+    pub parameters: Option<Vec<f64>> = .None
+    pub expressions: Option<Vec<f64>> = .None
+    pub correctives: bool = true
+}
+
+@derive(std.Json)
+pub struct BodyEvalOutput {
+    pub result: BodyResultBuffers
+    pub pose_preview_roll: Option<f64>
+}
+
+
+pub fn request(operation: str, input: [u8]) -> Option<str> {
+    match operation {
+        "pose.angles" => {
+            let parsed = std.json.decode_bytes<NameInput>(input) catch { std.json.Bad { .. } => return .None }
+            let .Some(values) = pose_angles(parsed.name) else { return .None }
+            let out = Vec.filled<f64>(9, 0.0)
+            for i in 0..9 { out[i] = values[i] }
+            .Some(std.json.encode(out))
+        },
+        "pose.list" => {
+            let _ = std.json.decode_bytes<EmptyInput>(input) catch { std.json.Bad { .. } => return .None }
+            .Some(std.json.encode(pose_names()))
+        },
+        "body.controls" => {
+            let _ = std.json.decode_bytes<EmptyInput>(input) catch { std.json.Bad { .. } => return .None }
+            .Some(humanoit.body.controls_json())
+        },
+        "body.poses" => {
+            let _ = std.json.decode_bytes<EmptyInput>(input) catch { std.json.Bad { .. } => return .None }
+            .Some(std.json.encode(poses()))
+        },
+        "regions.masks" => {
+            let parsed = std.json.decode_bytes<RegionMasksInput>(input) catch { std.json.Bad { .. } => return .None }
+            if parsed.base.len() % 3 != 0 { return .None }
+            let vertices = parsed.base.len() / 3
+            if parsed.weights.len() < vertices * 8 || parsed.joint_ids.len() < vertices * 8 { return .None }
+            for i in 0..parsed.base_index.len() {
+                if parsed.base_index[i].to_u64() >= vertices { return .None }
+            }
+            let set = make_regions(parsed.base, parsed.weights, parsed.joint_ids, parsed.base_index)
+            .Some(std.json.encode(set))
+        },
+        "regions.landmarks" => {
+            let parsed = std.json.decode_bytes<LandmarksInput>(input) catch { std.json.Bad { .. } => return .None }
+            if parsed.anchor.len() % 3 != 0 { return .None }
+            let lm = make_landmarks(parsed.anchor)
+            .Some(std.json.encode(lm))
+        },
+        "index.expand" => {
+            let parsed = std.json.decode_bytes<ExpandInput>(input) catch { std.json.Bad { .. } => return .None }
+            for i in 0..parsed.indices.len() {
+                let k = 3 * parsed.indices[i].to_u64()
+                if k + 2 >= parsed.src.len() { return .None }
+            }
+            let out = expand_new(parsed.src, parsed.indices, parsed.scale, parsed.dy)
+            .Some(std.json.encode(out))
+        },
+        "index.normals" => {
+            let parsed = std.json.decode_bytes<NormalsInput>(input) catch { std.json.Bad { .. } => return .None }
+            if parsed.v.len() % 3 != 0 || parsed.tri.len() % 3 != 0 { return .None }
+            for i in 0..parsed.tri.len() {
+                let k = 3 * parsed.tri[i].to_u64()
+                if k + 2 >= parsed.v.len() { return .None }
+            }
+            let out = normals_new(parsed.v, parsed.tri)
+            .Some(std.json.encode(out))
+        },
+        "index.bounds" => {
+            let parsed = std.json.decode_bytes<BoundsInput>(input) catch { std.json.Bad { .. } => return .None }
+            let pair = if parsed.base is .Some(base) {
+                if base.len() != parsed.v.len() { return .None }
+                bounds_into(parsed.v, parsed.crown_only, base)
+            } else {
+                bounds_into(parsed.v, parsed.crown_only, parsed.v)
+            }
+            let out = Vec.filled<f64>(2, 0.0)
+            out[0] = pair.0
+            out[1] = pair.1
+            .Some(std.json.encode(out))
+        },
+        "index.check_coefficients" => {
+            let parsed = std.json.decode_bytes<CoeffInput>(input) catch { std.json.Bad { .. } => return .None }
+            let checked = try {
+                check_coefficients(parsed.values, parsed.length, parsed.name, parsed.partial)?
+                true
+            } catch {
+                CoefficientError.Expected { .. } | CoefficientError.Invalid { .. } => false,
+            }
+            if !checked { return .None }
+            .Some(std.json.encode(true))
+        },
+        "rig.blend" => {
+            let parsed = std.json.decode_bytes<RigBlendInput>(input) catch { std.json.Bad { .. } => return .None }
+            if parsed.identity.len() != 45 { return .None }
+            let out_len = parsed.data.base.len()
+            if parsed.expression is .Some(expr) {
+                if expr.len() > 72 { return .None }
+            }
+            let rig = create_rig(parsed.data) catch { RigError.InvalidData => return .None, RigError.PackedLength { .. } => return .None }
+            let shape = Vec.filled<f32>(out_len, 0.0)
+            rig.blend(parsed.identity, parsed.expression, mut shape)
+            .Some(std.json.encode(shape))
+        },
+        "body.evaluate_raw" => {
+            let parsed = std.json.decode_bytes<BodyRawInput>(input) catch { std.json.Bad { .. } => return .None }
+            let body = create_body(parsed.data) catch { RigError.InvalidData => return .None, RigError.PackedLength { .. } => return .None }
+            let result = body_evaluate_raw(
+                mut body, parsed.identity, parsed.parameters,
+                parsed.expressions, parsed.correctives,
+            ) catch { CoefficientError.Expected { .. } | CoefficientError.Invalid { .. } => return .None }
+            .Some(std.json.encode(result))
+        },
+        "body.evaluate" => {
+            let parsed = std.json.decode_bytes<BodyEvalInput>(input) catch { std.json.Bad { .. } => return .None }
+            let angles: Vec<JointAngles> = []
+            for i in 0..parsed.angles.len() {
+                let degrees = parsed.angles[i].degrees
+                if degrees.len() != 3 { return .None }
+                angles.push(JointAngles {
+                    name: parsed.angles[i].name.clone(),
+                    degrees: [degrees[0], degrees[1], degrees[2]],
+                })
+            }
+            let translations: Vec<PoseMove> = []
+            for i in 0..parsed.translations.len() {
+                let offset = parsed.translations[i].offset
+                if offset.len() != 3 { return .None }
+                translations.push(PoseMove {
+                    name: parsed.translations[i].name.clone(),
+                    offset: [offset[0], offset[1], offset[2]],
+                })
+            }
+            let preview: Option<PosePreview> = if parsed.pose_preview is .Some(p) {
+                .Some(PosePreview { roll: p.roll })
+            } else {
+                .None
+            }
+            let options = EvalOptions {
+                correctives: parsed.correctives,
+                expressions: parsed.expressions.clone(),
+                pose_deltas: parsed.pose_deltas.clone(),
+                angles,
+                translations,
+                pose_preview: preview,
+                identity_delta: parsed.identity_delta.clone(),
+                compute_normals: parsed.compute_normals,
+            }
+            let body = create_body(parsed.data) catch { RigError.InvalidData => return .None, RigError.PackedLength { .. } => return .None }
+            let result = body_evaluate(mut body, parsed.values, parsed.pose, mut options) catch {
+                CoefficientError.Expected { .. } | CoefficientError.Invalid { .. } => return .None,
+            }
+            let roll: Option<f64> = if options.pose_preview is .Some(p) { p.roll } else { .None }
+            let output = BodyEvalOutput { result, pose_preview_roll: roll }
+            .Some(std.json.encode(output))
+        },
+        _ => .None,
+    }
+}

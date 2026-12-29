@@ -56,7 +56,7 @@ const sources=[
 // build does not use. Never ship all of node_modules or host-native addons.
 const entries=['companion/unpack.mjs','mcp/server.mjs','services/package-convert.mjs','services/character-body/index.mjs','services/character-head/archive.mjs',
   'services/character-tools/archive.mjs','services/projects.mjs']
-const bundledSources=new Set([...entries,'src/blood.js','src/platform/project-archive.js','services/humanoit-home.mjs','src/platform/hairstyles.js','services/anatomy-source.mjs','companion/ports.mjs','mcp/bridge.mjs','mcp/paired-editor.mjs','mcp/discovery.mjs','src/automation/protocol.js',
+const bundledSources=new Set([...entries,'mcp/native.mjs','mcp/sdk.mjs','mcp/executable.mjs','src/blood.js','src/platform/project-archive.js','services/humanoit-home.mjs','src/platform/hairstyles.js','services/anatomy-source.mjs','companion/ports.mjs','mcp/bridge.mjs','mcp/paired-editor.mjs','mcp/discovery.mjs','src/automation/protocol.js',
   'src/clothing/shader-settings.js','src/automation/garment-maps-protocol.js','src/automation/sewing-protocol.js',
   'src/automation/garment-fit-protocol.js','src/automation/garment-capture-protocol.js',
   'src/automation/garment-import-protocol.js','src/automation/garment-bake-protocol.js',
@@ -128,6 +128,27 @@ export async function stageShared(stage,origin){
   }
 }
 
+// Select by the destination, not just the packaging machine. The other
+// installers keep the bundled SDK transport. A local build for our own
+// architecture may include the matching Blood executable.
+export async function stageNativeMcp(stage,{platform,arch}){
+  if(platform!=='macos'||arch!=='arm64'||process.platform!=='darwin'||process.arch!=='arm64')
+    return false
+  const name='output/humanoit-mcp'
+  let source
+  try{source=await checkedSource(name)}
+  catch(error){
+    if(error.code==='ENOENT')return false
+    throw error
+  }
+  const {mode}=await stat(source)
+  if(!(mode&0o111))throw Error('Build the native MCP executable before packaging.')
+  const file=join(stage,name)
+  await mkdir(dirname(file),{recursive:true})
+  await copyFile(source,file)
+  return true
+}
+
 export function selectTargets(args,host=process.platform){
   const selected=targets.filter(({platform,arch})=>args.length?args.includes(platform+'-'+arch):platform==='windows'||host==='darwin')
   if(args.length&&selected.length!==args.length)throw Error('Choose unique targets from macos-arm64, macos-x64 and windows-x64.')
@@ -147,6 +168,7 @@ async function packageCompanions(selected){
       const stage=join(work,platform+'-'+arch)
       console.log('Packaging '+label)
       await cp(shared,stage,{recursive:true})
+      await stageNativeMcp(stage,target)
       await installRuntime(stage,target)
       const pack=platform==='macos'?buildMac:buildWindows
       const zip=await pack({stage,out:work,arch})

@@ -1,0 +1,285 @@
+// Port of src/character/paint-transfer.js (typed request boundary over the character mesh ports).
+namespace humanoit.facemesh
+
+@derive(std.Json)
+priv struct PaintChartRequest {
+    pub faces: Vec<u32>
+    pub vertex: Vec<u32>
+    pub tex: Vec<u32>
+    pub uv: Vec<f32>
+    pub triangles: Vec<u32>
+    pub start: f64
+    pub end: f64
+    pub tile: f64
+}
+
+@derive(std.Json)
+priv struct TriangulateRequest {
+    pub quads: Vec<u32>
+    pub diagonal: Vec<u8> = []
+}
+
+@derive(std.Json)
+priv struct TriangulateResponse {
+    pub triangles: Vec<u32>
+}
+
+@derive(std.Json)
+priv struct LashLayoutRequest {
+    pub card_faces: Vec<u32>
+    pub card_quads: Vec<u32> = []
+    pub card_uv: Vec<f32>
+    pub lash_surface: Option<u64> = .None
+    pub lash_order: Option<u64> = .None
+    pub points: Vec<f64>
+}
+
+@derive(std.Json)
+priv struct ProjectControlRequest {
+    pub samples: Vec<ControlSample>
+    pub view: str
+    pub at: Vec<f64>
+}
+
+@derive(std.Json)
+priv struct CollarPointRequest {
+    pub surface: Vec<f32>
+    pub v: u64
+    pub gains: Vec<f64>
+}
+
+@derive(std.Json)
+priv struct CollarPointResponse {
+    pub point: Option<CollarPoint>
+}
+
+@derive(std.Json)
+priv struct InfluenceRequest {
+    pub a: CollarPoint
+    pub b: CollarPoint
+}
+
+@derive(std.Json)
+priv struct InfluenceResponse {
+    pub value: f64
+}
+
+@derive(std.Json)
+priv struct SculptOriginRequest {
+    pub ids: Vec<u32>
+    pub border: Option<Vec<u32>> = .None
+    pub mean: Vec<f32>
+    pub fitting: bool = false
+}
+
+@derive(std.Json)
+priv struct SculptOriginResponse {
+    pub origin: Vec<f64>
+}
+
+@derive(std.Json)
+priv struct ReliefBandRequest {
+    pub mean: Vec<f32>
+    pub axes: Vec<f32>
+    pub inputs: Vec<f32>
+    pub field: Vec<f32>
+    pub adjacent: Vec<Vec<u64>>
+    pub points: Vec<f32>
+    pub source_length: u64
+}
+
+@derive(std.Json)
+priv struct ReliefBandResponse {
+    pub relief_ids: Vec<u16>
+    pub relief_mask: Vec<f32>
+    pub relief_fade: Vec<f32>
+    pub count: u64
+    pub sample: Vec<f32>
+}
+
+@derive(std.Json)
+priv struct MirrorRequest {
+    pub origin: Vec<f64>
+    pub triangles: Vec<u32>
+    pub head_end: u64
+    pub size: u64
+    pub query: i64
+}
+
+@derive(std.Json)
+priv struct MirrorResponse {
+    pub vertex: Option<u64>
+}
+
+@derive(std.Json)
+priv struct TransferRequest {
+    pub source: TransferChart
+    pub target: TransferChart
+    pub size: u64
+    pub padding: u64 = 2
+    pub triangles: Option<Vec<u32>> = .None
+    pub positions: Option<Vec<f64>> = .None
+    pub width: u64
+    pub height: u64
+    pub channels: u64
+    pub data: Vec<u8>
+    pub normal: bool = false
+    pub direct_x: bool = false
+    pub collar: bool = false
+    pub background: u8 = 0
+}
+
+pub fn request(operation: str, input: [u8]) -> Option<str> {
+    if input.len() > 1_000_000 { return .None }
+    let doc = std.json.Cursor.new(input)
+    match try facemesh_request(operation, doc) {
+        .Ok(value) => value,
+        .Err(_) => .None,
+    }
+}
+
+priv fn facemesh_request(operation: str, doc: std.json.Cursor) -> Option<str> fails { std.json.Bad } {
+    match operation {
+        "paint_chart" => {
+            let req = doc.decode<PaintChartRequest>()?
+            if req.faces.len() > 40000 || req.triangles.len() > 120000 || req.uv.len() > 40000 ||
+                !is_integer(req.start) || !is_integer(req.end) || !req.tile.is_finite() ||
+                req.start.abs() > 9007199254740991.0 || req.end.abs() > 9007199254740991.0 {
+                return .None
+            }
+            let template = PaintTemplate { faces: req.faces, vertex: req.vertex, tex: req.tex, uv: req.uv }
+            match try paint_chart(template, req.triangles.view_of(), req.start.to_i64(),
+                req.end.to_i64(), req.tile) {
+                .Ok(chart) => .Some(std.json.encode(chart)),
+                .Err(_) => .None,
+            }
+        }
+        "triangulate" => {
+            let req = doc.decode<TriangulateRequest>()?
+            if req.quads.len() > 4 * 4096 || req.diagonal.len() > 4096 { return .None }
+            match try triangulate(req.quads.view_of(), req.diagonal.view_of()) {
+                .Ok(triangles) => .Some(std.json.encode(TriangulateResponse { triangles: triangles })),
+                .Err(_) => .None,
+            }
+        }
+        "lash_layout" => {
+            let req = doc.decode<LashLayoutRequest>()?
+            if req.points.len() > 3 * 4096 || req.card_uv.len() > 2 * 4096 ||
+                req.card_faces.len() > 4 * 4096 || req.card_quads.len() > 4 * 4096 {
+                return .None
+            }
+            let input = LashLayoutInput {
+                card_faces: req.card_faces,
+                card_quads: req.card_quads,
+                card_uv: req.card_uv,
+                lash_surface: req.lash_surface,
+                lash_order: req.lash_order,
+            }
+            match try lash_layout(input, req.points.view_of()) {
+                .Ok(out) => .Some(std.json.encode(out)),
+                .Err(_) => .None,
+            }
+        }
+        "project_control" => {
+            let req = doc.decode<ProjectControlRequest>()?
+            if req.samples.len() > 4096 || req.at.len() != 2 { return .None }
+            match try project_control(req.samples.view_of(), req.view, req.at.view_of()) {
+                .Ok(out) => .Some(std.json.encode(out)),
+                .Err(_) => .None,
+            }
+        }
+        "collar_point" => {
+            let req = doc.decode<CollarPointRequest>()?
+            if req.surface.len() > 90000 || req.gains.len() > 30000 || req.v >= req.gains.len() {
+                return .None
+            }
+            let point = collar_point(req.surface.view_of(), req.v, req.gains.view_of())
+            return .Some(std.json.encode(CollarPointResponse { point: point }))
+        }
+        "influence" => {
+            let req = doc.decode<InfluenceRequest>()?
+            return .Some(std.json.encode(InfluenceResponse { value: influence(req.a, req.b) }))
+        }
+        "sculpt_origin" => {
+            let req = doc.decode<SculptOriginRequest>()?
+            if req.ids.len() > 20000 || req.mean.len() > 60000 { return .None }
+            if req.border is .Some(border) {
+                if border.len() > req.ids.len() + 1 { return .None }
+            }
+            let origin = sculpt_origin(req.ids.view_of(), req.border, req.mean.view_of(), req.fitting)
+            return .Some(std.json.encode(SculptOriginResponse { origin: origin }))
+        }
+        "relief_band" => {
+            let req = doc.decode<ReliefBandRequest>()?
+            if req.field.len() > 4096 || req.adjacent.len() != req.field.len() ||
+                req.points.len() > 3 * 4096 || req.source_length > 3 * 4096 ||
+                req.mean.len() > 3 * 4096 || req.axes.len() > 16 * 3 * 4096 ||
+                req.inputs.len() > 4096 {
+                return .None
+            }
+            for neighbors in req.adjacent.view_of() {
+                if neighbors.len() > 64 { return .None }
+            }
+            let skin = match try detail_model(req.mean, req.axes, req.inputs) {
+                .Ok(v) => v,
+                .Err(_) => return .None,
+            }
+            match try relief_band(skin, req.field.view_of(), req.adjacent.view_of(),
+                req.points.view_of(), req.source_length) {
+                .Ok(band) => {
+                    let sample = match try relief_evaluate(band.relief_model.clone(), 0.0) {
+                        .Ok(v) => v,
+                        .Err(_) => return .None,
+                    }
+                    return .Some(std.json.encode(ReliefBandResponse {
+                        relief_ids: band.relief_ids,
+                        relief_mask: band.relief_mask,
+                        relief_fade: band.relief_fade,
+                        count: band.relief_model.count,
+                        sample: sample,
+                    }))
+                }
+                .Err(_) => .None,
+            }
+        }
+        "surface_mirror" => {
+            let req = doc.decode<MirrorRequest>()?
+            if req.size > 2048 || req.origin.len() > 3 * 2048 || req.triangles.len() > 6 * 4096 {
+                return .None
+            }
+            match try surface_mirror(req.origin, req.triangles, req.head_end, req.size) {
+                .Ok(mirror) => .Some(std.json.encode(MirrorResponse {
+                    vertex: surface_mirror_vertex(mirror, req.query),
+                })),
+                .Err(_) => .None,
+            }
+        }
+        "transfer" => {
+            let req = doc.decode<TransferRequest>()?
+            if req.size > 32 || req.padding > 16 || req.width > 256 || req.height > 256 ||
+                req.channels < 1 || req.channels > 4 || req.data.len() > 262144 ||
+                req.source.indices.len() > 4096 || req.target.indices.len() > 4096 ||
+                req.source.uv.len() > 8192 || req.target.uv.len() > 8192 {
+                return .None
+            }
+            if req.triangles.is_some() != req.positions.is_some() { return .None }
+            let geometry: Option<TransferGeometry> = match (req.triangles, req.positions) {
+                (.Some(triangles), .Some(positions)) => {
+                    if positions.len() > 3 * 4096 { return .None }
+                    .Some(TransferGeometry { triangles: triangles, positions: positions })
+                }
+                _ => .None,
+            }
+            let plan = match try transfer_plan(req.source, req.target, req.size, req.padding, geometry) {
+                .Ok(v) => v,
+                .Err(_) => return .None,
+            }
+            match try transfer(plan, req.data.view_of(), req.width, req.height, req.channels,
+                req.normal, req.direct_x, req.collar, req.background) {
+                .Ok(out) => .Some(std.json.encode(out)),
+                .Err(_) => .None,
+            }
+        }
+        _ => .None,
+    }
+}

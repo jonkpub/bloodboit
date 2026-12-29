@@ -1,0 +1,161 @@
+// Port of src/body/index.js
+// Port of src/body/pose-data.js
+// Port of src/body/regions.js
+// Port of src/body/rig.js
+namespace humanoit.bodysolver
+
+priv fn request_bytes(text: str) -> Vec<u8> {
+    std.bytes.of_str(text)
+}
+
+test "request: pose angles positive example and rejection" {
+    let bytes = request_bytes("{\"name\":\"a\"}")
+    let .Some(text) = request("pose.angles", bytes) else { assert false; return }
+    let values = std.json.decode<Vec<f64>>(text)?
+    assert values.len() == 9
+    assert values[0] == 0.01865 && values[5] == -0.38643
+    assert request("pose.angles", request_bytes("{\"name\":\"missing\"}")).is_none()
+    assert request("pose.angles", request_bytes("{")).is_none()
+    assert request("unknown.operation", request_bytes("{}")).is_none()
+    let .Some(list) = request("pose.list", request_bytes("{}")) else { assert false; return }
+    let names = std.json.decode<Vec<str>>(list)?
+    assert names.len() == 13 && names[0] == "a" && names[12] == "soft"
+}
+
+test "request: regions masks and landmarks round trip" {
+    let weights = Vec.filled<f32>(16, 0.0)
+    let joint_ids = Vec.filled<u8>(16, 0)
+    weights[0] = 1.0; joint_ids[0] = 45
+    weights[8] = 1.0; joint_ids[8] = 3
+    let input = RegionMasksInput {
+        base: [38.0, 123.0, -2.0, 12.0, 50.0, 2.0],
+        weights,
+        joint_ids,
+        base_index: [0, 1],
+    }
+    let encoded = std.json.encode(input)
+    let .Some(text) = request("regions.masks", request_bytes(encoded)) else { assert false; return }
+    let set = std.json.decode<RegionSet>(text)?
+    assert set.map.arms.len() == 2 && set.map.arms[0] == 1.0
+    assert set.map.arms[1] == 0.0 && set.map.legs[1] == 1.0 && set.regions.legs.len() == 2
+    let lm_input = LandmarksInput { anchor: [0.0, 1.73, 0.02, 0.2, 1.46, -0.03] }
+    let .Some(lm_text) = request("regions.landmarks", request_bytes(std.json.encode(lm_input))) else {
+        assert false
+        return
+    }
+    let lm = std.json.decode<Landmarks>(lm_text)?
+    assert lm.crown == 0 && lm.left.shoulder == 1
+    let bad = RegionMasksInput {
+        base: [1.0, 2.0],
+        weights: [],
+        joint_ids: [],
+        base_index: [],
+    }
+    assert request("regions.masks", request_bytes(std.json.encode(bad))).is_none()
+}
+
+test "request: index geometry and coefficient operations" {
+    let normal_input = NormalsInput {
+        v: [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+        tri: [0, 1, 2],
+    }
+    let .Some(text) = request("index.normals", request_bytes(std.json.encode(normal_input))) else {
+        assert false
+        return
+    }
+    let normals = std.json.decode<Vec<f32>>(text)?
+    assert normals.len() == 9 && normals[2] == 1.0
+    let bad_normal = NormalsInput {
+        v: [0.0, 0.0, 0.0],
+        tri: [0, 1, 2],
+    }
+    assert request("index.normals", request_bytes(std.json.encode(bad_normal))).is_none()
+    let expand_input = ExpandInput {
+        src: [1.0, 2.0, 3.0, 4.0, 5.0, 6.0],
+        indices: [1, 0],
+        scale: 2.0,
+        dy: 1.0,
+    }
+    let .Some(expanded_text) = request("index.expand", request_bytes(std.json.encode(expand_input))) else {
+        assert false
+        return
+    }
+    let expanded = std.json.decode<Vec<f32>>(expanded_text)?
+    assert expanded.len() == 6 && expanded[0] == 8.0 && expanded[1] == 11.0 && expanded[3] == 2.0
+    let bounds_input = BoundsInput {
+        v: [0.0, 2.0, 0.0, 1.0, 5.0, 1.0],
+        crown_only: false,
+        base: .None,
+    }
+    let .Some(bounds_text) = request("index.bounds", request_bytes(std.json.encode(bounds_input))) else {
+        assert false
+        return
+    }
+    let bounds = std.json.decode<Vec<f64>>(bounds_text)?
+    assert bounds.view_of() == [2.0, 5.0]
+    let good_coeff = CoeffInput {
+        values: Vec.filled<f64>(45, 0.0),
+        length: 45,
+        name: "identity",
+        partial: false,
+    }
+    assert request("index.check_coefficients", request_bytes(std.json.encode(good_coeff))) == .Some("true")
+    let bad_coeff = CoeffInput {
+        values: [0.0],
+        length: 45,
+        name: "identity",
+        partial: false,
+    }
+    assert request("index.check_coefficients", request_bytes(std.json.encode(bad_coeff))).is_none()
+}
+
+test "request: rig blend and body evaluation through typed JSON" {
+    let identity = Vec.filled<f32>(45, 0.0)
+    identity[0] = 0.5
+    let expr = Vec.filled<f64>(72, 0.0)
+    expr[0] = 0.25
+    let blend_input2 = RigBlendInput {
+        data: rig_fixture_data(),
+        identity,
+        expression: .Some(expr),
+    }
+    let .Some(blend_text) = request("rig.blend", request_bytes(std.json.encode(blend_input2))) else {
+        assert false
+        return
+    }
+    let shape = std.json.decode<Vec<f32>>(blend_text)?
+    assert shape.len() == 6 && shape[0] == 17.0 && shape[1] == -2.5
+    let bad_blend = RigBlendInput {
+        data: rig_fixture_data(),
+        identity: [0.0],
+        expression: .None,
+    }
+    assert request("rig.blend", request_bytes(std.json.encode(bad_blend))).is_none()
+}
+
+test "request: body evaluation through typed JSON" {
+    assert valid_archive(index_fixture_data())
+    let eval_input = BodyEvalInput { data: index_fixture_data() }
+    let eval_bytes = request_bytes(std.json.encode(eval_input))
+    let decoded = std.json.decode_bytes<BodyEvalInput>(eval_bytes)?
+    assert valid_archive(decoded.data)
+    let .Some(eval_text) = request("body.evaluate", eval_bytes) else {
+        assert false
+        return
+    }
+    let output = std.json.decode<BodyEvalOutput>(eval_text)?
+    assert output.result.positions.len() == 15
+    assert (output.result.positions[1].to_f64() - 1.73).abs() < 1e-4
+    assert (output.result.identity[0].to_f64() + 0.1).abs() < 1e-6
+    let raw_input = BodyRawInput { data: index_fixture_data() }
+    let .Some(raw_text) = request("body.evaluate_raw", request_bytes(std.json.encode(raw_input))) else {
+        assert false
+        return
+    }
+    let raw = std.json.decode<BodyResultBuffers>(raw_text)?
+    assert (raw.positions[0].to_f64() - 0.1).abs() < 1e-5
+    let mut_bad_data = index_fixture_data()
+    mut_bad_data.base_index[0] = 99
+    let bad_eval = BodyEvalInput { data: mut_bad_data }
+    assert request("body.evaluate", request_bytes(std.json.encode(bad_eval))).is_none()
+}

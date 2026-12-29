@@ -1,0 +1,171 @@
+// Port of src/epic/refine.js
+namespace humanoit.epicshape
+
+@derive(std.Json, Copy)
+pub struct ArmDetail {
+    pub forearm_profile: f64 = 0.0
+    pub arm_profile: f64 = 0.0
+    pub arm_cap: f64 = 0.0
+    pub wrist_taper: f64 = 0.0
+    pub forearm_taper: f64 = 0.0
+}
+
+pub struct RefineData {
+    pub joint_names: Vec<str>
+    pub anchor: Vec<f64>
+    pub vertex_count: u64
+    pub bicep: Vec<f64>
+    pub elbow: Vec<f64>
+    pub forearm: Vec<f64>
+    pub wrist: Vec<f64>
+}
+
+@derive(Copy)
+struct SectionAxis {
+    sx: f64
+    sy: f64
+    sz: f64
+    ux: f64
+    uy: f64
+    uz: f64
+    len: f64
+    ax: f64
+    ay: f64
+    bx: f64
+    by: f64
+    bz: f64
+}
+
+priv fn refine_truthy(v: f64) -> bool {
+    v != 0.0 && !std.f64.is_nan(v)
+}
+
+priv fn refine_index_of(names: [str], wanted: str) -> Option<u64> {
+    for i in 0..names.len() {
+        if names[i] == wanted { return .Some(i) }
+    }
+    .None
+}
+
+priv fn ref_safe(xs: [f64], i: u64) -> f64 {
+    if i < xs.len() { xs[i] } else { 0.0 }
+}
+
+priv fn section_axis(base: [f64], start_idx: u64, end_idx: u64) -> Option<SectionAxis> {
+    let s = 3 * start_idx
+    let e = 3 * end_idx
+    if s + 2 >= base.len() || e + 2 >= base.len() { return .None }
+    let dx = base[e] - base[s]
+    let dy = base[e + 1] - base[s + 1]
+    let dz = base[e + 2] - base[s + 2]
+    let len = std.f64.hypot(std.f64.hypot(dx, dy), dz)
+    let ux = dx / len
+    let uy = dy / len
+    let uz = dz / len
+    let q = std.f64.hypot(ux, uy)
+    let ax = -uy / q
+    let ay = ux / q
+    let bx = -uz * ay
+    let by = uz * ax
+    let bz = ux * ay - uy * ax
+    .Some(SectionAxis { sx: base[s], sy: base[s + 1], sz: base[s + 2], ux, uy, uz, len, ax, ay, bx, by, bz })
+}
+
+priv fn cap_profile(value: f64, t: f64) -> f64 {
+    value * 0.01 * epicshape_smooth(-0.1, 0.19, t) * epicshape_smooth(0.53, 0.32, t)
+}
+
+priv fn taper_profile(wrist: f64, forearm: f64, t: f64) -> f64 {
+    0.01 * (wrist * epicshape_smooth(0.71, 0.99, t) * epicshape_smooth(1.26, 1.02, t) +
+        forearm * epicshape_smooth(0.19, 0.47, t) * epicshape_smooth(0.71, 0.49, t))
+}
+
+priv fn section_warp(axis: SectionAxis, upper: bool, has_cap: bool, cap: f64,
+                     has_taper: bool, wrist: f64, forearm: f64,
+                     mut pos: [f64], i: u64, x: f64, y: f64, z: f64,
+                     strength: f64, gain: f64) {
+    let vx = x - axis.sx
+    let vy = y - axis.sy
+    let vz = z - axis.sz
+    let t = (vx * axis.ux + vy * axis.uy + vz * axis.uz) / axis.len
+    let mask = if upper {
+        epicshape_smooth(-0.19, 0.27, t) * epicshape_smooth(1.06, 0.78, t)
+    } else {
+        epicshape_smooth(-0.2, 0.21, t) * epicshape_smooth(0.98, 0.43, t)
+    }
+    let local = if has_taper {
+        taper_profile(wrist, forearm, t)
+    } else if has_cap {
+        cap_profile(cap, t)
+    } else {
+        0.0
+    }
+    if mask == 0.0 && local == 0.0 { return }
+    let a = (vx * axis.ax + vy * axis.ay) * (0.18 * strength * mask + local * gain)
+    let b = (vx * axis.bx + vy * axis.by + vz * axis.bz) * (-0.072 * strength * mask)
+    pos[i] = epicshape_f32(pos[i] + a * axis.ax + b * axis.bx)
+    pos[i + 1] = epicshape_f32(pos[i + 1] + a * axis.ay + b * axis.by)
+    pos[i + 2] = epicshape_f32(pos[i + 2] + b * axis.bz)
+}
+
+pub fn arm_sections(data: RefineData, rest_joints: [f64], detail: ArmDetail,
+                    mut positions: [f64], mut joints: [f64]) {
+    let fore = detail.forearm_profile * 0.01
+    let upper = detail.arm_profile * 0.01
+    let arm_cap = detail.arm_cap
+    let wrist_taper = detail.wrist_taper
+    let forearm_taper = detail.forearm_taper
+    if !refine_truthy(fore) && !refine_truthy(upper) && !refine_truthy(arm_cap) &&
+        !refine_truthy(wrist_taper) && !refine_truthy(forearm_taper) {
+        return
+    }
+    let has_cap = refine_truthy(arm_cap)
+    let has_taper = refine_truthy(wrist_taper) || refine_truthy(forearm_taper)
+    for side_sign in [1.0f64, -1.0] {
+        let sign = if side_sign == 1.0 { "_l" } else { "_r" }
+        let e_idx = refine_index_of(data.joint_names, "lowerarm$sign")
+        let w_idx = refine_index_of(data.joint_names, "hand$sign")
+        let u_idx = refine_index_of(data.joint_names, "upperarm$sign")
+        let .Some(ej) = e_idx else { continue }
+        let .Some(wj) = w_idx else { continue }
+        let .Some(uj) = u_idx else { continue }
+        let e = 3 * ej
+        let u = 3 * uj
+        let .Some(forearm_axis) = section_axis(rest_joints, ej, wj) else { continue }
+        let .Some(arm_axis) = section_axis(rest_joints, uj, ej) else { continue }
+        let v: u64 = 0
+        while v < data.vertex_count {
+            let i = 3 * v
+            if i + 1 >= data.anchor.len() || i + 2 >= positions.len() { v += 1; continue }
+            if data.anchor[i] * side_sign < 0.138 || data.anchor[i + 1] < 0.901 { v += 1; continue }
+            let sum = ref_safe(data.bicep, v) + ref_safe(data.elbow, v) +
+                ref_safe(data.forearm, v) + ref_safe(data.wrist, v)
+            let gain = if sum.is_nan() { sum } else if sum < 1.0 { sum } else { 1.0 }
+            if gain > 0.0 {
+                let x = positions[i]
+                let y = positions[i + 1]
+                let z = positions[i + 2]
+                section_warp(arm_axis, true, has_cap, arm_cap, false, 0.0, 0.0,
+                    mut positions, i, x, y, z, upper * gain, gain)
+                section_warp(forearm_axis, false, false, 0.0, has_taper, wrist_taper, forearm_taper,
+                    mut positions, i, x, y, z, fore * gain, gain)
+            }
+            v += 1
+        }
+        for j in 0..data.joint_names.len() {
+            let key = data.joint_names[j]
+            if !key.ends_with(sign) { continue }
+            if !(key.starts_with("lowerarm_") || key.starts_with("upperarm_") || key.starts_with("wrist_")) { continue }
+            if 3 * j == e || 3 * j == u { continue }
+            let off = 3 * j
+            if off + 2 >= joints.len() { continue }
+            let x = joints[off]
+            let y = joints[off + 1]
+            let z = joints[off + 2]
+            section_warp(arm_axis, true, has_cap, arm_cap, false, 0.0, 0.0,
+                mut joints, off, x, y, z, upper, 1.0)
+            section_warp(forearm_axis, false, false, 0.0, has_taper, wrist_taper, forearm_taper,
+                mut joints, off, x, y, z, fore, 1.0)
+        }
+    }
+}

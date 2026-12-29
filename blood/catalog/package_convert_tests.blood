@@ -1,0 +1,229 @@
+// Port of services/package-convert.mjs
+namespace humanoit.catalog
+
+priv fn pct_u16(bytes: [u8], at: u64) -> u64 {
+    bytes[at].to_u64() + bytes[at + 1].to_u64() * 256
+}
+
+priv fn pct_u32(bytes: [u8], at: u64) -> u64 {
+    bytes[at].to_u64() + bytes[at + 1].to_u64() * 256 +
+        bytes[at + 2].to_u64() * 65536 + bytes[at + 3].to_u64() * 16777216
+}
+
+priv fn pct_sclera(side: f64) -> ObjSurface {
+    let vertices: Vec<Vertex> = []
+    if side > 0.0 {
+        vertices = [
+            Vertex { x: 11.0, y: 0.0, z: 0.0 }, Vertex { x: 10.0, y: 1.0, z: 0.0 },
+            Vertex { x: 10.0, y: 0.0, z: 1.0 }, Vertex { x: 10.0, y: -1.0, z: 0.0 },
+            Vertex { x: 10.0, y: 0.0, z: -1.0 },
+        ]
+    } else {
+        vertices = [
+            Vertex { x: -11.0, y: 0.0, z: 0.0 }, Vertex { x: -10.0, y: 1.0, z: 0.0 },
+            Vertex { x: -10.0, y: 0.0, z: 1.0 }, Vertex { x: -10.0, y: -1.0, z: 0.0 },
+            Vertex { x: -10.0, y: 0.0, z: -1.0 },
+        ]
+    }
+    ObjSurface { name: "sclera", vertices, indices: [] }
+}
+
+priv fn pct_triangle(name: str, offset_x: f64) -> ObjSurface {
+    ObjSurface {
+        name: name.clone(),
+        vertices: [
+            Vertex { x: offset_x, y: 0.0, z: 0.0 },
+            Vertex { x: offset_x, y: 1.0, z: 0.0 },
+            Vertex { x: offset_x, y: 0.0, z: 1.0 },
+        ],
+        indices: [0, 1, 2],
+    }
+}
+
+test "OBJ parsing, surface specs and range ZIP decoding validate data" {
+    let obj = std.bytes.of_str("v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1/1/1 2/2/2 3/3/3\n")
+    let sha = sha256_hex(obj.clone())
+    let surface = parse_obj_surface("test", obj.clone(), sha, "FJ1")?
+    assert surface.vertices.len() == 3 && surface.indices == [0, 1, 2]
+    assert surface.vertices[1].x == 1.0 && surface.vertices[2].y == 1.0
+    let bad_text = std.bytes.of_str("v 0 0 0\nf 1/1/1 2/2/2 2/3/3\n")
+    let bad_ok = try_failed_surface("test", bad_text, sha256_hex(bad_text.clone()))
+    assert bad_ok
+    let quad = std.bytes.of_str("v 0 0 0\nf 1 1 1 1\n")
+    let quad_ok = try_failed_surface("test", quad, sha256_hex(quad))
+    assert quad_ok
+    let spec = SurfaceSpec { name: "test", id: "FJ1", offset: 100, size: 1, sha256: sha.clone() }
+    let local: Vec<VirtualBlob> = [VirtualBlob { name: "FJ1.obj", bytes: obj.clone() }]
+    let specs: Vec<SurfaceSpec> = [spec]
+    let read = read_surfaces_local(specs, local)
+    assert read.error.is_none() && read.surfaces.len() == 1
+    let missing = read_surfaces_local(specs, [])
+    assert missing.error is .Some(e) && error_text(e) == "Missing private file"
+    let wrong_spec: Vec<SurfaceSpec> = [SurfaceSpec { name: "test", id: "FJ1", offset: 0, size: 1, sha256: "a".repeat(64) }]
+    let wrong = read_surfaces_local(wrong_spec, [VirtualBlob { name: "FJ1.obj", bytes: obj.clone() }])
+    assert wrong.error.is_some()
+    let deflated = std.compress.deflate.deflate_level(obj.clone(), 6)
+    let zip_name = "isa_BP3D_4.0_obj_99/FJ1.obj"
+    let part = Vec.filled<u8>(deflated.len() + 181, 0)
+    part[0] = 0x50
+    part[1] = 0x4b
+    part[2] = 3
+    part[3] = 4
+    let name_len = zip_name.len()
+    part[26] = (name_len & 255).to_u8()
+    part[27] = ((name_len >> 8) & 255).to_u8()
+    let name_bytes = std.bytes.of_str(zip_name)
+    for i in 0..name_bytes.len() { part[30 + i] = name_bytes[i] }
+    for i in 0..deflated.len() { part[30 + name_len + i] = deflated[i] }
+    let range_spec = SurfaceSpec { name: "test", id: "FJ1", offset: 100, size: deflated.len(), sha256: sha.clone() }
+    let content_range = "bytes 100-${100 + deflated.len() + 180}/${ANATOMY_ARCHIVE_BYTES}"
+    let response = RangeResponse { status: 206, content_range: .Some(content_range.clone()), chunks: [part.clone()] }
+    let decoded = decode_surface_range(range_spec, response)
+    assert decoded.error.is_none() && decoded.surface is .Some(s) && s.indices == [0, 1, 2]
+    let wrong_status = decode_surface_range(range_spec, RangeResponse { status: 200, content_range: .Some(content_range.clone()), chunks: [part.clone()] })
+    assert try_failed_surface_outcome(wrong_status)
+    let wrong_range = decode_surface_range(range_spec, RangeResponse { status: 206, content_range: .Some("bytes 0-1/10"), chunks: [part.clone()] })
+    assert try_failed_surface_outcome(wrong_range)
+    let huge = part.clone()
+    huge.push(0)
+    let overflow = decode_surface_range(range_spec, RangeResponse { status: 206, content_range: .Some(content_range.clone()), chunks: [huge] })
+    assert try_failed_surface_outcome(overflow)
+    let incomplete = decode_surface_range(range_spec, RangeResponse { status: 206, content_range: .Some(content_range.clone()), chunks: [part[0..deflated.len()].to_vec()] })
+    assert try_failed_surface_outcome(incomplete)
+    let broken = part.clone()
+    broken[0] = 0
+    let bad_zip = decode_surface_range(range_spec, RangeResponse { status: 206, content_range: .Some(content_range), chunks: [broken] })
+    assert try_failed_surface_outcome(bad_zip)
+}
+
+priv fn try_failed_surface(name: str, bytes: Vec<u8>, sha: str) -> bool {
+    (try parse_obj_surface(name, bytes, sha, "FJ1")).is_err()
+}
+
+priv fn try_failed_surface_outcome(outcome: SurfaceOutcome) -> bool {
+    if outcome.surface is .None && outcome.error is .Some(_) { return true }
+    false
+}
+
+test "sphere fit and compact mesh match the algebraic and fetch remap" {
+    let left = pct_sclera(1.0)
+    let center = sphere_center(left.vertices, 1.0)
+    assert (center[0] - 10.0).abs() < 1.0e-9
+    assert center[1].abs() < 1.0e-9 && center[2].abs() < 1.0e-9
+    let right = pct_sclera(-1.0)
+    let rcenter = sphere_center(right.vertices, -1.0)
+    assert (rcenter[0] + 10.0).abs() < 1.0e-9
+    let compact_indices: Vec<u64> = [2, 0, 2, 1]
+    let compact = compact_mesh(compact_indices)
+    assert compact.count == 3 && compact.remap == [1, 2, 0] && compact.indices == [0, 1, 0, 2]
+    let sparse_indices: Vec<u64> = [5, 5, 0]
+    let sparse = compact_mesh(sparse_indices)
+    assert sparse.count == 2 && sparse.remap.len() == 6
+    assert sparse.remap[5] == 0 && sparse.remap[0] == 1 && sparse.remap[1] == 4294967295
+    assert sparse.indices == [0, 0, 1]
+}
+
+test "leg conversion emits LEG1 records with signed quantized coordinates" {
+    let surface = ObjSurface {
+        name: "test",
+        vertices: [
+            Vertex { x: 0.0, y: 0.0, z: 0.0 }, Vertex { x: 1.0, y: 0.0, z: 0.0 },
+            Vertex { x: 0.0, y: 1.0, z: 0.0 }, Vertex { x: 1.0, y: 0.0, z: 0.0 },
+        ],
+        indices: [0, 1, 2, 0, 3, 1],
+    }
+    let outcome = convert_leg_from_surfaces([surface])
+    assert outcome.error.is_none()
+    let .Some(deflated) = outcome.bytes else { fail NotFound {} }
+    let raw = std.compress.deflate.inflate_raw(deflated, 10_000)?
+    assert raw.len() == 41
+    assert std.text.from_utf8(raw[0..4].to_vec())? == "LEG1"
+    assert std.text.from_utf8(raw[4..8].to_vec())? == "test"
+    assert raw[8] == 0
+    assert pct_u32(raw, 9) == 3 && pct_u32(raw, 13) == 3
+    assert pct_u16(raw, 17) == 0 && pct_u16(raw, 19) == 0 && pct_u16(raw, 21) == 0
+    assert pct_u16(raw, 23) == 32 && pct_u16(raw, 25) == 0 && pct_u16(raw, 33) == 65504
+    assert pct_u16(raw, 35) == 0 && pct_u16(raw, 37) == 1 && pct_u16(raw, 39) == 2
+    let degenerate = ObjSurface { name: "x", vertices: [
+        Vertex { x: 0.0, y: 0.0, z: 0.0 }, Vertex { x: 1.0, y: 0.0, z: 0.0 },
+        Vertex { x: 0.0, y: 1.0, z: 0.0 }], indices: [0, 0, 0] }
+    let empty = convert_leg_from_surfaces([degenerate])
+    assert empty.error.is_some() && empty.bytes.is_none()
+    let too_large = ObjSurface { name: "x", vertices: [
+        Vertex { x: 2000.0, y: 0.0, z: 0.0 }, Vertex { x: 0.0, y: 1.0, z: 0.0 },
+        Vertex { x: 0.0, y: 0.0, z: 1.0 }], indices: [0, 1, 2] }
+    let range = convert_leg_from_surfaces([too_large])
+    assert range.error.is_some()
+}
+
+test "atlas conversion requires optimizer results and encodes compact records" {
+    let parts: Vec<ObjSurface> = [pct_sclera(1.0), pct_sclera(-1.0), pct_triangle("leftMaxilla", 11.0)]
+    let empty_meshes: Vec<SimplifiedMesh> = []
+    let outcome = convert_atlas_from_surfaces(parts, empty_meshes)
+    assert outcome.error.is_none() && outcome.bytes.is_some()
+    let .Some(json_text) = outcome.data_json else { fail NotFound {} }
+    let cursor = std.json.Cursor.new(json_text)
+    let first = cursor.next_doc()?
+    let .Some(node) = first else { fail NotFound {} }
+    let field = node.field("leftMaxilla")?
+    let count_cur = field.index(0)?
+    let count = count_cur.as_u64()?
+    assert count == 3
+    let b64_cur = field.index(1)?
+    let b64 = b64_cur.as_str()?
+    let decoded = std.enc.base64_decode_vec(std.bytes.of_str(b64), .Standard)?
+    let raw = std.compress.deflate.inflate_raw(decoded, 10_000)?
+    assert raw.len() == 24
+    assert pct_u16(raw, 0) == 2816 && pct_u16(raw, 2) == 0
+    assert pct_u16(raw, 18) == 0 && pct_u16(raw, 20) == 1 && pct_u16(raw, 22) == 2
+    let other: Vec<ObjSurface> = [pct_sclera(1.0), pct_sclera(-1.0), pct_triangle("test", 11.0)]
+    let missing = convert_atlas_from_surfaces(other, [])
+    let .Some(error) = missing.error else { fail NotFound {} }
+    assert error_text(error) == "Missing mesh optimizer result for test."
+    let test_indices: Vec<u64> = [0, 1, 2]
+    let simplified: Vec<SimplifiedMesh> = [SimplifiedMesh { name: "test", indices: test_indices }]
+    let with_mesh = convert_atlas_from_surfaces(other, simplified)
+    assert with_mesh.error.is_none() && with_mesh.bytes.is_some()
+    let far: Vec<ObjSurface> = [pct_sclera(1.0), pct_sclera(-1.0), pct_triangle("leftMaxilla", 1000.0)]
+    let too_far = convert_atlas_from_surfaces(far, [])
+    assert too_far.error is .Some(e) && error_text(e) == "Assertion failed."
+    let few_parts: Vec<ObjSurface> = [pct_sclera(1.0)]
+    let few = convert_atlas_from_surfaces(few_parts, [])
+    assert few.error is .Some(e) && error_text(e) == "Missing sclera surfaces."
+}
+
+test "surface readers check oversized face indices, invalid vertices and ZIP fields" {
+    let text = std.bytes.of_str("v 0 0 0\nf 10000000000000000000000 1 1\n")
+    assert try_failed_surface("test", text, sha256_hex(text))
+    let bad = std.bytes.of_str("v malformed 0 0\n")
+    assert try_failed_surface("test", bad, sha256_hex(bad))
+    let spec = SurfaceSpec { name: "test", id: "F", offset: 0, size: 1, sha256: "" }
+    let record = Vec.filled<u8>(182, 0)
+    record[0] = 80
+    record[1] = 75
+    record[2] = 3
+    record[3] = 4
+    record[26] = 255
+    record[27] = 255
+    let response = RangeResponse {
+        status: 206, content_range: .Some("bytes 0-181/${ANATOMY_ARCHIVE_BYTES}"), chunks: [record],
+    }
+    assert decode_surface_range(spec, response).error.is_some()
+    spec.offset = std.u64.MAX
+    assert decode_surface_range(spec, response).error.is_some()
+}
+
+test "direct conversion checks triangle and optimizer indices before building a remap" {
+    let leg = pct_triangle("test", 1.0)
+    leg.indices[2] = 3
+    assert convert_leg_from_surfaces([leg.clone()]).error.is_some()
+    leg.indices = [0, 1]
+    assert convert_leg_from_surfaces([leg.clone()]).error.is_some()
+    leg.indices = [0, 1, 2]
+    leg.vertices[0].y = std.f64.NAN
+    assert convert_leg_from_surfaces([leg]).error.is_some()
+    let parts: Vec<ObjSurface> = [pct_sclera(1.0), pct_sclera(-1.0), pct_triangle("test", 11.0)]
+    let mesh = SimplifiedMesh { name: "test", indices: [0, 1, std.u64.MAX] }
+    assert convert_atlas_from_surfaces(parts, [mesh]).error.is_some()
+    assert compact_mesh([std.u64.MAX]).indices.is_empty()
+}

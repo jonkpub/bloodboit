@@ -1,0 +1,144 @@
+// Port of src/motion/depth-tracker.js
+namespace humanoit.motioncapture
+
+priv fn dt_empty_scores() -> Map<str, f64> {
+    Map.new()
+}
+
+priv fn dt_bump(x: f64, y: f64, cu: f64, cv: f64, w: f64, h: f64) -> f64 {
+    let dx = (x - cu) / w
+    let dy = (y - cv) / h
+    let q = 1.0 - dx * dx - dy * dy
+    if q > 0.0 { q * q } else { 0.0 }
+}
+
+priv fn dt_raster(left: f64, right: f64, jaw: f64, seal: f64, smile: f64, brow: f64,
+    dx: f64, dy: f64, dz: f64, roll: f64) -> Vec<u16> {
+    let width = 112u64
+    let height = 128u64
+    let out = Vec.filled<u16>(width * height, 0)
+    let cr = roll.cos()
+    let sr = roll.sin()
+    for i in 0..(width * height) {
+        let col = (i % width).to_f64()
+        let row = (i / width).to_f64()
+        let u = col - 56.0 - dx
+        let v = row - 40.0 - dy
+        let x = cr * u - sr * v
+        let y = sr * u + cr * v
+        let depth = 500.0 + 0.006 * x * x + 0.001 * y * y -
+            21.0 * dt_bump(x, y, 0.0, 21.0, 10.0, 16.0) -
+            8.0 * dt_bump(x, y, 0.0, 59.0, 24.0, 7.0) -
+            left * 4.0 * dt_bump(x, y, 30.0, 0.0, 11.0, 5.0) -
+            right * 4.0 * dt_bump(x, y, -30.0, 0.0, 11.0, 5.0) +
+            jaw * 15.0 * dt_bump(x, y, 0.0, 65.0, 15.0, 10.0) -
+            seal * 4.0 * dt_bump(x, y, 0.0, 60.0, 17.0, 4.0) -
+            smile * 6.0 * (dt_bump(x, y, -21.0, 57.0, 8.0, 6.0) +
+                dt_bump(x, y, 21.0, 57.0, 8.0, 6.0)) -
+            brow * 3.0 * (dt_bump(x, y, -30.0, -19.0, 13.0, 6.0) +
+                dt_bump(x, y, 30.0, -19.0, 13.0, 6.0))
+        let value = ((depth + dz) * 10.0 + 0.5).floor()
+        out[i] = value.to_u64().to_u16()
+    }
+    out
+}
+
+priv fn dt_camera() -> DepthCamera {
+    DepthCamera {
+        width: 112, height: 128, fps: 30.0, count: 2,
+        fx: 500.0, fy: 500.0, cx: 56.0, cy: 64.0, mm_per_unit: 0.1,
+        anchors: .Some([
+            DepthAnchor { u: 36.0, v: 40.0 },
+            DepthAnchor { u: 76.0, v: 40.0 },
+            DepthAnchor { u: 56.0, v: 100.0 },
+        ]),
+        calibration: .Some(DepthCalibration {
+            neutral: .Some(0.0), blink: .Some(1.0), jaw_open: .Some(2.0),
+            mouth_close: .None, smile: .Some(3.0), brow_raise: .Some(4.0),
+        }),
+        missing: Vec.filled<u8>(2, 0),
+        samples: Vec.filled<u16>(2 * 112 * 128, 0),
+    }
+}
+
+@timeout(ms: 600000)
+test "calibrated raster tracks features independently through head translation" {
+    let meta = DepthSequenceMeta {
+        width: 112, height: 128, fps: 30.0,
+        intrinsics: DepthIntrinsics { fx: 500.0, fy: 500.0, cx: 56.0, cy: 64.0 },
+        mm_per_unit: 0.1,
+        frames: .Some([
+            .Some(dt_raster(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)),
+            .Some(dt_raster(1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)),
+            .Some(dt_raster(0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)),
+            .Some(dt_raster(0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0)),
+            .Some(dt_raster(0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0)),
+            .Some(dt_raster(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 2.0, -2.0, 3.0, 0.0)),
+            .Some(dt_raster(1.0, 0.0, 0.65, 0.0, 0.8, 0.5, 2.0, -2.0, 3.0, 0.0)),
+            .Some(dt_raster(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)),
+            .None,
+        ]),
+        anchors: .Some([
+            DepthAnchor { u: 36.0, v: 40.0 },
+            DepthAnchor { u: 76.0, v: 40.0 },
+            DepthAnchor { u: 56.0, v: 100.0 },
+        ]),
+        calibration: .Some(DepthCalibration {
+            neutral: .Some(0.0), blink: .Some(1.0), jaw_open: .Some(2.0),
+            mouth_close: .None, smile: .Some(3.0), brow_raise: .Some(4.0),
+        }),
+    }
+    let camera = depth_sequence(meta, .None)?
+    let tracker = depth_tracker(camera, DepthTrackerOptions { anchors: .None, calibration: .None })?
+    for i in 0..5 {
+        let s = tracker.sample(i)
+        assert s is .Some(still) && still.len() == 7
+    }
+    let still = match tracker.sample(5) { .Some(v) => v, .None => { assert false; dt_empty_scores() } }
+    for key in still.keys_view() {
+        assert (still.lookup(key) ?? 1.0).abs() < 0.05
+    }
+    let moved = match tracker.sample(6) { .Some(v) => v, .None => { assert false; dt_empty_scores() } }
+    let blink_left = moved.lookup("eyeBlinkLeft") ?? 0.0
+    let blink_right = moved.lookup("eyeBlinkRight") ?? 1.0
+    let jaw = moved.lookup("jawOpen") ?? 0.0
+    let smile_l = moved.lookup("mouthSmileLeft") ?? 0.0
+    let smile_r = moved.lookup("mouthSmileRight") ?? 0.0
+    let brow_l = moved.lookup("browOuterUpLeft") ?? 0.0
+    let brow_r = moved.lookup("browOuterUpRight") ?? 0.0
+    assert (blink_left - 1.0).abs() < 1e-4
+    assert blink_right < 1e-4
+    assert (jaw - 0.6348425868).abs() < 1e-4
+    assert (smile_l - 0.8551755314).abs() < 1e-4
+    assert (smile_r - 0.8779913914).abs() < 1e-4
+    assert (brow_l - 0.4522281297).abs() < 1e-4
+    assert (brow_r - 0.4938372362).abs() < 1e-4
+    let end = match tracker.sample(7) { .Some(v) => v, .None => { assert false; dt_empty_scores() } }
+    for key in end.keys_view() {
+        assert (end.lookup(key) ?? 1.0).abs() < 0.05
+    }
+    assert tracker.sample(8) is .None
+    assert tracker.sample(9) is .None
+}
+
+test "depth tracker rejects invalid anchors, calibration, coverage and neutral" {
+    let no_anchors = dt_camera()
+    let bad1 = try { let _ = depth_tracker(no_anchors, DepthTrackerOptions { anchors: .Some([]), calibration: .None })?; false } catch { err => { let _ = err; true } }
+    assert bad1
+    let empty_cal = dt_camera()
+    let bad2 = try { let _ = depth_tracker(empty_cal, DepthTrackerOptions { anchors: .None, calibration: .Some(DepthCalibration { neutral: .None, blink: .None, jaw_open: .None, mouth_close: .None, smile: .None, brow_raise: .None }) })?; false } catch { err => { let _ = err; true } }
+    assert bad2
+    let full = dt_camera()
+    full.calibration = .Some(DepthCalibration { neutral: .Some(0.0), blink: .Some(80.0), jaw_open: .None, mouth_close: .None, smile: .None, brow_raise: .None })
+    let bad3 = try { let _ = depth_tracker(full, DepthTrackerOptions { anchors: .None, calibration: .None })?; false } catch { err => { let _ = err; true } }
+    assert bad3
+    let no_frames = dt_camera()
+    no_frames.anchors = .Some([
+        DepthAnchor { u: 36.0, v: 40.0 },
+        DepthAnchor { u: 76.0, v: 40.0 },
+        DepthAnchor { u: 56.0, v: 100.0 },
+    ])
+    no_frames.calibration = .Some(DepthCalibration { neutral: .Some(0.0), blink: .Some(1.0), jaw_open: .None, mouth_close: .None, smile: .None, brow_raise: .None })
+    let bad4 = try { let _ = depth_tracker(no_frames, DepthTrackerOptions { anchors: .None, calibration: .None })?; false } catch { err => { let _ = err; true } }
+    assert bad4
+}

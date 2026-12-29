@@ -1,0 +1,337 @@
+// Port of src/state/normals.js
+namespace humanoit.normals
+
+pub const LOD_COUNTS: [u64; 4] = [54412, 13575, 4597, 1239]
+pub const DEFAULT_NORMAL_COUNTS: [u64; 3] = [13575, 4597, 1239]
+pub const NORMAL_TOPOLOGY_SHA: str = "3f49a9020fda5464d3e9b7cd4ef182cae376f2f93b9329e6121548b646118b23"
+pub const NORMAL_OUTPUT_FLOATS: u64 = 221469
+
+@derive(std.Json)
+pub struct NormalResponseLevel {
+    pub rest: Vec<f64> = []
+    pub stretch: Vec<f64> = []
+    pub loads: Vec<f64> = []
+    pub tests: Vec<u8> = []
+    pub strain: Vec<f32> = []
+}
+
+@derive(std.Json)
+pub struct NormalResponseData {
+    pub version: u32 = 0
+    pub levels: Vec<NormalResponseLevel> = []
+}
+
+@derive(std.Json)
+pub struct TransferArchive {
+    pub levels: Vec<TransferLevel> = []
+}
+
+@derive(std.Json)
+pub struct NormalTopology {
+    pub rows: Vec<Vec<u16>> = []
+}
+
+pub struct TopologyCache {
+    pub topology: Option<NormalTopology> = .None
+}
+
+@derive(std.Json)
+pub struct NormalArchiveRequest {
+    pub lod: u64 = 0
+    pub positions: Vec<f32> = []
+    pub faces: Vec<u16> = []
+}
+
+@derive(std.Json)
+pub struct NormalHostResult {
+    pub lod: u64 = 0
+    pub normals: Vec<f32> = []
+}
+
+pub struct NormalLayers {
+    pub normals: Vec<f32>
+    pub lods: Vec<u64>
+}
+
+priv struct ResponseLevel {
+    count: u64,
+    projection: ProjectionModel,
+    surface: AreaResult,
+}
+
+pub struct NormalResponse {
+    priv levels: Vec<ResponseLevel>,
+}
+
+pub struct BodyNormalsCache {
+    pub vertex_count: u64 = 0,
+    pub origin_mesh: Vec<f32> = [],
+    pub loaded: bool = false,
+    priv response: Option<NormalResponse> = .None,
+}
+
+pub struct CompatNormalsData {
+    pub faces: Vec<Vec<u16>> = []
+    pub archive: TransferArchive
+}
+
+pub struct ProfileNormalsInput {
+    pub version: Option<i64> = .None
+    pub response: Option<NormalResponseData> = .None
+    pub levels: Option<Vec<NormalLevel>> = .None
+    pub compat: Option<CompatNormalsData> = .None
+}
+
+pub fn fingerprint(data: [u8]) -> str {
+    std.enc.hex_32(std.crypto.sha256(data))
+}
+
+pub fn unpack_normals(bytes: [u8]) -> NormalTopology fails { NormalError } {
+    let data = std.compress.gzip.decompress(bytes, std.u64.MAX) catch {
+        std.compress.gzip.Error.BadMagic => fail NormalError.InvalidNormalTopology,
+        std.compress.gzip.Error.Corrupt => fail NormalError.InvalidNormalTopology,
+        std.compress.gzip.Error.Truncated => fail NormalError.InvalidNormalTopology,
+        std.compress.gzip.Error.ChecksumMismatch => fail NormalError.InvalidNormalTopology,
+        std.compress.gzip.Error.OutputTooLarge => fail NormalError.InvalidNormalTopology,
+    }
+    if fingerprint(data) != NORMAL_TOPOLOGY_SHA { fail NormalError.InvalidNormalTopology }
+    let rows: Vec<Vec<u16>> = []
+    rows.push([])
+    let p: u64 = 0
+    let len = data.len()
+    while p < len {
+        if p + 4 > len { fail NormalError.InvalidNormalTopology }
+        let n = std.bytes.load_u32_le(data, p).to_u64()
+        p += 4
+        if n > (len - p) / 2 { fail NormalError.InvalidNormalTopology }
+        let row = Vec.filled<u16>(n, 0)
+        let i: u64 = 0
+        while i < n {
+            let lo = data[p + 2 * i].to_u16()
+            let hi = data[p + 2 * i + 1].to_u16()
+            row[i] = lo | (hi << 8)
+            i += 1
+        }
+        p += 2 * n
+        rows.push(row)
+    }
+    NormalTopology { rows }
+}
+
+// Host boundary: the caller loads epic/state-lods.bin and passes its bytes.
+pub fn topology_from_runtime(bytes: [u8]) -> NormalTopology fails { NormalError } {
+    unpack_normals(bytes)?
+}
+
+// Equivalent to the pending promise: a failed load is retried, while a
+// successful result remains cached.
+pub fn TopologyCache.load(mut cache: TopologyCache, bytes: [u8]) -> NormalTopology fails { NormalError } {
+    if cache.topology is .Some(t) { return t.clone() }
+    let loaded = unpack_normals(bytes)?
+    cache.topology = .Some(loaded.clone())
+    loaded
+}
+
+pub fn fit_normal_response(body: CalibrationBody, data: NormalResponseData,
+                           counts: [u64; 3]) -> NormalResponse fails { NormalError } {
+    let valid = data.version == 3 && data.levels.len() == 3 &&
+        counts[0] >= 4 && counts[0] <= 65535 &&
+        counts[1] >= 4 && counts[1] <= 65535 &&
+        counts[2] >= 4 && counts[2] <= 65535
+    if !valid { fail NormalError.InvalidNormalCalibration }
+    let bind = centered_bind(body)?
+    let fit = fit_projection(bind)
+    let levels: Vec<ResponseLevel> = []
+    let i: u64 = 0
+    while i < 3 {
+        let level = data.levels[i]
+        let count = counts[i]
+        let projection = fit.fit_level(level.rest, level.stretch, level.loads, count)?
+        let surface = fit_areas(level.rest, level.strain, level.tests, count)?
+        levels.push(ResponseLevel { count, projection, surface })
+        i += 1
+    }
+    NormalResponse { levels }
+}
+
+pub fn fit_normal_response_default(body: CalibrationBody, data: NormalResponseData) -> NormalResponse fails { NormalError } {
+    fit_normal_response(body, data, DEFAULT_NORMAL_COUNTS)?
+}
+
+pub fn NormalResponse.predict(response: NormalResponse, level: u64, source: [f32]) -> Vec<f32> fails { NormalError } {
+    if level >= response.levels.len() { fail NormalError.InvalidNormalLayerCount }
+    let entry = response.levels[level]
+    let projected = entry.projection.project(source)?
+    let rings = NormalLevel { sizes: entry.surface.sizes.clone(), neighbors: entry.surface.neighbors.clone() }
+    sample_areas_unit(rings, projected, entry.count)?
+}
+
+pub fn body_centimeter_positions(positions: [f32]) -> Vec<f32> {
+    let out = Vec.filled<f32>(positions.len(), 0.0)
+    let i: u64 = 0
+    while i < positions.len() {
+        out[i] = (positions[i].to_f64() * 100.0).to_f32()
+        i += 1
+    }
+    out
+}
+
+pub fn assemble_normal_layers(layers: [Vec<f32>]) -> NormalLayers fails { NormalError } {
+    if layers.len() != 4 { fail NormalError.InvalidNormalLayerCount }
+    let out = Vec.filled<f32>(NORMAL_OUTPUT_FLOATS, 0.0)
+    let k: u64 = 0
+    for layer in layers {
+        if layer.len() > out.len() - k { fail NormalError.NormalLayerOverflow }
+        let j: u64 = 0
+        while j < layer.len() {
+            out[k + j] = layer[j]
+            j += 1
+        }
+        k += layer.len()
+    }
+    let lods: Vec<u64> = [54412, 13575, 4597, 1239]
+    NormalLayers { normals: out, lods }
+}
+
+pub fn evaluate_fitted_body_normals(response: NormalResponse, positions: [f32],
+                                     lod0_layer: [f32]) -> NormalLayers fails { NormalError } {
+    let cm = body_centimeter_positions(positions)
+    let layers: Vec<Vec<f32>> = [lod0_layer.to_vec()]
+    let lod: u64 = 1
+    while lod <= 3 {
+        layers.push(response.predict(lod - 1, cm)?)
+        lod += 1
+    }
+    assemble_normal_layers(layers)?
+}
+
+pub fn fitted_body_normals(mut cache: BodyNormalsCache, body: CalibrationBody,
+                           positions: [f32], data: NormalResponseData,
+                           lod0_layer: [f32]) -> NormalLayers fails { NormalError } {
+    let mut_reuse = cache.loaded && cache.vertex_count == body.vertex_count &&
+        cache.origin_mesh.len() == body.origin_mesh.len()
+    if mut_reuse {
+        let i: u64 = 0
+        while i < body.origin_mesh.len() {
+            if cache.origin_mesh[i] != body.origin_mesh[i] { mut_reuse = false }
+            i += 1
+        }
+    }
+    if !mut_reuse {
+        let response = fit_normal_response_default(body, data)?
+        cache.vertex_count = body.vertex_count
+        cache.origin_mesh = body.origin_mesh.clone()
+        cache.response = .Some(response)
+        cache.loaded = true
+    }
+    if cache.response is .Some(response) {
+        evaluate_fitted_body_normals(response, positions, lod0_layer)?
+    } else {
+        fail NormalError.InvalidNormalCalibration
+    }
+}
+
+pub fn installed_normal_requests(positions: [f32], topology: NormalTopology,
+                                 archive: TransferArchive) -> Vec<NormalArchiveRequest> fails { NormalError } {
+    let cm = body_centimeter_positions(positions)
+    let requests: Vec<NormalArchiveRequest> = []
+    requests.push(NormalArchiveRequest { lod: 0, positions: cm.clone(), faces: [] })
+    let lod: u64 = 1
+    while lod <= 3 {
+        if lod - 1 >= archive.levels.len() { fail NormalError.DriverTriangleCollapsed }
+        let level = archive.levels[lod - 1]
+        let moved = transfer_frames(level.ids, level.w, level.delta, cm)?
+        let faces = if lod < topology.rows.len() { topology.rows[lod].clone() } else { [] }
+        requests.push(NormalArchiveRequest { lod, positions: moved, faces })
+        lod += 1
+    }
+    requests
+}
+
+pub fn evaluate_installed_normals(results: [NormalHostResult]) -> NormalLayers fails { NormalError } {
+    let layers: Vec<Vec<f32>> = [[], [], [], []]
+    let seen: Vec<bool> = [false, false, false, false]
+    for result in results {
+        if result.lod >= 4 { fail NormalError.InvalidNormalLayerCount }
+        layers[result.lod] = result.normals.clone()
+        seen[result.lod] = true
+    }
+    let i: u64 = 0
+    while i < 4 {
+        if !seen[i] { fail NormalError.InvalidNormalLayerCount }
+        i += 1
+    }
+    assemble_normal_layers(layers)?
+}
+
+pub fn found_lod0(results: [NormalHostResult]) -> Vec<f32> fails { NormalError } {
+    for result in results {
+        if result.lod == 0 { return result.normals.clone() }
+    }
+    fail NormalError.InvalidNormalLayerCount
+}
+
+pub fn profile_v2_normals(positions: [f32], levels: Vec<NormalLevel>,
+                           lod0_layer: [f32]) -> NormalLayers fails { NormalError } {
+    if levels.len() != 3 { fail NormalError.InvalidStateNormalLevels }
+    let cm = body_centimeter_positions(positions)
+    let layers: Vec<Vec<f32>> = [lod0_layer.to_vec()]
+    let lod: u64 = 1
+    while lod <= 3 {
+        layers.push(stencil_normals(levels[lod - 1].clone(), cm, LOD_COUNTS[lod])?)
+        lod += 1
+    }
+    assemble_normal_layers(layers)?
+}
+
+pub fn profile_v1_requests(positions: [f32], compat: CompatNormalsData) -> Vec<NormalArchiveRequest> fails { NormalError } {
+    let cm = body_centimeter_positions(positions)
+    let requests: Vec<NormalArchiveRequest> = []
+    requests.push(NormalArchiveRequest { lod: 0, positions: cm.clone(), faces: [] })
+    let lod: u64 = 1
+    while lod <= 3 {
+        if lod - 1 >= compat.archive.levels.len() { fail NormalError.DriverTriangleCollapsed }
+        let level = compat.archive.levels[lod - 1]
+        let moved = transfer_frames(level.ids, level.w, level.delta, cm)?
+        let faces = if lod < compat.faces.len() { compat.faces[lod].clone() } else { [] }
+        requests.push(NormalArchiveRequest { lod, positions: moved, faces })
+        lod += 1
+    }
+    requests
+}
+
+pub fn profile_v1_normals(positions: [f32], compat: CompatNormalsData,
+                          results: [NormalHostResult]) -> NormalLayers fails { NormalError } {
+    let _ = profile_v1_requests(positions, compat)?
+    evaluate_installed_normals(results)?
+}
+
+pub fn body_normals_runtime(positions: [f32], topology: NormalTopology,
+                            archive: TransferArchive, results: [NormalHostResult]) -> NormalLayers fails { NormalError } {
+    let _ = installed_normal_requests(positions, topology, archive)?
+    evaluate_installed_normals(results)?
+}
+
+pub fn body_normals_profile(mut cache: BodyNormalsCache, body: CalibrationBody,
+                            positions: [f32], pin_version: Option<i64>,
+                            data: ProfileNormalsInput, host_results: Vec<NormalHostResult>) -> NormalLayers fails { NormalError } {
+    if pin_version == .Some(3) && data.version != .Some(3) {
+        fail NormalError.InvalidStateNormalFormat
+    }
+    if data.version == .Some(3) {
+        let .Some(response_data) = data.response else { fail NormalError.InvalidNormalCalibration }
+        let lod0 = found_lod0(host_results)?
+        return fitted_body_normals(mut cache, body, positions, response_data, lod0)?
+    }
+    if data.version == .Some(2) {
+        let .Some(levels) = data.levels else { fail NormalError.InvalidStateNormalLevels }
+        if levels.len() != 3 { fail NormalError.InvalidStateNormalLevels }
+        let lod0 = found_lod0(host_results)?
+        return profile_v2_normals(positions, levels, lod0)?
+    }
+    if data.version != .Some(1) && data.version != .None {
+        fail NormalError.InvalidStateNormalFormat
+    }
+    let .Some(compat) = data.compat else { fail NormalError.InvalidNormalTopology }
+    profile_v1_normals(positions, compat, host_results)?
+}

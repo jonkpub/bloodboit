@@ -1,3 +1,4 @@
+import {request as decide} from '../../blood.js'
 import {requiresUpdate} from './companion-compatibility.js'
 import {supportsPackageRoute} from '../../../services/package-catalog.mjs'
 import {companionCommand} from './install-command.js'
@@ -21,27 +22,19 @@ const features={
   lips:['Lip texture generation','Companion uses your local settings. Generating a texture sends the chart to Google and can incur charges.'],
   mcp:['AI assistant (MCP)','Companion includes the local MCP server and its guide. You choose which assistant can control this tab.']
 }
-const routes={
-  cloth:['/api/clothing/bake'],garment:['/api/clothing/nedo/garment'],voice:['/api/voice/bake'],
-  wizard:['/api/humanoit/wizard/generate','/api/humanoit/wizard/scan','/api/humanoit/wizard/poll'],
-  projects:['/api/humanoit/projects','/api/humanoit/projects/hairstyles'],
-  motion:['/motion-prompt/status','/motion-prompt/motions'],
-  keys:['/api/humanoit/keys'],lips:['/api/forma-lips/status','/api/forma-lips/height'],
-  hair:['/api/forma-hair/status','/api/forma-hair/concept','/api/forma-hair/shape','/api/forma-hair/poll',
-    '/api/forma-hair/safe-start','/api/forma-hair/safe-poll','/api/forma-hair/safe-setup']
-}
 const storageKey=key=>'humanoit.last-backend.'+key
 function lastBackend(key){
   try{
     const value=localStorage.getItem(storageKey(key))
-    if(['metal','cuda','cpu'].includes(value))return value
+    return decide('webcompanion.companion.last_backend',{stored:value}).backend
   }catch{}
   return null
 }
 
 async function installer(){
-  const os=navigator.userAgentData?.platform||navigator.platform
-  const platform=/mac/i.test(os)?'macos':/win/i.test(os)?'windows':/linux/i.test(os)?'linux':'unknown'
+  const {platform}=decide('webcompanion.companion.platform',{
+    user_agent_data:navigator.userAgentData?.platform,navigator_platform:navigator.platform,
+  })
   try{
     const response=await fetch('/companion/manifest.json',{cache:'no-store',redirect:'error',signal:AbortSignal.timeout(5000)})
     if(response.ok){
@@ -184,9 +177,9 @@ export function createConnection(){
     if(access.needed)return {}
     // Prompts are part of the connection answer. Older versions reject a
     // request that names them.
-    const asked=key==='motion'?'connection':key
     const previous=grant
-    const timeout=AbortSignal.timeout(previous&&!['packages','connection'].includes(asked)?45000:2500)
+    const {feature:asked,timeout_ms}=decide('webcompanion.companion.probe',{key,has_grant:!!previous})
+    const timeout=AbortSignal.timeout(timeout_ms)
     try{
       const result=await send('/v1/status?feature='+asked,previous?.token,{signal:AbortSignal.any([timeout,signal])})
       const data=result.ok?await result.json():null
@@ -343,10 +336,8 @@ export function createConnection(){
     return showUpdate(install,reason)
   }
   async function request(key,url,options={}){
-    let path=url.replace(/^\.\//,'/')
-    if(path==='/api/clothing/nedo/metal')path='/api/clothing/nedo/garment'
-    const supported=key==='packages'?supportsPackageRoute(path,services.packages):
-      routes[key]?.includes(key==='projects'?path.split('?')[0]:path)
+    const {path,allowed}=decide('webcompanion.companion.route',{key,url})
+    const supported=key==='packages'?supportsPackageRoute(path,services.packages):allowed
     if(!supported||!enabled(key))throw Error('Unavailable companion request.')
     const current=grant
     const signal=options.signal?AbortSignal.any([options.signal,session.signal]):session.signal

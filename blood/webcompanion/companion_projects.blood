@@ -1,0 +1,356 @@
+// Port of src/platform/web/companion-projects.js
+namespace humanoit.webcompanion
+
+// The same store interface as a browser folder. Companion owns the path and
+// serves one flat folder, only when HUMANOIT_PROJECTS is set on that computer.
+pub const PROJECTS_ROUTE: str = "/api/humanoit/projects"
+pub const HAIRSTYLES_ROUTE: str = "/api/humanoit/projects/hairstyles"
+pub const COMPANION_FOLDER: str = "Companion Projects"
+pub const PROJECT_LIMIT_BYTES: u64 = 256_000_000
+pub const PROJECT_DEFAULT_ERROR: str = "Companion could not access its Projects folder."
+pub const PROJECT_VERSION_ERROR: str = "Companion did not return a project version."
+pub const HAIRSTYLE_CHOICE_ERROR: str = "Choose a hairstyle from the Projects folder."
+pub const PROJECT_TOO_LARGE_ERROR: str = "Project exceeds the 256 MB limit."
+pub const HAIRSTYLE_TOO_LARGE_ERROR: str = "Hairstyle file too large."
+pub const HAIRSTYLE_THUMBNAIL_ERROR: str = "Invalid hairstyle thumbnail."
+pub const HAIRSTYLE_ARCHIVE_ERROR: str = "Invalid .hair archive."
+
+@derive(Eq)
+pub struct ProjectError {
+    pub status: Option<u16>
+    pub message: str
+}
+
+pub fn ProjectError.with_status(status: u16, message: str) -> ProjectError {
+    ProjectError { status: .Some(status), message: message.clone() }
+}
+
+pub fn ProjectError.plain(message: str) -> ProjectError {
+    ProjectError { status: .None, message: message.clone() }
+}
+
+@derive(Eq)
+pub struct HttpHeader {
+    pub name: str
+    pub value: str
+}
+
+pub struct ProjectRequest {
+    pub method: str
+    pub path: str
+    pub headers: Vec<HttpHeader>
+    // Only the host owns the bytes. Some(0) is an empty POST, None is a GET.
+    pub body_len: Option<u64>
+    pub has_signal: bool
+}
+
+@derive(Eq)
+pub struct ProjectFile {
+    pub version: str
+    pub updated: Option<f64>
+    pub byte_length: u64
+}
+
+pub struct MeshFile {
+    pub name: str
+    pub bytes: Vec<u8>
+}
+
+pub fn project_folder() -> str {
+    "${COMPANION_FOLDER}/"
+}
+
+pub fn encode_project_component(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        let keep = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') ||
+            (b >= '0' && b <= '9') || b == '-' || b == '_' || b == '.' ||
+            b == '!' || b == '~' || b == '*' || b == '\'' || b == '(' || b == ')'
+        if keep {
+            out.push_byte(b)
+        } else {
+            out.push_str("%")
+            out.push_byte(std.enc.hex_digit_upper(((b >> 4) & 15).to_u64()))
+            out.push_byte(std.enc.hex_digit_upper((b & 15).to_u64()))
+        }
+    }
+    out.to_str() ?? ""
+}
+
+pub fn project_named(file: str) -> str {
+    "?file=${encode_project_component(file)}"
+}
+
+pub fn build_project_request(
+    query: str,
+    body_len: Option<u64>,
+    version: Option<str>,
+    path: Option<str>,
+    has_signal: bool
+) -> ProjectRequest {
+    let base = match path {
+        .Some(override_path) => override_path
+        .None => PROJECTS_ROUTE
+    }
+    let headers: Vec<HttpHeader> = [
+        HttpHeader { name: "X-Humanoit", value: "projects" },
+    ]
+    let send_bytes = body_len.is_some()
+    if send_bytes {
+        headers.push(HttpHeader { name: "Content-Type", value: "application/octet-stream" })
+    }
+    match version {
+        .Some(value) => {
+            if !value.is_empty() {
+                headers.push(HttpHeader { name: "X-Project-Version", value: value.clone() })
+            }
+        }
+        .None => {}
+    }
+    let method = if send_bytes { "POST" } else { "GET" }
+    ProjectRequest {
+        method
+        path: "${base}${query}"
+        headers
+        body_len
+        has_signal
+    }
+}
+
+pub fn project_list_request() -> ProjectRequest {
+    build_project_request("", .None, .None, .None, false)
+}
+
+pub fn project_read_request(file: str, has_signal: bool) -> ProjectRequest {
+    build_project_request(project_named(file), .None, .None, .None, has_signal)
+}
+
+pub fn project_read_mesh_request(file: str, has_signal: bool) -> ProjectRequest {
+    build_project_request("${project_named(file)}&mesh=1", .None, .None, .None, has_signal)
+}
+
+pub fn project_save_request(
+    file: str,
+    byte_length: u64,
+    version: Option<str>,
+    has_signal: bool
+) -> ProjectRequest {
+    build_project_request(project_named(file), Option.Some(byte_length), version, .None, has_signal)
+}
+
+pub fn project_save_glb_request(
+    file: str,
+    byte_length: u64,
+    has_signal: bool
+) -> ProjectRequest {
+    build_project_request(project_named(file), Option.Some(byte_length), .None, .None, has_signal)
+}
+
+pub fn project_size_allowed(byte_length: u64) -> bool {
+    byte_length <= PROJECT_LIMIT_BYTES
+}
+
+pub fn project_save_checked(
+    file: str,
+    byte_length: u64,
+    version: Option<str>,
+    has_signal: bool
+) -> Result<ProjectRequest, ProjectError> {
+    if !project_size_allowed(byte_length) {
+        return .Err(ProjectError.with_status(413, PROJECT_TOO_LARGE_ERROR))
+    }
+    .Ok(project_save_request(file, byte_length, version, has_signal))
+}
+
+pub fn project_hairstyles_request() -> ProjectRequest {
+    build_project_request("", .None, .None, .Some(HAIRSTYLES_ROUTE), false)
+}
+
+pub fn project_headers_value(headers: [HttpHeader], name: str) -> Option<str> {
+    let wanted = name.ascii_lower_str()
+    for header in headers {
+        if header.name.ascii_lower_str() == wanted {
+            return .Some(header.value.clone())
+        }
+    }
+    .None
+}
+
+priv fn json_error_message(text: str) -> Option<str> fails { std.json.Bad } {
+    let cursor = std.json.Cursor.new(std.bytes.of_str(text))
+    let body = cursor.next_doc()? ?? return .None
+    if !(body.kind()? is .Object) { return .None }
+    let error = body.opt_field("error")? ?? return .None
+    if error.kind()? is .Str {
+        let message = error.as_str()?
+        if !message.is_empty() { return .Some(message.clone()) }
+    }
+    .None
+}
+
+pub fn project_response_error(status: u16, ok: bool, body_text: Option<str>) -> Option<ProjectError> {
+    if ok { return .None }
+    let parsed: Option<str> = match body_text {
+        .Some(text) => json_error_message(text) catch { std.json.Bad { .. } => Option.None }
+        .None => Option.None
+    }
+    let message = match parsed {
+        .Some(text) => text
+        .None => PROJECT_DEFAULT_ERROR.clone()
+    }
+    .Some(ProjectError.with_status(status, message))
+}
+
+pub fn project_updated_from_header(header: Option<str>) -> Option<f64> {
+    let .Some(raw) = header else { return .None }
+    let text = raw.trim()
+    if text.is_empty() { return .None }
+    if text.starts_with("0x") || text.starts_with("0X") {
+        let digits = text[2..text.len()]
+        if digits.is_empty() { return .None }
+        let value: u64 = 0
+        for c in digits.chars() {
+            let digit = if c >= '0' && c <= '9' { c - '0' }
+                else if c >= 'a' && c <= 'f' { c - 'a' + 10 }
+                else if c >= 'A' && c <= 'F' { c - 'A' + 10 }
+                else { return .None }
+            if value > (std.u64.MAX - digit.to_u64()) / 16 { return .None }
+            value = value * 16 + digit.to_u64()
+        }
+        if value == 0 { return .None }
+        return .Some(value.to_f64())
+    }
+    let value = std.num.parse_f64(text) ?? return .None
+    if !value.is_finite() || value == 0.0 { return .None }
+    .Some(value)
+}
+
+pub fn project_read_result(
+    version_header: Option<str>,
+    updated_header: Option<str>,
+    byte_length: u64
+) -> Result<ProjectFile, ProjectError> {
+    let version: str = match version_header {
+        .Some(v) => v.clone()
+        .None => return .Err(ProjectError.plain(PROJECT_VERSION_ERROR))
+    }
+    if version.is_empty() {
+        return .Err(ProjectError.plain(PROJECT_VERSION_ERROR))
+    }
+    let updated = project_updated_from_header(updated_header)
+    .Ok(ProjectFile { version, updated, byte_length })
+}
+
+pub fn project_mesh_file(file: str, move bytes: Vec<u8>) -> MeshFile {
+    MeshFile { name: file.clone(), bytes }
+}
+
+pub fn valid_hairstyle(file: str) -> bool {
+    humanoit.platform.valid_hairstyle(file)
+}
+
+pub fn hairstyle_byte_limit(preview: bool) -> u64 {
+    humanoit.platform.hairstyle_limit(preview)
+}
+
+pub fn hairstyle_bytes(
+    move bytes: Vec<u8>,
+    preview: bool
+) -> Result<Vec<u8>, ProjectError> {
+    humanoit.platform.check_hairstyle_header(bytes, bytes.len(), preview) catch {
+        problem => return .Err(ProjectError.with_status(problem.status.to_u16(), problem.message))
+    }
+    .Ok(bytes)
+}
+
+pub fn project_read_hairstyle_request(
+    file: str,
+    version: Option<str>,
+    thumbnail: bool,
+    has_signal: bool
+) -> Result<ProjectRequest, ProjectError> {
+    if !valid_hairstyle(file) {
+        return .Err(ProjectError.plain(HAIRSTYLE_CHOICE_ERROR))
+    }
+    let has_version = match version {
+        .Some(v) => !v.is_empty(),
+        .None => false,
+    }
+    if !has_version {
+        return .Err(ProjectError.plain(HAIRSTYLE_CHOICE_ERROR))
+    }
+    let suffix = if thumbnail { "&thumbnail=1" } else { "" }
+    let request = build_project_request(
+        "${project_named(file)}${suffix}",
+        .None,
+        version,
+        .Some(HAIRSTYLES_ROUTE),
+        has_signal
+    )
+    .Ok(request)
+}
+
+priv fn parse_projects_array(body: str) -> Option<Vec<str>> fails { std.json.Bad } {
+    let cursor = std.json.Cursor.new(std.bytes.of_str(body))
+    let document = cursor.next_doc()? ?? return .None
+    if !(document.kind()? is .Object) { return .None }
+    let rows = document.opt_field("projects")? ?? return .None
+    if !(rows.kind()? is .Array) { return .None }
+    let out: Vec<str> = []
+    let iter = rows
+    while iter.next_elem()? is .Some(row) {
+        out.push(std.text.from_utf8_lossy(row.raw()?))
+    }
+    .Some(out)
+}
+
+pub fn project_list_rows(body: str) -> Option<Vec<str>> {
+    parse_projects_array(body) catch { std.json.Bad { .. } => Option.None }
+}
+
+priv fn parse_hairstyles_array(body: str) -> Option<Vec<str>> fails { std.json.Bad } {
+    let cursor = std.json.Cursor.new(std.bytes.of_str(body))
+    let document = cursor.next_doc()? ?? return .None
+    if !(document.kind()? is .Object) { return .None }
+    let rows = document.opt_field("hairstyles")? ?? return .None
+    if !(rows.kind()? is .Array) { return .None }
+    let out: Vec<str> = []
+    let iter = rows
+    while iter.next_elem()? is .Some(row) {
+        out.push(std.text.from_utf8_lossy(row.raw()?))
+    }
+    .Some(out)
+}
+
+pub fn hairstyle_rows(body: str) -> Option<Vec<str>> {
+    parse_hairstyles_array(body) catch { std.json.Bad { .. } => Option.None }
+}
+
+priv fn inject_folder_id(row: str, folder_id: str) -> Option<str> fails { std.json.Bad } {
+    let cursor = std.json.Cursor.new(std.bytes.of_str(row))
+    let document = cursor.next_doc()? ?? return .None
+    if cursor.next_doc()?.is_some() || !(document.kind()? is .Object) { return .None }
+    let out = "{"
+    let first = true
+    let iter = document
+    while iter.next_field()? is .Some(field) {
+        let key = field.key_str()?
+        if key == "folderId" { continue }
+        if !first { out.push(",") }
+        first = false
+        out.push(std.json.encode(key))
+        out.push(":")
+        out.push(std.text.from_utf8_lossy(field.value.raw()?))
+    }
+    if !first { out.push(",") }
+    out.push(std.json.encode("folderId"))
+    out.push(":")
+    out.push(std.json.encode(folder_id))
+    out.push("}")
+    .Some(out)
+}
+
+pub fn hairstyle_row_with_folder(row: str, folder_id: str) -> Option<str> {
+    inject_folder_id(row, folder_id) catch { std.json.Bad { .. } => Option.None }
+}

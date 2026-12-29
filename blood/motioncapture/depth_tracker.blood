@@ -1,0 +1,487 @@
+// Port of src/motion/depth-tracker.js
+namespace humanoit.motioncapture
+
+@derive(Eq, Show)
+pub enum DepthTrackError {
+    Landmarks
+    BadNeutral
+    CalibrationFrame { label: str }
+    Align { label: str }
+    TooLittleDepth
+    TooLittleChange { label: str }
+    NoShapes
+}
+
+pub struct DepthTrackerOptions {
+    pub anchors: Option<Vec<DepthAnchor>>
+    pub calibration: Option<DepthCalibration>
+}
+
+pub struct DepthStablePoint {
+    pub x: f64
+    pub y: f64
+    pub z: f64
+    pub jacobian: Vec<f64>
+}
+
+pub struct DepthMovingPoint {
+    pub x: f64
+    pub y: f64
+    pub z: f64
+    pub cell: u64
+    pub eye: bool
+    pub brow: bool
+    pub mouth: bool
+    pub seal: bool
+    pub corner: bool
+    pub left_side: bool
+    pub neighbours: Vec<u64>
+}
+
+pub struct DepthReference {
+    pub stable: Vec<DepthStablePoint>
+    pub moving: Vec<DepthMovingPoint>
+    pub pivot: Vec<f64>
+    pub scale: f64
+}
+
+pub struct DepthShape {
+    pub name: str
+    pub delta: Vec<f32>
+    pub energy: f64
+}
+
+pub struct DepthTracker {
+    pub camera: DepthCamera
+    pub reference: DepthReference
+    pub shapes: Vec<DepthShape>
+    pub pose: Vec<f64>
+    pub raw: Vec<f32>
+    pub errors: Vec<f32>,
+    pub a_mat: Vec<f64>,
+    pub b_vec: Vec<f64>,
+}
+
+priv fn dt_clamp(x: f64) -> f64 {
+    if x.is_nan() { return std.f64.NAN }
+    std.f64.max(0.0, std.f64.min(1.0, x))
+}
+
+priv fn dt_read(image: [u16], width: u64, height: u64, mm: f64, u: f64, v: f64) -> f64 {
+    if !(u >= 0.0 && v >= 0.0 && u < (width - 1).to_f64() && v < (height - 1).to_f64()) {
+        return std.f64.NAN
+    }
+    let x = u.floor().to_u64()
+    let y = v.floor().to_u64()
+    let k = x + y * width
+    let a = image[k].to_f64()
+    let b = image[k + 1].to_f64()
+    let c = image[k + width].to_f64()
+    let d = image[k + width + 1].to_f64()
+    let far = std.f64.max(std.f64.max(a, b), std.f64.max(c, d))
+    let near = std.f64.min(std.f64.min(a, b), std.f64.min(c, d))
+    if near == 0.0 || far == 65535.0 || (far - near) * mm > 25.0 { return std.f64.NAN }
+    let t = u - x.to_f64()
+    let s = v - y.to_f64()
+    ((a + (b - a) * t) * (1.0 - s) + (c + (d - c) * t) * s) * mm
+}
+
+priv fn dt_step(mut a_mat: Vec<f64>, mut b_vec: Vec<f64>) {
+    for i in 0..6 {
+        a_mat[i * 6 + i] += 1.0
+        for j in (i + 1)..6 {
+            let f = a_mat[j * 6 + i] / a_mat[i * 6 + i]
+            for k in (i + 1)..6 {
+                a_mat[j * 6 + k] -= f * a_mat[i * 6 + k]
+            }
+            b_vec[j] -= b_vec[i] * f
+        }
+    }
+    for rev in 0..6 {
+        let i = 5 - rev
+        for j in (i + 1)..6 {
+            b_vec[i] -= a_mat[i * 6 + j] * b_vec[j]
+        }
+        b_vec[i] /= a_mat[i * 6 + i]
+    }
+}
+
+priv fn dt_rotation_elements(pose: [f64], scale: f64) -> Vec<f64> {
+    let x = pose[3] / scale
+    let y = pose[4] / scale
+    let z = pose[5] / scale
+    let a = x.cos()
+    let b = x.sin()
+    let c = y.cos()
+    let d = y.sin()
+    let e = z.cos()
+    let f = z.sin()
+    let ae = a * e
+    let af = a * f
+    let be = b * e
+    let bf = b * f
+    let out: Vec<f64> = []
+    out.push(c * e)
+    out.push(af + be * d)
+    out.push(bf - ae * d)
+    out.push(-c * f)
+    out.push(ae - bf * d)
+    out.push(be + af * d)
+    out.push(d)
+    out.push(-b * c)
+    out.push(a * c)
+    out
+}
+
+priv fn dt_residual(point_x: f64, point_y: f64, point_z: f64, image: [u16],
+    camera: DepthCamera, pivot: [f64], pose: Vec<f64>, scale: f64) -> f64 {
+    let rot = dt_rotation_elements(pose, scale)
+    let px = point_x
+    let py = point_y
+    let pz = point_z
+    let x = rot[0] * px + rot[3] * py + rot[6] * pz + pose[0] + pivot[0]
+    let y = rot[1] * px + rot[4] * py + rot[7] * pz + pose[1] + pivot[1]
+    let z = rot[2] * px + rot[5] * py + rot[8] * pz + pose[2] + pivot[2]
+    let u = camera.cx + camera.fx * x / z
+    let v = camera.cy + camera.fy * y / z
+    dt_read(image, camera.width, camera.height, camera.mm_per_unit, u, v) - z
+}
+
+priv fn dt_pivot_array(pivot: Vec<f64>) -> [f64; 3] {
+    [pivot[0], pivot[1], pivot[2]]
+}
+
+priv fn dt_reference(camera: DepthCamera, image: [u16], anchors: Option<Vec<DepthAnchor>>) -> DepthReference fails { DepthTrackError } {
+    let anchor_list = match anchors {
+        .Some(v) => v,
+        .None => fail .Landmarks,
+    }
+    if anchor_list.len() != 3 { fail .Landmarks }
+    for anchor in anchor_list {
+        if !anchor.u.is_finite() || !anchor.v.is_finite() ||
+           anchor.u < 0.0 || anchor.v < 0.0 ||
+           anchor.u >= camera.width.to_f64() || anchor.v >= camera.height.to_f64() {
+            fail .Landmarks
+        }
+    }
+    let u0 = anchor_list[0].u
+    let v0 = anchor_list[0].v
+    let u1 = anchor_list[1].u
+    let v1 = anchor_list[1].v
+    let mouth_u = anchor_list[2].u
+    let mouth_v = anchor_list[2].v
+    let u = (u0 + u1) / 2.0
+    let v = (v0 + v1) / 2.0
+    let span = u1 - u0
+    let centre: Vec<f64> = []
+    for yi in 0..3 {
+        let y = yi.to_f64() - 1.0
+        for xi in 0..3 {
+            let x = xi.to_f64() - 1.0
+            let value = dt_read(image, camera.width, camera.height, camera.mm_per_unit, u + x, v + y)
+            if value.is_finite() { centre.push(value) }
+        }
+    }
+    centre.sort_by { a, b =>
+        if a < b { .Less } else if a > b { .Greater } else { .Equal }
+    }
+    let z = if centre.len() > 0 { centre[centre.len() / 2] } else { std.f64.NAN }
+    let scale = z * span / camera.fx
+    let fx = camera.fx
+    let fy = camera.fy
+    let valid = span >= 16.0 && (v0 - v1).abs() < span * 0.3 && z > 100.0 && z < 4000.0 &&
+        scale >= 30.0 && scale <= 110.0 &&
+        mouth_v - v > 0.45 * span * fy / fx && mouth_v - v < 1.9 * span * fy / fx &&
+        (mouth_u - u).abs() < span * 0.4
+    if !valid { fail .Landmarks }
+    let pivot: Vec<f64> = [
+        (u - camera.cx) * z / fx,
+        (v - camera.cy) * z / fy,
+        z,
+    ]
+    let stable: Vec<DepthStablePoint> = []
+    let moving: Vec<DepthMovingPoint> = []
+    let grid = Vec.filled<i32>(73 * 94, -1)
+    let du = std.f64.max(1.0, span / 35.0)
+    let dv = std.f64.max(1.0, span * fy / fx / 35.0)
+    let wf = camera.width.to_f64()
+    let hf = camera.height.to_f64()
+    let mm = camera.mm_per_unit
+    let cx = camera.cx
+    let cy = camera.cy
+    for jj in 0..92u64 {
+        let j = jj.to_i64() - 25
+        let y = v + j.to_f64() * dv
+        for ii in 0..71u64 {
+            let i = ii.to_i64() - 35
+            let x = u + i.to_f64() * du
+            if x < du || y < dv || x >= wf - du - 1.0 || y >= hf - dv - 1.0 { continue }
+            let d = dt_read(image, camera.width, camera.height, mm, x, y)
+            if !((d - z).abs() < scale * 1.35) { continue }
+            let xr = (x - u) / span
+            let yr = (y - v - (x - u) * (v1 - v0) / span) * fx / (fy * span)
+            let mx = (x - mouth_u) / span
+            let my = (y - mouth_v) * fx / (fy * span)
+            let px = (x - cx) * d / fx - pivot[0]
+            let py = (y - cy) * d / fy - pivot[1]
+            let pz = d - z
+            let ocular = ((xr.abs() - 0.5).abs() < 0.28)
+            let eye = ocular && yr.abs() < 0.17
+            let brow = ocular && yr <= -0.17 && yr > -0.49
+            let mouth = mx.abs() < 0.59 && my > -0.21 && my < 0.68
+            if eye || brow || mouth {
+                let cell = (jj + 1) * 73 + (ii + 1)
+                grid[cell] = moving.len().to_i32()
+                let side_value = if mouth { mx } else { xr }
+                let left_side = side_value > 0.0
+                moving.push(DepthMovingPoint {
+                    x: px, y: py, z: pz, cell, eye, brow, mouth,
+                    seal: mouth && mx.abs() < 0.36 && my.abs() < 0.18,
+                    corner: mouth && mx.abs() > 0.13 && my < 0.29,
+                    left_side, neighbours: [],
+                })
+            } else if (ii + jj) % 2 == 0 && xr.abs() < 0.88 && yr < 0.59 {
+                let dx = (dt_read(image, camera.width, camera.height, mm, x + du, y) -
+                    dt_read(image, camera.width, camera.height, mm, x - du, y)) / (2.0 * du)
+                let dy = (dt_read(image, camera.width, camera.height, mm, x, y + dv) -
+                    dt_read(image, camera.width, camera.height, mm, x, y - dv)) / (2.0 * dv)
+                let a = dx * fx / d
+                let b = dy * fy / d
+                let c = -1.0 - dx * (x - cx) / d - dy * (y - cy) / d
+                let hypot = (a * a + b * b).sqrt()
+                if !(hypot < 2.0) { continue }
+                let jac: Vec<f64> = [
+                    a, b, c,
+                    (py * c - pz * b) / scale,
+                    (pz * a - px * c) / scale,
+                    (px * b - py * a) / scale,
+                ]
+                stable.push(DepthStablePoint { x: px, y: py, z: pz, jacobian: jac })
+            }
+        }
+    }
+    if stable.len() < 60 || moving.len() < 50 { fail .TooLittleDepth }
+    for idx in 0..moving.len() {
+        let cell = moving[idx].cell
+        let pz = moving[idx].z
+        let neighbours: Vec<u64> = []
+        for yy in 0..3u64 {
+            for xx in 0..3u64 {
+                let cidx = cell.to_i64() + (yy.to_i64() - 1) * 73 + (xx.to_i64() - 1)
+                let k = grid[cidx.to_u64()]
+                if k >= 0 && (moving[k.to_u64()].z - pz).abs() < 8.0 {
+                    neighbours.push(k.to_u64())
+                }
+            }
+        }
+        moving[idx].neighbours = neighbours
+    }
+    DepthReference { stable, moving, pivot, scale }
+}
+
+priv fn dt_register(reference: DepthReference, camera: DepthCamera, image: [u16],
+    mut pose: Vec<f64>, mut a_mat: Vec<f64>, mut b_vec: Vec<f64>) -> bool {
+    let pivot = dt_pivot_array(reference.pivot)
+    let scale = reference.scale
+    for pass in 0..9u64 {
+        let good: u64 = 0
+        for i in 0..36 { a_mat[i] = 0.0 }
+        for i in 0..6 { b_vec[i] = 0.0 }
+        for point in reference.stable {
+            let r = dt_residual(point.x, point.y, point.z, image, camera, pivot, pose, scale)
+            if !(r.abs() < 45.0) { continue }
+            if r.abs() < 3.0 { good += 1 }
+            let w = 1.0 / (1.0 + (r / 4.0) * (r / 4.0))
+            let j = point.jacobian
+            for i in 0..6 {
+                let q = w * j[i]
+                b_vec[i] -= q * r
+                for k in 0..6 { a_mat[i * 6 + k] += q * j[k] }
+            }
+        }
+        if pass == 8 {
+            return good.to_f64() >= reference.stable.len().to_f64() * 0.65
+        }
+        dt_step(mut a_mat, mut b_vec)
+        let hyp = (b_vec[0] * b_vec[0] + b_vec[1] * b_vec[1] + b_vec[2] * b_vec[2] +
+            b_vec[3] * b_vec[3] + b_vec[4] * b_vec[4] + b_vec[5] * b_vec[5]).sqrt()
+        if hyp < 0.02 {
+            return good.to_f64() >= reference.stable.len().to_f64() * 0.65
+        }
+        for i in 0..6 { pose[i] += b_vec[i] }
+    }
+    false
+}
+
+priv fn dt_measure(reference: DepthReference, camera: DepthCamera, image: [u16],
+    pose: Vec<f64>, mut raw: Vec<f32>, mut errors: Vec<f32>) {
+    let pivot = dt_pivot_array(reference.pivot)
+    let scale = reference.scale
+    for k in 0..reference.moving.len() {
+        let r = dt_residual(reference.moving[k].x, reference.moving[k].y, reference.moving[k].z, image, camera, pivot, pose, scale)
+        raw[k] = if r.abs() < 35.0 { r.to_f32() } else { std.f32.NAN }
+    }
+    for k in 0..reference.moving.len() {
+        let nb = reference.moving[k].neighbours.clone()
+        let sum: f64 = 0.0
+        let n: u64 = 0
+        for j in nb {
+            let value = raw[j].to_f64()
+            if value.is_finite() { sum += value; n += 1 }
+        }
+        errors[k] = if n.to_f64() >= nb.len().to_f64() * 0.5 {
+            if n == 0 { std.f32.NAN } else { (sum / n.to_f64()).to_f32() }
+        } else { std.f32.NAN }
+    }
+}
+
+priv fn dt_region_flag(eye: bool, brow: bool, corner: bool, mouth: bool, seal: bool, area: str) -> bool {
+    match area {
+        "eye" => eye,
+        "brow" => brow,
+        "corner" => corner,
+        "mouth" => mouth,
+        "seal" => seal,
+        _ => false,
+    }
+}
+
+pub fn depth_tracker(camera: DepthCamera, options: DepthTrackerOptions) -> DepthTracker fails { DepthTrackError } {
+    let calibration: Option<DepthCalibration> = match options.calibration {
+        .Some(v) => .Some(v),
+        .None => camera.calibration.clone(),
+    }
+    let neutral_value: f64 = match calibration {
+        .Some(cal) => match cal.neutral { .Some(v) => v, .None => 0.0 },
+        .None => 0.0,
+    }
+    if !neutral_value.is_finite() || neutral_value < 0.0 ||
+       neutral_value.floor() != neutral_value || neutral_value >= camera.count.to_f64() {
+        fail .BadNeutral
+    }
+    let neutral = neutral_value.to_u64()
+    let anchors: Option<Vec<DepthAnchor>> = match options.anchors {
+        .Some(v) => .Some(v.clone()),
+        .None => camera.anchors.clone(),
+    }
+    let neutral_frame = match camera.frame(neutral) {
+        .Some(v) => v,
+        .None => fail .Landmarks,
+    }
+    let reference = dt_reference(camera, neutral_frame, anchors)?
+    let pose = Vec.filled<f64>(6, 0.0)
+    let a_mat = Vec.filled<f64>(36, 0.0)
+    let b_vec = Vec.filled<f64>(6, 0.0)
+    let raw = Vec.filled<f32>(reference.moving.len(), 0.0)
+    let errors = Vec.filled<f32>(reference.moving.len(), 0.0)
+    let shapes: Vec<DepthShape> = []
+    let labels = ["Blink", "Raise brows", "Smile", "Open jaw", "Lip seal"]
+    let actions = ["blink", "browRaise", "smile", "jawOpen", "mouthClose"]
+    let regions = ["eye", "brow", "corner", "mouth", "seal"]
+    let bilateral = ["eyeBlink", "browOuterUp", "mouthSmile", "", ""]
+    for r in 0..5u64 {
+        let action = actions[r]
+        let index_opt: Option<f64> = match calibration {
+            .Some(cal) => cal.lookup(action),
+            .None => .None,
+        }
+        let index_value = match index_opt { .Some(v) => v, .None => continue }
+        let label = labels[r]
+        let valid_index = index_value.is_finite() && index_value >= 0.0 &&
+            index_value.floor() == index_value && index_value < camera.count.to_f64()
+        if !valid_index || index_value == neutral_value {
+            fail .CalibrationFrame { label: label.clone() }
+        }
+        let index = index_value.to_u64()
+        let image = match camera.frame(index) {
+            .Some(v) => v,
+            .None => fail .Align { label: label.clone() },
+        }
+        for i in 0..6 { pose[i] = 0.0 }
+        if !dt_register(reference, camera, image, mut pose, mut a_mat, mut b_vec) {
+            fail .Align { label: label.clone() }
+        }
+        dt_measure(reference, camera, image, pose, mut raw, mut errors)
+        let is_bilateral = !bilateral[r].is_empty()
+        let side_prefix = bilateral[r].clone()
+        let side_names: Vec<str> = if is_bilateral { ["Left", "Right"] } else { [""] }
+        for side in side_names {
+            let name = if is_bilateral { "$side_prefix$side" } else { action.clone() }
+            let delta = Vec.filled<f32>(reference.moving.len(), 0.0)
+            let energy: f64 = 0.0
+            let seen: u64 = 0
+            for k in 0..reference.moving.len() {
+                if !dt_region_flag(reference.moving[k].eye, reference.moving[k].brow,
+                    reference.moving[k].corner, reference.moving[k].mouth,
+                    reference.moving[k].seal, regions[r]) { continue }
+                if is_bilateral {
+                    let want_left = side == "Left"
+                    if reference.moving[k].left_side != want_left { continue }
+                }
+                let err = errors[k].to_f64()
+                if !err.is_finite() { continue }
+                seen += 1
+                energy += err * err
+                delta[k] = errors[k]
+            }
+            if seen < 8 || energy < seen.to_f64() * 0.16 {
+                fail .TooLittleChange { label: label.clone() }
+            }
+            shapes.push(DepthShape { name, delta, energy })
+        }
+    }
+    if shapes.len() == 0 { fail .NoShapes }
+    DepthTracker {
+        camera: camera.clone(), reference, shapes, pose, raw, errors, a_mat, b_vec,
+    }
+}
+
+pub fn DepthTracker.sample(mut tracker: DepthTracker, index: u64) -> Option<Map<str, f64>> {
+    if index >= tracker.camera.count { return .None }
+    let image = match tracker.camera.frame(index) {
+        .Some(v) => v,
+        .None => {
+            for i in 0..6 { tracker.pose[i] = 0.0 }
+            return .None
+        },
+    }
+    if !dt_register(tracker.reference, tracker.camera, image,
+        mut tracker.pose, mut tracker.a_mat, mut tracker.b_vec) {
+        for i in 0..6 { tracker.pose[i] = 0.0 }
+        return .None
+    }
+    dt_measure(tracker.reference, tracker.camera, image, tracker.pose,
+        mut tracker.raw, mut tracker.errors)
+    let scores: Map<str, f64> = Map.new()
+    for pass in 0..5 {
+        for shape in tracker.shapes {
+            let norm: f64 = 0.0
+            let dot: f64 = 0.0
+            for k in 0..shape.delta.len() {
+                let d = shape.delta[k].to_f64()
+                let e = tracker.errors[k].to_f64()
+                if d != 0.0 && e.is_finite() {
+                    norm += d * d
+                    dot += d * e
+                }
+            }
+            if norm < shape.energy * 0.55 { return .None }
+            let before = scores.lookup(shape.name) ?? 0.0
+            let after = dt_clamp(before + dot / norm)
+            scores.insert(shape.name.clone(), after)
+            if after != before {
+                for k in 0..shape.delta.len() {
+                    tracker.errors[k] = (tracker.errors[k].to_f64() -
+                        (after - before) * shape.delta[k].to_f64()).to_f32()
+                }
+            }
+        }
+    }
+    let keys: Vec<str> = []
+    for key in scores.keys_view() { keys.push(key.clone()) }
+    for key in keys {
+        let value = scores.lookup(key) ?? 0.0
+        scores.insert(key.clone(), dt_clamp((value - 0.05) / 0.9))
+    }
+    .Some(scores)
+}

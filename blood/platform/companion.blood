@@ -1,0 +1,491 @@
+// Port of src/platform/companion.js
+namespace humanoit.platform
+
+pub const COMPANION_TAG: str = "humanoit-companion"
+
+@derive(Eq)
+pub enum CompanionError {
+    Cancelled
+    Reach
+    McpOff { reason: Option<str> }
+    Aborted
+    Message { text: str }
+}
+
+pub fn CompanionError.message(e: CompanionError) -> str {
+    match e {
+        .Cancelled => "Companion connection cancelled.",
+        .Reach => "Could not reach Companion. Check that it is running and try again.",
+        .McpOff { reason } => {
+            if reason is .Some(text) && !text.is_empty() {
+                text.clone()
+            } else {
+                "MCP is off. Connect Companion and try again."
+            }
+        },
+        .Aborted => "AbortError",
+        .Message { text } => text.clone(),
+    }
+}
+
+pub fn CompanionError.name(e: CompanionError) -> str {
+    match e {
+        .Cancelled => "AbortError",
+        .Aborted => "AbortError",
+        _ => "Error",
+    }
+}
+
+@derive(Eq)
+pub struct McpLauncher {
+    pub available: bool
+    pub reason: Option<str>,
+}
+
+pub struct CompanionServices {
+    pub mcp: Option<McpLauncher>
+    pub packages_library: Option<i64>
+    pub lower_leg: bool,
+}
+
+pub struct CompanionKeyValue {
+    pub key: str
+    pub value: str,
+}
+
+pub struct CompanionClient {
+    pub connected: bool
+    pub enabled_keys: Vec<str>
+    pub backends: Vec<CompanionKeyValue>
+    pub services: CompanionServices,
+}
+
+pub struct CompanionSlotState {
+    pub key: str
+    pub available: bool
+    pub backend: Option<str>,
+}
+
+pub struct CompanionState {
+    pub web: bool
+    pub worker: bool
+    pub client: Option<CompanionClient>
+    pub worker_state: Vec<CompanionSlotState>,
+}
+
+pub fn CompanionState.new(web: bool, worker: bool) -> CompanionState {
+    CompanionState { web, worker, client: .None, worker_state: Vec.new<CompanionSlotState>() }
+}
+
+pub fn current_companion(state: CompanionState) -> Option<CompanionClient> {
+    state.client.clone()
+}
+
+pub fn install_companion(mut state: CompanionState, connection: Option<CompanionClient>) {
+    state.client = connection.clone()
+}
+
+priv fn cp_is_cloth(key: str) -> bool {
+    key == "cloth" || key == "garment"
+}
+
+priv fn cp_slot(slots: [CompanionSlotState], key: str) -> Option<CompanionSlotState> {
+    let i: u64 = 0
+    while i < slots.len() {
+        if slots[i].key == key {
+            return .Some(slots[i].clone())
+        }
+        i += 1
+    }
+    .None
+}
+
+pub fn companion_enabled(state: CompanionState, key: str) -> bool {
+    if !state.web {
+        return true
+    }
+    if state.worker {
+        if cp_slot(state.worker_state, key) is .Some(slot) {
+            return slot.available
+        }
+        return false
+    }
+    let .Some(client) = state.client else { return false }
+    client.enabled_keys.contains(key)
+}
+
+pub fn companion_backend(state: CompanionState, key: str) -> Option<str> {
+    if state.worker {
+        if cp_slot(state.worker_state, key) is .Some(slot) {
+            return slot.backend
+        }
+        return .None
+    }
+    let .Some(client) = state.client else { return .None }
+    for entry in client.backends {
+        if entry.key == key {
+            return .Some(entry.value.clone())
+        }
+    }
+    .None
+}
+
+pub fn companion_snapshot(state: CompanionState) -> Vec<CompanionSlotState> {
+    let out: Vec<CompanionSlotState> = []
+    for key in ["cloth", "garment"] {
+        out.push(CompanionSlotState {
+            key: key.clone(),
+            available: companion_enabled(state, key),
+            backend: companion_backend(state, key),
+        })
+    }
+    out
+}
+
+pub struct CompanionMessageUpdate {
+    pub consumed: bool
+    pub worker_state: Vec<CompanionSlotState>,
+}
+
+pub fn companion_worker_message(mut state: CompanionState, event_type: str,
+        new_state: Option<Vec<CompanionSlotState>>) -> CompanionMessageUpdate {
+    if event_type != COMPANION_TAG {
+        return CompanionMessageUpdate { consumed: false, worker_state: state.worker_state.clone() }
+    }
+    let next = if new_state is .Some(slots) { slots.clone() } else { Vec.new<CompanionSlotState>() }
+    state.worker_state = next.clone()
+    CompanionMessageUpdate { consumed: true, worker_state: next }
+}
+
+pub struct EnsureOptions {
+    pub aborted: bool
+    pub interactive: bool
+    pub migration: bool
+    pub report: Option<str>,
+}
+
+pub enum EnsurePlan {
+    Resolved { value: bool }
+    AskWorker { key: str, interactive: bool }
+    ClientEnsure { key: str, interactive: bool, migration: bool, report: Option<str> }
+    ClientMissing
+}
+
+pub fn ensure_companion_plan(state: CompanionState, key: str, options: EnsureOptions) -> EnsurePlan {
+    if !state.web {
+        return .Resolved { value: true }
+    }
+    if options.aborted {
+        return .Resolved { value: false }
+    }
+    if state.worker {
+        return .AskWorker { key: key.clone(), interactive: options.interactive }
+    }
+    if state.client is .None {
+        return .ClientMissing
+    }
+    .ClientEnsure {
+        key: key.clone(),
+        interactive: options.interactive,
+        migration: options.migration,
+        report: options.report.clone(),
+    }
+}
+
+pub fn complete_ensure(plan: EnsurePlan, worker_result: Result<bool, CompanionError>,
+        client_result: Result<bool, CompanionError>) -> Result<bool, CompanionError> {
+    match plan {
+        .Resolved { value } => .Ok(value),
+        .AskWorker { .. } => {
+            match worker_result {
+                .Ok(ok) => .Ok(ok),
+                .Err(_) => .Ok(false),
+            }
+        },
+        .ClientEnsure { .. } => client_result,
+        .ClientMissing => .Err(CompanionError.Message { text: "Companion client is unavailable." }),
+    }
+}
+
+pub struct CompanionHeaderPair {
+    pub name: str
+    pub value: str,
+}
+
+pub struct CompanionFetchResult {
+    pub status: u64
+    pub body: Option<Vec<u8>>
+    pub headers: Vec<CompanionHeaderPair>,
+}
+
+pub struct LocalFetchOptions {
+    pub method: Option<str>
+    pub aborted: bool
+    pub interactive: bool,
+}
+
+pub enum LocalFetchStage {
+    NativeFetch
+    AskWorker
+    NeedClientEnsure
+}
+
+pub enum LocalFetchAction {
+    NativeFetch { url: str, method: Option<str> }
+    AskWorker { key: str, url: str, method: Option<str>, interactive: bool }
+    ClientRequest { key: str, url: str, method: Option<str> }
+}
+
+pub fn local_fetch_stage(state: CompanionState, aborted: bool) -> LocalFetchStage fails { CompanionError } {
+    if !state.web {
+        return .NativeFetch
+    }
+    if aborted {
+        fail .Aborted
+    }
+    if state.worker {
+        return .AskWorker
+    }
+    .NeedClientEnsure
+}
+
+pub fn local_fetch_after_ensure(stage: LocalFetchStage, key: str, url: str, method: Option<str>,
+        ensure_ok: bool, aborted_after: bool, interactive: bool) -> LocalFetchAction fails { CompanionError } {
+    match stage {
+        .NativeFetch => .NativeFetch { url: url.clone(), method: method.clone() },
+        .AskWorker => .AskWorker { key: key.clone(), url: url.clone(), method: method.clone(), interactive },
+        .NeedClientEnsure => {
+            if !ensure_ok {
+                fail .Cancelled
+            }
+            if aborted_after {
+                fail .Aborted
+            }
+            .ClientRequest { key: key.clone(), url: url.clone(), method: method.clone() }
+        },
+    }
+}
+
+pub fn mcp_launcher_after_ensure(state: CompanionState,
+        ensure_outcome: Result<bool, CompanionError>, aborted_after: bool) -> Result<Option<McpLauncher>, CompanionError> {
+    if !state.web {
+        return .Ok(.None)
+    }
+    let ready = match ensure_outcome {
+        .Ok(value) => value,
+        .Err(_) => return .Err(CompanionError.Reach),
+    }
+    if aborted_after {
+        return .Err(CompanionError.Aborted)
+    }
+    let .Some(client) = state.client else { return .Err(CompanionError.Reach) }
+    let launcher = client.services.mcp.clone()
+    if !ready {
+        let reason: Option<str> = if launcher is .Some(value) { value.reason.clone() } else { .None }
+        return .Err(CompanionError.McpOff { reason })
+    }
+    let .Some(value) = launcher else {
+        return .Err(CompanionError.McpOff { reason: .None })
+    }
+    if !value.available {
+        return .Err(CompanionError.McpOff { reason: value.reason.clone() })
+    }
+    .Ok(.Some(value))
+}
+
+pub struct CompanionAskRequest {
+    pub message_type: str
+    pub key: str
+    pub url: Option<str>
+    pub interactive: bool,
+}
+
+pub struct CompanionAskReply {
+    pub state: Vec<CompanionSlotState>
+    pub ok: bool
+    pub error: Option<str>
+    pub cancelled: bool
+    pub body: Option<Vec<u8>>
+    pub status: u64
+    pub headers: Vec<CompanionHeaderPair>,
+}
+
+pub enum CompanionAskResult {
+    Bool { value: bool }
+    Response { status: u64, body: Vec<u8>, headers: Vec<CompanionHeaderPair> }
+}
+
+pub fn companion_ask_request(key: str, url: Option<str>, interactive: bool) -> CompanionAskRequest {
+    CompanionAskRequest {
+        message_type: COMPANION_TAG.clone(),
+        key: key.clone(),
+        url: url.clone(),
+        interactive,
+    }
+}
+
+pub fn companion_ask_complete(aborted: bool, reply: Option<CompanionAskReply>,
+        has_url: bool) -> Result<CompanionAskResult, CompanionError> {
+    if aborted {
+        return .Err(CompanionError.Cancelled)
+    }
+    let .Some(data) = reply else { return .Err(CompanionError.Cancelled) }
+    if data.error is .Some(text) {
+        if data.cancelled {
+            return .Err(CompanionError.Cancelled)
+        }
+        return .Err(CompanionError.Message { text: text.clone() })
+    }
+    if has_url {
+        let body = if data.body is .Some(bytes) { bytes.clone() } else { Vec.new<u8>() }
+        .Ok(.Response { status: data.status, body, headers: data.headers.clone() })
+    } else {
+        .Ok(.Bool { value: data.ok })
+    }
+}
+
+pub struct CompanionWorkerUpdate {
+    pub message_type: str
+    pub state: Vec<CompanionSlotState>,
+}
+
+pub struct AttachCompanionPlan {
+    pub attached: bool
+    pub initial_update: Option<CompanionWorkerUpdate>,
+}
+
+pub fn attach_companion_worker_plan(state: CompanionState, aborted: bool) -> AttachCompanionPlan {
+    if !state.web || aborted {
+        return AttachCompanionPlan { attached: false, initial_update: .None }
+    }
+    AttachCompanionPlan {
+        attached: true,
+        initial_update: .Some(CompanionWorkerUpdate {
+            message_type: COMPANION_TAG.clone(),
+            state: companion_snapshot(state),
+        }),
+    }
+}
+
+pub struct CompanionWorkerRequest {
+    pub event_type: str
+    pub key: str
+    pub url: Option<str>
+    pub init_method: Option<str>
+    pub interactive: bool
+    pub port_present: bool
+    pub port_cancelled: bool
+    pub parent_aborted: bool,
+}
+
+pub enum CompanionPortMessage {
+    EnsureReply { ok: bool, state: Vec<CompanionSlotState> }
+    FetchReply { state: Vec<CompanionSlotState>, body: Option<Vec<u8>>, status: u64, headers: Vec<CompanionHeaderPair> }
+    ErrorReply { state: Vec<CompanionSlotState>, error: str, cancelled: bool }
+}
+
+pub struct CompanionWorkerOutcome {
+    pub consumed: bool
+    pub port_closed: bool
+    pub interactive: bool
+    pub message: Option<CompanionPortMessage>,
+}
+
+pub fn companion_worker_event(state: CompanionState, request: CompanionWorkerRequest,
+        interactive_provider: bool, ensure_result: Result<bool, CompanionError>,
+        fetch_result: Result<CompanionFetchResult, CompanionError>) -> CompanionWorkerOutcome {
+    if request.event_type != COMPANION_TAG {
+        return CompanionWorkerOutcome {
+            consumed: false,
+            port_closed: false,
+            interactive: false,
+            message: .None,
+        }
+    }
+    if !request.port_present {
+        return CompanionWorkerOutcome {
+            consumed: true,
+            port_closed: false,
+            interactive: false,
+            message: .None,
+        }
+    }
+    let interactive = request.interactive && interactive_provider
+    let snapshot = companion_snapshot(state)
+    if !cp_is_cloth(request.key) {
+        return CompanionWorkerOutcome {
+            consumed: true,
+            port_closed: true,
+            interactive,
+            message: .Some(.ErrorReply {
+                state: snapshot,
+                error: CompanionError.Cancelled.message(),
+                cancelled: true,
+            }),
+        }
+    }
+    let aborted = request.parent_aborted || request.port_cancelled
+    if request.url is .None {
+        if aborted {
+            return CompanionWorkerOutcome {
+                consumed: true,
+                port_closed: true,
+                interactive,
+                message: .Some(.EnsureReply { ok: false, state: snapshot }),
+            }
+        }
+        return match ensure_result {
+            .Ok(ok) => CompanionWorkerOutcome {
+                consumed: true,
+                port_closed: true,
+                interactive,
+                message: .Some(.EnsureReply { ok, state: snapshot }),
+            },
+            .Err(error) => CompanionWorkerOutcome {
+                consumed: true,
+                port_closed: true,
+                interactive,
+                message: .Some(.ErrorReply {
+                    state: snapshot,
+                    error: error.message(),
+                    cancelled: error.name() == "AbortError",
+                }),
+            },
+        }
+    }
+    if aborted {
+        return CompanionWorkerOutcome {
+            consumed: true,
+            port_closed: true,
+            interactive,
+            message: .Some(.ErrorReply {
+                state: snapshot,
+                error: CompanionError.Aborted.message(),
+                cancelled: true,
+            }),
+        }
+    }
+    match fetch_result {
+        .Ok(result) => CompanionWorkerOutcome {
+            consumed: true,
+            port_closed: true,
+            interactive,
+            message: .Some(.FetchReply {
+                state: snapshot,
+                body: result.body.clone(),
+                status: result.status,
+                headers: result.headers.clone(),
+            }),
+        },
+        .Err(error) => CompanionWorkerOutcome {
+            consumed: true,
+            port_closed: true,
+            interactive,
+            message: .Some(.ErrorReply {
+                state: snapshot,
+                error: error.message(),
+                cancelled: error.name() == "AbortError",
+            }),
+        },
+    }
+}

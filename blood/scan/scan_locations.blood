@@ -1,0 +1,622 @@
+// Port of src/character/scan-locations.js
+namespace humanoit.scan
+
+@derive(std.Json)
+pub struct ScanSurveyFeature {
+    pub name: str
+    pub label: str
+    pub region_name: str = ""
+    pub target: Vec<f64> = []
+}
+
+@derive(std.Json)
+pub struct ScanGuide {
+    pub name: str
+    pub start: Vec<f64> = []
+    pub end: Option<Vec<f64>> = .None
+    pub heading: Vec<f64> = []
+    pub indices: Vec<f64> = []
+    pub is_loop: bool = false
+}
+
+@derive(std.Json)
+pub struct ScanLocationsSpec {
+    pub version: f64
+    pub body: Vec<ScanSurveyFeature> = []
+    pub face: Vec<ScanSurveyFeature> = []
+    pub guides: Vec<ScanGuide> = []
+}
+
+@derive(std.Json)
+pub struct ResolvedCurve {
+    pub name: str
+    pub indices: Vec<f64> = []
+    pub arc: Vec<f64> = []
+    pub is_loop: bool = false
+}
+
+@derive(std.Json)
+pub struct ScanLocationsInput {
+    pub locations: Option<ScanLocationsSpec> = .None
+    pub face_vertex_count: Option<f64> = .None
+    pub anchor_fit: Option<f64> = .None
+    pub custom_keypoints: Option<Vec<FittedPoint>> = .None
+    pub custom_face_landmarks: Option<Vec<FittedPoint>> = .None
+    pub custom_face_curves: Option<Vec<ResolvedCurve>> = .None
+}
+
+@derive(std.Json)
+pub struct ScanLocationsResult {
+    pub had_locations: bool
+    pub locations: Option<ScanLocationsSpec>
+    pub face_vertex_count: Option<f64>
+    pub anchor_fit: Option<f64>
+    pub custom_keypoints: Option<Vec<FittedPoint>>
+    pub custom_face_landmarks: Option<Vec<FittedPoint>>
+    pub custom_face_curves: Option<Vec<ResolvedCurve>>
+}
+
+@derive(std.Json)
+pub struct ScanShape {
+    pub head_count: f64 = 0.0
+    pub surface_flow: Option<f64> = .None
+    pub measurement_fit: Option<f64> = .None
+    pub landmark_fit: Option<Vec<Vec<f64>>> = .None
+}
+
+pub struct ScanFrame {
+    pub origin_mesh: Vec<f64>
+    pub count: u64
+    pub lo: Vec<f64>
+    pub width: Vec<f64>
+    pub axis: u64
+    pub step: f64
+    pub first: Vec<i64>
+    pub next: Vec<i64>
+}
+
+@derive(std.Json)
+pub struct ScanSurfaceSpec {
+    pub vertex_count: f64
+    pub bind: ArrayRef
+}
+
+@derive(std.Json)
+pub struct ScanSurface {
+    pub vertex_count: f64
+    pub origin_mesh: Vec<f64>
+    pub triangles: Vec<u32>
+}
+
+struct QuadAround {
+    first: Vec<i64>
+    next: Vec<i64>
+    after: Vec<u64>
+    before: Vec<u64>
+}
+
+@derive(Copy)
+struct TraceStep {
+    from: u64
+    to: u64
+    previous: Option<u64>
+}
+
+priv fn loc_integer(x: f64) -> bool {
+    x.is_finite() && x == x.trunc() && x >= 0.0 && x <= 9007199254740991.0
+}
+
+priv fn loc_round(x: f64) -> f64 {
+    if !x.is_finite() || x == 0.0 { return x }
+    let f = x.floor()
+    if x - f >= 0.5 { f + 1.0 } else { f }
+}
+
+pub fn scan_frame(p: [f64], count_f: f64) -> ScanFrame fails { Error } {
+    let count_ok = loc_integer(count_f) && count_f >= 1.0 && count_f * 3.0 <= p.len().to_f64()
+    if !count_ok {
+        fail Error { message: "Invalid scan frame" }
+    }
+    let count = count_f.to_u64()
+    let lo = Vec.filled<f64>(3, 1.0 / 0.0)
+    let hi = Vec.filled<f64>(3, -1.0 / 0.0)
+    let i: u64 = 0
+    while i < 3 * count {
+        for d in 0..3 {
+            let v = p[i + d]
+            if v < lo[d] { lo[d] = v }
+            if v > hi[d] { hi[d] = v }
+        }
+        i += 3
+    }
+    let width = Vec.with_capacity<f64>(3)
+    let positive = false
+    for d in 0..3 {
+        let w = hi[d] - lo[d]
+        width.push(w)
+        if w > 0.0 { positive = true }
+    }
+    let finite = true
+    for w in width.view_of() {
+        if !w.is_finite() { finite = false }
+    }
+    if !finite || !positive {
+        fail Error { message: "Degenerate scan frame" }
+    }
+    let axis: u64 = 0
+    let most = width[0]
+    if width[1] > most { axis = 1 }
+    if width[2] > if axis == 1 { width[1] } else { most } { axis = 2 }
+    let axis_width = width[axis]
+    let step_raw = axis_width * 0.001
+    let step = if step_raw > 0.000125 { step_raw } else { 0.000125 }
+    let bins = (axis_width / step).floor() + 1.0
+    let first = if bins.is_finite() && bins >= 0.0 && bins <= 1000000.0 {
+        Vec.filled<i64>(bins.to_u64(), -1)
+    } else {
+        fail Error { message: "Degenerate scan frame" }
+    }
+    let next = Vec.filled<i64>(count, -1)
+    let v: u64 = 0
+    while v < count {
+        let slot_f = ((p[3 * v + axis] - lo[axis]) / step).floor()
+        if !slot_f.is_finite() || slot_f < 0.0 || slot_f >= first.len().to_f64() {
+            fail Error { message: "Degenerate scan frame" }
+        }
+        let k = slot_f.to_u64()
+        next[v] = first[k]
+        first[k] = v.to_i64()
+        v += 1
+    }
+    ScanFrame {
+        origin_mesh: p.to_vec(),
+        count: count, lo: lo, width: width, axis: axis, step: step,
+        first: first, next: next,
+    }
+}
+
+priv fn loc_frame_observe(lo: [f64], width: [f64], point: [f64]) -> Vec<f64> {
+    let out = Vec.with_capacity<f64>(3)
+    for d in 0..3 {
+        let w = width[d]
+        if w != 0.0 {
+            out.push(loc_round((point[d] - lo[d]) / w * 10000.0) / 10000.0)
+        } else {
+            out.push(0.5)
+        }
+    }
+    out
+}
+
+pub fn scan_frame_observe(frame: ScanFrame, point: [f64]) -> Vec<f64> {
+    loc_frame_observe(frame.lo.view_of(), frame.width.view_of(), point)
+}
+
+pub fn scan_frame_locate(frame: ScanFrame, p: [f64], fractions: [f64]) -> u64 fails { Error } {
+    let valid = fractions.len() == 3
+    if valid {
+        for f in fractions {
+            if !f.is_finite() || f < 0.0 || f > 1.0 { valid = false }
+        }
+    }
+    if !valid {
+        fail Error { message: "Invalid scan measurement" }
+    }
+    let point = Vec.with_capacity<f64>(3)
+    for d in 0..3 {
+        point.push(frame.lo[d] + fractions[d] * frame.width[d])
+    }
+    let axis = frame.axis
+    let slot_f = ((point[axis] - frame.lo[axis]) / frame.step).floor()
+    if !slot_f.is_finite() || slot_f < -1.0 || slot_f > frame.first.len().to_f64() + 1.0 {
+        fail Error { message: "Ambiguous or distant scan measurement" }
+    }
+    let bin = slot_f.to_i64()
+    let best_i: i64 = -1
+    let best = frame.step * frame.step
+    let tied = false
+    let low = if bin > 1 { bin - 1 } else { 0 }
+    let b = low
+    while b < frame.first.len().to_i64() && b <= bin + 1 {
+        let i = frame.first[b.to_u64()]
+        let cur = i
+        while cur != -1 {
+            let iv = cur.to_u64()
+            let k = 3 * iv
+            let dx = p[k] - point[0]
+            let dy = p[k + 1] - point[1]
+            let dz = p[k + 2] - point[2]
+            let r = dx * dx + dy * dy + dz * dz
+            if r < best {
+                best_i = cur
+                best = r
+                tied = false
+            } else if r == best {
+                tied = true
+            }
+            cur = frame.next[iv]
+        }
+        b += 1
+    }
+    if tied || best_i < 0 {
+        fail Error { message: "Ambiguous or distant scan measurement" }
+    }
+    best_i.to_u64()
+}
+
+pub fn scan_frame_locate_in(frame: ScanFrame, fractions: [f64]) -> u64 fails { Error } {
+    scan_frame_locate(frame, frame.origin_mesh.view_of(), fractions)?
+}
+
+priv fn loc_check_names(list: [str], max: f64) -> bool {
+    if list.len() == 0 || list.len().to_f64() > max { return false }
+    let seen = Set.new<str>()
+    for name in list {
+        if name.len() == 0 { return false }
+        if !seen.insert(name.clone()) { return false }
+    }
+    true
+}
+
+priv fn loc_pins(body: ScanMesh, head_count: f64, list: [ScanSurveyFeature],
+                 frame: ScanFrame, p: [f64], whole: bool) -> Vec<AnchorInput> fails { Error } {
+    let max = if whole { body.vertex_count } else { head_count }
+    let names = Vec.with_capacity<str>(list.len())
+    for feature in list {
+        names.push(feature.name.clone())
+    }
+    if !loc_check_names(names.view_of(), max) {
+        fail Error { message: "Invalid scan feature names" }
+    }
+    let points = Vec.with_capacity<AnchorInput>(list.len())
+    for feature in list {
+        let ok = feature.label.len() > 0 &&
+            (!whole || feature.region_name == "head" || feature.region_name == "body")
+        if !ok {
+            fail Error { message: "Invalid scan pin" }
+        }
+        let index = scan_frame_locate(frame, p, feature.target.view_of())?.to_f64()
+        points.push(AnchorInput {
+            index: index,
+            anchor: .None,
+            name: feature.name.clone(),
+            label: feature.label.clone(),
+            region_name: if whole { feature.region_name.clone() } else { "" },
+        })
+    }
+    points
+}
+
+priv fn loc_quad_around(t: [f64], count: f64) -> QuadAround fails { Error } {
+    if t.len() % 6 != 0 {
+        fail Error { message: "Missing scan quads" }
+    }
+    let count_u = count.to_u64()
+    let first = Vec.filled<i64>(count_u, -1)
+    let entries = t.len() / 6 * 4
+    let next = Vec.filled<i64>(entries, -1)
+    let after = Vec.filled<u64>(entries, 0)
+    let before = Vec.filled<u64>(entries, 0)
+    let k: u64 = 0
+    let i: u64 = 0
+    while i < t.len() {
+        let a = t[i]
+        let b = t[i + 1]
+        let c = t[i + 4]
+        let d = t[i + 5]
+        let in_range = loc_integer(a) && loc_integer(b) && loc_integer(c) && loc_integer(d) &&
+            a < count && b < count && c < count && d < count
+        if in_range {
+            let c2 = t[i + 2]
+            let d2 = t[i + 3]
+            let valid_quad = (c2 == c && d2 == a) || (c2 == d && d2 == b)
+            if !valid_quad {
+                fail Error { message: "Invalid scan quad" }
+            }
+            let ai = a.to_u64()
+            let bi = b.to_u64()
+            let ci = c.to_u64()
+            let di = d.to_u64()
+            loc_add_ring(mut first, mut next, mut after, mut before, ai, bi, di, k)
+            k += 1
+            loc_add_ring(mut first, mut next, mut after, mut before, bi, ci, ai, k)
+            k += 1
+            loc_add_ring(mut first, mut next, mut after, mut before, ci, di, bi, k)
+            k += 1
+            loc_add_ring(mut first, mut next, mut after, mut before, di, ai, ci, k)
+            k += 1
+        }
+        i += 6
+    }
+    QuadAround { first: first, next: next, after: after, before: before }
+}
+
+priv fn loc_add_ring(mut first: [i64], mut next: [i64], mut after: [u64], mut before: [u64],
+                     i: u64, j: u64, h: u64, k: u64) {
+    next[k] = first[i]
+    after[k] = j
+    before[k] = h
+    first[i] = k.to_i64()
+}
+
+priv fn loc_ring(around: QuadAround, v: u64) -> Vec<(u64, u64)> {
+    let ring: Vec<(u64, u64)> = []
+    let link = around.first[v]
+    while link != -1 {
+        let idx = link.to_u64()
+        let key = around.after[idx]
+        let val = around.before[idx]
+        let found = for j in 0..ring.len() {
+            if ring[j].0 == key {
+                ring[j].1 = val
+                break true
+            }
+        } else {
+            false
+        }
+        if !found {
+            ring.push((key, val))
+        }
+        link = around.next[idx]
+    }
+    ring
+}
+
+priv fn loc_ring_get(ring: [(u64, u64)], key: u64) -> Option<u64> {
+    for pair in ring {
+        if pair.0 == key { return .Some(pair.1) }
+    }
+    .None
+}
+
+priv fn loc_ring_has_value(ring: [(u64, u64)], value: u64) -> bool {
+    for pair in ring {
+        if pair.1 == value { return true }
+    }
+    false
+}
+
+priv fn loc_trace(around: QuadAround, p: [f64], start: u64, finish: u64,
+                  heading: [f64]) -> Vec<u64> fails { Error } {
+    let heading_ok = heading.len() == 3
+    if heading_ok {
+        for h in heading {
+            if !h.is_finite() { heading_ok = false }
+        }
+    }
+    if !heading_ok || (geom_hypot3(heading[0], heading[1], heading[2]) - 1.0).abs() > 0.02 {
+        fail Error { message: "Invalid scan heading" }
+    }
+    let row = loc_ring(around, start)
+    let candidates = Vec.new<u64>()
+    for pair in row.view_of() {
+        if !candidates.contains(pair.0) { candidates.push(pair.0) }
+    }
+    for pair in row.view_of() {
+        if !candidates.contains(pair.1) { candidates.push(pair.1) }
+    }
+    // Set iteration yields keys first, then new values; candidates holds that order.
+    let first: u64 = 0
+    let has_first = false
+    let score = -1.0 / 0.0
+    let sx = p[3 * start]
+    let sy = p[3 * start + 1]
+    let sz = p[3 * start + 2]
+    for v in candidates.view_of() {
+        let x = p[3 * v] - sx
+        let y = p[3 * v + 1] - sy
+        let z = p[3 * v + 2] - sz
+        let alignment = (x * heading[0] + y * heading[1] + z * heading[2]) /
+            geom_hypot3(x, y, z)
+        if alignment > score {
+            first = v
+            has_first = true
+            score = alignment
+        }
+    }
+    if !(score > 0.0) || !has_first {
+        fail Error { message: "Unresolved scan direction" }
+    }
+    let steps = Vec.with_capacity<TraceStep>(16)
+    steps.push(TraceStep { from: start, to: first, previous: .None })
+    let seen = Set.new<u64>()
+    let vertex_count = (p.len() / 3).to_f64()
+    let qi: u64 = 0
+    while qi < steps.len() {
+        let from = steps[qi].from
+        let to = steps[qi].to
+        if to == finish {
+            let ids = Vec.new<u64>()
+            ids.push(finish)
+            let link: Option<u64> = .Some(qi)
+            while link is .Some(li) {
+                let st = steps[li]
+                ids.push(st.from)
+                link = st.previous
+            }
+            loc_reverse_u64(mut ids)
+            let unique = Set.new<u64>()
+            for id in ids.view_of() {
+                unique.insert(id)
+            }
+            let allowed = ids.len().to_i64() - if start == finish { 1 } else { 0 }
+            if unique.len().to_i64() != allowed {
+                fail Error { message: "Self-crossing scan contour" }
+            }
+            return ids
+        }
+        let key = from * vertex_count.to_u64() + to
+        if !seen.contains(key) {
+            seen.insert(key)
+            let ring = loc_ring(around, to)
+            for pair in ring.view_of() {
+                let next = pair.0
+                let side = pair.1
+                if next == from || side == from { continue }
+                let back = loc_ring_get(ring.view_of(), from)
+                if back is .Some(bv) && bv == next { continue }
+                steps.push(TraceStep { from: to, to: next, previous: .Some(qi) })
+            }
+        }
+        qi += 1
+    }
+    fail Error { message: "Disconnected scan contour" }
+}
+
+priv fn loc_reverse_u64(mut xs: Vec<u64>) {
+    let i: u64 = 0
+    let n = xs.len()
+    while i < n / 2 {
+        let t = xs[i]
+        xs[i] = xs[n - 1 - i]
+        xs[n - 1 - i] = t
+        i += 1
+    }
+}
+
+pub fn scan_locations(scan: ScanLocationsInput, body: ScanMesh) -> ScanLocationsResult fails { Error } {
+    let spec = match scan.locations.clone() {
+        .None => {
+            return ScanLocationsResult {
+                had_locations: false,
+                locations: .None,
+                face_vertex_count: scan.face_vertex_count,
+                anchor_fit: scan.anchor_fit,
+                custom_keypoints: scan.custom_keypoints.clone(),
+                custom_face_landmarks: scan.custom_face_landmarks.clone(),
+                custom_face_curves: scan.custom_face_curves.clone(),
+            }
+        }
+        .Some(s) => s,
+    }
+    let count_opt = scan.face_vertex_count
+    let count_ok = match count_opt {
+        .Some(c) => loc_integer(c) && c >= 3.0 && c <= body.vertex_count,
+        .None => false,
+    }
+    let valid = spec.version == 1.0 && scan.anchor_fit == .Some(1.0) &&
+        scan.custom_keypoints.is_none() && scan.custom_face_landmarks.is_none() &&
+        scan.custom_face_curves.is_none() && count_ok
+    if !valid {
+        fail Error { message: "Invalid scan survey" }
+    }
+    let count = count_opt ?? 0.0
+    let metric = scan_distance(body)?
+    let p = metric.origin_mesh
+    let whole = scan_frame(p.view_of(), body.vertex_count)?
+    let head = scan_frame(p.view_of(), count)?
+    let key_inputs = loc_pins(body, count, spec.body.view_of(), whole, p.view_of(), true)?
+    let key_fit = fit_anchors(body, count, key_inputs.view_of())?
+    let face_inputs = loc_pins(body, count, spec.face.view_of(), head, p.view_of(), false)?
+    let face_fit = fit_anchors(body, count, face_inputs.view_of())?
+
+    let guide_names = Vec.with_capacity<str>(spec.guides.len())
+    for guide in spec.guides.view_of() {
+        guide_names.push(guide.name.clone())
+    }
+    if !loc_check_names(guide_names.view_of(), count) {
+        fail Error { message: "Invalid scan feature names" }
+    }
+    let around = loc_quad_around(body.triangles.view_of(), count)?
+    let curves = Vec.with_capacity<ScanCurve>(spec.guides.len())
+    let resolved = Vec.with_capacity<ResolvedCurve>(spec.guides.len())
+    for guide in spec.guides.view_of() {
+        let a = scan_frame_locate(head, p.view_of(), guide.start.view_of())?
+        let b = match guide.end {
+            .Some(end_target) => {
+                let end_id = scan_frame_locate(head, p.view_of(), end_target.view_of())?
+                if end_id == a {
+                    fail Error { message: "Collapsed scan contour" }
+                }
+                end_id
+            }
+            .None => a,
+        }
+        let ids = loc_trace(around, p.view_of(), a, b, guide.heading.view_of())?
+        let indices = Vec.with_capacity<f64>(ids.len())
+        for id in ids.view_of() {
+            indices.push(id.to_f64())
+        }
+        let is_loop = a == b
+        curves.push(ScanCurve {
+            name: guide.name.clone(), indices: indices.clone(), arc: Vec.new<f64>(),
+        })
+        resolved.push(ResolvedCurve {
+            name: guide.name.clone(), indices: indices, arc: Vec.new<f64>(), is_loop: is_loop,
+        })
+    }
+    fit_scan_curves(body, mut curves, count)?
+    for i in 0..resolved.len() {
+        resolved[i].arc = curves[i].arc.clone()
+    }
+    ScanLocationsResult {
+        had_locations: true,
+        locations: .Some(spec),
+        face_vertex_count: count_opt,
+        anchor_fit: scan.anchor_fit,
+        custom_keypoints: .Some(key_fit.marks),
+        custom_face_landmarks: .Some(face_fit.marks),
+        custom_face_curves: .Some(resolved),
+    }
+}
+
+pub fn scan_measurements(shape: ScanShape, scan: ScanLocationsResult,
+                         body: ScanMesh) -> ScanShape fails { Error } {
+    if !scan.had_locations {
+        return shape.clone()
+    }
+    if shape.landmark_fit.is_some() || shape.measurement_fit != .Some(1.0) {
+        fail Error { message: "Conflicting scan tape calibration" }
+    }
+    let points = match scan.custom_keypoints {
+        .Some(list) => list,
+        .None => fail Error { message: "Missing fitted scan keypoints" },
+    }
+    let ids = Vec.with_capacity<f64>(points.len())
+    for point in points.view_of() {
+        ids.push(point.index)
+    }
+    let station = fitted_stations(body, ids.view_of())?
+    let fit = Vec.with_capacity<Vec<f64>>(points.len())
+    for point in points.view_of() {
+        if !loc_integer(point.index) {
+            fail Error { message: "Invalid scan pin" }
+        }
+        fit.push(station_row(station, point.index.to_u64(), false)?)
+    }
+    ScanShape {
+        head_count: shape.head_count,
+        surface_flow: shape.surface_flow,
+        measurement_fit: shape.measurement_fit,
+        landmark_fit: .Some(fit),
+    }
+}
+
+pub fn scan_surface(spec: ScanSurfaceSpec, calibration: [u8], layout: [u8]) -> ScanSurface fails { Error } {
+    let origin = read_numeric_array(calibration, spec.bind)?
+    let n = spec.vertex_count
+    let n_ok = n.is_finite() && n == n.trunc() && n >= 4.0
+    let corners_f = if n_ok { (n - 2.0) * 6.0 } else { 0.0 }
+    let rows_f = (layout.len().to_f64() - 4.0 * corners_f) / 12.0
+    let rows_ok = rows_f.is_finite() && rows_f == rows_f.trunc() && rows_f >= n && rows_f <= corners_f
+    if !n_ok || origin.values.len().to_f64() != 3.0 * n || !rows_ok {
+        fail Error { message: "Invalid scan chart dimensions" }
+    }
+    let rows = rows_f.to_u64()
+    let ids = read_numeric_array(layout, ArrayRef { kind: "u4", start: 0.0, count: corners_f })?
+    let source = read_numeric_array(layout, ArrayRef {
+        kind: "u4", start: 4.0 * corners_f, count: rows_f,
+    })?
+    let triangles = Vec.with_capacity<u32>(ids.values.len())
+    for iv in ids.values.view_of() {
+        if iv < 0.0 || iv >= rows.to_f64() {
+            fail Error { message: "Invalid scan chart corner" }
+        }
+        let id = iv.to_u64()
+        if source.values[id] >= n {
+            fail Error { message: "Invalid scan chart corner" }
+        }
+        triangles.push(source.values[id].to_u32())
+    }
+    ScanSurface { vertex_count: n, origin_mesh: origin.values, triangles: triangles }
+}

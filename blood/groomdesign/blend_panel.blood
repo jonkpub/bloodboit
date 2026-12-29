@@ -1,0 +1,230 @@
+// Port of src/hair-studio/blend-panel.js (pure panel state, selection and view model; DOM controls are host IO)
+namespace humanoit.groomdesign
+
+@derive(std.Json)
+pub struct BlendSession {
+    pub source_id: str,
+    pub amount: f64,
+    pub protect: str,
+    pub finish: bool,
+    pub other: Option<Groom>,
+    pub name: str,
+}
+
+@derive(std.Json)
+pub struct BlendReadyInput {
+    pub ctx_loading: bool,
+    pub local_loading: bool,
+    pub same_groom: bool,
+    pub same_asset: bool,
+    pub root_visible: bool,
+    pub model_preview: bool,
+    pub hair_playback: bool,
+    pub same_session: bool,
+}
+
+@derive(std.Json)
+pub struct BlendView {
+    pub status: str,
+    pub file_text: str,
+    pub snapshot_disabled: bool,
+    pub open_disabled: bool,
+    pub clear_hidden: bool,
+    pub clear_disabled: bool,
+    pub apply_disabled: bool,
+    pub hint_text: str,
+    pub count: u64,
+}
+
+@derive(std.Json)
+pub struct BlendOpenCheck {
+    pub proceed: bool,
+    pub error: Option<str>,
+}
+
+@derive(std.Json)
+pub struct BlendApplyOutcome {
+    pub groom: Option<Groom>,
+    pub notify: Option<str>,
+    pub error: Option<str>,
+    pub changed: u64,
+}
+
+pub const blend_size_limit: u64 = 130000000
+
+pub fn blendPanelAvailable(groom: Option<Groom>, asset: Option<StrandData>) -> bool {
+    if groom is .Some(g) && asset is .Some(a) {
+        g.strand_only && a.strand_only
+    } else {
+        false
+    }
+}
+
+pub fn blendReset(source_id: str) -> BlendSession {
+    BlendSession { source_id: source_id.clone(), amount: 50.0, protect: "", finish: false, other: .None, name: "" }
+}
+
+pub fn blendInit(existing: Option<BlendSession>, source_id: str, groups: Vec<LockGroup>) -> BlendSession {
+    let mut_state = if existing is .Some(s) {
+        if s.source_id == source_id { s.clone() } else { blendReset(source_id) }
+    } else {
+        blendReset(source_id)
+    }
+    let mut_keep = false
+    for group in groups {
+        if group.name == mut_state.protect {
+            mut_keep = true
+        }
+    }
+    if !mut_keep {
+        mut_state.protect = ""
+    }
+    mut_state
+}
+
+pub fn blendProtectOptions(groups: Vec<LockGroup>) -> Vec<str> {
+    let options = Vec.with_capacity<str>(groups.len() + 1)
+    options.push("")
+    for group in groups {
+        options.push(group.name.clone())
+    }
+    options
+}
+
+pub fn blendRemember(session: BlendSession, other: Option<Groom>, name: str) -> BlendSession {
+    let mut_state = session.clone()
+    mut_state.other = other.clone()
+    mut_state.name = name.clone()
+    mut_state
+}
+
+pub fn blendClear(session: BlendSession) -> BlendSession {
+    blendRemember(session, .None, "")
+}
+
+pub fn blendSetProtect(session: BlendSession, value: str) -> BlendSession {
+    let mut_state = session.clone()
+    mut_state.protect = value.clone()
+    mut_state
+}
+
+pub fn blendSetAmount(session: BlendSession, value: f64) -> BlendSession {
+    let mut_state = session.clone()
+    mut_state.amount = std.num.clamp(value, 1.0, 100.0)
+    mut_state
+}
+
+pub fn blendSetFinish(session: BlendSession, value: bool) -> BlendSession {
+    let mut_state = session.clone()
+    mut_state.finish = value
+    mut_state
+}
+
+pub fn blendReady(input: BlendReadyInput) -> bool {
+    !input.ctx_loading && input.same_groom && input.same_asset && input.root_visible &&
+        !input.model_preview && !input.hair_playback && input.same_session
+}
+
+pub fn blendEnabled(input: BlendReadyInput) -> bool {
+    blendReady(input.clone()) && !input.local_loading
+}
+
+pub fn blendSelection(session: BlendSession, groups: Vec<LockGroup>, zones: Vec<u64>, ui_zone: Option<u64>, guide_filter: Option<Vec<u64>>) -> Vec<ValueHit> {
+    let skip = Vec.new<u64>()
+    for group in groups {
+        if group.name == session.protect {
+            for id in group.guides {
+                skip.push(id)
+            }
+            break
+        }
+    }
+    let ids = Vec.new<ValueHit>()
+    for id in 0..zones.len() {
+        let mut_skipped = false
+        for sid in skip {
+            if sid == id {
+                mut_skipped = true
+                break
+            }
+        }
+        if mut_skipped {
+            continue
+        }
+        if ui_zone is .Some(z) && zones[id] != z {
+            continue
+        }
+        if guide_filter is .Some(filter) {
+            let mut_in = false
+            for fid in filter {
+                if fid == id {
+                    mut_in = true
+                    break
+                }
+            }
+            if !mut_in {
+                continue
+            }
+        }
+        ids.push(ValueHit { id, value: session.amount / 100.0 })
+    }
+    ids
+}
+
+pub fn blendView(session: BlendSession, groups: Vec<LockGroup>, zones: Vec<u64>, ui_zone: Option<u64>, guide_filter: Option<Vec<u64>>, enabled: bool) -> BlendView {
+    let selection = blendSelection(session.clone(), groups, zones, ui_zone, guide_filter)
+    let count = selection.len()
+    let status = if count == 1 { "$count guide" } else { "$count guides" }
+    let file_text: str = if session.name.len() > 0 {
+        session.name.clone()
+    } else {
+        "Take a snapshot before editing or open another save of the same strands."
+    }
+    let has_other = session.other.is_some()
+    let hint_text = if count == 0 {
+        "No guides left. Check Section, Lock group and Protect."
+    } else if session.finish {
+        "Moves the selected guides toward the source. Also blends tint strength, local thickness and root offsets."
+    } else {
+        "Moves the selected guides toward the source. Keeps the current finish."
+    }
+    BlendView {
+        status,
+        file_text,
+        snapshot_disabled: !enabled,
+        open_disabled: !enabled,
+        clear_hidden: !has_other,
+        clear_disabled: !enabled,
+        apply_disabled: !enabled || !has_other || count == 0,
+        hint_text,
+        count,
+    }
+}
+
+pub fn blendOpenCheck(ready_input: BlendReadyInput, connected: bool, size: u64) -> BlendOpenCheck {
+    if !blendReady(ready_input.clone()) || ready_input.local_loading || !connected {
+        return BlendOpenCheck { proceed: false, error: .None }
+    }
+    if size > blend_size_limit {
+        return BlendOpenCheck { proceed: false, error: .Some("Choose a hairstyle under 130 MB.") }
+    }
+    BlendOpenCheck { proceed: true, error: .None }
+}
+
+pub fn blendOpenAfterRead(ready_input: BlendReadyInput, connected: bool, chosen: bool) -> bool {
+    chosen && blendReady(ready_input) && connected
+}
+
+pub fn blendApply(session: BlendSession, ready_input: BlendReadyInput, asset: StrandData, base: Groom, selection: Vec<ValueHit>) -> BlendApplyOutcome {
+    if !blendReady(ready_input.clone()) || ready_input.local_loading || session.other is .None {
+        return BlendApplyOutcome { groom: .None, notify: .None, error: .None, changed: 0 }
+    }
+    let other = session.other.clone() ?? base.clone()
+    match planBlend(asset, base, other, selection, session.finish) {
+        .Ok(result) => {
+            let message = if result.changed == 1 { "Blended 1 guide." } else { "Blended ${result.changed} guides." }
+            BlendApplyOutcome { groom: .Some(result.groom), notify: .Some(message), error: .None, changed: result.changed }
+        }
+        .Err(err) => BlendApplyOutcome { groom: .None, notify: .None, error: .Some(err.message), changed: 0 },
+    }
+}

@@ -1,0 +1,666 @@
+// Port of src/dynamics/tissue-mesh.js
+namespace humanoit.calf
+
+@derive(Copy, Eq)
+pub enum MeshError {
+    DegenerateReferenceCell
+}
+
+@derive(Copy)
+pub struct MeshEdge {
+    pub a: u64
+    pub b: u64
+    pub l2: f64
+    pub sheet: f64
+}
+
+pub struct TetElement {
+    pub a: u64
+    pub b: u64
+    pub c: u64
+    pub d: u64
+    pub rest_det: f64
+    pub bulk: f64
+    pub rest_bulk: f64
+    pub mass: f64
+    pub shear: f64
+    pub grad: Vec<f64>
+}
+
+pub struct TissueMesh {
+    pub rest: Vec<f64>
+    pub weights: Vec<f64>
+    pub mass: Vec<f64>
+    pub edges: Vec<MeshEdge>
+    pub rest_sq: Vec<f64>
+    pub rest_len: Vec<f64>
+    pub sheet_k: Vec<f64>
+    pub corners: Vec<u64>
+    pub dets: Vec<f64>
+    pub shears: Vec<f64>
+    pub braces: Vec<f64>
+    pub bulk: Vec<f64>
+    pub modulus: Vec<f64>
+    pub cover_flags: Vec<u8>
+    pub cell_count: u64
+    pub initial: f64
+    pub targets: Vec<u64>
+    pub terms: Vec<f64>
+    pub sums: Vec<f64>
+}
+
+pub struct TissuePrevious {
+    pub displacement: Vec<f64>
+    pub velocity: Vec<f64>
+}
+
+pub struct TissueSolveInput {
+    pub strain: Vec<f64>
+    pub activation: Vec<f64>
+    pub stiffness: f64
+    pub has_contact: bool
+    pub contact: ContactModel
+    pub has_previous: bool
+    pub previous: TissuePrevious
+    pub dt: f64
+    pub iterations: u64
+    pub acceleration: (f64, f64, f64)
+}
+
+@derive(Copy, std.Json)
+pub struct ProbeInterface {
+    pub max: f64
+    pub remaining: Option<f64> = .None
+}
+
+pub struct TissueSolution {
+    pub displacement: Vec<f64>
+    pub velocity: Vec<f64>
+    pub positions: Vec<f64>
+    pub contact: ContactReport
+    pub steps: u64
+    pub residual: f64
+    pub min_j: f64
+    pub max_j: f64
+    pub volume: f64
+    pub energy: f64
+    pub interface: Option<ProbeInterface> = .None
+}
+
+pub fn empty_tissue_previous() -> TissuePrevious {
+    TissuePrevious { displacement: [], velocity: [] }
+}
+
+pub fn empty_contact_model() -> ContactModel {
+    ContactModel { contacts: [], force: 0.0, initial: 0.0, compliance: 0.0 }
+}
+
+/// Signed sixfold volume of tetrahedron (a,b,c,d).
+pub fn determinant(p: [f64], a: u64, b: u64, c: u64, d: u64) -> f64 {
+    let x = p[b] - p[a]
+    let y = p[b + 1] - p[a + 1]
+    let z = p[b + 2] - p[a + 2]
+    let u = p[c] - p[a]
+    let v = p[c + 1] - p[a + 1]
+    let w = p[c + 2] - p[a + 2]
+    let l = p[d] - p[a]
+    let m = p[d + 1] - p[a + 1]
+    let n = p[d + 2] - p[a + 2]
+    x * (v * n - w * m) + y * (w * l - u * n) + z * (u * m - v * l)
+}
+
+/// Reference element with bulk diagonal accumulated into g when non-empty.
+pub fn tissue_element(
+    p: [f64],
+    ids: (u64, u64, u64, u64),
+    cover: bool,
+    glide: bool,
+    braced: bool,
+    mut g: [f64]
+) -> Option<TetElement> {
+    let a = 3 * ids.0
+    let b = 3 * ids.1
+    let c = 3 * ids.2
+    let d = 3 * ids.3
+    let x = p[b] - p[a]
+    let y = p[b + 1] - p[a + 1]
+    let z = p[b + 2] - p[a + 2]
+    let u = p[c] - p[a]
+    let v = p[c + 1] - p[a + 1]
+    let w = p[c + 2] - p[a + 2]
+    let l = p[d] - p[a]
+    let m = p[d + 1] - p[a + 1]
+    let n = p[d + 2] - p[a + 2]
+    let bx = v * n - w * m
+    let by = w * l - u * n
+    let bz = u * m - v * l
+    let det = x * bx + y * by + z * bz
+    let size = det.abs() / 6.0
+    if !(size > 1e-14) { return .None }
+    let cx = m * z - n * y
+    let cy = n * x - l * z
+    let cz = l * y - m * x
+    let dx = y * w - z * v
+    let dy = z * u - x * w
+    let dz = x * v - y * u
+    let ax = -bx - cx - dx
+    let ay = -by - cy - dy
+    let az = -bz - cz - dz
+    let bulk = size * (if glide { 38000.0 } else if cover { 62000.0 } else { 105000.0 })
+    let grad: Vec<f64> = [
+        ax / det, ay / det, az / det,
+        bx / det, by / det, bz / det,
+        cx / det, cy / det, cz / det,
+        dx / det, dy / det, dz / det,
+    ]
+    if g.len() > 0 {
+        let k = bulk / (det * det)
+        g[a] += k * ax * ax
+        g[a + 1] += k * ay * ay
+        g[a + 2] += k * az * az
+        g[b] += k * bx * bx
+        g[b + 1] += k * by * by
+        g[b + 2] += k * bz * bz
+        g[c] += k * cx * cx
+        g[c + 1] += k * cy * cy
+        g[c + 2] += k * cz * cz
+        g[d] += k * dx * dx
+        g[d + 1] += k * dy * dy
+        g[d + 2] += k * dz * dz
+    }
+    return .Some(TetElement {
+        a, b, c, d, rest_det: det, bulk,
+        rest_bulk: if braced { bulk } else { 0.0 },
+        mass: size * (if glide { 1000.0 } else if cover { 920.0 } else { 1050.0 }) / 4.0,
+        shear: size * (if glide { 380.0 } else if cover { 3400.0 } else { 8800.0 }),
+        grad,
+    })
+}
+
+pub fn membrane(a: CageNode, b: CageNode) -> f64 {
+    if a.ring != b.ring { return 0.0 }
+    if a.skin { 53000.0 } else if a.fascia { 31000.0 } else { 0.0 }
+}
+
+pub fn build_tissue_mesh(nodes: [CageNode], cells: [CageCell]) -> TissueMesh fails { MeshError } {
+    let n = 3 * nodes.len()
+    let rest = Vec.filled<f64>(n, 0.0)
+    let weights = Vec.filled<f64>(n, 0.0)
+    let mass = Vec.filled<f64>(n, 0.0)
+    let i: u64 = 0
+    while i < nodes.len() {
+        rest[3 * i] = nodes[i].x
+        rest[3 * i + 1] = nodes[i].y
+        rest[3 * i + 2] = nodes[i].z
+        i += 1
+    }
+    let count = cells.len()
+    let corners = Vec.filled<u64>(4 * count, 0)
+    let cover_flags = Vec.filled<u8>(count, 0)
+    let dets = Vec.filled<f64>(count, 0.0)
+    let shear_values = Vec.filled<f64>(count, 0.0)
+    let braces = Vec.filled<f64>(count, 0.0)
+    let bulk = Vec.filled<f64>(count, 0.0)
+    let modulus = Vec.filled<f64>(count, 0.0)
+    let edges: Vec<MeshEdge> = []
+    let lookup: Map<u64, u64> = Map.new()
+    let targets: Vec<u64> = []
+    let terms: Vec<f64> = []
+    let cursor: u64 = 0
+    let initial = 0.0
+    let h: u64 = 0
+    let no_diag: Vec<f64> = []
+    while h < count {
+        let cell = cells[h]
+        let ids = [cell.ids.0, cell.ids.1, cell.ids.2, cell.ids.3]
+        let element = tissue_element(rest, cell.ids, cell.cover, cell.glide, cell.braced, mut weights) ?? fail MeshError.DegenerateReferenceCell
+        initial += element.rest_det.abs() / 6.0
+        corners[4 * h] = element.a
+        corners[4 * h + 1] = element.b
+        corners[4 * h + 2] = element.c
+        corners[4 * h + 3] = element.d
+        dets[h] = element.rest_det
+        bulk[h] = element.bulk
+        braces[h] = element.rest_bulk
+        shear_values[h] = element.shear
+        cover_flags[h] = if cell.cover { 1 } else { 0 }
+        let ia: u64 = 0
+        while ia < 4 {
+            let i_id = ids[ia]
+            let s: u64 = 0
+            while s < 3 {
+                mass[i_id * 3 + s] += element.mass
+                s += 1
+            }
+            let ib: u64 = 0
+            while ib < 4 {
+                let j_id = ids[ib]
+                if i_id < j_id {
+                    let key = i_id * nodes.len() + j_id
+                    let existing = lookup.lookup(key)
+                    let index = match existing {
+                        .Some(v) => v,
+                        .None => {
+                            let a = i_id * 3
+                            let b = j_id * 3
+                            let dx = rest[a] - rest[b]
+                            let dy = rest[a + 1] - rest[b + 1]
+                            let dz = rest[a + 2] - rest[b + 2]
+                            let idx = edges.len()
+                            edges.push(MeshEdge { a, b, l2: dx * dx + dy * dy + dz * dz, sheet: 0.0 })
+                            lookup.insert(key, idx)
+                            idx
+                        },
+                    }
+                    let ga = ia * 3
+                    let gb = ib * 3
+                    targets.push(index)
+                    terms.push(-(element.grad[ga] * element.grad[gb] + element.grad[ga + 2] * element.grad[gb + 2]))
+                    terms.push(-element.grad[ga + 1] * element.grad[gb + 1])
+                    cursor += 1
+                    let size = element.rest_det.abs() / 6.0
+                    let edge = edges[index]
+                    let mem = membrane(nodes[i_id], nodes[j_id])
+                    edges[index].sheet = edge.sheet + size / edge.l2 * mem
+                }
+                ib += 1
+            }
+            ia += 1
+        }
+        h += 1
+    }
+    let _ = no_diag
+    let rest_sq = Vec.filled<f64>(edges.len(), 0.0)
+    let rest_len = Vec.filled<f64>(edges.len(), 0.0)
+    let sheet_k = Vec.filled<f64>(edges.len(), 0.0)
+    let e: u64 = 0
+    while e < edges.len() {
+        rest_sq[e] = edges[e].l2
+        sheet_k[e] = edges[e].sheet
+        rest_len[e] = edges[e].l2.sqrt()
+        e += 1
+    }
+    let sums = Vec.filled<f64>(edges.len(), 0.0)
+    TissueMesh {
+        rest, weights, mass, edges, rest_sq, rest_len, sheet_k,
+        corners, dets, shears: shear_values, braces, bulk, modulus,
+        cover_flags, cell_count: count, initial, targets, terms, sums,
+    }
+}
+
+pub fn mesh_prepare(mut mesh: TissueMesh, strain: [f64], activation: [f64], stiffness: f64) {
+    for v in mut mesh.sums { v = 0.0 }
+    let term: u64 = 0
+    let i: u64 = 0
+    while i < mesh.cell_count {
+        let cover = mesh.cover_flags[i] != 0
+        let shear = mesh.shears[i]
+        let ia = mesh.corners[4 * i] / 3
+        let ib = mesh.corners[4 * i + 1] / 3
+        let ic = mesh.corners[4 * i + 2] / 3
+        let id = mesh.corners[4 * i + 3] / 3
+        let active = if cover { 0.0 } else {
+            0.25 * (activation[ia] + activation[ib] + activation[ic] + activation[id])
+        }
+        let h = if cover { 1.0 } else {
+            1.0 - 0.25 * (strain[ia] + strain[ib] + strain[ic] + strain[id])
+        }
+        let mu = shear * stiffness * (1.0 + 8.0 * active)
+        mesh.modulus[i] = mu
+        if mesh.braces[i] != 0.0 {
+            mesh.bulk[i] = mesh.braces[i] * (1.0 + 4.0 * active * stiffness)
+        }
+        let h2 = h * h
+        let end = term + 6
+        while term < end {
+            let target = mesh.targets[term]
+            mesh.sums[target] += mu * (h * mesh.terms[2 * term] + mesh.terms[2 * term + 1] / h2)
+            term += 1
+        }
+        i += 1
+    }
+}
+
+pub fn mesh_add_diagonal(mesh: TissueMesh, mut diagonal: [f64]) {
+    let i: u64 = 0
+    while i < mesh.sums.len() {
+        let a = mesh.edges[i].a
+        let b = mesh.edges[i].b
+        let s: u64 = 0
+        while s < 3 {
+            let da = mesh.rest[a + s] - mesh.rest[b + s]
+            let w = mesh.sums[i] + mesh.sheet_k[i] * da * da / mesh.rest_sq[i]
+            diagonal[a + s] += w
+            diagonal[b + s] += w
+            s += 1
+        }
+        i += 1
+    }
+}
+
+/// Internal energy and gradient of the linearised pair stencil plus
+/// compressible neo-Hookean tetrahedral volume terms.
+pub fn tissue_internal(mesh: TissueMesh, p: [f64], mut g: [f64]) -> f64 {
+    let energy = 0.0
+    let i: u64 = 0
+    while i < mesh.sums.len() {
+        let a = mesh.edges[i].a
+        let b = mesh.edges[i].b
+        let sheet = mesh.sheet_k[i]
+        let u = p[a] - p[b]
+        let v = p[a + 1] - p[b + 1]
+        let w = p[a + 2] - p[b + 2]
+        let l2 = u * u + v * v + w * w
+        let f = mesh.sums[i]
+        energy += 0.5 * f * l2
+        if sheet != 0.0 {
+            let length = l2.sqrt()
+            if length < 1e-8 { return std.f64.INFINITY }
+            let dl = length - mesh.rest_len[i]
+            f += sheet * dl / length
+            energy += 0.5 * sheet * dl * dl
+        }
+        g[a] += f * u
+        g[a + 1] += f * v
+        g[a + 2] += f * w
+        g[b] -= f * u
+        g[b + 1] -= f * v
+        g[b + 2] -= f * w
+        i += 1
+    }
+    let c: u64 = 0
+    while c < mesh.cell_count {
+        let a = mesh.corners[4 * c]
+        let b = mesh.corners[4 * c + 1]
+        let cc = mesh.corners[4 * c + 2]
+        let d = mesh.corners[4 * c + 3]
+        let x = p[b] - p[a]
+        let y = p[b + 1] - p[a + 1]
+        let z = p[b + 2] - p[a + 2]
+        let u = p[cc] - p[a]
+        let v = p[cc + 1] - p[a + 1]
+        let w = p[cc + 2] - p[a + 2]
+        let l = p[d] - p[a]
+        let m = p[d + 1] - p[a + 1]
+        let n = p[d + 2] - p[a + 2]
+        let bx = v * n - w * m
+        let by = w * l - u * n
+        let bz = u * m - v * l
+        let det = x * bx + y * by + z * bz
+        let j = det / mesh.dets[c]
+        if j <= 0.05 { return std.f64.INFINITY }
+        let cx = m * z - n * y
+        let cy = n * x - l * z
+        let cz = l * y - m * x
+        let dx = y * w - z * v
+        let dy = z * u - x * w
+        let dz = x * v - y * u
+        let ax = -bx - cx - dx
+        let ay = -by - cy - dy
+        let az = -bz - cz - dz
+        let log = j.ln()
+        let k = mesh.bulk[c]
+        let mu = mesh.modulus[c]
+        let q = (k * log - mu) / (j * mesh.dets[c])
+        g[a] += q * ax
+        g[a + 1] += q * ay
+        g[a + 2] += q * az
+        g[b] += q * bx
+        g[b + 1] += q * by
+        g[b + 2] += q * bz
+        g[cc] += q * cx
+        g[cc + 1] += q * cy
+        g[cc + 2] += q * cz
+        g[d] += q * dx
+        g[d + 1] += q * dy
+        g[d + 2] += q * dz
+        let value = (0.5 * k * log - mu) * log - 1.5 * mu
+        if !value.is_finite() { return std.f64.INFINITY }
+        energy += value
+        c += 1
+    }
+    energy
+}
+
+struct EvalState {
+    p: Vec<f64>
+    dynamic: Vec<f64>
+    goal: Vec<f64>
+    mass: Vec<f64>
+    rest: Vec<f64>
+    acceleration: (f64, f64, f64)
+    has_contact: bool
+    contact: ContactModel
+}
+
+priv fn acceleration_axis(a: (f64, f64, f64), axis: u64) -> f64 {
+    if axis == 0 { a.0 } else if axis == 1 { a.1 } else { a.2 }
+}
+
+priv fn solve_evaluate(
+    mut state: EvalState,
+    mesh: TissueMesh,
+    x: [f64],
+    mut g: [f64],
+    finish: bool
+) -> (f64, ContactReport) {
+    let n = state.dynamic.len()
+    let energy = 0.0
+    let i: u64 = 0
+    while i < n {
+        state.p[i] = state.rest[i] + x[i]
+        let delta = x[i] - state.goal[i]
+        let force = state.mass[i] * acceleration_axis(state.acceleration, i % 3)
+        energy += 0.5 * state.dynamic[i] * delta * delta + x[i] * force
+        g[i] = state.dynamic[i] * delta + force
+        i += 1
+    }
+    g[n] = 0.0
+    energy += tissue_internal(mesh, state.p, mut g)
+    if state.has_contact {
+        let (cel, report) = contact_energy(state.contact, x, mut g, finish)
+        energy += cel
+        return (energy, report)
+    }
+    (energy, empty_contact_report())
+}
+
+@derive(Copy)
+struct BfgsPair {
+    pub alpha: f64
+    pub sy: f64
+}
+
+pub fn tissue_solve(
+    mut mesh: TissueMesh,
+    fixed: [bool],
+    input: TissueSolveInput
+) -> TissueSolution {
+    let n = mesh.rest.len()
+    let rate = if input.dt > 0.0 { 1.0 / input.dt } else { 0.0 }
+    let p = mesh.rest.clone()
+    let diagonal = mesh.weights.clone()
+    let dynamic = Vec.filled<f64>(n, 0.0)
+    let goal = Vec.filled<f64>(n, 0.0)
+    let start = Vec.filled<f64>(n + 1, 0.0)
+    let inverse = Vec.filled<f64>(n + 1, 0.0)
+    if input.has_previous {
+        let i: u64 = 0
+        while i < n {
+            start[i] = input.previous.displacement[i]
+            i += 1
+        }
+    }
+    let i: u64 = 0
+    while i < n {
+        dynamic[i] = mesh.mass[i] * rate * rate
+        goal[i] = start[i] + (if input.has_previous {
+            input.previous.velocity[i] * input.dt * (-22.0 * input.dt).exp()
+        } else {
+            0.0
+        })
+        diagonal[i] += dynamic[i]
+        i += 1
+    }
+    mesh_prepare(mut mesh, input.strain, input.activation, input.stiffness)
+    mesh_add_diagonal(mesh, mut diagonal)
+    i = 0
+    while i < n {
+        if !fixed[i / 3] {
+            inverse[i] = 1.0 / diagonal[i]
+        }
+        i += 1
+    }
+    if input.has_contact {
+        start[n] = input.contact.initial
+        inverse[n] = input.contact.compliance
+    }
+    let state = EvalState {
+        p, dynamic, goal, mass: mesh.mass.clone(), rest: mesh.rest.clone(),
+        acceleration: input.acceleration, has_contact: input.has_contact,
+        contact: input.contact.clone(),
+    }
+    let x = start.clone()
+    let trial = Vec.filled<f64>(n + 1, 0.0)
+    let g = Vec.filled<f64>(n + 1, 0.0)
+    let next = Vec.filled<f64>(n + 1, 0.0)
+    let d = Vec.filled<f64>(n + 1, 0.0)
+    let pairs: Vec<BfgsPair> = []
+    let s_vectors: Vec<Vec<f64>> = []
+    let y_vectors: Vec<Vec<f64>> = []
+    let q: u64 = 0
+    while q < 5 {
+        s_vectors.push(Vec.filled<f64>(n + 1, 0.0))
+        y_vectors.push(Vec.filled<f64>(n + 1, 0.0))
+        pairs.push(BfgsPair { alpha: 0.0, sy: 0.0 })
+        q += 1
+    }
+    let count: u64 = 0
+    let eval0 = solve_evaluate(mut state, mesh, x, mut g, false)
+    let energy = eval0.0
+    let step: u64 = 0
+    let change = std.f64.INFINITY
+    while step < input.iterations {
+        let k: u64 = 0
+        while k <= n {
+            d[k] = g[k]
+            k += 1
+        }
+        let hi: u64 = 0
+        while hi < count {
+            let alpha = dot_slice(d, s_vectors[hi]) / pairs[hi].sy
+            pairs[hi].alpha = alpha
+            let t: u64 = 0
+            while t <= n {
+                d[t] -= alpha * y_vectors[hi][t]
+                t += 1
+            }
+            hi += 1
+        }
+        k = 0
+        while k <= n {
+            d[k] *= -inverse[k]
+            k += 1
+        }
+        let back = count
+        while back > 0 {
+            back -= 1
+            let beta = dot_slice(d, y_vectors[back]) / pairs[back].sy
+            let scale = -pairs[back].alpha - beta
+            let t: u64 = 0
+            while t <= n {
+                d[t] += scale * s_vectors[back][t]
+                t += 1
+            }
+        }
+        let slope = dot_slice(g, d)
+        if slope >= -1e-12 { break }
+        let length = 1.0
+        let target = std.f64.INFINITY
+        loop {
+            k = 0
+            while k <= n {
+                trial[k] = x[k] + length * d[k]
+                k += 1
+            }
+            let evaluated = solve_evaluate(mut state, mesh, trial, mut next, false)
+            target = evaluated.0
+            if target <= energy + 0.0001 * length * slope { break }
+            length *= 0.5
+            if length < 1e-8 { break }
+        }
+        if length < 1e-8 { break }
+        let new_s = Vec.filled<f64>(n + 1, 0.0)
+        let new_y = Vec.filled<f64>(n + 1, 0.0)
+        k = 0
+        while k <= n {
+            new_s[k] = trial[k] - x[k]
+            new_y[k] = next[k] - g[k]
+            k += 1
+        }
+        let sy = dot_slice(new_s, new_y)
+        if sy > 1e-15 {
+            let idx: u64 = 4
+            while idx > 0 {
+                s_vectors[idx] = s_vectors[idx - 1].clone()
+                y_vectors[idx] = y_vectors[idx - 1].clone()
+                pairs[idx] = pairs[idx - 1]
+                idx -= 1
+            }
+            s_vectors[0] = new_s
+            y_vectors[0] = new_y
+            pairs[0] = BfgsPair { alpha: 0.0, sy }
+            if count < 5 { count += 1 }
+        } else {
+            s_vectors[4] = new_s
+            y_vectors[4] = new_y
+            pairs[4] = BfgsPair { alpha: 0.0, sy }
+            if count > 4 { count = 4 }
+        }
+        change = energy - target
+        energy = target
+        let old_x = x
+        x = trial
+        trial = old_x
+        let old_g = g
+        g = next
+        next = old_g
+        if change < 1e-11 { break }
+        step += 1
+    }
+    let grad = Vec.filled<f64>(n + 1, 0.0)
+    let final_eval = solve_evaluate(mut state, mesh, x, mut grad, true)
+    let report = final_eval.1
+    let min_j = std.f64.INFINITY
+    let max_j = 0.0
+    let final_volume = 0.0
+    let c: u64 = 0
+    while c < mesh.cell_count {
+        let j = determinant(
+            state.p,
+            mesh.corners[4 * c], mesh.corners[4 * c + 1],
+            mesh.corners[4 * c + 2], mesh.corners[4 * c + 3],
+        ) / mesh.dets[c]
+        if j < min_j { min_j = j }
+        if j > max_j { max_j = j }
+        final_volume += mesh.dets[c].abs() * j / 6.0
+        c += 1
+    }
+    let residual = if input.has_contact && inverse[n] != 0.0 { grad[n].abs() } else { 0.0 }
+    let displacement = x.slice(0, n)
+    let velocity = Vec.filled<f64>(n, 0.0)
+    i = 0
+    while i < n {
+        if inverse[i] != 0.0 {
+            let candidate = grad[i].abs()
+            if candidate > residual { residual = candidate }
+        }
+        velocity[i] = (displacement[i] - start[i]) * rate
+        i += 1
+    }
+    TissueSolution {
+        displacement, velocity, positions: state.p,
+        contact: report, steps: step, residual, min_j, max_j,
+        volume: final_volume / mesh.initial, energy,
+    }
+}
