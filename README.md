@@ -11,7 +11,7 @@
 </p>
 
 [![Code license MIT](https://img.shields.io/badge/code-MIT-388160?style=flat-square)](LICENSE)
-[![Blood 0.0.25](https://img.shields.io/badge/Blood-0.0.25-9b2743?style=flat-square)](docs/blood.md#build)
+[![Blood 0.0.26](https://img.shields.io/badge/Blood-0.0.26-9b2743?style=flat-square)](docs/blood.md#build)
 [![Node.js 22.12 or newer](https://img.shields.io/badge/Node.js-22.12%2B-567846?style=flat-square)](#run-locally)
 [![Desktop Chrome and Edge](https://img.shields.io/badge/desktop-Chrome_%C2%B7_Edge-496eaa?style=flat-square)](#run-locally)
 
@@ -31,7 +31,7 @@ The [porting guide](docs/blood.md#code-map) distinguishes live integrations from
 
 ## Try the native CLI
 
-With [Blood 0.0.25 and Clang](docs/blood.md#build), run these commands from a fresh checkout. The example needs no browser, Node.js or character download.
+With [Blood 0.0.26 and Clang](docs/blood.md#build), run these commands from a fresh checkout. The example needs no browser, Node.js or character download.
 
 ```sh
 blood pkg fetch
@@ -92,8 +92,8 @@ The local browser preview opens Petite in desktop Chrome or Edge without Compani
 
 ## Run locally
 
-Use **Node.js 22.12 or newer**, [Blood 0.0.25, Clang and `wasm-ld`](docs/blood.md#build).
-If your compiler requires a newer checkout pin, [select Blood 0.0.25 for this workspace](docs/blood.md#build).
+Use **Node.js 22.12 or newer**, [Blood 0.0.26, Clang and `wasm-ld`](docs/blood.md#build).
+If your compiler requires a newer checkout pin, [select Blood 0.0.26 for this workspace](docs/blood.md#build).
 To build the CLI, MCP server and browser editor, then run the public tests without downloading a character:
 
 ```sh

@@ -9,7 +9,7 @@ website and its published installers are separate from this checkout.
 
 ## Build
 
-Use [Blood 0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25)
+Use [Blood 0.0.26](https://github.com/anomalyco/blood/releases/tag/v0.0.26)
 with its matching standard library and Clang 16 or newer. Building the
 WebAssembly engine also requires LLVM’s `wasm-ld`.
 The compiler and linker must be on `PATH`, or set `BLOOD_CC` and
@@ -19,7 +19,7 @@ distributed separately from Apple's Clang. The web toolchain needs Node
 
 If a newer compiler reports a minimum checkout pin, select the installed
 compiler for this project only. For example, in a POSIX shell use
-`export BLOOD_TOOLCHAIN=0.0.25` before these commands. Use a separate
+`export BLOOD_TOOLCHAIN=0.0.26` before these commands. Use a separate
 shell for Bloodshot, which has its own compiler pin.
 
 Run these commands at the repository root:

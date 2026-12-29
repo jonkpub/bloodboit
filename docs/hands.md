@@ -84,7 +84,7 @@ JSON or a 32 MiB GLB and rejects duplicate and unknown recipe fields.
 
 ## In a Blood project
 
-Use Blood 0.0.25. If your compiler rejects the checkout pin, [select the
+Use Blood 0.0.26. If your compiler rejects the checkout pin, [select the
 matching toolchain](blood.md#build) in a shell dedicated to the exported
 project. The [hands package](../blood/hands/package.blood) has no
 host capabilities or external dependencies. Unpack `hand_study.zip` in a
