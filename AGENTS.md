@@ -20,3 +20,9 @@ Commit the integration code, package metadata and required notices. Let users ob
 ## Before committing
 
 Inspect the staged files and run `npm run packages:audit -- --source-only`. For packaging changes, rebuild the affected artifacts and run `npm run packages:audit` to check them too. Run `npm run licenses:check` when dependencies or notices change. The audit catches known files and patterns. Always review the rights for new inputs separately.
+
+## Manual HTTP inspection with Transfuse
+
+[Transfuse](https://github.com/s-kris/transfuse) is an optional desktop HTTP inspector, not a runtime dependency or CI replacement. Check license and platform eligibility before installation. Saved requests are plaintext; do not save/import tokens, credentials, production URLs, private data, signed requests or sensitive responses. MCP redaction does not protect all request bodies or responses. If authorized to use Transfuse MCP, limit it to the synthetic read-only requests below; obtain approval before other operations. Do not relax authentication or Origin checks. OAuth, WebSocket, gRPC, uploads and test scripts are outside this manual workflow.
+
+Import [the local Postman diagnostics](docs/transfuse-local.postman_collection.json) only against a disposable synthetic Companion on `127.0.0.1:5868`. Verify the intended test service owns the port. GET `/` checks readiness; GET `/v1/status` with the documented local editor Origin and no Authorization should return unpaired status. Never redeem pairing challenges, bypass Origin checks, install assets, submit provider jobs, inspect private projects, access keys or expose Companion beyond loopback. Use normal editor/Companion approvals and existing integration tests for authenticated, mutating, streaming and asset-dependent behavior.
