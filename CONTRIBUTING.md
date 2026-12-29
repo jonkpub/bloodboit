@@ -1,6 +1,6 @@
-# Contributing to Humanoit
+# Contributing to Bloodboit
 
-[Avetis Zakharyan](AUTHORS) maintains Humanoit. Bug reports, documentation fixes and pull requests are welcome.
+This repository hosts the Blood port of [Humanoit](https://github.com/azakhary/humanoit) by [Avetis Zakharyan and contributors](AUTHORS). Send changes for the port to this fork.
 
 Use the [private reporting process](SECURITY.md) for security issues.
 
@@ -10,11 +10,15 @@ Include the steps, expected result, actual result, browser and operating system.
 
 ## Submit a change
 
-**Open pull requests against `dev`.** Start your branch from the latest [`dev`](https://github.com/azakhary/humanoit/tree/dev). On GitHub, set **base** to `dev` and check the diff before submitting. Maintainers use `main` for releases.
+**Target `jonkpub/bloodboit:main`.** GitHub may select the upstream project when you open a pull request from a fork. Verify the base repository and branch before submitting. For changes intended for upstream Humanoit, follow its [contribution guide](https://github.com/azakhary/humanoit/blob/main/CONTRIBUTING.md).
 
 1. Follow the [local setup](README.md#run-locally). Keep the change focused and add a regression test for a bug fix where practical.
-2. Run `npm run test:public` for the checks that work without character packages. Tests that need optional files can skip. Run `npm test` with the local packs for the full suite. For a focused check, run a single file such as `node --test tests/app/licenses.test.mjs`.
+2. [Build and test the Blood libraries and host tools](docs/blood.md#build), then run `npm run test:public` for the checks that work without character packages. Tests that need optional files can skip. Run `npm test` with the local packs for the full suite. For a focused check, run a single file such as `node --test tests/app/licenses.test.mjs`.
 3. Describe what changed, how you tested it and any checks you couldn't run. For visible changes, include a screenshot if you have permission to share everything in it.
+
+## Changing the Blood engine
+
+Keep domain logic in a library under `blood/` and add sibling `*_tests.blood` cases. Register new packages in `workspace.blood`. Keep host calls and WebAssembly exports explicit. When changing an editor integration, add a public test covering the JavaScript caller and the compiled module. Rebuild with `npm run build:blood` before testing.
 
 ## Run and test the editor
 

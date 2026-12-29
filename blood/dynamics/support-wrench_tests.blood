@@ -1,0 +1,340 @@
+// Port of tests/dynamics/whole-load.test.mjs groundSupport checks
+namespace humanoit.dynamics
+
+priv fn sw_close(a: f64, b: f64, tol: f64) -> bool { (a - b).abs() <= tol }
+priv fn sw_near(a: f64, b: f64, tol: f64) { assert sw_close(a, b, tol) }
+
+priv fn sw_link(name: str, p: (f64, f64, f64), force: (f64, f64, f64)) -> BodyLink {
+    BodyLink { name: name.clone(), p, pivot: p, force, spin: (0.0, 0.0, 0.0) }
+}
+
+priv fn sw_body(centre: (f64, f64, f64), force: (f64, f64, f64), moment: (f64, f64, f64)) -> WrenchBody {
+    let links: Vec<BodyLink> = [
+        sw_link("trunk", centre, force),
+        sw_link("thigh_l", centre, (0.0, 0.0, 0.0)),
+        sw_link("shank_l", centre, (0.0, 0.0, 0.0)),
+        sw_link("foot_l", centre, (0.0, 0.0, 0.0)),
+        sw_link("thigh_r", centre, (0.0, 0.0, 0.0)),
+        sw_link("shank_r", centre, (0.0, 0.0, 0.0)),
+        sw_link("foot_r", centre, (0.0, 0.0, 0.0)),
+    ]
+    WrenchBody {
+        centre,
+        force,
+        moment,
+        links,
+        duration: 0.0,
+        travel: (0.0, 0.0, 0.0),
+        turn: (0.0, 0.0, 0.0),
+    }
+}
+
+priv fn sw_feet() -> Vec<Sole> {
+    let soles: Vec<Sole> = []
+    let signs: Vec<f64> = [1.0, -1.0]
+    for sign in signs {
+        let patches: Vec<SolePatch> = []
+        let zs: Vec<f64> = [-0.04, 0.05, 0.14, 0.19]
+        let xs: Vec<f64> = [-0.04, 0.04]
+        for z in zs {
+            for x in xs {
+                let id = patches.len().to_u32()
+                patches.push(SolePatch {
+                    id,
+                    name: "patch",
+                    x: sign * (0.1 + x),
+                    y: 0.0,
+                    z,
+                    k: 1.0,
+                })
+            }
+        }
+        soles.push(Sole { floor: 0.0, patches })
+    }
+    soles
+}
+
+priv fn sw_left_load(g: GroundSupport) -> f64 {
+    let sum: f64 = 0.0
+    for c in g.contacts.left { sum += c.normal }
+    sum
+}
+
+priv fn sw_right_load(g: GroundSupport) -> f64 {
+    let sum: f64 = 0.0
+    for c in g.contacts.right { sum += c.normal }
+    sum
+}
+
+priv fn sw_force_y(g: GroundSupport) -> f64 { g.applied.force.1 }
+
+test "ground support balances two feet, follows the target and reports flight" {
+    let centre: (f64, f64, f64) = (0.0, 0.9, 0.04)
+    let total: f64 = 82.0 * 9.81
+    let base_body = sw_body(centre, (0.0, total, 0.0), (0.0, 0.0, 0.0))
+    let a = ground_support(base_body, sw_feet(), [1.0, 1.0], 0.5, .None, .None)
+    sw_near(sw_left_load(a) + sw_right_load(a), total, 1e-7)
+    sw_near(sw_left_load(a), sw_right_load(a), 1e-7)
+    assert a.cop.is_some()
+    let ac = a.cop ?? (0.0, 0.0, 0.0)
+    assert sw_close(ac.0, 0.0, 1e-6) && sw_close(ac.2, 0.04, 1e-6)
+    for c in a.contacts.left { assert c.normal >= 0.0 }
+    for c in a.contacts.right { assert c.normal >= 0.0 }
+
+    let target: f64 = 0.025
+    let shifted_body = sw_body(
+        centre,
+        (0.0, total, 0.0),
+        (-total * target, 0.0, 0.0),
+    )
+    let b = ground_support(shifted_body, sw_feet(), [1.0, 1.0], 0.5, .None, .None)
+    assert b.cop.is_some()
+    let bc = b.cop ?? (0.0, 0.0, 0.0)
+    assert sw_close(bc.2 - ac.2, target, 1e-5)
+    sw_near(sw_left_load(b) + sw_right_load(b), total, 1e-7)
+
+    let side = ground_support(
+        sw_body(centre, (0.0, total, 0.0), (0.0, 0.0, total * 0.03)),
+        sw_feet(),
+        [1.0, 1.0],
+        0.5,
+        .None,
+        .None,
+    )
+    assert sw_left_load(side) > sw_left_load(a)
+    assert sw_right_load(side) < sw_right_load(a)
+    let residual_mag = (side.residual.moment.0 * side.residual.moment.0
+        + side.residual.moment.1 * side.residual.moment.1
+        + side.residual.moment.2 * side.residual.moment.2).sqrt()
+    assert residual_mag < 0.003
+
+    let single = ground_support(
+        sw_body(centre, (0.0, total, 0.0), (0.0, 0.0, total * 0.03)),
+        sw_feet(),
+        [1.0, 0.0],
+        0.5,
+        .None,
+        .None,
+    )
+    assert sw_right_load(single) == 0.0
+    assert single.contacts.right.len() == 0
+    let sm = (single.residual.moment.0 * single.residual.moment.0
+        + single.residual.moment.1 * single.residual.moment.1
+        + single.residual.moment.2 * single.residual.moment.2).sqrt()
+    assert sm > 1.0
+    sw_near(single.transfer.pelvis.force.1, single.residual.force.1, 1e-7)
+
+    let flight = ground_support(base_body, sw_feet(), [0.0, 0.0], 0.5, .None, .None)
+    assert flight.cop.is_none()
+    assert flight.applied.force.1 == 0.0 && flight.applied.force.0 == 0.0
+    sw_near(flight.transfer.pelvis.force.1, total, 1e-7)
+}
+
+test "limiting yaw and shear respects every friction cone and reports unserved demand" {
+    let body = sw_body(
+        (0.0, 0.9, 0.04),
+        (580.0, 520.0, 720.0),
+        (23.0, 36.0, -16.0),
+    )
+    let sample = ground_support(body, sw_feet(), [1.0, 1.0], 0.3, .None, .None)
+    sw_near(sw_force_y(sample), 520.0, 1e-7)
+    for c in sample.contacts.left {
+        let h = (c.force.0 * c.force.0 + c.force.2 * c.force.2).sqrt()
+        assert h <= 0.3 * c.force.1 + 1e-8
+    }
+    for c in sample.contacts.right {
+        let h = (c.force.0 * c.force.0 + c.force.2 * c.force.2).sqrt()
+        assert h <= 0.3 * c.force.1 + 1e-8
+    }
+    let r = sample.residual.force
+    assert (r.0 * r.0 + r.1 * r.1 + r.2 * r.2).sqrt() > 600.0
+}
+
+priv fn sw_staggered() -> Vec<Sole> {
+    let soles = sw_feet()
+    let i: u64 = 0
+    while i < soles[0].patches.len() {
+        soles[0].patches[i].z += 0.16
+        i += 1
+    }
+    soles[1].floor = 0.006
+    let j: u64 = 0
+    while j < soles[1].patches.len() {
+        soles[1].patches[j].z -= 0.16
+        soles[1].patches[j].y = 0.006
+        j += 1
+    }
+    soles
+}
+
+test "a staggered landing recovers reachable compression and mirrors with the feet" {
+    let soles = sw_staggered()
+    let body_force_y: f64 = 0.0
+    let test_values = soles
+    let slopes: Vec<f64> = [-0.031, -0.03, -0.029]
+    for slope in slopes {
+        let force: f64 = 0.0
+        let mx: f64 = 0.0
+        let mz: f64 = 0.0
+        let expected0: Vec<f64> = []
+        let expected1: Vec<f64> = []
+        for side in 0..2 {
+            for p in test_values[side].patches {
+                let raw = 0.008 + slope * (p.z - 0.075) - p.y
+                let mm = 1000.0 * (if raw > 0.0 { raw } else { 0.0 })
+                let depth = if p.id < 4 {
+                    9.0
+                } else if p.id < 7 {
+                    6.0
+                } else {
+                    5.0
+                }
+                let rr = mm / depth
+                let mm15 = mm * mm.sqrt()
+                let f = 2.35 * p.k * mm15 * (1.0 + rr * rr * rr * rr)
+                if side == 0 { expected0.push(f) } else { expected1.push(f) }
+                force += f
+                mx += p.x * f
+                mz += p.z * f
+            }
+        }
+        let centre: (f64, f64, f64) = (0.0, 0.9, 0.0)
+        let body = sw_body(centre, (0.0, force, 0.0), (centre.2 * force - mz, 0.0, mx - centre.0 * force))
+        let result = ground_support(body, test_values, [1.0, 1.0], 0.6, .None, .None)
+        sw_near(result.applied.force.1, force, 1e-7)
+        assert result.cop.is_some()
+        let cp = result.cop ?? (0.0, 0.0, 0.0)
+        sw_near(cp.0, mx / force, 0.000002)
+        sw_near(cp.2, mz / force, 0.000002)
+        let rm = (result.residual.moment.0 * result.residual.moment.0
+            + result.residual.moment.1 * result.residual.moment.1
+            + result.residual.moment.2 * result.residual.moment.2).sqrt()
+        assert rm < 0.000002 * force
+        let side0 = result.contacts.left
+        let side1 = result.contacts.right
+        assert side0.len() == expected0.len() && side1.len() == expected1.len()
+        for idx in 0..side0.len() {
+            assert side0[idx].normal >= 0.0
+            sw_near(side0[idx].normal, expected0[idx], force * 1e-5)
+        }
+        for idx in 0..side1.len() {
+            assert side1[idx].normal >= 0.0
+            sw_near(side1[idx].normal, expected1[idx], force * 1e-5)
+        }
+        let _ = body_force_y
+    }
+}
+
+test "an unreachable forward target uses the available tilt on both feet" {
+    let body = sw_body((0.0, 0.9, 0.04), (0.0, 700.0, 0.0), (-700.0, 0.0, 0.0))
+    let trial = ground_support(body, sw_feet(), [1.0, 1.0], 0.6, .None, .None)
+    for pads in [trial.contacts.left, trial.contacts.right] {
+        let sum: f64 = 0.0
+        for p in pads { sum += p.normal }
+        sw_near(sum, 350.0, 0.007)
+        assert pads[4].normal > 0.0
+        sw_near(pads[6].sink - pads[4].sink, 0.055 * 0.05, 1e-8)
+    }
+}
+
+test "a single toe carries only the available wrench and a missing patch carries nothing" {
+    let loads: Vec<f64> = [1e-7, 150.0, 3200.0]
+    for load in loads {
+        let soles = sw_feet()
+        let toe = SolePatch { id: 11, name: "toe", x: 0.09, y: 0.0, z: 0.2, k: 0.055 }
+        soles[0].patches = [toe]
+        let body = sw_body((0.0, 0.9, 0.04), (0.0, load, 0.0), (0.0, 0.0, 0.0))
+        let s = ground_support(body, soles, [1.0, 0.0], 0.6, .None, .None)
+        sw_near(s.applied.force.1, load, load * 1e-8)
+        assert s.cop.is_some()
+        let cp = s.cop ?? (0.0, 0.0, 0.0)
+        sw_near(cp.0, 0.09, 1e-12)
+        sw_near(cp.1, 0.0, 1e-12)
+        sw_near(cp.2, 0.2, 1e-12)
+        assert s.residual.moment.0 - s.residual.moment.0 == 0.0
+        assert s.residual.moment.1 - s.residual.moment.1 == 0.0
+        assert s.residual.moment.2 - s.residual.moment.2 == 0.0
+    }
+    let soles2 = sw_feet()
+    let toe0 = SolePatch { id: 11, name: "toe", x: 0.09, y: 0.0, z: 0.2, k: 0.0 }
+    soles2[0].patches = [toe0]
+    let body = sw_body((0.0, 0.9, 0.04), (0.0, 150.0, 0.0), (0.0, 0.0, 0.0))
+    let free = ground_support(body, soles2, [1.0, 0.0], 0.6, .None, .None)
+    assert free.cop.is_none()
+    sw_near(free.residual.force.1, 150.0, 1e-12)
+}
+
+test "a remote target cannot leave rejected trial forces on the pads" {
+    let loads: Vec<f64> = [1e-7, 1e-3, 1.0, 700.0]
+    assert loads.len() == 4
+    for load in loads {
+        let pair_idx: u64 = 0
+        while pair_idx < 2 {
+            let contact_pair: [f64; 2] = if pair_idx == 0 {
+                [1.0, 1e-6]
+            } else {
+                [1e-6, 1.0]
+            }
+            let soles = sw_feet()
+            soles[1].floor = 0.006
+            let p: u64 = 0
+            while p < soles[1].patches.len() {
+                soles[1].patches[p].y += 0.006
+                p += 1
+            }
+            let body = sw_body((0.0, 0.9, 0.04), (0.0, load, 0.0), (-load, 0.0, 2.0 * load))
+            let s = ground_support(body, soles, contact_pair, 0.6, .None, .None)
+            sw_near(s.applied.force.1, load, load * 1e-8)
+            assert s.cop.is_some()
+            let cp = s.cop ?? (0.0, 0.0, 0.0)
+            let sx: f64 = 0.0
+            let sz: f64 = 0.0
+            for c in s.contacts.left {
+                assert c.normal >= 0.0 && c.normal - c.normal == 0.0 && c.sink - c.sink == 0.0
+                sx += c.normal * c.p.0
+                sz += c.normal * c.p.2
+            }
+            for c in s.contacts.right {
+                assert c.normal >= 0.0 && c.normal - c.normal == 0.0 && c.sink - c.sink == 0.0
+                sx += c.normal * c.p.0
+                sz += c.normal * c.p.2
+            }
+            sw_near(cp.0, sx / load, 1e-8)
+            sw_near(cp.2, sz / load, 1e-8)
+            assert s.residual.moment.2 > load
+            pair_idx += 1
+        }
+    }
+}
+
+test "root driver accumulates work over positive, negative and seek intervals" {
+    let centre: (f64, f64, f64) = (0.0, 0.9, 0.04)
+    let body = WrenchBody {
+        centre,
+        force: (100.0, 0.0, 0.0),
+        moment: (0.0, 0.0, 0.0),
+        links: [sw_link("trunk", centre, (100.0, 0.0, 0.0))],
+        duration: 0.5,
+        travel: (2.0, 0.0, 0.0),
+        turn: (0.0, 0.0, 0.0),
+    }
+    let first = ground_support(body, sw_feet(), [0.0, 0.0], 0.5, .None, .None)
+    assert sw_close(first.driver.translation, 200.0, 1e-9)
+    assert sw_close(first.driver.work.step, 200.0, 1e-9)
+    assert sw_close(first.driver.power, 400.0, 1e-9)
+    assert sw_close(first.driver.work.net, 200.0, 1e-9)
+    assert sw_close(first.driver.work.positive, 200.0, 1e-9)
+    assert sw_close(first.driver.work.negative, 0.0, 1e-9)
+    let second = ground_support(body, sw_feet(), [0.0, 0.0], 0.5, .Some(first.driver), .None)
+    assert sw_close(second.driver.work.net, 400.0, 1e-9)
+    assert sw_close(second.driver.work.positive, 400.0, 1e-9)
+    let seek_body = WrenchBody {
+        duration: 0.0,
+        travel: (-1.0, 0.0, 0.0),
+        ..body
+    }
+    let seek = ground_support(seek_body, sw_feet(), [0.0, 0.0], 0.5, .Some(first.driver), .None)
+    assert sw_close(seek.driver.work.step, -100.0, 1e-9)
+    assert sw_close(seek.driver.work.net, -100.0, 1e-9)
+    assert sw_close(seek.driver.power, 0.0, 1e-12)
+}

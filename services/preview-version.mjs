@@ -10,7 +10,7 @@ async function inputs(root,entryPoints){
     absWorkingDir:root,entryPoints,
     bundle:true,packages:'external',format:'esm',metafile:true,write:false,outdir:'out'
   })
-  return [...Object.keys(metafile.inputs),'package-lock.json']
+  return [...Object.keys(metafile.inputs),'package-lock.json','output/blood/humanoit.wasm']
 }
 
 async function versions(root,watch,files,privateInputs=new Map()){

@@ -1,0 +1,441 @@
+// Port of tests/clothing/garment-response.test.mjs and synthetic loads/local checks
+namespace humanoit.dynamics
+
+priv fn ld_close(a: f64, b: f64, tol: f64) -> bool { (a - b).abs() <= tol }
+
+priv fn ld_smooth(x: f64) -> f64 {
+    let v = if x < 0.0 { 0.0 } else if x > 1.0 { 1.0 } else { x }
+    v * v * (3.0 - 2.0 * v)
+}
+
+priv fn ld_band_stiffness(base: f64, coefficient: f64, stretch: f64) -> f64 {
+    let strain = if stretch > 1.0 { stretch - 1.0 } else { 0.0 }
+    let v = base / (1.0 + coefficient * strain)
+    if v > 1.0 { v } else { 1.0 }
+}
+
+priv fn ld_band_load(
+    width: f64,
+    depth: f64,
+    stiffness: f64,
+    ratio: f64,
+    offset: f64,
+    leg: bool
+) -> (f64, f64) {
+    let denom = if ratio > 1.0 { ratio } else { 1.0 }
+    let strain0 = 100.0 / denom - 1.0
+    let strain = if strain0 > 0.0 { strain0 } else { 0.0 }
+    let response = if stiffness > 0.0 {
+        ld_band_stiffness(stiffness * 10.0, 1.5, 1.0 + strain)
+    } else {
+        0.0
+    }
+    let touch = if leg {
+        1.0 - ld_smooth((offset - 1.0) / 4.0)
+    } else {
+        1.0 - ld_smooth((offset - 5.0) / 10.0)
+    }
+    let load = response * 0.001 * strain * touch
+    let lim0 = width * 0.32
+    let lim = if depth < lim0 { depth } else { lim0 }
+    (load, lim * 0.001)
+}
+
+priv fn ld_depth_mm(
+    width: f64,
+    depth: f64,
+    stiffness: f64,
+    ratio: f64,
+    offset: f64,
+    leg: bool,
+    softness: f64
+) -> f64 {
+    let bl = ld_band_load(width, depth, stiffness, ratio, offset, leg)
+    1000.0 * indentation(bl.0, bl.1, softness)
+}
+
+test "slack bands, rigid tissue and disabled elastic produce no indentation" {
+    for ratio in [100.0f64, 120.0] {
+        assert ld_depth_mm(25.0, 6.0, 50.0, ratio, 0.0, true, 1.0) == 0.0
+    }
+    for s in [0.0f64, -1.0] {
+        assert ld_depth_mm(25.0, 6.0, s, 88.0, 0.0, true, 1.0) == 0.0
+    }
+    assert ld_depth_mm(0.0, 6.0, 50.0, 88.0, 0.0, true, 1.0) == 0.0
+    assert ld_depth_mm(25.0, 0.0, 50.0, 88.0, 0.0, true, 1.0) == 0.0
+    assert ld_depth_mm(25.0, 6.0, 50.0, 88.0, 0.0, true, 0.0) == 0.0
+    assert ld_depth_mm(25.0, 6.0, 50.0, 88.0, 0.0, true, -1.0) == 0.0
+    let slight = ld_depth_mm(25.0, 6.0, 50.0, 99.999999, 0.0, true, 1.0)
+    assert slight > 0.0 && slight < 0.000001
+}
+
+test "tightening a band gives diminishing travel with a weak elastic response" {
+    let ratios: Vec<f64> = [99.0, 88.0, 80.0, 50.0, 10.0]
+    let stiff5: Vec<f64> = [0.03571, 0.39401, 0.62011, 1.28023, 1.86559]
+    let stiff50: Vec<f64> = [0.34773, 2.95800, 3.98453, 5.45569, 5.85520]
+    let i: u64 = 0
+    while i < 5 {
+        let v5 = ld_depth_mm(25.0, 6.0, 5.0, ratios[i], 0.0, true, 1.0)
+        let v50 = ld_depth_mm(25.0, 6.0, 50.0, ratios[i], 0.0, true, 1.0)
+        assert ld_close(v5, stiff5[i], 0.0001)
+        assert ld_close(v50, stiff50[i], 0.0001)
+        i += 1
+    }
+    let mild = ld_depth_mm(25.0, 6.0, 50.0, 90.0, 0.0, true, 1.0)
+    let medium = ld_depth_mm(25.0, 6.0, 50.0, 80.0, 0.0, true, 1.0)
+    let tight = ld_depth_mm(25.0, 6.0, 50.0, 70.0, 0.0, true, 1.0)
+    assert mild < medium && medium < tight && tight - medium < medium - mild
+    let floor0 = ld_depth_mm(25.0, 6.0, 1.0, 1.0, 0.0, true, 1.0)
+    assert ld_close(floor0, 4.17102, 0.0001)
+    assert floor0 == ld_depth_mm(25.0, 6.0, 1.0, 0.0, 0.0, true, 1.0)
+    assert floor0 == ld_depth_mm(25.0, 6.0, 1.0, -10.0, 0.0, true, 1.0)
+}
+
+test "soft tissue yields progressively up to the depth or narrow trim limit" {
+    let widths: Vec<f64> = [80.0, 10.0, 1.0, 25.0]
+    let depths: Vec<f64> = [15.0, 15.0, 1.0, 0.5]
+    let limits: Vec<f64> = [15.0, 3.2, 0.32, 0.5]
+    let softs: Vec<f64> = [0.01, 0.1, 0.5, 1.0, 2.0, 10.0, 100.0]
+    let i: u64 = 0
+    while i < 4 {
+        let previous = 0.0
+        for soft in softs {
+            let travel = ld_depth_mm(widths[i], depths[i], 50.0, 88.0, 0.0, true, soft)
+            assert travel > previous && travel <= limits[i] + 1e-10
+            previous = travel
+        }
+        assert ld_close(previous, limits[i], 0.0001)
+        i += 1
+    }
+}
+
+test "fitted bands release over a smaller clearance than drafted garments" {
+    let offsets_fit: Vec<f64> = [1.0, 2.0, 3.0, 4.0, 5.0]
+    let offsets_whole: Vec<f64> = [5.0, 7.5, 10.0, 12.5, 15.0]
+    for type_idx in 0..4 {
+        let leg = type_idx == 0 || type_idx == 1
+        let offsets = if leg { offsets_fit } else { offsets_whole }
+        let response = Vec.filled<f64>(5, 0.0)
+        let i: u64 = 0
+        while i < 5 {
+            response[i] = ld_depth_mm(25.0, 6.0, 50.0, 88.0, offsets[i], leg, 1.0)
+            i += 1
+        }
+        assert response[0] == ld_depth_mm(25.0, 6.0, 50.0, 88.0, 0.0, leg, 1.0)
+        assert response[1] < response[0] && response[2] < response[1]
+        assert ld_close(response[2], 1.72777, 0.0001)
+        assert response[4] == 0.0
+        assert ld_depth_mm(25.0, 6.0, 50.0, 88.0, 50.0, leg, 1.0) == 0.0
+    }
+}
+
+priv fn ld_render(surface: [f64], triangles: [u32], loads: [f64]) -> Vec<f64> {
+    let preview = create_pressure_preview()
+    preview.begin(surface)
+    let i: u64 = 0
+    while i < loads.len() && i < preview.traction.len() {
+        preview.traction[i] = loads[i]
+        i += 1
+    }
+    let out = Vec.filled<f64>(surface.len() / 3, 0.0)
+    preview.display(surface, triangles, mut out)
+    out
+}
+
+priv fn ld_render_uniform(surface: [f64], triangles: [u32], load: f64) -> Vec<f64> {
+    let loads = Vec.filled<f64>(surface.len() / 3, load)
+    ld_render(surface, triangles, loads)
+}
+
+priv fn ld_check_map(actual: [f64], expected: [f64]) {
+    assert actual.len() == expected.len()
+    let i: u64 = 0
+    while i < actual.len() {
+        assert actual[i] >= 0.0 && actual[i] <= 1.0
+        assert ld_close(actual[i], expected[i], 1e-6)
+        i += 1
+    }
+}
+
+priv fn ld_patch() -> Vec<f64> {
+    [0.0, 0.0, 0.0, 0.01, 0.0, 0.0, 0.0, 0.01, 0.0, 0.02, 0.02, 0.0]
+}
+
+priv fn ld_faces() -> Vec<u32> { [0, 1, 2, 2, 1, 3] }
+
+test "uniform loads give the same bounded intensity across mesh scales and triangulations" {
+    let patch = ld_patch()
+    let faces = ld_faces()
+    let flipped: Vec<u32> = [0, 1, 3, 0, 3, 2]
+    let scales: Vec<f64> = [0.001, 1.0, 100.0]
+    let loads: Vec<f64> = [-1.0, 0.0, 0.001, 0.05, 0.5, 100.0]
+    let intensities: Vec<f64> = [0.0, 0.0, 0.0119283, 0.4511884, 0.9975212, 1.0]
+    for scale in scales {
+        let surface = patch.clone()
+        let s: u64 = 0
+        while s < surface.len() {
+            surface[s] *= scale
+            s += 1
+        }
+        for tri in [faces.clone(), flipped.clone()] {
+            let li: u64 = 0
+            while li < loads.len() {
+                let out = ld_render_uniform(surface, tri, loads[li])
+                ld_check_map(out, Vec.filled<f64>(4, intensities[li]))
+                li += 1
+            }
+        }
+    }
+    assert scales.len() == 3 && loads.len() == 6
+}
+
+test "each face follows its average load and shared vertices weight faces by area" {
+    let patch = ld_patch()
+    let faces = ld_faces()
+    let small = ld_render_uniform(patch, faces, 0.03)[0]
+    let large = ld_render_uniform(patch, faces, 0.07)[0]
+    let shared = ld_render_uniform(patch, faces, 0.06)[0]
+    ld_check_map(ld_render(patch, faces, [0.06, 0.01, 0.02, 0.18]), [small, shared, shared, large])
+    let u0075 = ld_render_uniform(patch, faces, 0.0075)[0]
+    ld_check_map(ld_render(patch, faces, [0.09, 0.0, 0.0, 0.0]), [small, u0075, u0075, 0.0])
+    let u0225 = ld_render_uniform(patch, faces, 0.0225)[0]
+    ld_check_map(ld_render(patch, faces, [0.0, 0.0, 0.0, 0.09]), [0.0, u0225, u0225, small])
+}
+
+test "rigid motion, reversed winding and face order preserve asymmetric contact" {
+    let patch = ld_patch()
+    let faces = ld_faces()
+    let load: Vec<f64> = [0.12, 0.02, 0.01, 0.03]
+    let reference = ld_render(patch, faces, load)
+    let upright: Vec<f64> = [0.5, 0.0, 0.0, 0.5, 0.0, 0.01, 0.5, 0.01, 0.0, 0.5, 0.02, 0.02]
+    let orders: Vec<Vec<u32>> = [
+        [2, 1, 0, 3, 1, 2],
+        [2, 1, 3, 0, 1, 2],
+        [1, 2, 0, 1, 3, 2],
+    ]
+    for surface in [patch, upright] {
+        for t in orders {
+            ld_check_map(ld_render(surface, t, load), reference)
+        }
+    }
+}
+
+test "isolated vertices, coincident faces and collapsed triangles cannot spread load" {
+    let patch = ld_patch()
+    let faces = ld_faces()
+    let surface: Vec<f64> = [
+        0.0, 0.0, 0.0, 0.01, 0.0, 0.0, 0.0, 0.01, 0.0, 0.02, 0.0, 0.0,
+        0.0, 0.0, 0.0, 0.01, 0.0, 0.0, 0.0, 0.01, 0.0, 0.0, 0.0, 1.0,
+    ]
+    let t: Vec<u32> = [0, 1, 2, 0, 1, 3, 2, 2, 3, 4, 5, 6]
+    let loads: Vec<f64> = [0.05, 0.05, 0.05, 100.0, 0.0, 0.0, 0.0, 100.0]
+    let level = ld_render_uniform(patch, faces, 0.05)[0]
+    ld_check_map(ld_render(surface, t, loads), [level, level, level, 0.0, 0.0, 0.0, 0.0, 0.0])
+    let empty_tris: Vec<u32> = []
+    ld_check_map(ld_render(surface, empty_tris, Vec.filled<f64>(8, 1.0)), Vec.filled<f64>(8, 0.0))
+    ld_check_map(ld_render_uniform(Vec.filled<f64>(12, 0.0), faces, 1.0), Vec.filled<f64>(4, 0.0))
+}
+
+test "display retains stronger pressure and repeated projection never accumulates it" {
+    let patch = ld_patch()
+    let faces = ld_faces()
+    let preview = create_pressure_preview()
+    preview.begin(patch)
+    preview.traction[0] = 0.15
+    let output = [0.1f64, 0.8, 0.0, 0.4]
+    let o: u64 = 0
+    while o < 2 {
+        preview.display(patch, faces, mut output)
+        o += 1
+    }
+    ld_check_map(output, [0.4511884, 0.8, 0.139292, 0.4])
+}
+
+test "preview resets traction on reuse and follows positions, connectivity and sizes" {
+    let patch = ld_patch()
+    let faces = ld_faces()
+    let preview = create_pressure_preview()
+    preview.begin(patch)
+    let i: u64 = 0
+    while i < 4 { preview.traction[i] = 0.5; i += 1 }
+    let output = Vec.filled<f64>(4, 0.0)
+    preview.display(patch, faces, mut output)
+    let j: u64 = 0
+    while j < 4 { assert output[j] > 0.0; j += 1 }
+    preview.begin(patch)
+    let q: u64 = 0
+    while q < 4 { assert preview.traction[q] == 0.0; output[q] = 0.0; q += 1 }
+    preview.display(patch, faces, mut output)
+    let r: u64 = 0
+    while r < 4 { assert output[r] == 0.0; r += 1 }
+    let square = patch.clone()
+    square[9] = 0.01
+    square[10] = 0.01
+    square[11] = 0.0
+    let flipped: Vec<u32> = [0, 1, 3, 0, 3, 2]
+    let single: Vec<u32> = [0, 1, 2]
+    let triangle: Vec<f64> = patch[0..9].to_vec()
+    let load: Vec<f64> = [0.15, 0.0, 0.0, 0.0]
+    let surfaces = [patch.clone(), square.clone(), square.clone(), square.clone(), triangle, patch]
+    let tris = [faces.clone(), faces.clone(), flipped, single.clone(), single, faces]
+    let k: u64 = 0
+    while k < surfaces.len() {
+        let a = ld_render(surfaces[k], tris[k], load)
+        let b = ld_render(surfaces[k], tris[k], load)
+        ld_check_map(a, b)
+        k += 1
+    }
+}
+
+priv fn ld_make_grid() -> (Vec<f64>, Body, Ids, Regions) {
+    let anchor: Vec<f64> = [
+        -0.04, 0.0, -0.04, 0.0, 0.0, -0.04, 0.04, 0.0, -0.04,
+        -0.04, 0.0, 0.0, 0.0, 0.0, 0.0, 0.04, 0.0, 0.0,
+        -0.04, 0.0, 0.04, 0.0, 0.0, 0.04, 0.04, 0.0, 0.04,
+    ]
+    let body = Body { anchor: anchor.clone(), triangles: Vec.new(), offsets: Vec.new(), neighbors: Vec.new() }
+    let ids = Ids {
+        zone: Vec.filled<Zone>(9, Zone.Legs),
+        side: [VertexSide.Left, VertexSide.Left, VertexSide.Left, VertexSide.Left,
+            VertexSide.Left, VertexSide.Left, VertexSide.None, VertexSide.None, VertexSide.None],
+        digit: Vec.filled<Digit>(9, Digit.None),
+        joint_names: Vec.new(),
+    }
+    let regions = Regions.empty()
+    regions.legs = [0, 1, 2, 3, 4, 5, 6, 7, 8]
+    (anchor, body, ids, regions)
+}
+
+test "garment plane field builds, tapers and applies against reference" {
+    let (anchor, body, _ids, _regions) = ld_make_grid()
+    let ids = Ids {
+        zone: Vec.filled<Zone>(9, Zone.Torso),
+        side: Vec.filled<VertexSide>(9, VertexSide.Left),
+        digit: Vec.filled<Digit>(9, Digit.None),
+        joint_names: Vec.new(),
+    }
+    let regions = Regions.empty()
+    regions.torso = [0, 1, 2, 3, 4, 5, 6, 7, 8]
+    let loads = create_load_fields(body, ids, regions, .None)
+    let tools = LoadTools.empty()
+    tools.contact_time = .Some(0.0)
+    tools.garments.push(GarmentLoad {
+        id: 7,
+        side: .Both,
+        zone: .Some(.Torso),
+        plane: .Some(Plane { x: 0.0, z: 0.0, level: 0.0 }),
+        load: 0.4,
+        limit: 0.01,
+        half: 0.05,
+        spread: 0.0,
+        bulge: 0.5,
+        recovery: 0.0,
+        sweep: .None,
+    })
+    let build = loads.build(tools, Softness.uniform(1.0))
+    assert build.fields.len() == 1
+    let field = build.fields[0].clone()
+    assert field.side is .Waist
+    assert field.points.len() == 9
+    assert ld_close(field.limit, 0.0099177025295098, 1e-12)
+    let p = anchor.clone()
+    let normals = Vec.filled<f64>(27, 0.0)
+    let ni: u64 = 0
+    while ni < 9 {
+        normals[3 * ni + 2] = 1.0
+        ni += 1
+    }
+    let stack: Vec<f64> = Vec.new()
+    let normals_v = normals.clone()
+    let value0 = build.apply_field(0, mut p, 0, 0.0, 1.0, normals_v, mut stack)
+    assert ld_close(value0, 0.4, 1e-12)
+    assert ld_close(p[2], -0.0499177025295098, 1e-12)
+    assert ld_close(build.fields[0].result.peak, 0.0099177025295098, 1e-12)
+    assert ld_close(field.falloff(p, 0), 1.0, 1e-12)
+}
+
+test "local grip fields share travel, fall off and release state over time" {
+    let (anchor, body, ids, regions) = ld_make_grid()
+    let loads = create_load_fields(body, ids, regions, .None)
+    let tools = LoadTools.empty()
+    tools.contact_time = .Some(0.0)
+    tools.patches.push(PatchSource {
+        id: 3,
+        key: 99,
+        center: (0.0, 0.0, 0.0),
+        side: .Left,
+        radius: 0.06,
+        width: .None,
+        length: .None,
+        zone: .Legs,
+        support: [Zone.Legs],
+        limit: 0.001,
+        vector: .Some((0.2, 0.0, 0.0)),
+        grip: 1.0,
+        attached: .None,
+        attached_data: Vec.new(),
+        sample: .None,
+        sample_data: Vec.new(),
+    })
+    let build = loads.build(tools, Softness.uniform(1.0))
+    assert build.fields.len() == 1
+    assert build.fields[0].result.travel == 0.008
+    assert build.fields[0].refine == false
+    assert build.fields[0].points.len() == 6
+    let p = anchor.clone()
+    let normals = Vec.filled<f64>(27, 0.0)
+    build.prepare_field(0, .None)
+    let pts = build.fields[0].points.clone()
+    let pt_i: u64 = 0
+    while pt_i < pts.len() {
+        let idx = pts[pt_i].to_u64()
+        let empty_stack: Vec<f64> = Vec.new()
+        let _v = build.apply_field(0, mut p, 3 * idx, 0.0, 1.0, normals, mut empty_stack)
+        pt_i += 1
+    }
+    assert ld_close(p[0], -0.03992449357629132, 1e-10)
+    assert ld_close(p[12], 0.008, 1e-10)
+
+    let (anchor2, body2, ids2, regions2) = ld_make_grid()
+    let loads2 = create_load_fields(body2, ids2, regions2, .None)
+    let tools2 = LoadTools.empty()
+    tools2.contact_time = .Some(0.0)
+    let g1 = tools.patches[0].clone()
+    g1.vector = .Some((0.2, 0.0, 0.0))
+    let g2 = tools.patches[0].clone()
+    g2.key = 100
+    g2.vector = .Some((0.0, 0.0, 0.2))
+    tools2.patches.push(g1)
+    tools2.patches.push(g2)
+    let build2 = loads2.build(tools2, Softness.uniform(1.0))
+    assert build2.fields.len() == 2
+    let p2 = anchor2.clone()
+    build2.prepare_field(0, .None)
+    let fi: u64 = 0
+    while fi < 2 {
+        let pts2 = build2.fields[fi].points.clone()
+        let qi: u64 = 0
+        while qi < pts2.len() {
+            let idx = pts2[qi].to_u64()
+            let empty_stack2: Vec<f64> = Vec.new()
+            let _v = build2.apply_field(fi, mut p2, 3 * idx, 0.0, 1.0, normals, mut empty_stack2)
+            qi += 1
+        }
+        fi += 1
+    }
+    assert ld_close(p2[0], -0.03992449357629132, 1e-10)
+    assert ld_close(p2[2], -0.03992449357629132, 1e-10)
+
+    let rel_tools = LoadTools.empty()
+    let t: f64 = 16.666666666666668
+    let step: u64 = 0
+    while step < 120 {
+        rel_tools.contact_time = .Some(t)
+        let rel = loads.build(rel_tools, Softness.uniform(1.0))
+        let _ = rel.fields.len()
+        t += 16.666666666666668
+        step += 1
+    }
+    assert !loads.retained()
+    assert !loads.recovering()
+}

@@ -135,7 +135,7 @@ Preview workers use a dedicated [message channel](../src/platform/companion.js) 
 
 Run the release from a trusted maintainer checkout on your own machine. The ordinary `build:web` and `dev` workflows stay self-contained. They never call Railway.
 
-1. Install dependencies with `npm ci`. Run `npm run publish:companion -- --dry-run` to build and audit the release without contacting Railway.
+1. [Install dependencies and build the Blood engine](blood.md#build). Run `npm run publish:companion -- --dry-run` to build and audit the release without contacting Railway.
 2. The first time on a new computer, sign in with `railway login` and run `railway link --project Humanoit --environment production` in this checkout. The private [Railway bucket](https://docs.railway.com/storage-buckets) is named `companion`. Keep credentials out of files, including local dotenv files.
 3. Run `npm run publish:companion`. The script builds for `https://humanoit.dev` and the supported localhost origins, audits the editor and ZIP, then reads credentials from the local Railway CLI into memory. It uploads only the versioned CLI ZIP, checks a fresh download against the local size and SHA-256, and prepares `output/railway/`. Repeating the command verifies an existing object instead of overwriting it. The script never deploys a website or changes DNS.
 4. Run `npm run preview:railway` and open [the private preview](http://localhost:5872/editor). It serves the prepared editor on loopback and signs requests for that build’s ZIP. Restart the preview after publishing a new build. To test first use on a Mac with port 5868 free, run `node scripts/qa/companion-command.mjs --railway` in a second terminal.
@@ -161,7 +161,7 @@ For the official site, see [usage reporting](usage.md) for the persistent volume
 
 ## Build and verify
 
-Run `npm ci` and prepare the [private preview directory](packages.md#browser-preview). For a local preview, run `npm run build:web` followed by `npm run preview:web`. For features that need Companion, start `npm run companion` on the computer running the browser. Companion accepts HTTP on localhost or 127.0.0.1 at ports 5848, 5850 and 5872 by default. Keep port 5868 on loopback.
+[Build the Blood engine](blood.md#build) and prepare the [private preview directory](packages.md#browser-preview). For a local preview, run `npm run build:web` followed by `npm run preview:web`. For features that need Companion, start `npm run companion` on the computer running the browser. Companion accepts HTTP on localhost or 127.0.0.1 at ports 5848, 5850 and 5872 by default. Keep port 5868 on loopback.
 
 For a static container preview, run these commands from the repository root.
 

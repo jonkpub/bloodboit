@@ -1,0 +1,663 @@
+// Port of src/dynamics/loads.js
+namespace humanoit.dynamics
+
+priv fn ind_expm1(x: f64) -> f64 {
+    if x.abs() < 1e-4 {
+        let x2 = x * x
+        x + x2 * 0.5 + x2 * x / 6.0 + x2 * x2 / 24.0
+    } else {
+        x.exp() - 1.0
+    }
+}
+
+/// The load is dimensionless. The cap already includes the contact width
+/// constraint. Scaling softness therefore cannot exceed the requested travel.
+pub fn indentation(load: f64, limit: f64, softness: f64) -> f64 {
+    let s = if softness > 0.0 { softness } else { 0.0 }
+    limit * (-ind_expm1(-12.0 * load * s))
+}
+
+priv fn clamp01_ld(x: f64) -> f64 {
+    let lo = if x < 0.0 { 0.0 } else { x }
+    if lo > 1.0 { 1.0 } else { lo }
+}
+
+priv fn smooth_ld(x: f64) -> f64 {
+    let v = clamp01_ld(x)
+    v * v * (3.0 - 2.0 * v)
+}
+
+priv fn clamp3_ld(x: f64, lo: f64, hi: f64) -> f64 {
+    let a = if x < hi { x } else { hi }
+    if a > lo { a } else { lo }
+}
+
+priv fn key_for(id: u64, side: FieldSide) -> u64 {
+    id * 8 + FieldSide.code(side)
+}
+
+priv fn side_matches(ids: Ids, i: u64, side: FieldSide) -> bool {
+    if i >= ids.side.len() {
+        return true
+    }
+    let s = ids.side[i]
+    match side {
+        .Left => s is .Left,
+        .Right => s is .Right,
+        _ => true,
+    }
+}
+
+priv fn bind_edges(
+    anchor: [f64],
+    offsets: [u32],
+    neighbors: [u32],
+    edges: [Edge],
+    radius: f64
+) -> (Vec<u32>, Vec<Option<EdgeSample>>) {
+    let n = (anchor.len() / 3).to_u32()
+    let points: Vec<u32> = Vec.new()
+    let samples: Vec<Option<EdgeSample>> = Vec.filled(n.to_u64(), .None)
+    let seen: Vec<u32> = Vec.filled(n.to_u64(), 0)
+    let j: u64 = 0
+    while j < edges.len() {
+        let edge = edges[j]
+        let pending: Vec<u32> = Vec.new()
+        pending.push(edge.a.triangle.0)
+        pending.push(edge.a.triangle.1)
+        pending.push(edge.a.triangle.2)
+        pending.push(edge.b.triangle.0)
+        pending.push(edge.b.triangle.1)
+        pending.push(edge.b.triangle.2)
+        while pending.len() > 0 {
+            let item = pending.pop() ?? 0
+            let i = item.to_u64()
+            if seen[i] == (j + 1).to_u32() {
+                continue
+            }
+            seen[i] = (j + 1).to_u32()
+            let x = anchor[3 * i]
+            let y = anchor[3 * i + 1]
+            let z = anchor[3 * i + 2]
+            let dx = edge.b.x - edge.a.x
+            let dy = edge.b.y - edge.a.y
+            let dz = edge.b.z - edge.a.z
+            let denom0 = dx * dx + dy * dy + dz * dz
+            let denom = if denom0 != 0.0 { denom0 } else { 1.0 }
+            let num = (x - edge.a.x) * dx + (y - edge.a.y) * dy + (z - edge.a.z) * dz
+            let t = clamp01_ld(num / denom)
+            let qx = x - edge.a.x - t * dx
+            let qy = y - edge.a.y - t * dy
+            let qz = z - edge.a.z - t * dz
+            let distance = (qx * qx + qy * qy + qz * qz).sqrt()
+            if !(distance <= radius + 0.024) && i < n.to_u64() {
+                continue
+            }
+            if samples[i] is .None {
+                if i < n.to_u64() {
+                    points.push(item)
+                }
+                samples[i] = .Some(EdgeSample { x, y, z, distance, edge: j, t })
+            } else if samples[i] is .Some(prev) && distance < prev.distance {
+                samples[i] = .Some(EdgeSample { x: prev.x, y: prev.y, z: prev.z, distance, edge: j, t })
+            }
+            let k = offsets[i].to_u64()
+            let kend = offsets[i + 1].to_u64()
+            while k < kend {
+                pending.push(neighbors[k])
+                k += 1
+            }
+        }
+        j += 1
+    }
+    (points, samples)
+}
+
+priv fn path_distance(samples: [Option<EdgeSample>], i: u64) -> f64 {
+    if i < samples.len() && samples[i] is .Some(s) {
+        s.distance
+    } else {
+        0.0
+    }
+}
+
+priv fn path_touch(samples: [Option<EdgeSample>], edges: [Edge], i: u64) -> f64 {
+    if i < samples.len() && samples[i] is .Some(s) {
+        let edge = edges[s.edge]
+        edge.load * (edge.a.touch + (edge.b.touch - edge.a.touch) * s.t)
+    } else {
+        0.0
+    }
+}
+
+priv fn project_edge(
+    mut samples: [Option<EdgeSample>],
+    edges: [Edge],
+    edge_index: u64,
+    i: u64,
+    x: f64,
+    y: f64,
+    z: f64,
+    n: u64,
+    radius: f64
+) {
+    if i >= samples.len() {
+        return
+    }
+    let edge = edges[edge_index]
+    let dx = edge.b.x - edge.a.x
+    let dy = edge.b.y - edge.a.y
+    let dz = edge.b.z - edge.a.z
+    let denom0 = dx * dx + dy * dy + dz * dz
+    let denom = if denom0 != 0.0 { denom0 } else { 1.0 }
+    let num = (x - edge.a.x) * dx + (y - edge.a.y) * dy + (z - edge.a.z) * dz
+    let t = clamp01_ld(num / denom)
+    let qx = x - edge.a.x - t * dx
+    let qy = y - edge.a.y - t * dy
+    let qz = z - edge.a.z - t * dz
+    let distance = (qx * qx + qy * qy + qz * qz).sqrt()
+    if distance > radius + 0.024 && i < n {
+        return
+    }
+    let current = samples[i]
+    if current is .None {
+        samples[i] = .Some(EdgeSample { x, y, z, distance, edge: edge_index, t })
+    } else if current is .Some(prev) && distance < prev.distance {
+        samples[i] = .Some(EdgeSample { x: prev.x, y: prev.y, z: prev.z, distance, edge: edge_index, t })
+    }
+}
+
+pub fn create_load_fields(
+    body: Body,
+    ids: Ids,
+    regions: Regions,
+    rest_positions: Option<Vec<f64>>
+) -> LoadFields {
+    let local = create_local_loads(body, ids, regions)
+    LoadFields {
+        body: body.clone(),
+        ids: ids.clone(),
+        regions: regions.clone(),
+        rest_positions: rest_positions.clone(),
+        local,
+        history: Vec.new(),
+        bindings: Vec.new(),
+        next_path_id: 0,
+        previous_time: .None,
+        settling: false,
+        track_l: Vec.new(),
+        track_l_set: false,
+        track_r: Vec.new(),
+        track_r_set: false,
+    }
+}
+
+pub fn LoadFields.reset(mut f: LoadFields) {
+    f.history.clear()
+    f.local.reset()
+    f.previous_time = .None
+    f.settling = false
+}
+
+pub fn LoadFields.retained(f: LoadFields) -> bool {
+    f.local.retained()
+}
+
+pub fn LoadFields.recovering(f: LoadFields) -> bool {
+    f.settling || f.local.recovering()
+}
+
+pub fn LoadFields.build(mut f: LoadFields, tools: LoadTools, softness: Softness) -> LoadBuild {
+    if tools.contact_time is .Some(t)
+        && f.previous_time is .Some(pt)
+        && t < pt
+    {
+        f.reset()
+    }
+    let dt = if tools.contact_time is .Some(t) {
+        if f.previous_time is .Some(pt) {
+            let d = t - pt
+            if d > 0.0 { d } else { 0.0 }
+        } else {
+            0.0
+        }
+    } else {
+        1000.0 / 60.0
+    }
+    f.previous_time = tools.contact_time
+    f.settling = false
+    let n = f.body.anchor.len() / 3
+    let fields: Vec<LoadField> = Vec.new()
+    let active_keys: Vec<u64> = Vec.new()
+    let gi: u64 = 0
+    while gi < tools.garments.len() {
+        let c = tools.garments[gi]
+        let waist = match c.zone {
+            .Some(.Torso) => true,
+            _ => false,
+        }
+        let transition = if waist {
+            let l = c.limit * 1.4
+            if l > 0.022 { l } else { 0.022 }
+        } else {
+            0.022
+        }
+        let shoulder0 = c.half * 0.85
+        let shoulder = if transition < (if shoulder0 > 0.005 { shoulder0 } else { 0.005 }) {
+            transition
+        } else if shoulder0 > 0.005 { shoulder0 } else { 0.005 }
+        let radius = if c.spread != 0.0 && c.spread == c.spread {
+            c.half + 3.0 * c.spread
+        } else {
+            c.half + 2.0 * shoulder
+        }
+        let path_present = false
+        let path_edges: Vec<Edge> = Vec.new()
+        let path_points: Vec<u32> = Vec.new()
+        let path_samples: Vec<Option<EdgeSample>> = Vec.new()
+        let path_id: u64 = 0
+        let path_token_found = false
+        let depth_val: Vec<f64> = Vec.filled(5, 0.0)
+        let depth_set: Vec<bool> = Vec.filled(5, false)
+        let limit: f64 = 0.0
+        if c.plane is .None {
+            let eset_index: Option<u64> = .None
+            let ei: u64 = 0
+            while ei < tools.elastic_edges.len() {
+                if tools.elastic_edges[ei].id == c.id {
+                    eset_index = .Some(ei)
+                }
+                ei += 1
+            }
+            if eset_index is .None {
+                gi += 1
+                continue
+            }
+            let idx = eset_index ?? 0
+            let edges_set = tools.elastic_edges[idx]
+            let edges = edges_set.edges.clone()
+            let token = edges_set.token
+            if edges.len() == 0 {
+                gi += 1
+                continue
+            }
+            path_edges = edges
+            path_token_found = true
+            let has_touch = false
+            let eidx: u64 = 0
+            while eidx < path_edges.len() {
+                let e = path_edges[eidx]
+                let ta = e.a.touch != 0.0 && e.a.touch == e.a.touch
+                let tb = e.b.touch != 0.0 && e.b.touch == e.b.touch
+                if ta || tb {
+                    has_touch = true
+                }
+                eidx += 1
+            }
+            let bind_idx: Option<u64> = .None
+            let bi: u64 = 0
+            while bi < f.bindings.len() {
+                if f.bindings[bi].token == token {
+                    bind_idx = .Some(bi)
+                }
+                bi += 1
+            }
+            let key_edge = key_for(c.id, .Edge)
+            let hist_for_edge = history_index(f.history, key_edge)
+            let hist_path_matches = false
+            if hist_for_edge is .Some(hidx) {
+                let old_path = f.history[hidx].path_id
+                if bind_idx is .Some(bidx) && old_path is .Some(pid)
+                    && pid == f.bindings[bidx].path_id
+                {
+                    hist_path_matches = true
+                }
+            }
+            if !has_touch && !hist_path_matches {
+                gi += 1
+                continue
+            }
+            let need_bind = if bind_idx is .Some(bidx) {
+                f.bindings[bidx].radius != radius
+            } else {
+                true
+            }
+            if need_bind {
+                let result = bind_edges(
+                    f.body.anchor,
+                    f.body.offsets,
+                    f.body.neighbors,
+                    path_edges,
+                    radius,
+                )
+                f.next_path_id += 1
+                let pid = f.next_path_id
+                if bind_idx is .Some(bidx) {
+                    f.bindings[bidx] = EdgeBinding {
+                        token,
+                        radius,
+                        path_id: pid,
+                        points: result.0.clone(),
+                        samples: result.1.clone(),
+                    }
+                } else {
+                    f.bindings.push(EdgeBinding {
+                        token,
+                        radius,
+                        path_id: pid,
+                        points: result.0.clone(),
+                        samples: result.1.clone(),
+                    })
+                    bind_idx = .Some(f.bindings.len() - 1)
+                }
+                path_id = pid
+            } else {
+                let bidx = bind_idx ?? 0
+                path_id = f.bindings[bidx].path_id
+            }
+            let bidx = bind_idx ?? 0
+            path_present = true
+            path_points = f.bindings[bidx].points.clone()
+            path_samples = f.bindings[bidx].samples.clone()
+            let pp: u64 = 0
+            while pp < path_points.len() {
+                let i = path_points[pp].to_u64()
+                let zc = Zone.code(f.ids.zone[i])
+                if !depth_set[zc] {
+                    depth_set[zc] = true
+                    let zi = f.ids.zone[i]
+                    depth_val[zc] = indentation(c.load, c.limit, softness.get(zi))
+                }
+                pp += 1
+            }
+            let zc0: u64 = 0
+            let max_depth: f64 = 0.0
+            let any_set = false
+            while zc0 < 5 {
+                if depth_set[zc0] && (!any_set || depth_val[zc0] > max_depth) {
+                    any_set = true
+                    max_depth = depth_val[zc0]
+                }
+                zc0 += 1
+            }
+            limit = max_depth
+        } else {
+            let kind_zone = c.zone ?? .Torso
+            limit = indentation(c.load, c.limit, softness.get(kind_zone))
+        }
+        if limit == 0.0 || limit != limit {
+            gi += 1
+            continue
+        }
+        let points_in = if waist {
+            match f.rest_positions {
+                .Some(v) => v.clone(),
+                .None => f.body.anchor.clone(),
+            }
+        } else {
+            f.body.anchor.clone()
+        }
+        let plane = c.plane ?? Plane { x: 0.0, z: 0.0, level: 0.0 }
+        let has_plane = c.plane.is_some()
+        let side_names: Vec<FieldSide> = Vec.new()
+        if path_present {
+            side_names.push(.Edge)
+        } else if waist {
+            side_names.push(.Waist)
+        } else if c.side is .Left {
+            side_names.push(.Left)
+        } else if c.side is .Right {
+            side_names.push(.Right)
+        } else {
+            side_names.push(.Left)
+            side_names.push(.Right)
+        }
+        let si: u64 = 0
+        while si < side_names.len() {
+            let side = side_names[si]
+            let key = key_for(c.id, side)
+            let live = path_present || tools.contact_at_present
+            let decay = if c.recovery > 0.0 {
+                let clamped = if dt < 50.0 { dt } else { 50.0 }
+                (-4.60517 * clamped / c.recovery).exp()
+            } else {
+                0.0
+            }
+            if live {
+                active_keys.push(key)
+            }
+            let path_id_opt: Option<u64> = if path_present { .Some(path_id) } else { .None }
+            let hist_idx: Option<u64> = .None
+            let response: Vec<f64> = Vec.filled(n, -1.0)
+            if live {
+                let existing = history_index(f.history, key)
+                let reuse = false
+                if existing is .Some(hi) {
+                    if f.history[hi].path_id == path_id_opt {
+                        reuse = true
+                    }
+                }
+                if reuse {
+                    let hi = existing ?? 0
+                    hist_idx = .Some(hi)
+                    response = f.history[hi].response.clone()
+                } else {
+                    let entry = FieldHistory { key, path_id: path_id_opt, response, dead: false }
+                    if existing is .Some(hi) {
+                        let hi = existing ?? 0
+                        f.history[hi] = entry
+                        hist_idx = .Some(hi)
+                    } else {
+                        f.history.push(entry)
+                        hist_idx = .Some(f.history.len() - 1)
+                    }
+                    let hi = hist_idx ?? 0
+                    response = f.history[hi].response.clone()
+                }
+            }
+            let points: Vec<u32> = Vec.new()
+            let loaded = false
+            let cand: Vec<u32> = if path_present {
+                path_points.clone()
+            } else {
+                match c.zone {
+                    .Some(z) => f.regions.get(z),
+                    .None => Vec.new(),
+                }
+            }
+            let ci: u64 = 0
+            while ci < cand.len() {
+                let i_u32 = cand[ci]
+                let i = i_u32.to_u64()
+                if !path_present && !waist && !side_matches(f.ids, i, side) {
+                    ci += 1
+                    continue
+                }
+                let d = if path_present {
+                    path_distance(path_samples, i)
+                } else {
+                    let pz: Zone = if i < f.ids.zone.len() { f.ids.zone[i] } else { .Torso }
+                    let _ = pz
+                    if i * 3 + 2 < points_in.len() {
+                        points_in[3 * i + 1]
+                            + plane.x * points_in[3 * i].abs()
+                            + plane.z * points_in[3 * i + 2]
+                            - plane.level
+                    } else {
+                        0.0
+                    }
+                }
+                if d.abs() <= radius + 0.024 {
+                    points.push(i_u32)
+                    if live {
+                        let sample0 = if path_present {
+                            let zc = Zone.code(f.ids.zone[i])
+                            path_touch(path_samples, path_edges, i) * depth_val[zc] / limit
+                        } else {
+                            tool_sample(tools, c.id, side, i)
+                        }
+                        let target = if sample0 - sample0 == 0.0 {
+                            clamp01_ld(sample0)
+                        } else {
+                            1.0
+                        }
+                        let hi = hist_idx ?? 0
+                        let old = f.history[hi].response[i]
+                        let val = target
+                        if old > target + 0.001 && decay != 0.0 && decay == decay {
+                            val = target + (old - target) * decay
+                            if val - target > 0.001 {
+                                f.settling = true
+                            }
+                        } else {
+                            val = target
+                        }
+                        f.history[hi].response[i] = val
+                        if val > 0.0 {
+                            loaded = true
+                        }
+                    }
+                }
+                ci += 1
+            }
+            if path_present && !loaded {
+                if hist_idx is .Some(hi) {
+                    f.history[hi].dead = true
+                }
+                si += 1
+                continue
+            }
+            if points.len() == 0 {
+                si += 1
+                continue
+            }
+            let response_copy = if live {
+                let hi = hist_idx ?? 0
+                f.history[hi].response.clone()
+            } else {
+                Vec.new()
+            }
+            let support: Vec<u32> = Vec.new()
+            if c.sweep is .Some(bounds) {
+                if side is .Left {
+                    if !f.track_l_set {
+                        f.track_l = Vec.new()
+                        let legs = f.regions.legs.clone()
+                        let q: u64 = 0
+                        while q < legs.len() {
+                            let ii = legs[q].to_u64()
+                            let y = f.body.anchor[3 * ii + 1]
+                            if side_matches(f.ids, ii, .Left)
+                                && y > bounds.0 && y < bounds.1
+                            {
+                                f.track_l.push(legs[q])
+                            }
+                            q += 1
+                        }
+                        f.track_l_set = true
+                    }
+                    support = f.track_l.clone()
+                } else if side is .Right {
+                    if !f.track_r_set {
+                        f.track_r = Vec.new()
+                        let legs = f.regions.legs.clone()
+                        let q: u64 = 0
+                        while q < legs.len() {
+                            let ii = legs[q].to_u64()
+                            let y = f.body.anchor[3 * ii + 1]
+                            if side_matches(f.ids, ii, .Right)
+                                && y > bounds.0 && y < bounds.1
+                            {
+                                f.track_r.push(legs[q])
+                            }
+                            q += 1
+                        }
+                        f.track_r_set = true
+                    }
+                    support = f.track_r.clone()
+                }
+            }
+            let result = LoadResult { id: c.id, side, peak: 0.0, rise: 0.0, travel: 0.0 }
+            fields.push(LoadField {
+                points: points.clone(),
+                support: support.clone(),
+                limit,
+                refine: true,
+                kind: .Garment,
+                has_response: live,
+                response: response_copy.clone(),
+                result,
+                id: c.id,
+                side,
+                half: c.half,
+                spread: c.spread,
+                bulge: c.bulge,
+                load: c.load,
+                radius,
+                waist,
+                shoulder,
+                has_plane,
+                plane,
+                points_in: points_in.clone(),
+                path_present,
+                path_id,
+                path_edges: path_edges.clone(),
+                path_samples: path_samples.clone(),
+                path_previous: .None,
+                local_center: (0.0, 0.0, 0.0),
+                local_width: 0.0,
+                local_length: 0.0,
+                local_value: .None,
+                local_sample: .None,
+                local_sample_data: Vec.new(),
+                prepare_local: false,
+            })
+            si += 1
+        }
+        let _ = path_token_found;
+        gi += 1
+    }
+    // Drop history for fields that were not active in this solve.
+    let hi: u64 = f.history.len()
+    while hi > 0 {
+        hi -= 1
+        let key = f.history[hi].key
+        if !active_keys.contains(key) {
+            f.history[hi].dead = true;
+        }
+    }
+    let shared = f.local.build(mut fields, tools, softness, dt)
+    LoadBuild { fields, shared }
+}
+
+priv fn tool_sample(tools: LoadTools, id: u64, side: FieldSide, i: u64) -> f64 {
+    let si: u64 = 0
+    while si < tools.samples.len() {
+        if tools.samples[si].id == id {
+            let samples = tools.samples[si]
+            let src: [f64] = match side {
+                .Left => samples.left,
+                .Right => samples.right,
+                .Waist => samples.waist,
+                _ => samples.waist,
+            }
+            if i < src.len() {
+                return src[i]
+            }
+            return 0.0 / 0.0
+        }
+        si += 1
+    }
+    0.0 / 0.0
+}
+
+priv fn history_index(history: [FieldHistory], key: u64) -> Option<u64> {
+    let i: u64 = 0
+    while i < history.len() {
+        if !history[i].dead && history[i].key == key {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}

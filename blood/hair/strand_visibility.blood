@@ -1,0 +1,445 @@
+// Port of src/hair-studio/strand-visibility.js
+namespace humanoit.hair
+
+pub struct StrandSamples {
+    pub x: Vec<f32>
+    pub y: Vec<f32>
+    pub z: Vec<f32>
+    pub width: Vec<f32>
+    pub arc: Vec<f32>
+    pub pigment: Vec<f32>
+    pub phase: Vec<u16>
+    pub starts: Vec<u32>
+    pub extent: f64
+    pub axes: Vec<f64>
+}
+
+pub struct Body {
+    pub positions: Vec<f32>
+    pub index: Vec<u32>
+}
+
+pub struct AngularGrid {
+    pub w: u64
+    pub h: u64
+    pub l: u64
+    pub ox: f64
+    pub oy: f64
+    pub oz: f64
+    pub scale: f64
+    pub bytes: Vec<u8>
+}
+
+priv fn sv_min(a: f64, b: f64) -> f64 {
+    if a < b { a } else if b < a { b } else if a == b { a } else { std.f64.NAN }
+}
+
+priv fn sv_max(a: f64, b: f64) -> f64 {
+    if a > b { a } else if b > a { b } else if a == b { a } else { std.f64.NAN }
+}
+
+priv fn sv_min4(a: f64, b: f64, c: f64, d: f64) -> f64 {
+    sv_min(sv_min(a, b), sv_min(c, d))
+}
+
+/// The first two axes span the image plane. A roll about the viewing axis
+/// cannot expose any new hair. Prefer the head's local up except at a pole.
+pub fn view_axes(direction: [f64]) -> Vec<f64> {
+    let x = direction[0]
+    let y = direction[1]
+    let z = direction[2]
+    let length = (x * x + z * z).sqrt()
+    let u = if length > 1e-6 { z / length } else { 1.0 }
+    let v = if length > 1e-6 { -x / length } else { 0.0 }
+    [u, 0.0, v, y * v, z * u - x * v, -y * u, x, y, z].to_vec()
+}
+
+/// Rasterize only the opaque body. A layer of clothing can move or disappear
+/// independently of the current hairstyle. Require all four corners of a
+/// grid cell to occlude a sample, leaving a small guard band at the hairline.
+priv fn raster_body(body: Body, axes: [f64], step: f64, half: u64, mut depth: [f32]) {
+    let side = half * 2
+    let ux = axes[0]
+    let uy = axes[1]
+    let uz = axes[2]
+    let vx = axes[3]
+    let vy = axes[4]
+    let vz = axes[5]
+    let wx = axes[6]
+    let wy = axes[7]
+    let wz = axes[8]
+    let positions = body.positions
+    let index = body.index
+    let xyz = Vec.filled<f32>(positions.len(), 0.0)
+    let j: u64 = 0
+    while j < positions.len() {
+        let x = positions[j].to_f64()
+        let y = positions[j + 1].to_f64() - 1.51
+        let z = positions[j + 2].to_f64() - 0.01
+        xyz[j] = (half.to_f64() + (ux * x + uy * y + uz * z) * step).to_f32()
+        xyz[j + 1] = (half.to_f64() + (vx * x + vy * y + vz * z) * step).to_f32()
+        xyz[j + 2] = ((wx * x + wy * y + wz * z) * pixels_per_metre).to_f32()
+        j += 3
+    }
+    let i: u64 = 0
+    while i < index.len() {
+        let a = 3 * index[i].to_u64()
+        let b = 3 * index[i + 1].to_u64()
+        let c = 3 * index[i + 2].to_u64()
+        let x = xyz[a].to_f64()
+        let y = xyz[a + 1].to_f64()
+        let z = xyz[a + 2].to_f64()
+        let dx = xyz[b].to_f64() - x
+        let dy = xyz[b + 1].to_f64() - y
+        let sx = xyz[c].to_f64() - x
+        let sy = xyz[c + 1].to_f64() - y
+        let det = dx * sy - dy * sx
+        if det.abs() >= 1e-8 {
+            let x0 = sv_max(0.0, (x + sv_min(0.0, sv_min(dx, sx))).ceil()).to_i64()
+            let x1 = sv_min((side - 1).to_f64(), (x + sv_max(0.0, sv_max(dx, sx))).floor()).to_i64()
+            let y0 = sv_max(0.0, (y + sv_min(0.0, sv_min(dy, sy))).ceil()).to_i64()
+            let y1 = sv_min((side - 1).to_f64(), (y + sv_max(0.0, sv_max(dy, sy))).floor()).to_i64()
+            let zb = xyz[b + 2].to_f64() - z
+            let zc = xyz[c + 2].to_f64() - z
+            let row = y0
+            while row <= y1 {
+                let col = x0
+                while col <= x1 {
+                    let cf = col.to_f64()
+                    let rf = row.to_f64()
+                    let r = ((cf - x) * sy - (rf - y) * sx) / det
+                    let q = ((rf - y) * dx - (cf - x) * dy) / det
+                    if r >= 0.0 && q >= 0.0 && r + q <= 1.0 {
+                        let id = row.to_u64() * side + col.to_u64()
+                        let value = z + r * zb + q * zc
+                        let old = depth[id].to_f64()
+                        depth[id] = sv_max(old, value).to_f32()
+                    }
+                    col += 1
+                }
+                row += 1
+            }
+        }
+        i += 3
+    }
+}
+
+/// Sort sample indices rather than encoded draw spans. Endpoints at the
+/// tips have no successor, so exclude those from the counting sort.
+priv fn front_to_back(samples: StrandSamples) -> Vec<u32> {
+    let z = samples.z
+    let starts = samples.starts
+    let count = Vec.filled<u32>(8192, 0)
+    let bin = Vec.filled<u16>(z.len(), 0)
+    let factor = 1000.0 / pixels_per_metre
+    let i: u64 = 1
+    while i < starts.len() {
+        let start = starts[i - 1].to_u64()
+        let limit = starts[i].to_u64() - 1
+        let j = start
+        while j < limit {
+            let raw = 4096.5 - (z[j].to_f64() + z[j + 1].to_f64()) * factor
+            let truncated = raw.to_i64()
+            let key: u64 = if truncated < 0 {
+                0
+            } else if truncated > 8191 {
+                8191
+            } else {
+                truncated.to_u64()
+            }
+            bin[j] = key.to_u16()
+            count[key] += 1
+            j += 1
+        }
+        i += 1
+    }
+    let n: u64 = 0
+    for i in 0..count.len() {
+        let value = count[i]
+        count[i] = n.to_u32()
+        n += value.to_u64()
+    }
+    let order = Vec.filled<u32>(n, 0)
+    let i2: u64 = 1
+    while i2 < starts.len() {
+        let start = starts[i2 - 1].to_u64()
+        let end = starts[i2].to_u64()
+        if end >= start + 2 {
+            let j = end - 2
+            loop {
+                let key = bin[j].to_u64()
+                let slot = count[key].to_u64()
+                order[slot] = j.to_u32()
+                count[key] = (slot + 1).to_u32()
+                if j == start {
+                    break
+                }
+                j -= 1
+            }
+        }
+        i2 += 1
+    }
+    order
+}
+
+pub fn visibility(samples: StrandSamples, body: Option<Body>, axes: [f64]) -> Vec<f32> {
+    visibility_with_grid(samples, body, axes, 1.3)
+}
+
+/// A deposited section contributes proportional to projected length and
+/// physical diameter. Thin isolated hairs should survive even when their
+/// midpoint is hidden, so keep a mix of mean and peak transmission.
+pub fn visibility_with_grid(samples: StrandSamples, body: Option<Body>, axes: [f64], grid: f64) -> Vec<f32> {
+    let x = samples.x
+    let y = samples.y
+    let z = samples.z
+    let width = samples.width
+    let extent = samples.extent
+    let half_raw = sv_min(1024.0, (extent / grid).ceil() + 2.0)
+    let half = half_raw.to_u64()
+    let side = half * 2
+    let cells = side * side
+    let mass = Vec.filled<f32>(cells, 0.0)
+    let depth = Vec.filled<f32>(cells, std.f64.NEG_INFINITY.to_f32())
+    if body is .Some(b) {
+        raster_body(b, axes, pixels_per_metre / grid, half, mut depth)
+    }
+    let weights = Vec.filled<f32>(x.len(), 0.0)
+    let order = front_to_back(samples)
+    let inv = 1.0 / grid
+    let clearance = 0.004 * pixels_per_metre
+    for idx in 0..order.len() {
+        let j = order[idx].to_u64()
+        let dx = x[j + 1].to_f64() - x[j].to_f64()
+        let dy = y[j + 1].to_f64() - y[j].to_f64()
+        let len = (dx * dx + dy * dy).sqrt()
+        let span = len * inv
+        let n = 1 + (span.to_i64()).to_u64()
+        let nf = n.to_f64()
+        let amount = span * inv / nf
+        let w0 = width[j].to_f64()
+        let dw = width[j + 1].to_f64() - w0
+        let sum: f64 = 0.0
+        let peak: f64 = 0.0
+        let z0 = z[j].to_f64()
+        let dz = z[j + 1].to_f64() - z0
+        let k: u64 = 0
+        while k < n {
+            let t = (k.to_f64() + 0.5) / nf
+            let px = half.to_f64() + (x[j].to_f64() + dx * t) * inv
+            let py = half.to_f64() + (y[j].to_f64() + dy * t) * inv
+            let col = px.to_i64()
+            let row = py.to_i64()
+            let w = w0 + dw * t
+            let side_i = side.to_i64()
+            if col < 0 || row < 0 || col >= side_i - 1 || row >= side_i - 1 {
+                sum += w
+                peak = if w > peak { w } else { peak }
+                k += 1
+                continue
+            }
+            let cu = col.to_u64()
+            let ru = row.to_u64()
+            let r = cu + ru * side
+            let s = r + side
+            if z0 + t * dz + clearance < sv_min4(depth[r].to_f64(), depth[r + 1].to_f64(), depth[s].to_f64(), depth[s + 1].to_f64()) {
+                k += 1
+                continue
+            }
+            let h = px - col.to_f64()
+            let v = py - row.to_f64()
+            let a = (1.0 - h) * (1.0 - v)
+            let b = h * (1.0 - v)
+            let c = (1.0 - h) * v
+            let d = h * v
+            let density = mass[r].to_f64() * a + mass[r + 1].to_f64() * b + mass[s].to_f64() * c + mass[s + 1].to_f64() * d
+            if density <= 12.0 {
+                let coverage = w * amount
+                mass[r] = (mass[r].to_f64() + coverage * a).to_f32()
+                mass[r + 1] = (mass[r + 1].to_f64() + coverage * b).to_f32()
+                mass[s] = (mass[s].to_f64() + coverage * c).to_f32()
+                mass[s + 1] = (mass[s + 1].to_f64() + coverage * d).to_f32()
+                let contribution = w * std.f64.exp(-density)
+                sum += contribution
+                peak = if contribution > peak { contribution } else { peak }
+            }
+            k += 1
+        }
+        let ratio = sv_max(0.1, sv_min(3.0, 0.27 / (w0 + 0.5 * dw + 0.01)))
+        let value = 3.55 * (0.42 * sum / nf + 0.58 * peak) * std.f64.pow(ratio, 0.24)
+        weights[j] = value.to_f32()
+    }
+    weights
+}
+
+/// For a fast turn there may be no matching camera bake yet. Use the
+/// existing fitted extinction volume to estimate visibility from all 26
+/// lattice directions. Each sweep carries transmission from the previous
+/// voxel. Empty boundary cells face open air, never the opposite edge.
+///
+/// Boundary half: call a scalp projector at every interior voxel centre and
+/// record whether it moved the point. The pure sweep consumes that mask.
+pub fn angular_scalp_hits(grid: AngularGrid, project: (mut [f64]) -> ()) -> Vec<u8> {
+    let plane = grid.w * grid.h
+    let n = plane * grid.l
+    let hits = Vec.filled<u8>(n, 0)
+    let k: u64 = 1
+    while k + 1 < grid.l {
+        let j: u64 = 1
+        while j + 1 < grid.h {
+            let i: u64 = 1
+            while i + 1 < grid.w {
+                let id = k * plane + j * grid.w + i
+                let p = [grid.ox + i.to_f64() / grid.scale,
+                    grid.oy + j.to_f64() / grid.scale,
+                    grid.oz + k.to_f64() / grid.scale]
+                let a = p[0]
+                let b = p[1]
+                let c = p[2]
+                project(mut p)
+                if p[0] != a || p[1] != b || p[2] != c {
+                    hits[id] = 1
+                }
+                i += 1
+            }
+            j += 1
+        }
+        k += 1
+    }
+    hits
+}
+
+pub fn angular_visibility(samples: StrandSamples, grid: AngularGrid, scalp_hits: Option<[u8]>) -> Vec<f32> {
+    let w = grid.w
+    let h = grid.h
+    let l = grid.l
+    let plane = w * h
+    let n = plane * l
+    let bytes = grid.bytes
+    let mass = Vec.filled<f32>(n, 0.0)
+    let sum = Vec.filled<f32>(n, 0.0)
+    let peak = Vec.filled<f32>(n, 0.0)
+    let ray = Vec.filled<f32>(n, 1.0)
+    let k: u64 = 1
+    while k + 1 < l {
+        let j: u64 = 1
+        while j + 1 < h {
+            let i: u64 = 1
+            while i + 1 < w {
+                let id = k * plane + j * w + i
+                let value = (bytes[id * 4].to_f64() / 128.0).to_f32()
+                if scalp_hits is .Some(mask) {
+                    if mask[id] != 0 {
+                        value = (value.to_f64() + 3.0).to_f32()
+                    }
+                }
+                mass[id] = value
+                i += 1
+            }
+            j += 1
+        }
+        k += 1
+    }
+    let a: i64 = -1
+    while a <= 1 {
+        let b: i64 = -1
+        while b <= 1 {
+            let c: i64 = -1
+            while c <= 1 {
+                let step = a + b * w.to_i64() + c * plane.to_i64()
+                if step != 0 {
+                    let sign: i64 = if step < 0 { 1 } else { -1 }
+                    let mag = (a * a + b * b + c * c).to_f64()
+                    let strength = 2.6 * mag.sqrt()
+                    let kk: i64 = if sign > 0 { 1 } else { l.to_i64() - 2 }
+                    while kk > 0 && kk < l.to_i64() - 1 {
+                        let jj: i64 = if sign > 0 { 1 } else { h.to_i64() - 2 }
+                        while jj > 0 && jj < h.to_i64() - 1 {
+                            let row_start = kk.to_u64() * plane + jj.to_u64() * w
+                            let id: i64 = row_start.to_i64() + if sign > 0 { 1 } else { w.to_i64() - 2 }
+                            let ii: i64 = 0
+                            while ii < w.to_i64() - 2 {
+                                let idu = id.to_u64()
+                                let neighbor = (id + step).to_u64()
+                                let before = ray[neighbor]
+                                let value = mass[idu]
+                                if value == 0.0 {
+                                    ray[idu] = before
+                                } else {
+                                    let after = (before.to_f64() * std.f64.exp(-strength * value.to_f64())).to_f32()
+                                    ray[idu] = after
+                                    let m = (before.to_f64() * after.to_f64()).sqrt()
+                                    peak[idu] = sv_max(peak[idu].to_f64(), m).to_f32()
+                                    sum[idu] = (sum[idu].to_f64() + m).to_f32()
+                                }
+                                id += sign
+                                ii += 1
+                            }
+                            jj += sign
+                        }
+                        kk += sign
+                    }
+                }
+                c += 1
+            }
+            b += 1
+        }
+        a += 1
+    }
+    for j in 0..n {
+        let massj = mass[j].to_f64()
+        let value = if massj != 0.0 {
+            std.f64.pow(peak[j].to_f64(), 0.4) * std.f64.pow(sum[j].to_f64() / 26.0, 0.6)
+        } else {
+            1.0
+        }
+        sum[j] = value.to_f32()
+    }
+    let x = samples.x
+    let y = samples.y
+    let z = samples.z
+    let width = samples.width
+    let starts = samples.starts
+    let weights = Vec.filled<f32>(x.len(), 0.0)
+    let wf = w.to_f64()
+    let hf = h.to_f64()
+    let lf = l.to_f64()
+    for i in 0..x.len() {
+        let u = (x[i].to_f64() / pixels_per_metre - grid.ox) * grid.scale
+        let v = (y[i].to_f64() / pixels_per_metre + 1.51 - grid.oy) * grid.scale
+        let s = (z[i].to_f64() / pixels_per_metre + 0.01 - grid.oz) * grid.scale
+        let value: f64 = 1.0
+        if u >= 0.0 && u < wf - 1.0 && v >= 0.0 && v < hf - 1.0 && s >= 0.0 && s < lf - 1.0 {
+            let ui = u.to_i64().to_u64()
+            let vi = v.to_i64().to_u64()
+            let si = s.to_i64().to_u64()
+            let j = ui + vi * w + si * plane
+            let below = j + plane
+            let a = u - ui.to_f64()
+            let b = v - vi.to_f64()
+            let c = s - si.to_f64()
+            let near = (1.0 - b) * ((1.0 - a) * sum[j].to_f64() + a * sum[j + 1].to_f64()) +
+                b * ((1.0 - a) * sum[j + w].to_f64() + a * sum[j + w + 1].to_f64())
+            let far = (1.0 - b) * ((1.0 - a) * sum[below].to_f64() + a * sum[below + 1].to_f64()) +
+                b * ((1.0 - a) * sum[below + w].to_f64() + a * sum[below + w + 1].to_f64())
+            value = near * (1.0 - c) + far * c
+        }
+        weights[i] = (3.55 * width[i].to_f64() * value).to_f32()
+    }
+    let i: u64 = 1
+    while i < starts.len() {
+        let start = starts[i - 1].to_u64()
+        let limit = starts[i].to_u64() - 1
+        let j = start
+        while j < limit {
+            let left = weights[j].to_f64()
+            let right = weights[j + 1].to_f64()
+            if right > left {
+                weights[j] = weights[j + 1]
+            }
+            j += 1
+        }
+        i += 1
+    }
+    weights
+}

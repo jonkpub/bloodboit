@@ -1,0 +1,601 @@
+// Port of src/survey/sections.js
+
+namespace humanoit.survey
+
+pub struct SectionShape {
+    pub units: f64 = 0.0
+    pub rows: Vec<[f64; 4]> = []
+    pub arm_offset: f64 = 0.0
+    pub surface: Option<SurfaceSettings> = .None
+}
+
+pub struct SectionDetail {
+    pub sections: SectionShape = SectionShape {}
+    pub section_width: Option<f64> = .None
+    pub section_depth: Option<f64> = .None
+}
+
+pub fn validate_sections(shape: SectionShape) -> () fails { SurveyError } {
+    if !shape.units.is_finite() || !(shape.units > 0.0) || shape.rows.len() < 2 {
+        fail SurveyError.InvalidSectionMeasurements
+    }
+    for i in 0..shape.rows.len() {
+        let r = shape.rows[i]
+        for j in 0..4 {
+            if !r[j].is_finite() { fail SurveyError.InvalidSectionMeasurements }
+        }
+        if i > 0 && r[0] <= shape.rows[i - 1][0] { fail SurveyError.InvalidSectionMeasurements }
+        if r[1].abs() > 50.0 || r[2].abs() > 50.0 || r[3].abs() > shape.units * 0.08 {
+            fail SurveyError.InvalidSectionMeasurements
+        }
+    }
+    if !shape.arm_offset.is_finite() || shape.arm_offset.abs() > shape.units * 0.08 {
+        fail SurveyError.InvalidArmDepth
+    }
+}
+
+priv fn section_profile(shape: SectionShape) -> Vec<f32> {
+    let rows = shape.rows
+    let last = rows.len() - 1
+    let table = Vec.filled<f32>(2001 * 3, 0.0)
+    let i: u64 = 0
+    for k in 0..=2000 {
+        let level = shape.units * k.to_f64() / 2000.0
+        while i < last - 1 && rows[i + 1][0] < level {
+            i += 1
+        }
+        let a = rows[if i > 0 { i - 1 } else { 0 }]
+        let b = rows[i]
+        let c = rows[i + 1]
+        let d = rows[if i + 2 < last { i + 2 } else { last }]
+        let span = c[0] - b[0]
+        let t = clamp_f64((level - b[0]) / span, 0.0, 1.0)
+        for j in 1..=3 {
+            let m = span * (c[j] - a[j]) / (c[0] - a[0])
+            let n = span * (d[j] - b[j]) / (d[0] - b[0])
+            let value = (b[j] + (c[j] - b[j]) * t * t * (3.0 - 2.0 * t) +
+                t * (1.0 - t) * (m * (1.0 - t) - n * t)) / (if j == 3 { shape.units } else { 100.0 })
+            table[3 * k + j - 1] = value.to_f32()
+        }
+    }
+    table
+}
+
+priv fn extent_y(positions: [f32]) -> (f64, f64) {
+    let lo: f64 = 1.0 / 0.0
+    let hi: f64 = -1.0 / 0.0
+    let i: u64 = 1
+    while i < positions.len() {
+        let v = positions[i].to_f64()
+        if v < lo { lo = v }
+        if v > hi { hi = v }
+        i += 3
+    }
+    (lo, hi)
+}
+
+priv fn warp_point(
+    field: [f32], rest_joints: [f32], names: [str], mut out: [f32], i: u64, arm: f64,
+    top: f64, height: f64, width: f64, depth: f64, units: f64, arm_offset: f64
+) {
+    let x = out[i].to_f64()
+    let y = out[i + 1].to_f64()
+    let z = out[i + 2].to_f64()
+    let v = (top - y) / height
+    let row = clamp_f64(v * 2000.0, 0.0, 2000.0)
+    let lo = js_min(1999.0, row.floor())
+    let k = lo.to_u64() * 3
+    let t = row - lo
+    let s0 = field[k].to_f64() + t * (field[k + 3].to_f64() - field[k].to_f64())
+    let s1 = field[k + 1].to_f64() + t * (field[k + 4].to_f64() - field[k + 1].to_f64())
+    let s2 = field[k + 2].to_f64() + t * (field[k + 5].to_f64() - field[k + 2].to_f64())
+    let side_r = x < 0.0
+    let hip = if side_r { joint_offset(names, "thigh_r") } else { joint_offset(names, "thigh_l") }
+    let knee = if side_r { joint_offset(names, "calf_r") } else { joint_offset(names, "calf_l") }
+    let ankle = if side_r { joint_offset(names, "foot_r") } else { joint_offset(names, "foot_l") }
+    let base = rest_joints
+    let use_upper = y > joint_value(base, knee + 1)
+    let a = if use_upper { hip } else { knee }
+    let b = if use_upper { knee } else { ankle }
+    let denom = joint_value(base, a + 1) - joint_value(base, b + 1)
+    let f = clamp_f64((y - joint_value(base, b + 1)) / denom, 0.0, 1.0)
+    let leg = smooth_step(0.505, 0.546, v) * smooth_step(0.0, 0.026, x.abs() / height)
+    let cx = (joint_value(base, b) + (joint_value(base, a) - joint_value(base, b)) * f) * leg
+    let cz = (joint_value(base, b + 2) + (joint_value(base, a + 2) - joint_value(base, b + 2)) * f) * leg
+    out[i] = (x + width * (1.0 - arm) * (x - cx) * s0).to_f32()
+    out[i + 2] = (z + depth * ((1.0 - arm) * ((z - cz) * s1 + height * s2) + arm * height * arm_offset / units)).to_f32()
+}
+
+pub fn fit_sections(data: SurveyData, rest: RestState, detail: SectionDetail) -> RestState fails { SurveyError } {
+    let shape = detail.sections
+    validate_sections(shape)?
+    let surface = shape.surface.clone()
+    let field = section_profile(shape)
+    let positions = rest.positions.clone()
+    let joints = rest.joints.clone()
+    let (bottom, top) = extent_y(positions)
+    let height = top - bottom
+    let anchor = data.anchor
+    let names = data.joint_names
+    let width = (if detail.section_width is .Some(w) { w } else { 100.0 }) / 100.0
+    let depth = (if detail.section_depth is .Some(d) { d } else { 100.0 }) / 100.0
+    let i: u64 = 0
+    while i < positions.len() {
+        let ax = if i < anchor.len() { anchor[i].to_f64() } else { 0.0 / 0.0 }
+        let ay = if i + 1 < anchor.len() { anchor[i + 1].to_f64() } else { 0.0 / 0.0 }
+        let arm = smooth_step(0.146, 0.227, ax.abs()) * smooth_step(0.68, 0.83, ay)
+        warp_point(field, rest.joints, names, mut positions, i, arm, top, height, width, depth,
+            shape.units, shape.arm_offset)
+        i += 3
+    }
+    for j in 1..names.len() {
+        let arm = if is_arm_joint(names[j]) { 1.0 } else { 0.0 }
+        warp_point(field, rest.joints, names, mut joints, 3 * j, arm, top, height, width, depth,
+            shape.units, shape.arm_offset)
+    }
+    if surface is .Some(settings) {
+        refine_surface(data, mut positions, settings)?
+    }
+    let n = mesh_normals(positions, data.triangles)
+    let cm = Vec.filled<f32>(positions.len(), 0.0)
+    for i in 0..positions.len() {
+        cm[i] = (positions[i].to_f64() * 100.0).to_f32()
+    }
+    let samples = tape_samples(data, cm, n)
+    let values = read_measures(data, samples, cm, rest.raw)
+    RestState { positions, joints, normals: n, raw: rest.raw.clone(), samples, values }
+}
+
+// The tape walker below mirrors src/epic/sampling.js and src/epic/tapes.js.
+// Single precision is significant at the branch between a vertex and an edge.
+
+@derive(Copy)
+priv struct V3f {
+    x: f32
+    y: f32
+    z: f32
+}
+
+priv struct HalfEdges {
+    t: Vec<u32>
+    first: Vec<i64>
+    opposite: Vec<i64>
+}
+
+priv struct NearestState {
+    dir: V3f
+    o: V3f
+    precision: f64
+    best: f64
+    next_vertex: bool
+    next_point: TapeSample
+    next_edge: i64
+}
+
+priv fn zero_f() -> V3f {
+    V3f { x: 0.0, y: 0.0, z: 0.0 }
+}
+
+priv fn fsub(a: V3f, b: V3f) -> V3f {
+    V3f { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z }
+}
+
+priv fn fdot(a: V3f, b: V3f) -> f32 {
+    let x: f32 = a.x * b.x
+    let y: f32 = a.y * b.y
+    let z: f32 = a.z * b.z
+    let s: f32 = x + y
+    s + z
+}
+
+priv fn fcross(a: V3f, b: V3f) -> V3f {
+    let x1: f32 = a.y * b.z
+    let x2: f32 = a.z * b.y
+    let y1: f32 = a.z * b.x
+    let y2: f32 = a.x * b.z
+    let z1: f32 = a.x * b.y
+    let z2: f32 = a.y * b.x
+    V3f { x: x1 - x2, y: y1 - y2, z: z1 - z2 }
+}
+
+priv fn falong(a: V3f, d: V3f, t: f64) -> V3f {
+    let dx: f32 = (d.x.to_f64() * t).to_f32()
+    let dy: f32 = (d.y.to_f64() * t).to_f32()
+    let dz: f32 = (d.z.to_f64() * t).to_f32()
+    V3f { x: a.x + dx, y: a.y + dy, z: a.z + dz }
+}
+
+priv fn fweighted(a: V3f, b: V3f, t: f64) -> V3f {
+    let om: f32 = (1.0 - t).to_f32()
+    let ax: f32 = (a.x.to_f64() * om.to_f64()).to_f32()
+    let bx: f32 = (t * b.x.to_f64()).to_f32()
+    let ay: f32 = (a.y.to_f64() * om.to_f64()).to_f32()
+    let by: f32 = (t * b.y.to_f64()).to_f32()
+    let az: f32 = (a.z.to_f64() * om.to_f64()).to_f32()
+    let bz: f32 = (t * b.z.to_f64()).to_f32()
+    V3f { x: ax + bx, y: ay + by, z: az + bz }
+}
+
+priv fn fnormalized(a: V3f) -> V3f {
+    let d = fdot(a, a)
+    let n0: f32 = d.to_f64().sqrt().to_f32()
+    let n = if n0 == 0.0 || n0.is_nan() { 1.0 } else { n0 }
+    V3f {
+        x: (a.x.to_f64() / n.to_f64()).to_f32()
+        y: (a.y.to_f64() / n.to_f64()).to_f32()
+        z: (a.z.to_f64() / n.to_f64()).to_f32()
+    }
+}
+
+priv fn point_f(p: [f32], i: u64) -> V3f {
+    V3f { x: p[3 * i], y: p[3 * i + 1], z: p[3 * i + 2] }
+}
+
+priv fn single(i: u32) -> TapeSample {
+    TapeSample { a: i, b: i, c: i, u: 1.0, v: 0.0, w: 0.0 }
+}
+
+priv fn next_e(i: u64) -> u64 {
+    if i % 3 == 2 { i - 2 } else { i + 1 }
+}
+
+priv fn prev_e(i: u64) -> u64 {
+    if i % 3 == 0 { i + 2 } else { i - 1 }
+}
+
+priv fn half_edges(data: SurveyData) -> HalfEdges {
+    let t = data.triangles.clone()
+    let n = data.vertex_count
+    let first = Vec.filled<i64>(n, -1)
+    let opposite = Vec.filled<i64>(t.len(), -1)
+    let chain = Vec.filled<i64>(t.len(), 0)
+    let head = first.clone()
+    for e in 0..t.len() {
+        let a = t[e].to_u64()
+        let b = t[next_e(e)].to_u64()
+        if first[a] == -1 { first[a] = e.to_i64() }
+        let i = head[b]
+        while i >= 0 {
+            let iu = i.to_u64()
+            if t[next_e(iu)].to_u64() == a {
+                opposite[iu] = e.to_i64()
+                opposite[e] = i
+                break
+            }
+            i = chain[iu]
+        }
+        chain[e] = head[a]
+        head[a] = e.to_i64()
+    }
+    HalfEdges { t, first, opposite }
+}
+
+priv fn nearest_dist(p: [f32], dir: V3f, o: V3f, v: V3f) -> f64 {
+    let along = falong(o, dir, fdot(fsub(v, o), dir).to_f64())
+    let diff = fsub(v, along)
+    fdot(diff, diff).to_f64()
+}
+
+priv fn nearest_segment(he: HalfEdges, p: [f32], mut st: NearestState, i: u64) -> bool {
+    let ia = he.t[i]
+    let ib = he.t[next_e(i)]
+    let a = point_f(p, ia.to_u64())
+    let b = point_f(p, ib.to_u64())
+    let delta = fsub(b, a)
+    let l2 = fdot(delta, delta)
+    let normal = fcross(st.dir, fcross(delta, st.dir))
+    let len: f32 = l2.to_f64().sqrt().to_f32()
+    let ratio: f32 = (fdot(fsub(st.o, a), normal).to_f64() /
+        fdot(delta, normal).to_f64()).to_f32()
+    let t_along: f32 = (ratio.to_f64() / len.to_f64()).to_f32()
+    let c = falong(a, delta, t_along.to_f64())
+    let u: f64 = if l2 < 1e-16 {
+        0.5
+    } else {
+        let raw: f32 = (fdot(fsub(c, a), delta).to_f64() / len.to_f64()).to_f32()
+        clamp_f64(raw.to_f64(), 0.0, 1.0)
+    }
+    let hit = if u == 1.0 { b } else if u == 0.0 { a } else if l2 < 1e-16 {
+        fweighted(a, b, 0.5)
+    } else {
+        falong(a, delta, u)
+    }
+    let distance = nearest_dist(p, st.dir, st.o, hit)
+    if !(distance < st.best) { return false }
+    if !st.next_vertex && u > 0.0 && u < 1.0 &&
+        (st.best.sqrt() - distance.sqrt()) <= st.precision {
+        return false
+    }
+    st.best = distance
+    st.next_vertex = u <= 0.0 || u >= 1.0
+    let u_exact: f64 = u.to_f32().to_f64()
+    let one_minus: f64 = (1.0 - u).to_f32().to_f64()
+    st.next_point = if st.next_vertex {
+        single(if u >= 1.0 { ib } else { ia })
+    } else {
+        TapeSample { a: ia, b: ib, c: ib, u: one_minus, v: u_exact, w: 0.0 }
+    }
+    st.next_edge = if u >= 1.0 { next_e(i).to_i64() } else { i.to_i64() }
+    true
+}
+
+priv fn nearest_face(he: HalfEdges, p: [f32], mut st: NearestState, i: u64) {
+    let ia = he.t[i]
+    let ib = he.t[next_e(i)]
+    let ic = he.t[prev_e(i)]
+    let a = point_f(p, ia.to_u64())
+    let b = point_f(p, ib.to_u64())
+    let c = point_f(p, ic.to_u64())
+    let ab = fsub(b, a)
+    let ac = fsub(c, a)
+    let n = fcross(ab, ac)
+    let len = fdot(n, n)
+    let den = fdot(n, st.dir)
+    if len < 1e-16 || den < 1e-16 { return }
+    let t_off: f32 = (fdot(fsub(a, st.o), n).to_f64() / den.to_f64()).to_f32()
+    let offset = fsub(falong(st.o, st.dir, t_off.to_f64()), a)
+    let bu: f32 = (fdot(fcross(offset, ac), n).to_f64() / len.to_f64()).to_f32()
+    let bv: f32 = (fdot(fcross(ab, offset), n).to_f64() / len.to_f64()).to_f32()
+    let one_bu: f32 = (1.0 - bu.to_f64()).to_f32()
+    let bw: f32 = (one_bu.to_f64() - bv.to_f64()).to_f32()
+    if bu < 0.0 || bv < 0.0 || bw < 0.0 || bu > 1.0 || bv > 1.0 || bw > 1.0 { return }
+    let hit = falong(falong(falong(zero_f(), a, bw.to_f64()), b, bu.to_f64()), c, bv.to_f64())
+    let distance = nearest_dist(p, st.dir, st.o, hit)
+    if distance < st.best {
+        st.best = distance
+        st.next_point = TapeSample {
+            a: ia, b: ib, c: ic, u: bw.to_f64(), v: bu.to_f64(), w: bv.to_f64()
+        }
+    }
+}
+
+priv fn nearest(he: HalfEdges, p: [f32], id: u32, o: V3f, direction: V3f) -> TapeSample {
+    let dir = fnormalized(direction)
+    let max_abs = js_max(js_max(js_max(1.0, o.x.to_f64().abs()), o.y.to_f64().abs()), o.z.to_f64().abs())
+    let precision = max_abs * 1.1920928955078125e-7
+    let e0 = he.first[id.to_u64()]
+    let initial = single(id)
+    let bc = initial
+    let vertex = true
+    let start_pt = point_f(p, id.to_u64())
+    let best = nearest_dist(p, dir, o, start_pt)
+    let state = NearestState {
+        dir, o, precision, best, next_vertex: true, next_point: initial, next_edge: e0
+    }
+    let e = e0
+    let it: u64 = 0
+    while it < 1000 && e >= 0 && state.best > 0.0 {
+        let found = false
+        if vertex {
+            let i_edge = e
+            let border = false
+            let steps: u64 = 0
+            loop {
+                if he.t[i_edge.to_u64()] != bc.a { return bc }
+                if nearest_segment(he, p, mut state, i_edge.to_u64()) {
+                    if state.next_point.u == 1.0 && state.next_point.a == he.t[i_edge.to_u64()] {
+                        return bc
+                    }
+                    found = true
+                }
+                if he.opposite[i_edge.to_u64()] < 0 {
+                    if border { break }
+                    border = true
+                    i_edge = e
+                    loop {
+                        let prev_i = prev_e(i_edge.to_u64())
+                        let opp = he.opposite[prev_i]
+                        if opp < 0 { break }
+                        let before = steps
+                        steps += 1
+                        if before >= 1000 { break }
+                        i_edge = opp
+                    }
+                } else {
+                    let opp = he.opposite[i_edge.to_u64()].to_u64()
+                    i_edge = next_e(opp).to_i64()
+                }
+                if i_edge == e { break }
+                let before = steps
+                steps += 1
+                if before >= 1000 { break }
+            }
+        } else {
+            let j0 = e
+            if j0 >= 0 {
+                let j = j0.to_u64()
+                if nearest_segment(he, p, mut state, next_e(j)) { found = true }
+                if nearest_segment(he, p, mut state, prev_e(j)) { found = true }
+            }
+            let j1 = he.opposite[e.to_u64()]
+            if j1 >= 0 {
+                let j = j1.to_u64()
+                if nearest_segment(he, p, mut state, next_e(j)) { found = true }
+                if nearest_segment(he, p, mut state, prev_e(j)) { found = true }
+            }
+            if !found {
+                nearest_face(he, p, mut state, e.to_u64())
+                let opp = he.opposite[e.to_u64()]
+                if opp >= 0 {
+                    nearest_face(he, p, mut state, opp.to_u64())
+                }
+                return state.next_point
+            }
+        }
+        if !found { break }
+        bc = state.next_point
+        e = state.next_edge
+        it += 1
+    }
+    bc
+}
+
+priv fn next_tape_vertex(p: [f32], bc: TapeSample) -> u32 {
+    if bc.a == bc.b || (bc.v < 0.9999 && bc.w < 0.9999) { return bc.a }
+    let id = if bc.v > bc.w { bc.b } else { bc.c }
+    for k in 0..3 {
+        let x = p[3 * id.to_u64() + k].to_f64()
+        let hit = bc.u * p[3 * bc.a.to_u64() + k].to_f64() +
+            bc.v * p[3 * bc.b.to_u64() + k].to_f64() +
+            bc.w * p[3 * bc.c.to_u64() + k].to_f64()
+        if (hit - x).abs() > js_max(1.0, x.abs()) * 1.1920928955078125e-7 {
+            return bc.a
+        }
+    }
+    id
+}
+
+priv fn supported_point(hit: TapeSample, anchor: Option<TapeSample>) -> TapeSample {
+    if anchor is .Some(a) {
+        if hit.a == hit.b {
+            return if hit.a == a.a { a } else { hit }
+        }
+        let inset = a.v + a.w
+        let mean = (hit.u + hit.v + hit.w) / (if hit.b == hit.c { 2.0 } else { 3.0 })
+        let dv = (mean - hit.v) * inset
+        let dw = if hit.b == hit.c { 0.0 } else { (mean - hit.w) * inset }
+        TapeSample {
+            a: hit.a, b: hit.b, c: hit.c,
+            u: hit.u - dv - dw, v: hit.v + dv, w: hit.w + dw
+        }
+    } else {
+        hit
+    }
+}
+
+priv fn contour_plane(normal: Option<Vec<f32>>) -> Option<V3f> {
+    if normal is .Some(n) {
+        if n.len() >= 3 { return .Some(V3f { x: n[0], y: n[1], z: n[2] }) }
+        return .Some(zero_f())
+    }
+    .None
+}
+
+priv fn plane_some(plane: V3f) -> bool {
+    truthy(plane.x.to_f64()) || truthy(plane.y.to_f64()) || truthy(plane.z.to_f64())
+}
+
+priv fn contour_anchor(anchors: Option<Vec<TapeSample>>, index: u64) -> Option<TapeSample> {
+    if anchors is .Some(list) {
+        if index < list.len() { return .Some(list[index]) }
+    }
+    .None
+}
+
+priv fn tape_samples(data: SurveyData, p: [f32], n: [f32]) -> Vec<Vec<TapeSample>> {
+    let he = half_edges(data)
+    let out = Vec.new<Vec<TapeSample>>()
+    for def in data.contours {
+        let tape = Vec.new<TapeSample>()
+        if def.kind is .Semantic {
+            out.push(tape)
+            continue
+        }
+        if def.kind is .IndexedLine || def.kind is .Axis {
+            if def.anchors is .Some(list) {
+                for a in list {
+                    tape.push(a)
+                }
+            } else {
+                for v in def.vertices {
+                    tape.push(single(v))
+                }
+            }
+            out.push(tape)
+            continue
+        }
+        let plane = contour_plane(def.normal)
+        if def.kind is .Circumference {
+            let origin = point_f(p, def.vertices[0].to_u64())
+            let plane_v = if plane is .Some(v) { v } else { zero_f() }
+            for ii in 0..def.vertices.len() {
+                let id = def.vertices[ii]
+                let a = point_f(p, id.to_u64())
+                let b = point_f(n, id.to_u64())
+                let o = falong(a, plane_v, -fdot(fsub(a, origin), plane_v).to_f64())
+                let dir = fsub(falong(zero_f(), plane_v, fdot(b, plane_v).to_f64()), b)
+                let hit = nearest(he, p, id, o, dir)
+                tape.push(supported_point(hit, contour_anchor(def.anchors, ii)))
+            }
+            if tape.len() > 0 {
+                let first = tape[0]
+                tape.push(first)
+            }
+            out.push(tape)
+            continue
+        }
+        let steps = (16.0 / (def.vertices.len().to_f64() - 1.0)).floor().to_u64()
+        let dir = if plane is .Some(pv) && plane_some(pv) {
+            fnormalized(pv)
+        } else {
+            let first_id = def.vertices[0].to_u64()
+            let last_id = def.vertices[def.vertices.len() - 1].to_u64()
+            let a = point_f(n, first_id)
+            let b = point_f(n, last_id)
+            fnormalized(falong(a, fsub(b, a), 1.0))
+        }
+        let start = def.vertices[0]
+        for q in 1..def.vertices.len() {
+            let a = point_f(p, def.vertices[q - 1].to_u64())
+            let endpoint = point_f(p, def.vertices[q].to_u64())
+            let d = fsub(endpoint, a)
+            for j in 0..steps {
+                let t: f32 = (j.to_f64() / (steps - 1).to_f64()).to_f32()
+                let bc = nearest(he, p, start, falong(a, d, t.to_f64()), dir)
+                start = next_tape_vertex(p, bc)
+                let anchor_index = if j * 2 < steps { q - 1 } else { q }
+                tape.push(supported_point(bc, contour_anchor(def.anchors, anchor_index)))
+            }
+        }
+        out.push(tape)
+    }
+    out
+}
+
+priv fn sample_points(tape: [TapeSample], p: [f32]) -> Vec<f32> {
+    let values = Vec.filled<f32>(3 * tape.len(), 0.0)
+    let shift: u64 = 0
+    for s in tape {
+        let i = s.a.to_u64()
+        let j = s.b.to_u64()
+        let k = s.c.to_u64()
+        for q in 0..3 {
+            let value = (p[3 * i + q].to_f64() * s.u + p[3 * j + q].to_f64() * s.v +
+                p[3 * k + q].to_f64() * s.w)
+            values[shift] = value.to_f32()
+            shift += 1
+        }
+    }
+    values
+}
+
+priv fn read_measures(data: SurveyData, samples: Vec<Vec<TapeSample>>, p: [f32], raw: [f64]) -> Vec<f64> {
+    let out = Vec.new<f64>()
+    for index in 0..data.contours.len() {
+        let def = data.contours[index]
+        if def.kind is .Semantic {
+            let score: f64 = 0.0
+            for j in 0..raw.len() {
+                score += def.weights[j] * raw[j]
+            }
+            out.push(score)
+            continue
+        }
+        let pts = sample_points(samples[index], p)
+        if def.kind is .Axis {
+            out.push(pts[4].to_f64() - pts[1].to_f64())
+            continue
+        }
+        let length: f64 = 0.0
+        let q: u64 = 3
+        while q < pts.len() {
+            let dx = pts[q].to_f64() - pts[q - 3].to_f64()
+            let dy = pts[q + 1].to_f64() - pts[q - 2].to_f64()
+            let dz = pts[q + 2].to_f64() - pts[q - 1].to_f64()
+            length += (dx * dx + dy * dy + dz * dz).sqrt()
+            q += 3
+        }
+        out.push(length)
+    }
+    out
+}

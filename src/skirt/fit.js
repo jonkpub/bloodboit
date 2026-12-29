@@ -1,223 +1,249 @@
 import { Vector3 } from 'three'
+import { engine, invoke, input, output, withHeap, receive } from '../blood.js'
 
 export const TAU = Math.PI * 2
-const sin = Math.sin, cos = Math.cos, min = Math.min, max = Math.max
-export function smooth(a,b,t) {
-  t=max(0,min(1,(t-a)/(b-a)))
-  return t*t*(3-2*t)
-}
-const rays=80, levels=32, rows=levels+3
-const sx=Float64Array.from({length:rays},(_,i)=>sin(i*TAU/rays))
-const sz=Float64Array.from({length:rays},(_,i)=>cos(i*TAU/rays))
-const invCos=Float64Array.from({length:rays/2-1},(_,i)=>1/cos((i+1-rays/4)*TAU/rays))
-const V=()=>new Vector3()
-const get=(p,i)=>V().fromArray(p,3*i)
+export const smooth = engine.humanoit_skirt_smooth
+export const basis = () => ({
+  n: new Vector3(), x: new Vector3(), z: new Vector3(), o: new Vector3()
+})
 
-// The neutral coordinates identify connected surfaces by topology, independent
-// of height, shape and pose. Edges are stored once, not once per triangle.
-function edges(body,long) {
-  const {anchor,triangles}=body
-  const seen=new Set(), trunk=[],arms=[],ids=[]
-  const zone=new Uint8Array(anchor.length/3)
-  for(let i=0;i<zone.length;i++){
-    const x=Math.abs(anchor[3*i]),y=anchor[3*i+1]
-    if(x<.226 && y>(long?.035:.245) && y<1.271) zone[i]=1
-    else if(x>.233 && y>.72 && y<1.275) zone[i]=2
-    if(zone[i])ids.push(i)
-  }
-  for(let i=0;i<triangles.length;i+=3)for(let j=0;j<3;j++){
-    const a=triangles[i+j],b=triangles[i+(j+1)%3]
-    if(!zone[a]||zone[a]!==zone[b])continue
-    const k=min(a,b)*zone.length+max(a,b)
-    if(seen.has(k))continue
-    seen.add(k)
-    ;(zone[a]===1?trunk:arms).push(a,b)
-  }
-  return {trunk:Int32Array.from(trunk),arms:Int32Array.from(arms),ids:Int32Array.from(ids)}
+const PROFILE_FLOATS = 24
+const FRAME_FLOATS = 12
+const BONE_NAMES = ['thigh_l','thigh_r','calf_l','calf_r','foot_l','foot_r','pelvis','spine_03']
+
+function withTyped(Type, data, run) {
+  if (!data || typeof data.length !== 'number' || !Number.isSafeInteger(data.length) || data.length < 0)
+    throw new RangeError('Invalid skirt buffer length.')
+  const bytes = data.length * Type.BYTES_PER_ELEMENT
+  return withHeap(bytes, start => {
+    if (data.length) new Type(engine.memory.buffer, start, data.length).set(data)
+    return run(start, data.length)
+  })
 }
 
-// Sample the body's actual waist measurement through its barycentric cuts.
-// The hem follows the average heading of the thighs rather than world down.
-function guide(m,bones,length,long) {
-  const {positions:p,joints:j}=m
-  const waist=m.samples[4].map(([i,k,l,a,b,c])=>get(p,i).multiplyScalar(a).addScaledVector(get(p,k),b).addScaledVector(get(p,l),c))
-  const top=waist.reduce((v,x)=>v.add(x),V()).multiplyScalar(1/waist.length)
-  const up=V()
-  for(let i=0;i<waist.length;i++)up.add(waist[i].clone().sub(top).cross(waist[(i+1)%waist.length].clone().sub(top)))
-  up.normalize()
-  const l=get(j,bones.thigh_l),r=get(j,bones.thigh_r)
-  const hip=l.clone().lerp(r,.5)
-  const knee=get(j,bones.calf_l).lerp(get(j,bones.calf_r),.5)
-  if(up.dot(top.clone().sub(hip))<0)up.negate()
-  const scale=max(.74,min(1.28,m.stature/174))
-  top.addScaledVector(up,.0115*scale)
-  const finish=long?knee.clone().lerp(get(j,bones.foot_l).lerp(get(j,bones.foot_r),.5),.535+.389*length):hip.clone().lerp(knee,.523+.126*length)
-  const shin=hip.clone().sub(knee).normalize()
-  const flex=long?0:1-smooth(.20,.92,up.dot(shin))
-  const bottomUp=long?V().set(0,1,0):up.clone().lerp(shin,.715-.135*flex).normalize()
-  const side=l.clone().sub(r).normalize()
-  const axis=top.clone().sub(finish)
-  // Intermediate pleat rings belong to a pencil of planes. The shared axis
-  // stays outside the pattern even on a bent hip, so the rings cannot invert.
-  const d0=axis.dot(up),d1=axis.dot(bottomUp)
-  const span=top.distanceTo(hip)+hip.distanceTo(finish)
-  const mid=top.distanceTo(hip)/max(.001,span)
-  const offset=hip.clone().sub(top.clone().lerp(finish,mid))
-  function frame(t,out) {
-    const {n,x,z,o}=out
-    n.copy(up).lerp(bottomUp,t).normalize()
-    z.crossVectors(side,n).normalize()
-    x.crossVectors(n,z).normalize()
-    const s=t*d1/((1-t)*d0+t*d1)
-    o.copy(top).lerp(finish,s)
-    const bend=sin(Math.PI*t)*.86
-    o.addScaledVector(offset,bend).addScaledVector(n,-bend*offset.dot(n))
+function readBones(bones) {
+  const result = new Array(BONE_NAMES.length)
+  for (let i = 0; i < BONE_NAMES.length; i++) {
+    const value = bones?.[BONE_NAMES[i]]
+    if (!Number.isInteger(value) || value < 0 || value > 0xffffffff)
+      throw new RangeError('Invalid skirt bone index: ' + BONE_NAMES[i])
+    result[i] = value
+  }
+  return result
+}
+
+function readFitEdges(anchor, triangles, long) {
+  return withTyped(Float32Array, anchor, (anchorPtr, anchorLen) =>
+    withTyped(Uint32Array, triangles, (triPtr, triLen) =>
+      receive(1024,
+        (outPtr, capacity) =>
+          engine.humanoit_skirt_fit_edges(anchorPtr, anchorLen, triPtr, triLen, long ? 1 : 0, outPtr, capacity),
+        bytes => {
+          if (bytes.byteLength < 16 || bytes.byteLength % 4 !== 0)
+            throw new RangeError('Invalid skirt fit edges response.')
+          const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+          const count = view.getUint32(0, true)
+          const trunkLen = view.getUint32(4, true)
+          const armsLen = view.getUint32(8, true)
+          const idsLen = view.getUint32(12, true)
+          if (16 + 4 * (trunkLen + armsLen + idsLen) !== bytes.byteLength)
+            throw new RangeError('Invalid skirt fit edges dimensions.')
+          if (trunkLen % 2 !== 0 || armsLen % 2 !== 0 || idsLen > count)
+            throw new RangeError('Invalid skirt fit edges dimensions.')
+          const trunk = new Uint32Array(trunkLen)
+          const arms = new Uint32Array(armsLen)
+          const ids = new Uint32Array(idsLen)
+          let offset = 4
+          for (let i = 0; i < trunkLen; i++, offset++) {
+            const value = view.getUint32(offset * 4, true)
+            if (value >= count) throw new RangeError('Invalid skirt fit edge vertex.')
+            trunk[i] = value
+          }
+          for (let i = 0; i < armsLen; i++, offset++) {
+            const value = view.getUint32(offset * 4, true)
+            if (value >= count) throw new RangeError('Invalid skirt fit edge vertex.')
+            arms[i] = value
+          }
+          for (let i = 0; i < idsLen; i++, offset++) {
+            const value = view.getUint32(offset * 4, true)
+            if (value >= count) throw new RangeError('Invalid skirt fit edge vertex.')
+            ids[i] = value
+          }
+          return { count, trunk, arms, ids }
+        },
+        code => {
+          const reasons = {
+            '-1': 'anchor is not a triangle list',
+            '-2': 'anchor contains a non-finite coordinate',
+            '-3': 'triangles are not a triangle list',
+            '-4': 'triangle vertex is out of range'
+          }
+          throw new RangeError('Invalid skirt body: ' + (reasons[String(code)] || 'engine rejected input') + '.')
+        }
+      )
+    )
+  )
+}
+
+function readPose(m, count, minJoints) {
+  if (!m || typeof m !== 'object') throw new TypeError('Invalid skirt pose.')
+  const positions = m.positions
+  const joints = m.joints
+  if (!positions || typeof positions.length !== 'number') throw new TypeError('Invalid skirt pose positions.')
+  if (!joints || typeof joints.length !== 'number') throw new TypeError('Invalid skirt pose joints.')
+  if (!m.samples) throw new TypeError('Invalid skirt pose samples.')
+  const tape = m.samples[4]
+  if (!tape || typeof tape.length !== 'number') throw new TypeError('Invalid skirt waist samples.')
+  if (!Number.isSafeInteger(positions.length) || positions.length !== count * 3)
+    throw new RangeError('Invalid skirt pose positions length.')
+  if (!Number.isSafeInteger(joints.length) || joints.length < minJoints)
+    throw new RangeError('Invalid skirt pose joints length.')
+  const n = tape.length
+  if (!Number.isSafeInteger(n) || n <= 0 || n > 0x100000 || !Number.isSafeInteger(3 * n))
+    throw new RangeError('Invalid skirt waist sample count.')
+  const indices = new Uint32Array(3 * n)
+  const weights = new Float64Array(3 * n)
+  for (let s = 0; s < n; s++) {
+    const sample = tape[s]
+    if (!sample || sample.length !== 6) throw new RangeError('Invalid skirt waist sample.')
+    for (let q = 0; q < 3; q++) {
+      const index = sample[q]
+      if (!Number.isInteger(index) || index < 0 || index >= count)
+        throw new RangeError('Invalid skirt waist sample index.')
+      indices[3 * s + q] = index
+    }
+    weights[3 * s] = sample[3]
+    weights[3 * s + 1] = sample[4]
+    weights[3 * s + 2] = sample[5]
+    if (!Number.isFinite(weights[3 * s]) || !Number.isFinite(weights[3 * s + 1]) ||
+        !Number.isFinite(weights[3 * s + 2]))
+      throw new RangeError('Invalid skirt waist sample weight.')
+  }
+  const stature = +m.stature
+  if (!Number.isFinite(stature)) throw new RangeError('Invalid skirt pose stature.')
+  return { positions, joints, indices, weights, count: n, stature }
+}
+
+function allocateState(size) {
+  if (!Number.isSafeInteger(size) || size < 0 || size >= 0x80000000)
+    throw new RangeError('Data exceeds the engine memory limit.')
+  const start = engine.blood_alloc(Math.max(size, 16), 16) >>> 0
+  if (!start) throw new RangeError('Unable to allocate Blood engine memory.')
+  return start
+}
+
+const finalizer = typeof FinalizationRegistry === 'function'
+  ? new FinalizationRegistry(({ start, size }) => {
+      try { engine.blood_free(start, size) } catch {}
+    })
+  : null
+
+function makeState(count) {
+  const cells = engine.humanoit_skirt_grid_cells() >>> 0
+  if (!Number.isSafeInteger(cells) || cells <= 0 || cells > 0x1000000)
+    throw new RangeError('Invalid skirt grid size.')
+  const profileOffset = 0
+  const frameOffset = profileOffset + PROFILE_FLOATS * 8
+  const baseOffset = frameOffset + FRAME_FLOATS * 8
+  const limitOffset = baseOffset + cells * 8
+  const size = limitOffset + cells * 8
+  const start = allocateState(size)
+  const view = new Uint8Array(engine.memory.buffer, start, size)
+  view.fill(0)
+  const state = {
+    start, size, cells,
+    profilePtr: start + profileOffset,
+    framePtr: start + frameOffset,
+    basePtr: start + baseOffset,
+    limitPtr: start + limitOffset
+  }
+  finalizer?.register(state, { start, size })
+  return state
+}
+
+function makeProfile(state, scratch) {
+  const values = new Float64Array(PROFILE_FLOATS)
+  const top = new Vector3(scratch[0], scratch[1], scratch[2])
+  const finish = new Vector3(scratch[3], scratch[4], scratch[5])
+  const up = new Vector3(scratch[8], scratch[9], scratch[10])
+  const bottomUp = new Vector3(scratch[11], scratch[12], scratch[13])
+  values.set(scratch)
+  let profile
+  const frame = (t, out) => {
+    const { n, x, z, o } = out
+    values[0] = profile.top.x
+    values[1] = profile.top.y
+    values[2] = profile.top.z
+    values[3] = profile.finish.x
+    values[4] = profile.finish.y
+    values[5] = profile.finish.z
+    values[6] = profile.span
+    values[7] = profile.scale
+    values[8] = profile.up.x
+    values[9] = profile.up.y
+    values[10] = profile.up.z
+    values[11] = profile.bottomUp.x
+    values[12] = profile.bottomUp.y
+    values[13] = profile.bottomUp.z
+    values[14] = profile.flex
+    values[15] = profile.seat
+    new Float64Array(engine.memory.buffer, state.profilePtr, PROFILE_FLOATS).set(values)
+    if (!engine.humanoit_skirt_frame(state.profilePtr, PROFILE_FLOATS, +t, state.framePtr, FRAME_FLOATS))
+      throw new RangeError('Invalid skirt profile.')
+    const r = new Float64Array(engine.memory.buffer, state.framePtr, FRAME_FLOATS)
+    n.set(r[0], r[1], r[2])
+    x.set(r[3], r[4], r[5])
+    z.set(r[6], r[7], r[8])
+    o.set(r[9], r[10], r[11])
     return out
   }
-  return {frame,top,finish,span,scale,up,bottomUp,flex,seat:long?1-smooth(.22,.9,up.dot(shin)):0}
+  profile = {
+    frame, top, finish,
+    span: scratch[6], scale: scratch[7], up, bottomUp,
+    flex: scratch[14], seat: scratch[15]
+  }
+  return profile
 }
 
-export const basis=()=>({n:V(),x:V(),z:V(),o:V()})
-export function makeFit(body,bones,long=false) {
-  const {trunk,arms,ids}=edges(body,long)
-  const count=body.anchor.length/3
-  const first=new Float64Array(count),step=new Float64Array(count),split=new Uint8Array(count)
-  const planes=Array.from({length:rows},basis)
-  const supports=new Float64Array(rows*rays)
-  const cut=new Float64Array(rows*rays),stop=new Float64Array(rows*rays)
-  const base=new Float64Array(rows*rays),limit=new Float64Array(rows*rays)
-  const temp=new Float64Array(rows*rays)
+export function makeFit(body, bones, long = false) {
+  if (!body || typeof body !== 'object') throw new TypeError('Invalid skirt body.')
+  const { anchor, triangles } = body
+  if (!anchor || !triangles) throw new TypeError('Invalid skirt body.')
+  const edges = readFitEdges(anchor, triangles, long)
+  const boneList = readBones(bones)
+  const maxBone = Math.max(...boneList)
+  const minJoints = (maxBone + 1) * 3
+  const state = makeState(edges.count)
+  const scratchProfile = new Float64Array(PROFILE_FLOATS)
+  const scratchBase = new Float64Array(state.cells)
+  const scratchLimit = new Float64Array(state.cells)
 
-  function update(m,length,volume=0) {
-    const profile=guide(m,bones,length,long),p=m.positions
-    const {scale,top,finish,up,bottomUp}=profile
-    stop.fill(2)
-    supports.fill(-1)
-    for(let j=0;j<rows;j++)profile.frame(j/levels,planes[j])
-    // The intersection planes vary linearly before normalisation. Each
-    // vertex therefore changes side at most once, so an edge only needs
-    // testing on the handful of rings between its endpoints' sign changes.
-    for(let k=0;k<ids.length;k++){
-      const i=ids[k],q=3*i
-      const a=first[i]=(p[q]-top.x)*up.x+(p[q+1]-top.y)*up.y+(p[q+2]-top.z)*up.z
-      const b=(p[q]-finish.x)*bottomUp.x+(p[q+1]-finish.y)*bottomUp.y+(p[q+2]-finish.z)*bottomUp.z
-      const d=step[i]=(b-a)/levels
-      const changes=(a>0)!==(a+(rows-1)*d>0)
-      split[i]=changes?min(rows,max(1,d>0?Math.floor(-a/d)+1:Math.ceil(-a/d))):rows
-    }
-    function intersect(a,b,low,high,hand) {
-      for(let j=low;j<high;j++){
-        const start=j*rays,{x,z,o}=planes[j]
-        const da=first[a]+j*step[a],db=first[b]+j*step[b]
-        if((da>0)===(db>0))continue
-        const w=da/(da-db),v=1-w,l=3*a,h=3*b
-        const u=p[l]*v+p[h]*w-o.x,y=p[l+1]*v+p[h+1]*w-o.y,q=p[l+2]*v+p[h+2]*w-o.z
-        const right=x.x*u+x.y*y+x.z*q, front=z.x*u+z.y*y+z.z*q
-        if(!hand) {
-          for(let i=0;i<rays;i++)supports[start+i]=max(supports[start+i],sx[i]*right+sz[i]*front)
-        } else {
-          const distance=Math.sqrt(right*right+front*front)
-          if(distance>.39)continue
-          const ray=Math.round(Math.atan2(right,front)*rays/TAU)+rays
-          for(let d=-3;d<=3;d++){
-            const id=start+((ray+d)%rays)
-            stop[id]=min(stop[id],distance-(long?.021:.012)*scale+.0023*d*d)
-          }
-        }
-      }
-    }
-    for(const part of [trunk,arms])for(let k=0;k<part.length;k+=2){
-      const a=part[k],b=part[k+1]
-      const lo=min(split[a],split[b]),hi=max(split[a],split[b])
-      if((first[a]>0)===(first[b]>0)){
-        if(lo<hi)intersect(a,b,lo,hi,part===arms)
-      }else{
-        intersect(a,b,0,lo,part===arms)
-        if(hi<rows)intersect(a,b,hi,rows,part===arms)
-      }
-    }
-    for(let j=0;j<rows;j++){
-      const start=j*rays
-      // In a deep squat the outer-thigh cross section can peak between two
-      // cuts. Add local ease there while preserving the original standing hem.
-      const squat=smooth(.71,1,profile.flex)*smooth(.05,.21,j/levels)*smooth(.87,.59,j/levels)
-      const seam=(long?.01:.00625+.011*squat)*scale
-      // Intersection of the support half-spaces encloses both legs, including
-      // the gap between them, without shrinking into the body between samples.
-      for(let i=0;i<rays;i++){
-        let radius=2
-        for(let k=0;k<invCos.length;k++){
-          const id=(i+k+1+3*rays/4)%rays
-          radius=min(radius,(supports[start+id]+seam)*invCos[k])
-        }
-        cut[start+i]=max(.043,radius)
-      }
-    }
-    // Extend the hand limit a few rings beyond the fingertips. Without this
-    // falloff a fold can double back as it regains its full depth at a fingertip.
-    for(let j=0;j<rows;j++)for(let d=0;d<2;d++){
-      const dir=d===0?1:-1
-      let k=j*rays+(d===0?0:rays-1)
-      let prev=stop[j*rays+(d===0?rays-1:0)]
-      for(let i=0;i<rays+8;i++){
-        if(i===rays)k-=rays*dir
-        prev=stop[k]=min(stop[k],prev+.009*scale)
-        k+=dir
-      }
-    }
-    for(let k=rays;k<stop.length;k++)stop[k]=min(stop[k],stop[k-rays]+.007*scale)
-    for(let k=stop.length-rays-1;k>=0;k--)stop[k]=min(stop[k],stop[k+rays]+.007*scale)
-    // Hang from the widest section above each point and let the pleats
-    // open gradually. The hand envelope compresses the fold before its lip.
-    for(let i=0;i<rays;i++){
-      let last=0
-      const angle=i*TAU/rays
-      const front=profile.flex*smooth(.04,.79,sz[i])
-      const rear=profile.flex*smooth(.12,-.79,sz[i])
-      for(let j=0;j<rows;j++){
-        const k=j*rays+i,t=j/levels
-        const lower=smooth(.28,.85,t)
-        // Deep hip flexion shortens the front and draws the cloth across the
-        // thighs. The skirt can turn inward there and fall clear at the back.
-        const drop=max(cut[k],last-(.00026+.016*front)*scale)
-        last=drop
-        const roll=.009*sin(4*angle+.5+2.4*t)+.006*cos(8*angle+1-3*t)+.003*sin(11*angle-.1)
-        const flare=scale*((.004*lower+(.026+(long?.035+.035*volume:0))*t*t*t+roll*smooth(.37,1,t))*(1-.94*front)+.034*rear*smooth(.52,1,t))
-        const space=stop[k]
-        const expansion=long?smooth(.009,.051,(space-cut[k])/scale):0
-        const bodyRadius=cut[k]+(.0012+(long?.012*expansion*smooth(.29,.52,t)+.027*profile.seat*smooth(.09,.25,t):0))*scale
-        const r=max(bodyRadius,drop+flare)
-        base[k]=min(r,max(bodyRadius,space-.019*scale*lower))
-        limit[k]=min(((long?.054+.021*volume:.037)-.024*front)*scale,max(.0038*scale,.88*(space-base[k])))
-      }
-    }
-    for(let pass=0;pass<3;pass++){
-      for(let k=0;k<base.length;k++){
-        const j=k%rays
-        const l=k+(j===0?rays-1:-1),r=k+(j===rays-1?1-rays:1)
-        const a=k>=rays?k-rays:k,b=k+rays<base.length?k+rays:k
-        temp[k]=max(cut[k],base[k]*.38+.19*(base[l]+base[r])+.12*(base[a]+base[b]))
-      }
-      base.set(temp)
-      for(let k=0;k<limit.length;k++){
-        const j=k%rays
-        const l=k+(j===0?rays-1:-1),r=k+(j===rays-1?1-rays:1)
-        const a=k>=rays?k-rays:k,b=k+rays<limit.length?k+rays:k
-        temp[k]=min(limit[k]+.00035,limit[k]*.36+.16*(limit[l]+limit[r]+limit[a]+limit[b]))
-      }
-      limit.set(temp)
-    }
-    return profile
+  function update(m, length, volume = 0) {
+    const pose = readPose(m, edges.count, minJoints)
+    const len = +length
+    const vol = +volume
+    if (!Number.isFinite(len) || !Number.isFinite(vol))
+      throw new RangeError('Invalid skirt fit amount.')
+    invoke(engine.humanoit_skirt_fit_update,
+      input(Uint32Array, edges.trunk), input(Uint32Array, edges.arms), input(Uint32Array, edges.ids), edges.count,
+      boneList[0], boneList[1], boneList[2], boneList[3],
+      boneList[4], boneList[5], boneList[6], boneList[7],
+      long ? 1 : 0,
+      input(Float32Array, pose.positions), input(Float32Array, pose.joints),
+      input(Uint32Array, pose.indices), input(Float64Array, pose.weights), pose.count,
+      pose.stature, len, vol,
+      output(Float64Array, scratchProfile), output(Float64Array, scratchBase), output(Float64Array, scratchLimit)
+    )
+    new Float64Array(engine.memory.buffer, state.profilePtr, PROFILE_FLOATS).set(scratchProfile)
+    new Float64Array(engine.memory.buffer, state.basePtr, state.cells).set(scratchBase)
+    new Float64Array(engine.memory.buffer, state.limitPtr, state.cells).set(scratchLimit)
+    return makeProfile(state, scratchProfile)
   }
-  function radial(t,a,gather) {
-    const row=max(0,min(rows-1.0001,t*levels)),j=row|0,b=row-j
-    const col=(a*rays/TAU+rays*2)%rays,i=col|0,u=col-i
-    const l=j*rays+i,r=i===rays-1?l-rays+1:l+1
-    const x=base[l]+(base[r]-base[l])*u
-    const y=base[l+rays]+(base[r+rays]-base[l+rays])*u
-    const lo=limit[l]+(limit[r]-limit[l])*u
-    const hi=limit[l+rays]+(limit[r+rays]-limit[l+rays])*u
-    return x+(y-x)*b+gather*(lo+(hi-lo)*b)
+
+  function radial(t, a, gather) {
+    return engine.humanoit_skirt_fit_radial(
+      state.basePtr, state.cells, state.limitPtr, state.cells, +t, +a, +gather)
   }
-  return {update,radial}
+
+  return { update, radial }
 }

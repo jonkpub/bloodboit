@@ -1,0 +1,256 @@
+// Port of services/package-store.mjs
+namespace humanoit.services
+
+priv fn fs_resolve(path: str) -> str needs { std.sys.Fs } fails { ServiceError } {
+    try { std.sys.Fs.resolve(path)? } catch { e => { fail .Message { text: "$e" } } }
+}
+
+priv fn fs_open_read(path: str) -> std.os.Fd needs { std.sys.Fs } fails { ServiceError } {
+    try { std.sys.Fs.open(path, .ReadNonBlockNoFollow)? } catch { e => { fail .Message { text: "$e" } } }
+}
+
+priv fn fs_stat_fd(fd: std.os.Fd) -> std.sys.Stat needs { std.sys.Fs } fails { ServiceError } {
+    try { std.sys.Fs.stat_fd(fd)? } catch { e => { fail .Message { text: "$e" } } }
+}
+
+priv fn fs_stat(path: str) -> std.sys.Stat needs { std.sys.Fs } fails { ServiceError } {
+    try { std.sys.Fs.stat(path)? } catch { e => { fail .Message { text: "$e" } } }
+}
+
+priv fn fs_read_some(fd: std.os.Fd, mut into: std.bytes.Bytes) -> u64 needs { std.sys.Fs } fails { ServiceError } {
+    try { std.sys.Fs.read_some(fd, mut into)? } catch { e => { fail .Message { text: "$e" } } }
+}
+
+/// Verify size and digest together, including supported earlier versions.
+pub fn validate(bytes: [u8], record: PackFile) -> Vec<u8> fails { ServiceError } {
+    let digest = std.crypto.sha256(bytes)
+    let hex = std.enc.hex_str(digest)
+    if !matches_hash(record, bytes.len(), hex) {
+        fail .Message { text: "Package checksum mismatch." }
+    }
+    bytes.to_vec()
+}
+
+priv fn path_for(root: str, key: str) -> str needs { std.sys.Fs } fails { ServiceError } {
+    let canonical = fs_resolve(root)?
+    let path = std.path.join(canonical, key)
+    let resolved = fs_resolve(path)?
+    if resolved != path { fail .Message { text: "Unexpected package link." } }
+    path
+}
+
+pub fn read_verified(root: str, key: str, record: PackFile) -> Vec<u8> needs { std.sys.Fs } fails { ServiceError } {
+    let path = path_for(root, key)?
+    let fd = fs_open_read(path)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let info = fs_stat_fd(fd)?
+    if info.kind != .File || expected_hash(record, info.len).is_none() {
+        fail .Message { text: "Unexpected file size." }
+    }
+    let buf = std.bytes.Bytes.new()
+    while fs_read_some(fd, mut buf)? > 0 {}
+    validate(buf.view_of(), record)?
+}
+
+pub fn read_pack_file(key: str, root: str) -> Vec<u8> needs { std.sys.Fs } fails { ServiceError } {
+    let record = match find_pack_file(key) {
+        .Some(value) => value,
+        .None => { fail .Message { text: "Unknown package file." } }
+    }
+    read_verified(root, key, record)?
+}
+
+pub fn managed_record(item: ManagedItem) -> PackFile {
+    match item.key.clone() {
+        .Some(key) => find_pack_file(key) ?? PackFile {
+            key: item.path.clone(),
+            group: "",
+            bytes: item.bytes,
+            sha256: item.sha256.clone(),
+            pins: [],
+        },
+        .None => {
+            let pins = Vec.new<HashPin>()
+            pins.push(HashPin { bytes: item.bytes, sha256: item.sha256.clone() })
+            PackFile {
+                key: item.path.clone(),
+                group: "",
+                bytes: item.bytes,
+                sha256: item.sha256.clone(),
+                pins,
+            }
+        }
+    }
+}
+
+pub fn read_model(id: str, root: str) -> Vec<u8> needs { std.sys.Fs } fails { ServiceError } {
+    let item = match find_managed(id) {
+        .Some(value) => value,
+        .None => { fail .Message { text: "Unknown package." } }
+    }
+    let record = managed_record(item)
+    read_verified(root, item.path, record)?
+}
+
+pub fn library_path(key: str) -> str {
+    match find_pack_file(key) {
+        .Some(record) => std.path.join("Library", record.sha256),
+        .None => key.clone(),
+    }
+}
+
+pub fn read_mounted_file(
+    key: str,
+    pack: str,
+    root: str,
+    source: Option<str>,
+) -> Vec<u8> needs { std.sys.Fs } fails { ServiceError } {
+    if is_content_file(key) {
+        if find_pack_file(key) is .Some(record) {
+            let candidate: Option<Vec<u8>> = try {
+                .Some(read_verified(root, library_path(key), record)?)
+            } catch { ServiceError.Message { .. } => .None }
+            if candidate is .Some(data) { return data }
+        }
+    }
+    let saved_error: Option<ServiceError> = .None
+    let primary: Option<Vec<u8>> = try {
+        .Some(read_pack_file(key, pack)?)
+    } catch {
+        e => {
+            saved_error = .Some(e)
+            .None
+        }
+    }
+    if primary is .Some(data) { return data }
+    if find_generated_group(key) is .Some(group) {
+        if find_pack_file(key) is .Some(record) {
+            let folder = std.path.join(managed_folder, group)
+            let path = std.path.join(folder, key)
+            return read_verified(root, path, record)?
+        }
+    }
+    if find_conversion_id(key) is .Some(id) {
+        let model_result: Option<Vec<u8>> = try {
+            .Some(read_model(id, root)?)
+        } catch {
+            e => {
+                if source.is_none() { fail e } else { .None }
+            }
+        }
+        if model_result is .Some(data) { return data }
+    }
+    if source is .Some(source_root) {
+        return read_pack_file(key, source_root)?
+    }
+    match saved_error {
+        .Some(error) => fail error,
+        .None => fail .Message { text: "Unknown package file." },
+    }
+}
+
+pub fn read_mounted_model(
+    id: str,
+    pack: str,
+    root: str,
+    source: Option<str>,
+) -> Vec<u8> needs { std.sys.Fs } fails { ServiceError } {
+    let item = match find_managed(id) {
+        .Some(value) => value,
+        .None => { fail .Message { text: "Unknown package." } }
+    }
+    match item.key {
+        .Some(key) => read_mounted_file(key, pack, root, source)?,
+        .None => read_model(id, root)?,
+    }
+}
+
+priv fn stat_path_for(root: str, key: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    let result: Option<std.sys.Stat> = try {
+        let path = path_for(root, key)?
+        .Some(fs_stat(path)?)
+    } catch { ServiceError.Message { .. } => .None }
+    result
+}
+
+priv fn discover(
+    root: str,
+    selection: Vec<(str, PackFile)>,
+    location: str -> str,
+) -> Vec<str> needs { std.sys.Fs } {
+    let present = Vec.new<str>()
+    for pair in selection {
+        let location_key = location(pair.0)
+        if stat_path_for(root, location_key) is .Some(info) {
+            if info.kind == .File && expected_hash(pair.1, info.len).is_some() {
+                present.push(pair.0.clone())
+            }
+        }
+    }
+    present
+}
+
+pub fn available_files(root: str) -> Vec<str> needs { std.sys.Fs } {
+    let selection = Vec.new<(str, PackFile)>()
+    for record in pack_files() {
+        selection.push((record.key.clone(), record.clone()))
+    }
+    discover(root, selection, { key => key.clone() })
+}
+
+pub fn available_mounted_files(
+    pack: str,
+    root: str,
+    source: Option<str>,
+) -> Vec<str> needs { std.sys.Fs } {
+    let present = Vec.new<str>()
+    let seen = Set.new<str>()
+    for key in available_files(pack) {
+        if !seen.contains(key) {
+            seen.insert(key.clone())
+            present.push(key.clone())
+        }
+    }
+    if source is .Some(source_root) {
+        let extras = Vec.new<(str, PackFile)>()
+        for record in pack_files() {
+            if find_generated_group(record.key).is_none() {
+                extras.push((record.key.clone(), record.clone()))
+            }
+        }
+        for key in discover(source_root, extras, { key => key.clone() }) {
+            if !seen.contains(key) {
+                seen.insert(key.clone())
+                present.push(key.clone())
+            }
+        }
+    }
+    let library = Vec.new<(str, PackFile)>()
+    for key in content_file_keys() {
+        if find_pack_file(key) is .Some(record) {
+            library.push((key.clone(), record.clone()))
+        }
+    }
+    for key in discover(root, library, { key => library_path(key) }) {
+        if !seen.contains(key) {
+            seen.insert(key.clone())
+            present.push(key.clone())
+        }
+    }
+    for pair in generated_keys() {
+        if seen.contains(pair.0) { continue }
+        let folder = std.path.join(managed_folder, pair.1)
+        let key_path = std.path.join(folder, pair.0)
+        if stat_path_for(root, key_path) is .Some(info) {
+            if info.kind == .File {
+                if find_pack_file(pair.0) is .Some(record) {
+                    if expected_hash(record, info.len).is_some() {
+                        seen.insert(pair.0.clone())
+                        present.push(pair.0.clone())
+                    }
+                }
+            }
+        }
+    }
+    present
+}

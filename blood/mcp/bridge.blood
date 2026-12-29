@@ -1,0 +1,669 @@
+// Port of mcp/bridge.mjs.
+namespace humanoit.mcp
+
+pub const PAIR_TIMEOUT_MS: u64 = 20000
+pub const SUSPEND_CONNECTION_TIMEOUT_MS: u64 = 10000
+pub const COMMAND_LIMIT_MS: u64 = 15 * 60 * 1000
+pub const HANDLER_TIMEOUT_MS: u64 = 120000
+pub const DEFAULT_TIMEOUT_MS: u64 = 12000
+pub const WAIT_RECONNECT_TIMEOUT_MS: u64 = 60000
+pub const MAX_UNVERIFIED_PACKET: u64 = 4096
+pub const DEFAULT_CLOSE_REASON: str = "The editor disconnected. Pair again."
+pub const INVALID_SESSION_REASON: str = "Invalid pairing or editor response. Enable MCP again."
+pub const NO_SAVED_PAIRING: str = "No saved MCP pairing for this configuration. Use the exact server path, editor URL and --profile from the editor. If they match and MCP is enabled, choose Renew pairing and copy in AI assistant settings. Use humanoit_pair only with fresh instructions."
+pub const EDITOR_ENDED: str = "The editor ended this pairing. Stop and wait for the user to pair again."
+pub const SAVE_WARNING: str = "The local MCP server could not save this pairing. Keep this process running and check that Humanoit can write to its application data folder."
+pub const INVALID_RESULT: str = "Invalid editor result for this tool. Check editor and server versions. Inspect and poll before continuing. Do not replay the command."
+pub const DISCONNECTED_WRITE: str = "Editor is disconnected. Reopen it and poll current saved state before continuing."
+pub const DISCONNECTED_CALL: str = "Editor is disconnected. Reopen it and poll current saved state before continuing."
+pub const COMMAND_CANCELLED: str = "Command cancelled. Inspect the editor before retrying."
+pub const COMMAND_TIMED_OUT: str = "Command timed out. Inspect the editor before retrying."
+pub const WAIT_TIMED_OUT: str = "Timed out waiting for the editor. Reopen it and poll again."
+pub const WIRE_DISCONNECTED: str = "Editor disconnected during the command. Poll current saved state before continuing."
+
+@derive(Copy, Eq)
+pub enum PairMode {
+    Start
+    Resume
+}
+
+@derive(Copy, Eq)
+pub enum ListenerError {
+    AddrInUse
+    Other
+}
+
+pub enum BridgeEffect {
+    OpenListener { port: u64 }
+    CloseListener
+    SendText { conn: u64, text: str }
+    TerminateSocket { conn: u64 }
+    SavePairing { port: u64, key: str }
+    RevokePairing { key: str }
+    DiscoveryNotify
+    DiscoveryReady
+    CallProgress { request_id: str, message: str }
+    CallResolved { request_id: str, result_json: str }
+    CallRejected { request_id: str, message: str }
+    PairResolved
+    PairRejected { message: str }
+}
+
+pub struct ConnState {
+    pub id: u64
+    pub nonce: str
+    pub expected: str
+    pub next_secret: str
+    pub has_expected: bool
+    pub is_peer: bool
+    pub open: bool
+    pub catalog_id: Option<str>
+    pub deadline: Option<u64>
+}
+
+@derive(Copy, Eq)
+pub struct PairingState {
+    pub port: u64
+    pub resume: bool
+    pub deadline: u64
+    pub has_deadline: bool
+}
+
+pub struct PendingCall {
+    pub id: str
+    pub name: str
+    pub packet: str
+    pub is_read: bool
+    pub is_handler: bool
+    pub output_rule: OutputRule
+    pub sent: bool
+    pub limit_deadline: u64
+    pub timer_deadline: u64
+    pub rejected_already: bool
+    pub suppress_progress: bool
+}
+
+pub struct BridgeState {
+    pub origin: str
+    pub default_port: u64
+    pub tools: ToolTable
+    pub discovery_enabled: bool
+    pub discovery: DiscoveryState
+    pub listening: bool
+    pub listen_port: u64
+    pub code: Option<str>
+    pub suspended: bool
+    pub has_peer: bool
+    pub peer_conn: u64
+    pub peer_writable: bool
+    pub conn: Option<ConnState>
+    pub next_conn_id: u64
+    pub pairing: Option<PairingState>
+    pub pending: Option<PendingCall>
+    pub store: Option<PairedEditor>
+    pub awaiting_save: bool
+    pub session_only: bool
+    pub unavailable: Option<str>
+    pub live_tools: Option<Vec<(str, ToolDef)>>
+    pub previous_nonce: Option<str>
+}
+
+pub struct CallStart {
+    pub request_id: str
+    pub effects: Vec<BridgeEffect>
+}
+
+pub fn bridge_new(origin: str, default_port: u64, tools: ToolTable) -> BridgeState fails { McpError } {
+    let canonical = editor_origin(origin)?
+    BridgeState {
+        origin: canonical,
+        default_port,
+        tools: tools.clone(),
+        discovery_enabled: false,
+        discovery: discovery_new([]),
+        listening: false,
+        listen_port: 0,
+        code: .None,
+        suspended: false,
+        has_peer: false,
+        peer_conn: 0,
+        peer_writable: false,
+        conn: .None,
+        next_conn_id: 0,
+        pairing: .None,
+        pending: .None,
+        store: .None,
+        awaiting_save: false,
+        session_only: false,
+        unavailable: .None,
+        live_tools: .None,
+        previous_nonce: .None,
+    }
+}
+
+pub fn bridge_new_with_discovery(origin: str, default_port: u64, tools: ToolTable, fallback: Vec<CatalogTool>) -> BridgeState fails { McpError } {
+    let state = bridge_new(origin, default_port, tools)?
+    state.discovery = discovery_new(fallback)
+    state.discovery_enabled = true
+    state
+}
+
+pub fn bridge_session_only(state: BridgeState) -> bool { state.session_only }
+
+pub fn bridge_tool_timeout(is_handler: bool) -> u64 {
+    if is_handler { HANDLER_TIMEOUT_MS } else { DEFAULT_TIMEOUT_MS }
+}
+
+pub fn bridge_catalog_request(catalog_id: str) -> str {
+    let args = Vec.new<(str, std.json.Value)>()
+    let out = Vec.new<(str, std.json.Value)>()
+    out.push(("id", std.json.Value.Str(catalog_id.clone())))
+    out.push(("name", std.json.Value.Str("humanoit_editor_catalog")))
+    out.push(("api", std.json.Value.from_u64(2)))
+    out.push(("args", json_object_from(args)))
+    std.json.Value.encode(json_object_from(out))
+}
+
+pub fn bridge_signature_packet(signature: str) -> str {
+    let out = Vec.new<(str, std.json.Value)>()
+    out.push(("signature", std.json.Value.Str(signature.clone())))
+    std.json.Value.encode(json_object_from(out))
+}
+
+pub fn bridge_call_packet(request_id: str, name: str, args: std.json.Value) -> str {
+    let out = Vec.new<(str, std.json.Value)>()
+    out.push(("id", std.json.Value.Str(request_id.clone())))
+    out.push(("name", std.json.Value.Str(name.clone())))
+    out.push(("args", args.clone()))
+    out.push(("api", std.json.Value.from_u64(2)))
+    std.json.Value.encode(json_object_from(out))
+}
+
+pub fn bridge_verify_connection(state: BridgeState, origin_header: str, host_header: str, url: str, client_count: u64) -> bool {
+    if !state.listening || state.has_peer || state.conn is .Some(_) || client_count != 0 { return false }
+    if origin_header != state.origin || url != ENDPOINT { return false }
+    let host: str = "127.0.0.1:"
+    std.text.push_u64(mut host, state.listen_port)
+    host == host_header
+}
+
+pub fn bridge_accept_connection(mut state: BridgeState, now: u64) -> Option<u64> {
+    if !state.listening || state.has_peer || state.conn is .Some(_) { return .None }
+    state.next_conn_id += 1
+    let id = state.next_conn_id
+    let deadline: Option<u64> = if state.suspended { .Some(now + SUSPEND_CONNECTION_TIMEOUT_MS) } else { .None }
+    state.conn = .Some(ConnState {
+        id,
+        nonce: "",
+        expected: "",
+        next_secret: "",
+        has_expected: false,
+        is_peer: false,
+        open: true,
+        catalog_id: .None,
+        deadline,
+    })
+    .Some(id)
+}
+
+pub fn bridge_mark_peer_closing(mut state: BridgeState) {
+    if state.has_peer { state.peer_writable = false }
+}
+
+pub fn bridge_close_internal(mut state: BridgeState, reason: str) -> Vec<BridgeEffect> {
+    let effects = Vec.new<BridgeEffect>()
+    let had_listener = state.listening
+    state.suspended = false
+    state.listening = false
+    state.has_peer = false
+    state.peer_conn = 0
+    state.peer_writable = false
+    state.awaiting_save = false
+    if had_listener { state.code = .None }
+    state.live_tools = .None
+    if state.discovery_enabled {
+        let reset = discovery_reset(mut state.discovery)
+        if reset.notified { effects.push(BridgeEffect.DiscoveryNotify) }
+        if reset.finished { effects.push(BridgeEffect.DiscoveryReady) }
+    }
+    let conn_id: Option<u64> = if state.conn is .Some(conn) {
+        if conn.open { .Some(conn.id) } else { .None }
+    } else { .None }
+    state.conn = .None
+    if conn_id is .Some(id) { effects.push(BridgeEffect.TerminateSocket { conn: id }) }
+    if had_listener { effects.push(BridgeEffect.CloseListener) }
+    let pending_done = state.pending.take()
+    if pending_done is .Some(pending) {
+        if !pending.rejected_already {
+            effects.push(BridgeEffect.CallRejected { request_id: pending.id.clone(), message: reason.clone() })
+        }
+    }
+    let pairing_done = state.pairing.take()
+    if pairing_done is .Some(_) {
+        effects.push(BridgeEffect.PairRejected { message: reason.clone() })
+    }
+    effects
+}
+
+pub fn bridge_close(mut state: BridgeState, reason: str) -> Vec<BridgeEffect> {
+    bridge_close_internal(mut state, reason)
+}
+
+pub fn bridge_public_close(mut state: BridgeState) -> Vec<BridgeEffect> {
+    bridge_close_internal(mut state, DEFAULT_CLOSE_REASON)
+}
+
+pub fn bridge_pair_start(mut state: BridgeState, code: str, signal_aborted: bool, port: u64, mode: PairMode, now: u64) -> Vec<BridgeEffect> fails { McpError } {
+    if signal_aborted { fail McpError { message: "Pairing cancelled." } }
+    let resume = mode == .Resume
+    let effects = Vec.new<BridgeEffect>()
+    if state.suspended && !state.has_peer {
+        let replaced = bridge_close_internal(mut state, "A new pairing replaced the suspended editor.")
+        for i in 0..replaced.len() {
+            effects.push(replaced[i].clone())
+        }
+    }
+    if state.listening {
+        fail McpError { message: "A session is already connected or waiting for this MCP client." }
+    }
+    state.unavailable = .None
+    state.listening = true
+    state.listen_port = port
+    state.code = .Some(code.clone())
+    state.suspended = resume
+    state.awaiting_save = false
+    state.has_peer = false
+    state.peer_conn = 0
+    state.peer_writable = false
+    state.conn = .None
+    state.live_tools = .None
+    state.previous_nonce = .None
+    effects.push(BridgeEffect.OpenListener { port })
+    if resume {
+        state.pairing = .None
+        effects.push(BridgeEffect.PairResolved)
+    } else {
+        state.pairing = .Some(PairingState { port, resume: false, deadline: now + PAIR_TIMEOUT_MS, has_deadline: true })
+    }
+    effects
+}
+
+pub fn bridge_restore(mut state: BridgeState, store: PairedEditor, saved: Option<PairedRecord>, now: u64) -> Vec<BridgeEffect> {
+    state.store = .Some(store.clone())
+    let effects = Vec.new<BridgeEffect>()
+    if saved is .Some(record) {
+        if !state.listening {
+            let attempted = try {
+                let result = bridge_pair_start(mut state, record.key, false, record.port, .Resume, now)?
+                result
+            } catch {
+                McpError { .. } => Vec.new<BridgeEffect>()
+            }
+            for i in 0..attempted.len() { effects.push(attempted[i].clone()) }
+        }
+        return effects
+    }
+    if saved is .None {
+        state.unavailable = .Some(NO_SAVED_PAIRING.clone())
+    }
+    effects
+}
+
+pub fn bridge_on_save_result(mut state: BridgeState, ok: bool) -> Vec<BridgeEffect> {
+    let effects = Vec.new<BridgeEffect>()
+    if state.store is .Some(_) { state.session_only = !ok }
+    if state.awaiting_save {
+        state.awaiting_save = false
+        let done = state.pairing.take()
+        if done is .Some(_) { effects.push(BridgeEffect.PairResolved) }
+    }
+    effects
+}
+
+pub fn bridge_listener_error(mut state: BridgeState, kind: ListenerError) -> Vec<BridgeEffect> {
+    if !state.listening { return Vec.new<BridgeEffect>() }
+    let message = if kind == .AddrInUse {
+        let text: str = "MCP port "
+        std.text.push_u64(mut text, state.listen_port)
+        text.push(" is already in use. Use the existing assistant process or close the duplicate before restarting with the same configuration. Keep the saved pairing.")
+        text
+    } else {
+        "Cannot start the local bridge. Check the loopback port."
+    }
+    state.unavailable = .Some(message.clone())
+    bridge_close_internal(mut state, message)
+}
+
+pub fn bridge_tick(mut state: BridgeState, now: u64) -> Vec<BridgeEffect> {
+    let effects = Vec.new<BridgeEffect>()
+    if state.discovery_enabled {
+        if discovery_tick(mut state.discovery, now) {
+            effects.push(BridgeEffect.DiscoveryReady)
+        }
+    }
+    let pairing_due = if state.listening && state.pairing is .Some(pairing) {
+        pairing.has_deadline && now >= pairing.deadline
+    } else { false }
+    if pairing_due {
+        let msg = "Pairing timed out. Enable MCP in the editor and check the origin and local network permission."
+        let closed = bridge_close_internal(mut state, msg)
+        for i in 0..closed.len() { effects.push(closed[i].clone()) }
+        return effects
+    }
+    if state.conn is .Some(conn) {
+        if conn.deadline is .Some(deadline) && now >= deadline && !conn.is_peer {
+            let id = conn.id
+            state.conn = .None
+            effects.push(BridgeEffect.TerminateSocket { conn: id })
+        }
+    }
+    let pending_due = if state.pending is .Some(pending) {
+        now >= pending.limit_deadline || now >= pending.timer_deadline
+    } else { false }
+    if pending_due {
+        let pending = state.pending.take() ?? return effects
+        let waiting_timer = !pending.sent && now >= pending.timer_deadline &&
+            pending.timer_deadline <= pending.limit_deadline
+        let reason = if waiting_timer { WAIT_TIMED_OUT } else { COMMAND_TIMED_OUT }
+        if !waiting_timer && pending.sent && state.has_peer {
+            effects.push(BridgeEffect.TerminateSocket { conn: state.peer_conn })
+        }
+        if !pending.rejected_already {
+            effects.push(BridgeEffect.CallRejected { request_id: pending.id.clone(), message: reason.clone() })
+        }
+    }
+    effects
+}
+
+priv fn bridge_invalid(mut state: BridgeState) -> Vec<BridgeEffect> {
+    let effects = Vec.new<BridgeEffect>()
+    if !state.listening { return effects }
+    if state.suspended {
+        if state.conn is .Some(conn) {
+            effects.push(BridgeEffect.TerminateSocket { conn: conn.id })
+            state.conn = .None
+        }
+        return effects
+    }
+    bridge_close_internal(mut state, INVALID_SESSION_REASON)
+}
+
+pub fn bridge_call_start(mut state: BridgeState, name: str, args: std.json.Value, request_id: str, now: u64, signal_aborted: bool) -> CallStart fails { McpError } {
+    let waiting = state.suspended || (state.has_peer && !state.peer_writable)
+    let is_read = name == "humanoit_inspect" || name == "humanoit_wizard_poll"
+    if waiting && !is_read {
+        fail McpError { message: DISCONNECTED_WRITE.clone() }
+    }
+    if !state.has_peer && !state.suspended {
+        if state.unavailable is .Some(message) {
+            fail McpError { message: message.clone() }
+        }
+        if state.pairing is .Some(_) {
+            fail McpError { message: "Pairing is still in progress." }
+        }
+        fail McpError { message: "Enable MCP in Humanoit and call humanoit_pair first." }
+    }
+    if state.pending is .Some(_) {
+        fail McpError { message: "Wait for the previous editor command." }
+    }
+    let found: Option<ToolDef> = .None
+    if state.live_tools is .Some(live) {
+        for i in 0..live.len() {
+            if live[i].0 == name {
+                found = .Some(live[i].1.clone())
+            }
+        }
+    } else {
+        found = tool_table_find(state.tools, name)
+    }
+    let tool = found ?? fail McpError { message: "Unknown editor command." }
+    let cleaned = validate_tool_input(tool, args) ?? fail McpError { message: "Invalid editor arguments." }
+    let packet = bridge_call_packet(request_id, name, cleaned)
+    if packet.len() > MAX_INPUT {
+        fail McpError { message: "Too many arguments. Request a smaller batch." }
+    }
+    if signal_aborted {
+        fail McpError { message: COMMAND_CANCELLED.clone() }
+    }
+    let timer = if waiting { WAIT_RECONNECT_TIMEOUT_MS } else { bridge_tool_timeout(tool.handler) }
+    state.pending = .Some(PendingCall {
+        id: request_id.clone(),
+        name: name.clone(),
+        packet: packet.clone(),
+        is_read,
+        is_handler: tool.handler,
+        output_rule: tool.output_rule,
+        sent: !waiting,
+        limit_deadline: now + COMMAND_LIMIT_MS,
+        timer_deadline: now + timer,
+        rejected_already: false,
+        suppress_progress: false,
+    })
+    let effects = Vec.new<BridgeEffect>()
+    if waiting {
+        effects.push(BridgeEffect.CallProgress {
+            request_id: request_id.clone(),
+            message: "Waiting for the editor to reconnect…",
+        })
+    } else {
+        effects.push(BridgeEffect.SendText { conn: state.peer_conn, text: packet })
+    }
+    CallStart { request_id: request_id.clone(), effects }
+}
+
+pub fn bridge_call_cancel(mut state: BridgeState) -> Vec<BridgeEffect> {
+    let effects = Vec.new<BridgeEffect>()
+    let pending = state.pending.take() ?? return effects
+    let reason = COMMAND_CANCELLED
+    if !pending.sent {
+        effects.push(BridgeEffect.CallRejected { request_id: pending.id.clone(), message: reason.clone() })
+        return effects
+    }
+    if !pending.is_read {
+        if state.has_peer {
+            effects.push(BridgeEffect.TerminateSocket { conn: state.peer_conn })
+        }
+        state.pending = .None
+        effects.push(BridgeEffect.CallRejected { request_id: pending.id.clone(), message: reason.clone() })
+        return effects
+    }
+    let kept = pending.clone()
+    kept.rejected_already = true
+    kept.suppress_progress = true
+    state.pending = .Some(kept)
+    effects.push(BridgeEffect.CallRejected { request_id: pending.id.clone(), message: reason.clone() })
+    effects
+}
+
+priv fn append_effects(mut dst: Vec<BridgeEffect>, src: Vec<BridgeEffect>) {
+    for i in 0..src.len() {
+        dst.push(src[i].clone())
+    }
+}
+
+pub fn bridge_on_message(mut state: BridgeState, conn_id: u64, binary: bool, byte_len: u64, packet_text: str, now: u64, catalog_id: str) -> Vec<BridgeEffect> {
+    if !state.listening { return Vec.new<BridgeEffect>() }
+    let current = state.conn.clone() ?? return Vec.new<BridgeEffect>()
+    if current.id != conn_id || !current.open { return Vec.new<BridgeEffect>() }
+    if binary || (!state.has_peer && byte_len > MAX_UNVERIFIED_PACKET) {
+        return bridge_invalid(mut state)
+    }
+    let value = json_value_parse(packet_text) ?? return bridge_invalid(mut state)
+    if state.has_peer {
+        let reply = reply_parse(value) ?? return bridge_invalid(mut state)
+        let reply_id = (json_field(value, "id") ?? std.json.Value.Null).as_str() ?? return bridge_invalid(mut state)
+        let catalog_opt = current.catalog_id.clone()
+        let is_catalog = if catalog_opt is .Some(cid) { cid == reply_id } else { false }
+        if is_catalog {
+            let next_conn = current.clone()
+            next_conn.catalog_id = .None
+            state.conn = .Some(next_conn)
+            let effects = Vec.new<BridgeEffect>()
+            let accepted_value = match reply {
+                .Result { value, .. } => value
+                .Progress { .. } => std.json.Value.Null
+                .Error { .. } => std.json.Value.Null
+            }
+            let accepted = discovery_accept(mut state.discovery, accepted_value, state.tools.clone())
+            state.live_tools = accepted.tools.clone()
+            if accepted.notified { effects.push(BridgeEffect.DiscoveryNotify) }
+            if accepted.finished { effects.push(BridgeEffect.DiscoveryReady) }
+            return effects
+        }
+        let pending = state.pending.clone() ?? return bridge_invalid(mut state)
+        if pending.id != reply_id {
+            return bridge_invalid(mut state)
+        }
+        return match reply {
+            .Result { value, .. } => {
+                let ok = validate_output_rule(pending.output_rule, value)
+                state.pending = .None
+                let effects = Vec.new<BridgeEffect>()
+                if !pending.rejected_already {
+                    if ok is .Some(parsed) {
+                        effects.push(BridgeEffect.CallResolved {
+                            request_id: pending.id.clone(),
+                            result_json: std.json.Value.encode(parsed),
+                        })
+                    } else {
+                        effects.push(BridgeEffect.CallRejected {
+                            request_id: pending.id.clone(),
+                            message: INVALID_RESULT.clone(),
+                        })
+                    }
+                }
+                effects
+            }
+            .Progress { message, .. } => {
+                let kept = pending
+                kept.timer_deadline = now + bridge_tool_timeout(kept.is_handler)
+                let suppress = kept.suppress_progress || kept.rejected_already
+                let request_id = kept.id.clone()
+                state.pending = .Some(kept)
+                let effects = Vec.new<BridgeEffect>()
+                if !suppress {
+                    effects.push(BridgeEffect.CallProgress { request_id, message })
+                }
+                effects
+            }
+            .Error { message, .. } => {
+                state.pending = .None
+                let effects = Vec.new<BridgeEffect>()
+                if !pending.rejected_already {
+                    effects.push(BridgeEffect.CallRejected { request_id: pending.id.clone(), message })
+                }
+                effects
+            }
+        }
+    }
+    if !current.has_expected {
+        let nonce = hello_parse(value) ?? return bridge_invalid(mut state)
+        if state.previous_nonce is .Some(previous) && previous == nonce {
+            return bridge_invalid(mut state)
+        }
+        let code = state.code.clone() ?? return bridge_invalid(mut state)
+        let bridge_sig = sign(code, nonce, "bridge")
+        let expected = sign(code, nonce, "editor")
+        let next_secret = sign(code, nonce, "wizard-reload")
+        let next_conn = current.clone()
+        next_conn.nonce = nonce
+        next_conn.expected = expected
+        next_conn.next_secret = next_secret
+        next_conn.has_expected = true
+        state.conn = .Some(next_conn)
+        let effects = Vec.new<BridgeEffect>()
+        effects.push(BridgeEffect.SendText { conn: conn_id, text: bridge_signature_packet(bridge_sig) })
+        return effects
+    }
+    let signature = proof_parse(value) ?? return bridge_invalid(mut state)
+    if !signature_equals(current.expected, signature) {
+        return bridge_invalid(mut state)
+    }
+    let next_secret = current.next_secret.clone()
+    state.code = .Some(next_secret.clone())
+    state.previous_nonce = .Some(current.nonce.clone())
+    let peer_conn = current.clone()
+    peer_conn.is_peer = true
+    peer_conn.has_expected = false
+    peer_conn.expected = ""
+    peer_conn.next_secret = ""
+    peer_conn.catalog_id = .None
+    peer_conn.deadline = .None
+    if state.discovery_enabled {
+        peer_conn.catalog_id = .Some(catalog_id.clone())
+    }
+    state.conn = .Some(peer_conn)
+    state.has_peer = true
+    state.peer_conn = conn_id
+    state.peer_writable = true
+    state.suspended = false
+    let effects = Vec.new<BridgeEffect>()
+    if state.store is .Some(_) {
+        state.awaiting_save = true
+        effects.push(BridgeEffect.SavePairing { port: state.listen_port, key: next_secret.clone() })
+    }
+    let discovery_finished = false
+    if state.discovery_enabled {
+        discovery_finished = discovery_begin(mut state.discovery, now)
+        effects.push(BridgeEffect.SendText { conn: conn_id, text: bridge_catalog_request(catalog_id) })
+    }
+    if state.store is .None {
+        let done = state.pairing.take()
+        if done is .Some(_) { effects.push(BridgeEffect.PairResolved) }
+    }
+    if state.pending is .Some(_) {
+        let pending = state.pending.take() ?? return effects
+        pending.sent = true
+        pending.timer_deadline = now + bridge_tool_timeout(pending.is_handler)
+        let text = pending.packet.clone()
+        state.pending = .Some(pending)
+        effects.push(BridgeEffect.SendText { conn: conn_id, text })
+    }
+    if discovery_finished { effects.push(BridgeEffect.DiscoveryReady) }
+    effects
+}
+
+pub fn bridge_on_socket_close(mut state: BridgeState, conn_id: u64, status: u16, now: u64) -> Vec<BridgeEffect> {
+    let effects = Vec.new<BridgeEffect>()
+    if !state.listening { return effects }
+    let current = state.conn.clone() ?? return effects
+    if current.id != conn_id { return effects }
+    if !current.is_peer {
+        state.conn = .None
+        if !state.suspended { return bridge_close_internal(mut state, DEFAULT_CLOSE_REASON) }
+        return effects
+    }
+    if status == 1000 {
+        if state.store is .Some(_) && state.code is .Some(code) {
+            effects.push(BridgeEffect.RevokePairing { key: code.clone() })
+        }
+        state.unavailable = .Some(EDITOR_ENDED.clone())
+        append_effects(mut effects, bridge_close_internal(mut state, EDITOR_ENDED))
+        return effects
+    }
+    if !(status == 4001 || status == 1001 || status == 1005 || status == 1006) {
+        return bridge_close_internal(mut state, DEFAULT_CLOSE_REASON)
+    }
+    state.conn = .None
+    state.has_peer = false
+    state.peer_conn = 0
+    state.peer_writable = false
+    state.live_tools = .None
+    if state.discovery_enabled {
+        let reset = discovery_reset(mut state.discovery)
+        if reset.notified { effects.push(BridgeEffect.DiscoveryNotify) }
+        if reset.finished { effects.push(BridgeEffect.DiscoveryReady) }
+    }
+    state.suspended = true
+    let pending_sent = if state.pending is .Some(pending) { pending.sent } else { false }
+    if pending_sent {
+        let pending = state.pending.take() ?? return effects
+        if !pending.rejected_already {
+            effects.push(BridgeEffect.CallRejected {
+                request_id: pending.id.clone(),
+                message: WIRE_DISCONNECTED.clone(),
+            })
+        }
+    }
+    effects
+}

@@ -1,3 +1,4 @@
+import {request} from './blood.js'
 import {startUsage} from './platform/web/usage.js'
 
 // Load the character before evaluating workspace modules that depend on it.
@@ -23,25 +24,24 @@ async function start(){
   let choice,previousEntry
   if(entry==='editor'){
     // Existing preset, project and automation links still open directly.
-    const home=location.pathname.endsWith('/')||location.pathname.endsWith('/index.html')
     const url=new URL(location.href)
-    const coffee=url.searchParams.get('coffee')
-    const returned=coffee==='thanks'||coffee==='cancelled'
-    if(returned){
+    const plan=request('editor.launch',{entry,path:url.pathname,query:!!location.search,
+      coffee:url.searchParams.get('coffee')??'',web})
+    if(plan.returned){
       url.searchParams.delete('coffee')
       url.searchParams.delete('tier')
       url.pathname='/'
       history.replaceState(history.state,'',url)
     }
-    if(returned||home&&!location.search){
+    if(plan.welcome){
       const {welcome}=await import('./app/welcome.js')
-      choice=await welcome(coffee==='thanks')
+      choice=await welcome(plan.thanks)
     }
     // Reload during engine startup must still point to the selected file.
     // Never serialize an external file or a thumbnail into history.
     const workspace=choice?.file?{file:choice.file,folderId:choice.folderId}:choice?.id?{id:choice.id}:choice?.fresh?{draft:true,fresh:true}:null
     previousEntry=history.state
-    history.replaceState(workspace?{workspace}:history.state,'',(web&&!location.pathname.endsWith('/editor')?'./editor.html':'./editor')+location.search+location.hash)
+    history.replaceState(workspace?{workspace}:history.state,'',plan.target+location.search+location.hash)
   }
   if(import.meta.env.HUMANOIT_PROFILE_ONLY){
     const {prepareLocalFiles}=await import('./character/compatibility.js')

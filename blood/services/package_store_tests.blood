@@ -1,0 +1,240 @@
+// Port of tests/platform/packages.test.mjs relevant store/catalog cases
+namespace humanoit.services
+
+priv fn sha_hex(data: str) -> str {
+    std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(data)))
+}
+
+priv fn file_record(key: str, data: str) -> PackFile {
+    let digest = sha_hex(data)
+    let pins = Vec.new<HashPin>()
+    pins.push(HashPin { bytes: data.len(), sha256: digest.clone() })
+    PackFile {
+        key: key.clone(),
+        group: "test",
+        bytes: data.len(),
+        sha256: digest,
+        pins,
+    }
+}
+
+priv fn message_of(result: Result<Vec<u8>, ServiceError>) -> str {
+    match result {
+        .Ok(_) => "ok",
+        .Err(error) => error_text(error),
+    }
+}
+
+test "catalog covers every pinned entry with exact safe keys and pins" {
+    let files = pack_files()
+    assert files.len() == 78
+    for file in files {
+        assert !file.key.contains("..")
+        assert !file.key.starts_with("/")
+        assert !file.key.contains("\\")
+        assert file.sha256.len() == 64
+        assert file.bytes > 0
+        assert file.pins.len() >= 1
+        assert file.pins[0].bytes == file.bytes
+        assert file.pins[0].sha256 == file.sha256
+    }
+    let lookup = find_pack_file("Runtime/head/model-v1.bin")
+    assert lookup is .Some(record) && record.pins.len() == 3
+    assert find_pack_file("missing").is_none()
+    assert has_pack_file("Tables/rig/mapping.json")
+    assert !has_pack_file("missing")
+    assert managed_items().len() == 4
+    assert conversion_supplements().len() == 2
+    assert content_file_keys().len() == 26
+    assert library_objects().len() == 26
+    assert generated_keys().len() == 15
+    assert managed_folder == "character-5.9"
+    assert library_path("Addons/faces/lexi.face") == "Library/62097ee89e75831ebab996ae4b757f43a0703346cfed596ce812c5e6aec0df64"
+}
+
+test "expected hash and matches hash accept every pinned version pair" {
+    let record = find_pack_file("Runtime/head/model-v1.bin") ?? PackFile {
+        key: "", group: "", bytes: 0, sha256: "", pins: [],
+    }
+    for size in [29897790u64, 30087637u64, 29349117u64] {
+        let hash = expected_hash(record, size)
+        assert hash is .Some(value) && value.len() == 64
+        let value = match hash { .Some(v) => v, .None => "" }
+        assert matches_hash(record, size, value)
+    }
+    assert expected_hash(record, 29349117) == .Some(record.sha256.clone())
+    assert expected_hash(record, 1).is_none()
+    assert !matches_hash(record, 29349117, record.pins[1].sha256)
+    assert !matches_hash(record, 1, record.sha256)
+    assert !matches_hash(record, 9007199254740992, record.sha256)
+    let solver = find_pack_file("Tables/posing/solver-data.js") ?? record
+    assert expected_hash(solver, solver.bytes + 1).is_none()
+    assert expected_hash(solver, 408010) == .Some("3cb1fbb2a31331785c8fda82090a00599056dcc9dbb0c5b85109de6a5d84486d")
+    let loop_file = find_pack_file("Addons/footsie2/take01-loop.json") ?? record
+    assert loop_file.pins.len() == 3
+    assert matches_hash(loop_file, 725, "7ba1860c5a47f4db5a811625fb269386988aff2deb4ae0d029156a225549f9a6")
+    assert matches_hash(loop_file, 610, "ee42fe6c8a8efa640c6b7a3ad4a50fbe0b6dba1e916a28e89daed79949f2c138")
+    assert !matches_hash(loop_file, 610, "7ba1860c5a47f4db5a811625fb269386988aff2deb4ae0d029156a225549f9a6")
+}
+
+test "validate checks bytes length and digest for current legacy and previous pins" {
+    let buffers = ["now", "old", "older", "prev", "also"]
+    let pins = Vec.new<HashPin>()
+    for text in buffers {
+        pins.push(HashPin { bytes: text.len(), sha256: sha_hex(text) })
+    }
+    let record = PackFile {
+        key: "test",
+        group: "test",
+        bytes: 3,
+        sha256: sha_hex("now"),
+        pins: pins.clone(),
+    }
+    for text in buffers {
+        let out = validate(std.bytes.of_str(text), record)?
+        assert out.len() == text.len()
+    }
+    let fake = try {
+        let _ = validate(std.bytes.of_str("fake"), record)?
+        ""
+    } catch { e => error_text(e) }
+    assert fake == "Package checksum mismatch."
+    let broken_pins = Vec.new<HashPin>()
+    broken_pins.push(HashPin { bytes: 5, sha256: pins[3].sha256.clone() })
+    broken_pins.push(HashPin { bytes: 4, sha256: pins[4].sha256.clone() })
+    let broken = PackFile {
+        key: "test",
+        group: "test",
+        bytes: 4,
+        sha256: pins[3].sha256.clone(),
+        pins: broken_pins,
+    }
+    let bad = try {
+        let _ = validate(std.bytes.of_str("prev"), broken)?
+        ""
+    } catch { e => error_text(e) }
+    assert bad == "Package checksum mismatch."
+    assert sha_hex("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+}
+
+test "read verified enforces nofollow canonical paths sizes and checksums in memory" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/store")?
+        std.sys.Fs.write("/store/a.bin", std.bytes.of_str("abc"))?
+        let record = file_record("a.bin", "abc")
+        let out = read_verified("/store", "a.bin", record)?
+        assert out.view_of() == [97, 98, 99]
+        std.sys.Fs.write("/store/short.bin", std.bytes.of_str("ab"))?
+        let wrong_size = try {
+            let _ = read_verified("/store", "short.bin", record)?
+            ""
+        } catch { e => error_text(e) }
+        assert wrong_size == "Unexpected file size."
+        std.sys.Fs.write("/store/other.bin", std.bytes.of_str("abd"))?
+        let wrong_hash = try {
+            let _ = read_verified("/store", "other.bin", record)?
+            ""
+        } catch { e => error_text(e) }
+        assert wrong_hash == "Package checksum mismatch."
+        let missing = try {
+            let _ = read_pack_file("nope", "/store")?
+            ""
+        } catch { e => error_text(e) }
+        assert missing == "Unknown package file."
+        let missing_model = try {
+            let _ = read_model("__proto__", "/store")?
+            ""
+        } catch { e => error_text(e) }
+        assert missing_model == "Unknown package."
+        let missing_mount = try {
+            let _ = read_mounted_model("__proto__", "/store", "/store", .None)?
+            ""
+        } catch { e => error_text(e) }
+        assert missing_mount == "Unknown package."
+        let missing_mount_file = try {
+            let _ = read_mounted_file("nope", "/store", "/store", .None)?
+            ""
+        } catch { e => error_text(e) }
+        assert missing_mount_file == "Unknown package file."
+    }
+}
+
+test "linked model files are rejected before reading" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/store")?
+        std.sys.Fs.write("/store/target.bin", std.bytes.of_str("changed"))?
+        std.sys.Fs.symlink("/store/target.bin", "/store/pose.task")?
+        let message = try {
+            let _ = read_model("pose", "/store")?
+            ""
+        } catch { e => error_text(e) }
+        assert message == "Unexpected package link."
+        assert available_files("/store").len() == 0
+    }
+}
+
+test "available files discovers by pinned size and rejects links" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/pack/Addons/footsie2")?
+        std.sys.Fs.make_dir_all("/pack/Tables/rig")?
+        std.sys.Fs.write("/pack/Addons/footsie2/take01-loop.json", std.bytes.Bytes.zeroed(725).into_vec())?
+        std.sys.Fs.write("/pack/Tables/rig/mapping.json", std.bytes.of_str("x"))?
+        let present = available_files("/pack")
+        assert present.len() == 1
+        assert present[0] == "Addons/footsie2/take01-loop.json"
+        std.sys.Fs.remove("/pack/Addons/footsie2/take01-loop.json")?
+        std.sys.Fs.write("/pack/target.json", std.bytes.Bytes.zeroed(725).into_vec())?
+        std.sys.Fs.symlink("/pack/target.json", "/pack/Addons/footsie2/take01-loop.json")?
+        assert available_files("/pack").len() == 0
+    }
+}
+
+test "available mounted files reports source pack library and generated order" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/pack")?
+        std.sys.Fs.make_dir_all("/root")?
+        std.sys.Fs.make_dir_all("/source/Addons/textiles")?
+        let canvas = find_pack_file("Addons/textiles/canvas.png") ?? PackFile {
+            key: "", group: "", bytes: 0, sha256: "", pins: [],
+        }
+        std.sys.Fs.write("/source/Addons/textiles/canvas.png", std.bytes.Bytes.zeroed(canvas.bytes).into_vec())?
+        let lexi = find_pack_file("Addons/faces/lexi.face") ?? canvas
+        let library = std.path.join("/root/Library", lexi.sha256)
+        std.sys.Fs.make_dir_all("/root/Library")?
+        std.sys.Fs.write(library, std.bytes.Bytes.zeroed(lexi.bytes).into_vec())?
+        let presets = find_pack_file("Tables/conform/custom/presets.js") ?? canvas
+        std.sys.Fs.make_dir_all("/root/character-5.9/rig/Tables/conform/custom")?
+        std.sys.Fs.write("/root/character-5.9/rig/Tables/conform/custom/presets.js", std.bytes.Bytes.zeroed(presets.bytes).into_vec())?
+        let present = available_mounted_files("/pack", "/root", .Some("/source"))
+        assert present.len() == 3
+        assert present[0] == "Addons/textiles/canvas.png"
+        assert present[1] == "Addons/faces/lexi.face"
+        assert present[2] == "Tables/conform/custom/presets.js"
+        let without_source = available_mounted_files("/pack", "/root", .None)
+        assert without_source.len() == 2
+        assert without_source[0] == "Addons/faces/lexi.face"
+        assert without_source[1] == "Tables/conform/custom/presets.js"
+    }
+}
+
+test "managed record uses file pins for conversions and item pins for landmarks" {
+    let anatomy = find_managed("anatomy") ?? feature_manifest_dummy()
+    let record = managed_record(anatomy)
+    assert record.key == "Addons/anatomy/atlas.json"
+    assert record.pins.len() == 2
+    let face = find_managed("face") ?? feature_manifest_dummy()
+    let face_record = managed_record(face)
+    assert face_record.bytes == 3758596
+    assert face_record.pins.len() == 1
+}
+
+priv fn feature_manifest_dummy() -> ManagedItem {
+    ManagedItem {
+        id: "",
+        title: "",
+        path: "",
+        key: .None,
+        bytes: 0,
+        sha256: "",
+    }
+}

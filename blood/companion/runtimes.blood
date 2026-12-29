@@ -1,0 +1,238 @@
+// Port of companion/runtimes.mjs
+// Downloads are a typed host boundary; verification and extraction are implemented here.
+namespace humanoit.companion
+
+pub const NODE_VERSION: str = "v24.24.0"
+pub const RUNTIME_DOWNLOAD_TIMEOUT_MS: u64 = 180_000
+pub const RUNTIME_EXTRACT_LIMIT: u64 = 256_000_000
+
+pub struct RuntimeTarget {
+    pub platform: str
+    pub arch: str
+    pub label: str
+    pub sha256: str
+}
+
+pub fn targets() -> Vec<RuntimeTarget> { runtime_targets() }
+
+pub fn runtime_targets() -> Vec<RuntimeTarget> {
+    let out = Vec.new<RuntimeTarget>()
+    out.push(RuntimeTarget {
+        platform: "macos",
+        arch: "arm64",
+        label: "Mac · Apple silicon",
+        sha256: "a729e07b7a04780eaf657544ab0a6d6c25a64a06f835cbc4caf50d9fe4126e14",
+    })
+    out.push(RuntimeTarget {
+        platform: "macos",
+        arch: "x64",
+        label: "Mac · Intel",
+        sha256: "584e8ea7a28ae61bd74d550c23883026b6febf7c0def35588a0ff62128875272",
+    })
+    out.push(RuntimeTarget {
+        platform: "windows",
+        arch: "x64",
+        label: "Windows · x64",
+        sha256: "97cde0e6f2bfc44422cdb37ea507ca06f257b8bd70852ee532d44684e46561fc",
+    })
+    out
+}
+
+pub fn runtime_target(platform: str, arch: str) -> Option<RuntimeTarget> {
+    let all = runtime_targets()
+    for t in move all {
+        if t.platform == platform && t.arch == arch { return .Some(t) }
+    }
+    .None
+}
+
+pub fn runtime_dir_name(target: RuntimeTarget) -> str {
+    let out: str = "node-"
+    out.push(NODE_VERSION)
+    out.push("-")
+    if target.platform == "windows" { out.push("win") } else { out.push("darwin") }
+    out.push("-")
+    out.push(target.arch)
+    out
+}
+
+pub fn runtime_archive_name(target: RuntimeTarget) -> str {
+    let out = runtime_dir_name(target)
+    if target.platform == "windows" { out.push(".zip") } else { out.push(".tar.gz") }
+    out
+}
+
+pub fn runtime_download_url(file_name: str) -> str {
+    let out: str = "https://nodejs.org/dist/"
+    out.push(NODE_VERSION)
+    out.push("/")
+    out.push(file_name)
+    out
+}
+
+/// Original cache path: output/companion-runtimes/ relative to the repository root.
+pub fn runtime_cache_dir(app_root: str) -> str {
+    std.path.join(app_root, "output/companion-runtimes")
+}
+
+@derive(Eq, Show)
+pub enum RuntimeError {
+    MissingHostDependency,
+    DownloadFailed { file: str, status: u64 },
+    ChecksumMismatch { file: str },
+    ArchiveMissing { name: str },
+    ArchiveInvalid,
+    ExtractFailed,
+}
+
+pub fn runtime_error_message(e: RuntimeError) -> str {
+    match e {
+        .MissingHostDependency => "Runtime download host is not available.",
+        .DownloadFailed { file, status } => {
+            let out: str = "Could not download "
+            out.push(file)
+            out.push(" (HTTP $status)")
+            out
+        }
+        .ChecksumMismatch { file } => {
+            let out: str = "Node.js checksum mismatch for "
+            out.push(file)
+            out
+        }
+        .ArchiveMissing { name } => {
+            let out: str = "Runtime archive is missing "
+            out.push(name)
+            out
+        }
+        .ArchiveInvalid => "Runtime archive is invalid.",
+        .ExtractFailed => "Runtime archive could not be extracted.",
+    }
+}
+
+pub struct FetchResponse {
+    pub status: u64
+    pub body: Vec<u8>
+}
+
+/// HTTP fetch boundary for nodejs.org/dist (redirect: 'error', timeout in milliseconds).
+pub trait RuntimeFetcher {
+    fn fetch(f: Self, url: str, timeout_ms: u64) -> FetchResponse fails { RuntimeError }
+}
+
+@derive(Copy)
+pub struct MissingRuntimeFetcher {}
+
+impl RuntimeFetcher for MissingRuntimeFetcher {
+    fn fetch(f: MissingRuntimeFetcher, url: str, timeout_ms: u64) -> FetchResponse fails { RuntimeError } {
+        fail RuntimeError.MissingHostDependency
+    }
+}
+
+pub fn digest_bytes<D: Digest>(crypto: D, bytes: [u8]) -> str {
+    crypto.sha256_hex(bytes)
+}
+
+pub fn digest<D: Digest>(file: str, crypto: D) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    digest_file(file, crypto)?
+}
+
+pub fn digest_file<D: Digest>(file: str, crypto: D) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.sys.Fs.read(file)?
+    crypto.sha256_hex(bytes)
+}
+
+pub struct RuntimeCache {
+    pub path: str
+    pub staging: str
+}
+
+pub fn acquire<D: Digest, F: RuntimeFetcher>(cache: RuntimeCache, file: str, expected: str,
+        crypto: D, fetcher: F) -> str needs { std.sys.Fs, std.sys.Stdio } fails { RuntimeError, std.sys.IoError } {
+    let archive = std.path.join(cache.path, file)
+    let cached = try { digest_file(archive, crypto)? == expected } catch { e => {
+        if e.kind == std.sys.IoKind.NotFound { false } else { fail e }
+    }}
+    if cached { return archive }
+    std.sys.Stdio.eprintln("Downloading $file")
+    let response = fetcher.fetch(runtime_download_url(file), RUNTIME_DOWNLOAD_TIMEOUT_MS)?
+    if !(response.status >= 200 && response.status < 300) {
+        fail RuntimeError.DownloadFailed { file: file.clone(), status: response.status }
+    }
+    let temp = std.path.join(cache.staging, file)
+    write_file_bytes(temp, response.body)?
+    let actual = digest_file(temp, crypto)?
+    if actual != expected { fail RuntimeError.ChecksumMismatch { file: file.clone() } }
+    std.sys.Fs.rename(temp, archive)?
+    archive
+}
+
+pub fn install_runtime<D: Digest, F: RuntimeFetcher>(
+    stage: str,
+    target: RuntimeTarget,
+    cache: str,
+    crypto: D,
+    fetcher: F,
+) -> () needs { std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { RuntimeError, std.sys.IoError, std.os.Errno } {
+    let dir = runtime_dir_name(target)
+    let windows = target.platform == "windows"
+    std.sys.Fs.make_dir_all(cache)?
+    let work = make_stage_dir(cache, ".node-")?
+    defer remove_tree_quiet(work)
+    let file = runtime_archive_name(target)
+    let paths = RuntimeCache { path: cache.clone(), staging: work.clone() }
+    let archive = acquire(paths, file, target.sha256, crypto, fetcher)?
+    let bin_dir = std.path.join(stage, "bin")
+    std.sys.Fs.make_dir_all(bin_dir)?
+    if windows {
+        let archive_bytes = std.sys.Fs.read(archive)?
+        let listing = try { zip_list(archive_bytes)? } catch { _ => fail RuntimeError.ArchiveInvalid }
+        let exe_name: str = dir.clone()
+        exe_name.push("/node.exe")
+        let license_name: str = dir.clone()
+        license_name.push("/LICENSE")
+        let exe_meta = match zip_find(listing, exe_name) {
+            .Some(m) => m,
+            .None => fail RuntimeError.ArchiveMissing { name: exe_name.clone() },
+        }
+        let license_meta = match zip_find(listing, license_name) {
+            .Some(m) => m,
+            .None => fail RuntimeError.ArchiveMissing { name: license_name.clone() },
+        }
+        let exe_data = try { zip_read(archive_bytes, exe_meta)? } catch { _ => fail RuntimeError.ArchiveInvalid }
+        let license_data = try { zip_read(archive_bytes, license_meta)? } catch { _ => fail RuntimeError.ArchiveInvalid }
+        write_file_mode(std.path.join(bin_dir, "node.exe"), exe_data, 0o644)?
+        write_file_mode(std.path.join(bin_dir, "LICENSE"), license_data, 0o644)?
+    } else {
+        let archive_bytes = std.sys.Fs.read(archive)?
+        let node_name: str = dir.clone()
+        node_name.push("/bin/node")
+        let license_name: str = dir.clone()
+        license_name.push("/LICENSE")
+        let wanted = vec2(node_name, license_name)
+        let files = try { extract_gzip_tar(archive_bytes, wanted, RUNTIME_EXTRACT_LIMIT)? } catch { _ => fail RuntimeError.ExtractFailed }
+        let node_data = match tar_take(files, node_name) {
+            .Some(d) => d,
+            .None => fail RuntimeError.ArchiveMissing { name: node_name.clone() },
+        }
+        let license_data = match tar_take(files, license_name) {
+            .Some(d) => d,
+            .None => fail RuntimeError.ArchiveMissing { name: license_name.clone() },
+        }
+        let node_out = std.path.join(work, node_name)
+        let node_dir = parent_or(node_out, work)
+        make_private_dir(node_dir, 0o700)?
+        write_new_file(node_out, node_data, 0o755)?
+        let license_out = std.path.join(work, license_name)
+        write_new_file(license_out, license_data, 0o644)?
+        let _ = std.sys.Fs.copy_file(node_out, std.path.join(bin_dir, "node"))?
+        let _ = std.sys.Fs.copy_file(license_out, std.path.join(bin_dir, "LICENSE"))?
+    }
+    ()
+}
+
+priv fn vec2(a: str, b: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    out.push(a.clone())
+    out.push(b.clone())
+    out
+}

@@ -1,0 +1,450 @@
+// Port of src/body/creases.js
+namespace humanoit.body
+
+@derive(Copy)
+priv struct LipShift {
+    at: u64
+    shift: f64
+}
+
+@derive(Copy)
+priv struct Articulated {
+    slot: u32
+    joint: u8
+}
+
+/// Precomputed fairing graph for the canonical welded mesh. It owns the small
+/// working buffers the reference captures in its closures, so callers can
+/// reuse one fairing across evaluations without hidden state.
+pub struct Fairing {
+    active: Vec<u32>,
+    offsets: Vec<u32>,
+    coords: Vec<u32>,
+    base_blends: Vec<f32>,
+    blends: Vec<f32>,
+    articulated: Vec<Articulated>,
+    lip_shift: Vec<LipShift>,
+    temp: Vec<f32>,
+}
+
+priv fn crease_smooth(a: f64, b: f64, x: f64) -> f64 {
+    let raw = (x - a) / (b - a)
+    if raw.is_nan() {
+        return raw
+    }
+    let hi = if raw < 1.0 { raw } else { 1.0 }
+    let t = if hi > 0.0 { hi } else { 0.0 }
+    t * t * (3.0 - 2.0 * t)
+}
+
+priv fn bell(v: f64, r: f64) -> f64 {
+    crease_smooth(1.0, 0.38, v.abs() / r)
+}
+
+priv fn max2(a: f64, b: f64) -> f64 {
+    if a.is_nan() {
+        a
+    } else if b.is_nan() {
+        b
+    } else if a > b {
+        a
+    } else {
+        b
+    }
+}
+
+// The high-resolution MHR scan has compressible creases on its canonical
+// mesh. A fairing pass works on the welded topology before any UV seams are
+// reintroduced, to avoid little folds when an arm rotates towards the ribs.
+pub fn make_fairing(base: [f32], weights: [f32], joint_ids: [u8], triangles: [u32]) -> Fairing {
+    let n = base.len() / 3
+    let mask = Vec.filled<f32>(n, 0.0)
+    let fold = Vec.filled<u8>(n, 0)
+    let active: Vec<u32> = []
+    let lip_shift: Vec<LipShift> = []
+
+    let i: u64 = 0
+    while i < n {
+        let x = base[3 * i].abs().to_f64()
+        let y = base[3 * i + 1].to_f64()
+        let z = base[3 * i + 2].to_f64()
+        let shoulder = bell(x - 19.7, 7.4) * bell(y - 130.4, 9.5) * bell(z + 3.0, 12.4)
+        let collar = bell(x - 7.85, 5.8) * bell(y - 148.8, 5.4) * bell(z + 0.75, 9.2)
+        let hip = bell(x, 5.0) * bell(y - 81.0, 8.5) * bell(z - 1.4, 13.6)
+        let knee = bell(x - 13.8, 7.6) * bell(y - 51.2, 8.4) * bell(z + 10.25, 5.4)
+        let crease = bell(x - 10.0, 9.4) * bell(y - 88.4, 9.3) * bell(z - 12.4, 6.1)
+        let lip = bell(x, 3.8) * bell(y - 155.68, 0.52) * crease_smooth(10.8, 12.5, z)
+        let corner = bell(x -2.3, 0.89) * bell(y - 155.6, 0.43) * crease_smooth(10.8, 12.5, z)
+        if lip > 0.0 {
+            let jaw: f64 = 0.0
+            let j: u64 = i * 8
+            while j < i * 8 + 8 {
+                if joint_ids[j] == 114 {
+                    jaw += weights[j].to_f64()
+                }
+                j += 1
+            }
+            lip_shift.push(LipShift {
+                at: 3 * i + 1,
+                shift: ((0.5 - jaw) * 24.0).tanh() * 0.086 * lip,
+            })
+        }
+        let w = max2(
+            max2(
+                max2(0.75 * shoulder, 0.48 * hip),
+                max2(0.36 * corner, 0.57 * knee),
+            ),
+            max2(0.42 * crease, 0.61 * collar),
+        )
+        if w < 0.001 {
+            i += 1
+            continue
+        }
+        if knee > 0.0 {
+            fold[i] = if base[3 * i] > 0.0 { 62 } else { 53 }
+        }
+        if crease > 0.0 && hip < 0.001 {
+            fold[i] = if base[3 * i] > 0.0 { 61 } else { 52 }
+        }
+        if collar > 0.0 {
+            fold[i] = if base[3 * i] > 0.0 { 45 } else { 35 }
+        }
+        mask[i] = w.to_f32()
+        active.push(i.to_u32())
+        i += 1
+    }
+
+    // Count directed corner links per vertex, then fill them in triangle order.
+    let counts = Vec.filled<u32>(n, 0)
+    let t: u64 = 0
+    while t + 2 < triangles.len() {
+        let c: u64 = 0
+        while c < 3 {
+            let a = triangles[t + c]
+            if a < n {
+                let m = mask[a]
+                if m != 0.0 && m == m {
+                    counts[a] += 1
+                }
+            }
+            c += 1
+        }
+        t += 3
+    }
+    let offsets = Vec.filled<u32>(active.len() + 1, 0)
+    let start = Vec.filled<u32>(n, 0)
+    let s: u64 = 0
+    while s < active.len() {
+        let vertex = active[s]
+        start[vertex] = offsets[s]
+        offsets[s + 1] = offsets[s] + counts[vertex]
+        s += 1
+    }
+    let coords = Vec.filled<u32>(offsets[active.len()].to_u64(), 0)
+    let cursor = start.clone()
+    let t2: u64 = 0
+    while t2 + 2 < triangles.len() {
+        let c: u64 = 0
+        while c < 3 {
+            let at = t2 + c
+            let a = triangles[at]
+            if a < n {
+                let m = mask[a]
+                if m != 0.0 && m == m {
+                    let next = if c == 2 { triangles[t2] } else { triangles[at + 1] }
+                    let slot = cursor[a]
+                    if next < n {
+                        coords[slot] = next * 3
+                    } else {
+                        coords[slot] = 0
+                    }
+                    cursor[a] = slot + 1
+                }
+            }
+            c += 1
+        }
+        t2 += 3
+    }
+    let base_blends = Vec.filled<f32>(active.len(), 0.0)
+    let blends = Vec.filled<f32>(active.len(), 0.0)
+    let articulated: Vec<Articulated> = []
+    let s2: u64 = 0
+    while s2 < active.len() {
+        let vertex = active[s2]
+        base_blends[s2] = mask[vertex]
+        blends[s2] = mask[vertex]
+        if fold[vertex] != 0 {
+            articulated.push(Articulated { slot: s2.to_u32(), joint: fold[vertex] })
+        }
+        s2 += 1
+    }
+    let temp = Vec.filled<f32>(3 * active.len(), 0.0)
+    Fairing {
+        active,
+        offsets,
+        coords,
+        base_blends,
+        blends,
+        articulated,
+        lip_shift,
+        temp,
+    }
+}
+
+pub fn align_lips(f: Fairing, mut shape: [f32]) {
+    let k: u64 = 0
+    while k < f.lip_shift.len() {
+        let item = f.lip_shift[k]
+        if item.at < shape.len() {
+            shape[item.at] = (shape[item.at].to_f64() + item.shift).to_f32()
+        }
+        k += 1
+    }
+}
+
+/// Align lips from packed at/shift arrays after validating all targets.
+pub fn align_lips_packed(mut shape: [f32], ats: [u32], shifts: [f64]) -> bool {
+    if ats.len() != shifts.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < ats.len() {
+        if ats[i].to_u64() >= shape.len() {
+            return false
+        }
+        i += 1
+    }
+    let k: u64 = 0
+    while k < ats.len() {
+        let at = ats[k].to_u64()
+        shape[at] = (shape[at].to_f64() + shifts[k]).to_f32()
+        k += 1
+    }
+    true
+}
+
+/// Fair the shaped mesh with the reference's default 18 passes.
+pub fn fair(mut f: Fairing, mut vertices: [f32], params: [f32]) {
+    fair_passes(mut f, mut vertices, params, 18)
+}
+
+/// Compression starts at the hip and popliteal folds only under flexion.
+pub fn fair_passes(mut f: Fairing, mut vertices: [f32], params: [f32], passes: u64) {
+    let a: u64 = 0
+    while a < f.articulated.len() {
+        let item = f.articulated[a]
+        let k = item.joint
+        let raw = params[k].to_f64()
+        let flex = if k == 53 || k == 62 {
+            crease_smooth(0.45, 1.1, raw)
+        } else if k == 35 || k == 45 {
+            crease_smooth(0.85, 1.65, raw)
+        } else {
+            crease_smooth(0.3, 0.91, -raw)
+        }
+        let slot = item.slot.to_u64()
+        let base_mask = f.base_blends[slot].to_f64()
+        f.blends[slot] = (base_mask * flex).to_f32()
+        a += 1
+    }
+
+    let count = f.active.len()
+    let pass: u64 = 0
+    while pass < passes {
+        let i: u64 = 0
+        while i < count {
+            let start = f.offsets[i].to_u64()
+            let end = f.offsets[i + 1].to_u64()
+            let j = f.active[i].to_u64() * 3
+            let x0: f64 = 0.0
+            let y0: f64 = 0.0
+            let z0: f64 = 0.0
+            let k: u64 = start
+            while k < end {
+                let p = f.coords[k].to_u64()
+                x0 += vertices[p].to_f64()
+                y0 += vertices[p + 1].to_f64()
+                z0 += vertices[p + 2].to_f64()
+                k += 1
+            }
+            let w = f.blends[i].to_f64()
+            let r = w / (end - start).to_f64()
+            f.temp[3 * i] = (vertices[j].to_f64() * (1.0 - w) + x0 * r).to_f32()
+            f.temp[3 * i + 1] = (vertices[j + 1].to_f64() * (1.0 - w) + y0 * r).to_f32()
+            f.temp[3 * i + 2] = (vertices[j + 2].to_f64() * (1.0 - w) + z0 * r).to_f32()
+            i += 1
+        }
+        let i2: u64 = 0
+        while i2 < count {
+            let j = f.active[i2].to_u64() * 3
+            vertices[j] = f.temp[3 * i2]
+            vertices[j + 1] = f.temp[3 * i2 + 1]
+            vertices[j + 2] = f.temp[3 * i2 + 2]
+            i2 += 1
+        }
+        pass += 1
+    }
+}
+
+/// Report the precomputed graph sizes for host transfer.
+pub fn fairing_sizes(f: Fairing, mut sizes: [u32]) -> bool {
+    if sizes.len() < 6 {
+        return false
+    }
+    if f.active.len() > 4294967295 || f.offsets.len() > 4294967295 ||
+        f.coords.len() > 4294967295 || f.articulated.len() > 4294967295 ||
+        f.lip_shift.len() > 4294967295 {
+        return false
+    }
+    sizes[0] = f.active.len().to_u32()
+    sizes[1] = f.offsets.len().to_u32()
+    sizes[2] = f.coords.len().to_u32()
+    sizes[3] = f.base_blends.len().to_u32()
+    sizes[4] = f.articulated.len().to_u32()
+    sizes[5] = f.lip_shift.len().to_u32()
+    true
+}
+
+/// Copy the precomputed graph into host-owned buffers of exact size.
+pub fn fairing_copy(
+    f: Fairing,
+    mut active: [u32],
+    mut offsets: [u32],
+    mut coords: [u32],
+    mut base_blends: [f32],
+    mut art_slots: [u32],
+    mut art_joints: [u8],
+    mut lip_at: [u32],
+    mut lip_shifts: [f64],
+) -> bool {
+    if active.len() != f.active.len() || offsets.len() != f.offsets.len() ||
+        coords.len() != f.coords.len() || base_blends.len() != f.base_blends.len() ||
+        art_slots.len() != f.articulated.len() || art_joints.len() != f.articulated.len() ||
+        lip_at.len() != f.lip_shift.len() || lip_shifts.len() != f.lip_shift.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < f.active.len() {
+        active[i] = f.active[i]
+        i += 1
+    }
+    i = 0
+    while i < f.offsets.len() {
+        offsets[i] = f.offsets[i]
+        i += 1
+    }
+    i = 0
+    while i < f.coords.len() {
+        coords[i] = f.coords[i]
+        i += 1
+    }
+    i = 0
+    while i < f.base_blends.len() {
+        base_blends[i] = f.base_blends[i]
+        i += 1
+    }
+    i = 0
+    while i < f.articulated.len() {
+        let item = f.articulated[i]
+        if item.slot.to_u64() >= active.len() {
+            return false
+        }
+        art_slots[i] = item.slot
+        art_joints[i] = item.joint
+        i += 1
+    }
+    i = 0
+    while i < f.lip_shift.len() {
+        let item = f.lip_shift[i]
+        if item.at > 4294967295 {
+            return false
+        }
+        lip_at[i] = item.at.to_u32()
+        lip_shifts[i] = item.shift
+        i += 1
+    }
+    true
+}
+
+/// Validate a transported graph against a vertex buffer before reuse.
+pub fn fairing_restore(
+    vertex_count: u64,
+    active: [u32],
+    offsets: [u32],
+    coords: [u32],
+    base_blends: [f32],
+    art_slots: [u32],
+    art_joints: [u8],
+    lip_at: [u32],
+    lip_shifts: [f64],
+) -> Option<Fairing> {
+    if active.len() != base_blends.len() || offsets.len() != active.len() + 1 ||
+        art_slots.len() != art_joints.len() || lip_at.len() != lip_shifts.len() {
+        return .None
+    }
+    if vertex_count > std.u64.MAX / 3 {
+        return .None
+    }
+    let vertex_len = vertex_count * 3
+    if offsets.len() == 0 || offsets[0] != 0 || offsets[active.len()].to_u64() != coords.len() {
+        return .None
+    }
+    let i: u64 = 0
+    while i < active.len() {
+        if active[i].to_u64() >= vertex_count {
+            return .None
+        }
+        i += 1
+    }
+    i = 0
+    while i + 1 < offsets.len() {
+        if offsets[i] > offsets[i + 1] || offsets[i + 1].to_u64() > coords.len() {
+            return .None
+        }
+        i += 1
+    }
+    i = 0
+    while i < coords.len() {
+        let p = coords[i].to_u64()
+        if p % 3 != 0 || p + 2 >= vertex_len {
+            return .None
+        }
+        i += 1
+    }
+    i = 0
+    while i < art_slots.len() {
+        if art_slots[i].to_u64() >= active.len() {
+            return .None
+        }
+        i += 1
+    }
+    i = 0
+    while i < lip_at.len() {
+        if lip_at[i].to_u64() >= vertex_len {
+            return .None
+        }
+        i += 1
+    }
+    let articulated: Vec<Articulated> = []
+    i = 0
+    while i < art_slots.len() {
+        articulated.push(Articulated { slot: art_slots[i], joint: art_joints[i] })
+        i += 1
+    }
+    let lip_shift: Vec<LipShift> = []
+    i = 0
+    while i < lip_at.len() {
+        lip_shift.push(LipShift { at: lip_at[i].to_u64(), shift: lip_shifts[i] })
+        i += 1
+    }
+    .Some(Fairing {
+        active: active.to_vec(),
+        offsets: offsets.to_vec(),
+        coords: coords.to_vec(),
+        base_blends: base_blends.to_vec(),
+        blends: base_blends.to_vec(),
+        articulated,
+        lip_shift,
+        temp: Vec.filled<f32>(3 * active.len(), 0.0),
+    })
+}

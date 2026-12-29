@@ -1,0 +1,119 @@
+// Port of src/app/storage.js. Charts, per-part offsets and asset libraries
+// have independent decoders. Apply this policy to ordinary properties only.
+namespace humanoit.editor
+
+pub const BASE_BUDGET: u64 = 2_000_000
+pub const CHART_BUDGET: u64 = 700_000
+
+pub fn document_limit(chart_length: Option<u64>) -> u64 {
+    let .Some(n) = chart_length else { return BASE_BUDGET }
+    BASE_BUDGET + std.num.min(CHART_BUDGET, std.num.min(CHART_BUDGET, n) + 32)
+}
+
+// JSON on the web counts JavaScript string length in UTF-16 code units.
+pub fn utf16_length(text: str) -> u64 {
+    let length: u64 = 0
+    for c in text.chars() { length += if c > 65535 { 2 } else { 1 } }
+    length
+}
+
+priv fn reserved_key(key: str) -> bool {
+    key == "prototype" || key == "__proto__" || key == "constructor"
+}
+
+priv fn rig_slot(key: str) -> bool {
+    key == "rigBody" || key == "rigFace" || key == "rigShapes"
+}
+
+@derive(Copy)
+priv enum Place { Ordinary, Rig, RigSize }
+
+priv fn child_place(parent: Place, level: u64, key: str) -> Place {
+    if parent is .Rig && key == "bytes" { return .RigSize }
+    if level == 1 && rig_slot(key) { return .Rig }
+    .Ordinary
+}
+
+priv fn write_property(value: std.json.Cursor, level: u64, place: Place, mut out: std.bytes.Bytes)
+        -> Option<str> fails { std.json.Bad } {
+    if level > 18 { return .Some("Project nesting is too deep") }
+    let cursor = value
+    match value.kind()? {
+        .Array => {
+            out.push_byte('[')
+            let first = true
+            while cursor.next_elem()? is .Some(item) {
+                if !first { out.push_byte(',') }
+                first = false
+                if write_property(item, level+1, .Ordinary, mut out)? is .Some(error) {
+                    return .Some(error)
+                }
+            }
+            out.push_byte(']')
+        },
+        .Object => {
+            out.push_byte('{')
+            let first = true
+            while cursor.next_field()? is .Some(field) {
+                let key = field.key_str()?
+                if reserved_key(key) { continue }
+                let child = child_place(place, level, key)
+                if !first { out.push_byte(',') }
+                first = false
+                out.push_str(std.json.encode(key))
+                out.push_byte(':')
+                if write_property(field.value, level+1, child, mut out)? is .Some(error) {
+                    return .Some(error)
+                }
+            }
+            out.push_byte('}')
+        },
+        .Number => {
+            let number = value.as_f64() catch { std.json.Bad { .. } => return .Some("Invalid project value") }
+            let rig_size = place is .RigSize && number > 0.0 && number <= 100_000_000.0 &&
+                number == number.to_u64().to_f64()
+            if !number.is_finite() || !rig_size && number.abs() > 10_000_000.0 {
+                return .Some("Invalid project value")
+            }
+            out.push_bytes(value.raw()?)
+        },
+        .Str => {
+            if utf16_length(value.as_str()?) > 2048 { return .Some("Unexpected data in project") }
+            out.push_bytes(value.raw()?)
+        },
+        _ => out.push_bytes(value.raw()?),
+    }
+    .None
+}
+
+pub fn ordinary_properties(doc: std.json.Cursor) -> str fails { std.json.Bad } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"source\":")
+    if write_property(doc, 0, .Ordinary, mut out)? is .Some(error) {
+        return "{\"error\":${std.json.encode(error)}}"
+    }
+    out.push_byte('}')
+    out.to_str() ?? "{\"error\":\"Unexpected data in project\"}"
+}
+
+pub fn imported_look(female: bool) -> Look {
+    if female {
+        Look { skin: "#e3b098", top: "#937782", shorts: "#594652", hairColor: "#61372b", shade: "studio" }
+    } else {
+        Look { skin: "#ecb99a", top: "#6e747d", shorts: "#41424c", hairColor: "#5f4132", shade: "studio" }
+    }
+}
+
+@derive(std.Json)
+pub struct SavedPreset {
+    pub key: str
+    pub native: bool
+    pub builtIn: bool
+}
+
+pub fn select_preset(kind: Engine, version: u64, preset_id: str) -> SavedPreset {
+    let key = saved_preset(kind, version, preset_id)
+    let native = kind is .Epic && native_preset(key)
+    let built_in = valid_preset(kind, key)
+    SavedPreset { key, native, builtIn: built_in }
+}

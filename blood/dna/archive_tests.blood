@@ -1,0 +1,303 @@
+// Port of src/dna/archive.js tests
+namespace humanoit.dna
+
+priv fn t_le_u16(x: u16) -> Vec<u8> {
+    let v: Vec<u8> = []
+    v.push((x & 0xff).to_u8())
+    v.push((x >> 8).to_u8())
+    v
+}
+
+priv fn t_le_u32(x: u32) -> Vec<u8> {
+    let v: Vec<u8> = []
+    v.push((x & 0xff).to_u8())
+    v.push(((x >> 8) & 0xff).to_u8())
+    v.push(((x >> 16) & 0xff).to_u8())
+    v.push((x >> 24).to_u8())
+    v
+}
+
+priv fn t_le_u2(values: [u16]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for x in values {
+        out.push_bytes(t_le_u16(x))
+    }
+    out
+}
+
+priv fn t_le_f4(values: [f32]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for x in values {
+        out.push_bytes(t_le_u32(std.f32.to_bits(x)))
+    }
+    out
+}
+
+priv fn t_topology_bytes(indices: [u32], mapping: [u32], faces_spec: [[u32]]) -> Vec<u8> fails { DnaError } {
+    let w = Writer.new()
+    w.u32(indices.len().to_u32())?
+    for id in indices {
+        w.u32(id)?
+    }
+    w.u32(indices.len().to_u32())?
+    for _ in 0..indices.len() {
+        w.u32(0)?
+    }
+    w.u32(indices.len().to_u32())?
+    for id in mapping {
+        w.u32(id)?
+    }
+    w.u32(faces_spec.len().to_u32())?
+    for face in faces_spec {
+        w.u32(face.len().to_u32())?
+        for corner in face {
+            w.u32(corner)?
+        }
+    }
+    w.result()
+}
+
+priv fn t_simple_topology() -> Vec<u8> fails { DnaError } {
+    t_topology_bytes([0, 1, 2], [0, 1, 2], [[0, 1, 2]])?
+}
+
+priv fn t_add_array(mut payload: Vec<u8>, mut entries: Vec<str>, name: str, kind: str, data: Vec<u8>) -> () {
+    let pad = (4 - payload.len() % 4) % 4
+    let p: u64 = 0
+    while p < pad {
+        payload.push(0)
+        p += 1
+    }
+    let start = payload.len()
+    let bytes = data.len()
+    let item: u64 = if kind == "u1" { 1 } else if kind == "u2" { 2 } else { 4 }
+    payload.push_bytes(data)
+    entries.push("\"${name}\":[\"${kind}\",${start},${bytes / item}]")
+}
+
+priv fn t_no_entries() -> Vec<str> {
+    let out: Vec<str> = []
+    out
+}
+
+priv fn t_join_entries(entries: [str]) -> str {
+    let out = ""
+    for i in 0..entries.len() {
+        if i > 0 {
+            out.push(",")
+        }
+        out.push(entries[i])
+    }
+    out
+}
+
+priv fn t_raw_archive(header: str, payload: Vec<u8>) -> Vec<u8> {
+    let hb = std.bytes.of_str(header)
+    let aligned = ((hb.len() + 3) / 4) * 4
+    let raw = Vec.filled<u8>(8 + aligned + payload.len(), 0)
+    raw[0] = 0x46
+    raw[1] = 0x42
+    raw[2] = 0x41
+    raw[3] = 0x31
+    raw.put_u32_le(4, hb.len().to_u32())
+    raw.copy_from_slice(8, hb, 0, hb.len())
+    raw.copy_from_slice(8 + aligned, payload, 0, payload.len())
+    raw
+}
+
+priv fn t_make_header(entries: [str], extra: str) -> str {
+    let arrays = t_join_entries(entries)
+    let header = "{\"version\":1,\"counts\":[54412,13575,4597,1239],\"limits\":[12,8,8,4],\"parts\":{\"desc\":65537,\"defn\":65537},\"jointRules\":[[[[1,1],[2,0.5]]]]"
+    if extra.len() > 0 {
+        header.push(",")
+        header.push(extra)
+    }
+    header.push(",\"arrays\":{")
+    header.push(arrays)
+    header.push("}}")
+    header
+}
+
+priv fn t_sample_archive() -> Vec<u8> fails { DnaError } {
+    let payload: Vec<u8> = []
+    let entries: Vec<str> = []
+    t_add_array(mut payload, mut entries, "desc", "u1", std.bytes.of_str("DNA"))
+    t_add_array(mut payload, mut entries, "combined0UV", "u1", [1u8, 2, 3].to_vec())
+    t_add_array(mut payload, mut entries, "combined1UV", "u1", [4u8, 5].to_vec())
+    t_add_array(mut payload, mut entries, "combined2UV", "u1", Vec.new())
+    t_add_array(mut payload, mut entries, "combined3UV", "u1", [6u8].to_vec())
+    for lod in 0..4 {
+        t_add_array(mut payload, mut entries, "combined${lod}Topology", "u1", t_simple_topology()?)
+    }
+    t_add_array(mut payload, mut entries, "bodyIndex0", "u2", t_le_u2([1, 258, 3]))
+    t_add_array(mut payload, mut entries, "ids1", "u2", t_le_u2([0, 1, 2]))
+    t_add_array(mut payload, mut entries, "w1", "f4", t_le_f4([0.25, 0.5, 0.75]))
+    t_add_array(mut payload, mut entries, "delta1", "f4", t_le_f4([-1.0, 2.5]))
+    t_add_array(mut payload, mut entries, "seam1", "u2", t_le_u2([2, 1]))
+    t_add_array(mut payload, mut entries, "custom", "u2", t_le_u2([65535]))
+    let raw = t_raw_archive(t_make_header(entries, ""), payload)
+    std.compress.gzip.compress(raw)
+}
+
+test "archive: unpacks every known array and derives faces" {
+    let input = t_sample_archive()?
+    let archive = unpack_assembly(input)?
+    assert archive.version == 1
+    assert archive.counts.view_of() == [54412, 13575, 4597, 1239]
+    assert archive.limits.view_of() == [12, 8, 8, 4]
+    assert archive.parts.len() == 2
+    assert archive.parts[0].0 == "desc" && archive.parts[0].1 == 65537
+    assert archive.joint_rules.len() == 1
+    assert archive.joint_rules[0].len() == 1
+    assert archive.joint_rules[0][0].len() == 2
+    assert archive.joint_rules[0][0][0].0 == 1
+    assert archive.joint_rules[0][0][0].1 == 1.0
+    assert archive.joint_rules[0][0][1].0 == 2
+    assert (archive.joint_rules[0][0][1].1 - 0.5).abs() < 1e-12
+    assert equal_bytes(archive.desc, std.bytes.of_str("DNA"))
+    assert archive.combined_uv.len() == 4
+    assert equal_bytes(archive.combined_uv[0], [1, 2, 3])
+    assert equal_bytes(archive.combined_uv[1], [4, 5])
+    assert archive.combined_uv[2].len() == 0
+    assert equal_bytes(archive.combined_uv[3], [6])
+    assert archive.body_index[0].view_of() == [1, 258, 3]
+    assert archive.ids[1].view_of() == [0, 1, 2]
+    assert archive.w[1].len() == 3
+    assert (archive.w[1][0].to_f64() - 0.25).abs() < 1e-7
+    assert (archive.w[1][1].to_f64() - 0.5).abs() < 1e-7
+    assert (archive.w[1][2].to_f64() - 0.75).abs() < 1e-7
+    assert archive.delta[1][0] == -1.0 && archive.delta[1][1] == 2.5
+    assert archive.seams[1].view_of() == [2, 1]
+    assert archive.extra.len() == 1
+    assert archive.extra[0].0 == "custom"
+    match archive.extra[0].1 {
+        .U2(values) => assert values.view_of() == [65535],
+        _ => assert false
+    }
+    assert archive.faces.len() == 4
+    for lod in 0..4 {
+        assert archive.faces[lod].view_of() == [0, 1, 2, -1]
+    }
+}
+
+test "archive: quad and triangle polygons keep corner order" {
+    let payload: Vec<u8> = []
+    let entries: Vec<str> = []
+    for lod in 0..4 {
+        t_add_array(mut payload, mut entries, "combined${lod}Topology", "u1", t_topology_bytes([0, 1, 2, 3], [0, 1, 2, 3], [[0, 1, 2], [3, 2, 1, 0]])?)
+    }
+    let raw = t_raw_archive(t_make_header(entries, ""), payload)
+    let input = std.compress.gzip.compress(raw)
+    let archive = unpack_assembly(input)?
+    assert archive.faces[0].view_of() == [0, 1, 2, -1, 3, 2, 1, 0]
+}
+
+test "archive: rejects damaged container and revision" {
+    let msg_gzip = try {
+        let _a = unpack_assembly(std.bytes.of_str("not gzip"))?
+        "ok"
+    } catch { DnaError { message } => message }
+    assert msg_gzip == "Body DNA · Invalid assembly archive."
+    let short = std.compress.gzip.compress([0u8, 1, 2].to_vec())
+    let msg_short = try {
+        let _a = unpack_assembly(short)?
+        "ok"
+    } catch { DnaError { message } => message }
+    assert msg_short == "Body DNA · Invalid assembly archive."
+    let raw = t_raw_archive(t_make_header(t_no_entries(), ""), [1u8].to_vec())
+    raw[0] = 0x58
+    let msg_magic = try {
+        let _a = unpack_assembly(std.compress.gzip.compress(raw))?
+        "ok"
+    } catch { DnaError { message } => message }
+    assert msg_magic == "Body DNA · Invalid assembly archive."
+    let empty_payload: Vec<u8> = []
+    let no_payload = t_raw_archive(t_make_header(t_no_entries(), ""), empty_payload)
+    let msg_empty = try {
+        let _a = unpack_assembly(std.compress.gzip.compress(no_payload))?
+        "ok"
+    } catch { DnaError { message } => message }
+    assert msg_empty == "Body DNA · Invalid assembly archive."
+    let bad_version = "{\"version\":2,\"counts\":[54412,13575,4597,1239],\"limits\":[12,8,8,4],\"parts\":{},\"jointRules\":[],\"arrays\":{}}"
+    let raw2 = t_raw_archive(bad_version, [1u8].to_vec())
+    let msg_rev = try {
+        let _a = unpack_assembly(std.compress.gzip.compress(raw2))?
+        "ok"
+    } catch { DnaError { message } => message }
+    assert msg_rev == "Body DNA · Incorrect assembly revision."
+    let bad_counts = "{\"version\":1,\"counts\":[54412,13575,4597,1238],\"limits\":[12,8,8,4],\"parts\":{},\"jointRules\":[],\"arrays\":{}}"
+    let raw3 = t_raw_archive(bad_counts, [1u8].to_vec())
+    let msg_counts = try {
+        let _a = unpack_assembly(std.compress.gzip.compress(raw3))?
+        "ok"
+    } catch { DnaError { message } => message }
+    assert msg_counts == "Body DNA · Incorrect assembly revision."
+    let msg_json = try {
+        let raw4 = t_raw_archive("{bad", [1u8].to_vec())
+        let _a = unpack_assembly(std.compress.gzip.compress(raw4))?
+        "ok"
+    } catch { DnaError { message } => message }
+    assert msg_json == "Body DNA · Invalid assembly archive."
+}
+
+test "archive: rejects malformed topology and arrays" {
+    let payload: Vec<u8> = []
+    let entries: Vec<str> = []
+    for lod in 0..4 {
+        t_add_array(mut payload, mut entries, "combined${lod}Topology", "u1", t_topology_bytes([0, 1, 2], [0, 1, 9], [[0, 1, 2]])?)
+    }
+    let raw = t_raw_archive(t_make_header(entries, ""), payload)
+    let msg_map = try {
+        let _a = unpack_assembly(std.compress.gzip.compress(raw))?
+        "ok"
+    } catch { DnaError { message } => message }
+    assert msg_map == "Body DNA · Incorrect normal mapping."
+    let payload2: Vec<u8> = []
+    let entries2: Vec<str> = []
+    for lod in 0..4 {
+        t_add_array(mut payload2, mut entries2, "combined${lod}Topology", "u1", t_topology_bytes([0, 1, 2], [0, 1, 2], [[0, 1, 2, 0, 1]])?)
+    }
+    let raw2 = t_raw_archive(t_make_header(entries2, ""), payload2)
+    let msg_poly = try {
+        let _a = unpack_assembly(std.compress.gzip.compress(raw2))?
+        "ok"
+    } catch { DnaError { message } => message }
+    assert msg_poly == "Body DNA · Unrecognized body polygon."
+    let payload3: Vec<u8> = []
+    let entries3: Vec<str> = []
+    let empty: Vec<u8> = []
+    t_add_array(mut payload3, mut entries3, "dummy", "u1", [1u8].to_vec())
+    for lod in 0..4 {
+        t_add_array(mut payload3, mut entries3, "combined${lod}Topology", "u1", empty)
+    }
+    let raw3 = t_raw_archive(t_make_header(entries3, ""), payload3)
+    let msg_missing = try {
+        let _a = unpack_assembly(std.compress.gzip.compress(raw3))?
+        "ok"
+    } catch { DnaError { message } => message }
+    assert msg_missing == "Body DNA · Missing 32-bit value."
+    let payload4: Vec<u8> = []
+    let entries4: Vec<str> = []
+    t_add_array(mut payload4, mut entries4, "ids1", "f4", t_le_f4([1.0, 2.0, 3.0]))
+    let raw4 = t_raw_archive(t_make_header(entries4, ""), payload4)
+    let msg_kind = try {
+        let _a = unpack_assembly(std.compress.gzip.compress(raw4))?
+        "ok"
+    } catch { DnaError { message } => message }
+    assert msg_kind == "Body DNA · Invalid assembly array."
+    let payload5: Vec<u8> = []
+    let entries5: Vec<str> = []
+    t_add_array(mut payload5, mut entries5, "weird", "u2", t_le_u2([1, 2]))
+    let raw5 = t_raw_archive(t_make_header(entries5, ""), payload5)
+    let msg_kind2 = try {
+        let _a = unpack_assembly(std.compress.gzip.compress(raw5))?
+        "ok"
+    } catch { DnaError { message } => message }
+    assert msg_kind2 == "Body DNA · Missing 32-bit value."
+    let raw6 = t_raw_archive("{\"version\":1,\"counts\":[54412,13575,4597,1239],\"limits\":[12,8,8,4],\"parts\":{},\"jointRules\":[],\"arrays\":{\"ids1\":[\"u2\",9000,2]}}", [1u8, 2, 3, 4].to_vec())
+    let msg_oob = try {
+        let _a = unpack_assembly(std.compress.gzip.compress(raw6))?
+        "ok"
+    } catch { DnaError { message } => message }
+    assert msg_oob == "Body DNA · Invalid assembly array."
+}

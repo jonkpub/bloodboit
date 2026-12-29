@@ -1,3 +1,4 @@
+import {request} from '../blood.js'
 // The launcher reads browser saves before loading the character engine.
 let dbPromise
 function database(){
@@ -17,4 +18,13 @@ export async function tx(table,mode,fn,extra=[]){
     t.onabort=t.onerror=()=>reject(t.error||Error('Cannot access the project library'))
   })
 }
-export async function listProjects(){return (await tx('projects','readonly',t=>t.getAll())).sort((a,b)=>b.updated-a.updated)}
+// Pass only sortable metadata. Browser-owned files, thumbnails and mutable
+// session objects retain their identity even when rows move.
+export function projectKey({file,folderId,id,updated}){
+  return {file:file||'',folderId:folderId?String(folderId):'',id:id?String(id):'',updated:Number(updated)||0}
+}
+export function ordered(rows,recent){
+  const order=request('workspace.order',{items:rows.map(projectKey),recent})
+  return order.map(i=>rows[i])
+}
+export async function listProjects(){return ordered(await tx('projects','readonly',t=>t.getAll()))}

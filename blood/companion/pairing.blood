@@ -1,0 +1,657 @@
+// Port of companion/pairing.mjs
+// Only a hash and the exact approved site survive process restarts. The core state is pure;
+// host methods receive Clock, Random and Fs through explicit needs clauses.
+namespace humanoit.companion
+
+pub const PAIRING_MINUTE_MS: u64 = 60_000
+pub const PAIRING_PENDING_MS: u64 = 120_000
+pub const PAIRING_SESSION_MS: u64 = 12 * 60 * 60_000
+pub const PAIRING_PENDING_LIMIT: u64 = 32
+pub const PAIRING_SESSION_LIMIT: u64 = 64
+pub const PAIRING_FILE_LIMIT: u64 = 1024 * 1024
+pub const PAIRING_WARNING: str = "Could not read saved Companion connections. Connect again to approve this editor."
+
+pub struct Grant {
+    pub origin: str
+    pub expires: u64
+    pub remember: bool
+}
+
+pub struct PairingState {
+    pub pending: Map<str, Grant>
+    pub sessions: Map<str, Grant>
+    pub saved: Map<str, str>
+}
+
+pub struct ConnectionsLoad {
+    pub saved: Map<str, str>
+    pub warning: bool
+}
+
+pub struct Pairing<D: Digest> {
+    pub file: str
+    pub state: PairingState
+    pub crypto: D
+    pub warning: bool
+}
+
+pub struct Approval {
+    pub token: str
+    pub remembered: bool
+    pub hash: str
+    pub origin: str
+}
+
+pub struct SessionOnly {
+    pub token: str
+    pub hash: str
+    pub origin: str
+}
+
+pub struct QueryPair {
+    pub key: str
+    pub val: str
+}
+
+pub struct Query {
+    pub pairs: Vec<QueryPair>
+}
+
+pub struct HttpPage {
+    pub status: u16
+    pub headers: Vec<(str, str)>
+    pub body: str
+}
+
+pub fn PairingState.new(saved: Map<str, str>) -> PairingState {
+    PairingState {
+        pending: Map.new<str, Grant>(),
+        sessions: Map.new<str, Grant>(),
+        saved: saved.clone(),
+    }
+}
+
+priv fn purge_expired(mut map: Map<str, Grant>, now: u64) {
+    let keys = Vec.new<str>()
+    for key in map.keys_view() {
+        let expired = match map.get_view(key) {
+            .Some(g) => g.expires <= now,
+            .None => false,
+        }
+        if expired { keys.push(key.clone()) }
+    }
+    for key in keys {
+        map.remove(key)
+    }
+}
+
+priv fn issue_in(mut map: Map<str, Grant>, origin: str, now: u64, duration: u64, limit: u64, remember: bool, id: str) -> Option<str> {
+    purge_expired(mut map, now)
+    if map.len() >= limit { return .None }
+    map.insert(id.clone(), Grant {
+        origin: origin.clone(),
+        expires: now + duration,
+        remember,
+    })
+    .Some(id.clone())
+}
+
+priv fn lookup_in(mut map: Map<str, Grant>, id: str, now: u64) -> Option<Grant> {
+    let found: Option<Grant> = match map.get_view(id) {
+        .Some(g) => if g.expires > now {
+            .Some(Grant { origin: g.origin.clone(), expires: g.expires, remember: g.remember })
+        } else {
+            .None
+        },
+        .None => .None,
+    }
+    match found {
+        .Some(g) => .Some(g),
+        .None => {
+            let _ = map.remove(id)
+            Option.None
+        }
+    }
+}
+
+pub fn PairingState.begin_at(mut s: PairingState, origin: str, remember: bool, now: u64, id: str) -> Option<str> {
+    issue_in(mut s.pending, origin, now, PAIRING_PENDING_MS, PAIRING_PENDING_LIMIT, remember, id)
+}
+
+@derive(Copy)
+pub struct Remember {
+    pub requested: bool
+    pub available: bool
+}
+
+pub fn PairingState.begin_for(mut s: PairingState, origin: str, remember: Remember, now: u64, id: str) -> Option<str> {
+    s.begin_at(origin, remember.requested && remember.available, now, id)
+}
+
+pub fn PairingState.take_pending(mut s: PairingState, id: str, now: u64) -> Option<Grant> {
+    let grant = lookup_in(mut s.pending, id, now)
+    s.pending.remove(id)
+    grant
+}
+
+pub fn PairingState.issue_session(mut s: PairingState, origin: str, now: u64, id: str) -> Option<str> {
+    issue_in(mut s.sessions, origin, now, PAIRING_SESSION_MS, PAIRING_SESSION_LIMIT, false, id)
+}
+
+pub fn PairingState.set_saved(mut s: PairingState, hash: str, origin: str) {
+    s.saved.insert(hash.clone(), origin.clone())
+}
+
+pub fn PairingState.remove_saved(mut s: PairingState, hash: str) -> bool {
+    match s.saved.remove(hash) {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+pub fn PairingState.approve_at(mut s: PairingState, id: str, now: u64, token: str, hash: str) -> Option<Approval> {
+    let grant = match s.take_pending(id, now) {
+        .Some(g) => g,
+        .None => return .None,
+    }
+    if !grant.remember {
+        let issued = s.issue_session(grant.origin, now, token)
+        match issued {
+            .Some(tok) => .Some(Approval { token: tok, remembered: false, hash: "", origin: grant.origin }),
+            .None => .None,
+        }
+    } else {
+        s.saved.insert(hash.clone(), grant.origin.clone())
+        .Some(Approval { token: token.clone(), remembered: true, hash: hash.clone(), origin: grant.origin })
+    }
+}
+
+pub fn PairingState.plan_session_only(mut s: PairingState, token: str, hash: str) -> Option<SessionOnly> {
+    match s.saved.get_view(hash) {
+        .Some(origin) => if origin.is_empty() { .None } else { .Some(SessionOnly { token: token.clone(), hash: hash.clone(), origin: origin.to_owned() }) },
+        .None => .None,
+    }
+}
+
+pub fn PairingState.apply_session_only(mut s: PairingState, plan: SessionOnly, now: u64) {
+    s.remove_saved(plan.hash)
+    s.sessions.insert(plan.token.clone(), Grant {
+        origin: plan.origin.clone(),
+        expires: now + PAIRING_SESSION_MS,
+        remember: false,
+    })
+}
+
+pub fn PairingState.session_origin(mut s: PairingState, token: str, now: u64) -> Option<str> {
+    match lookup_in(mut s.sessions, token, now) {
+        .Some(g) => .Some(g.origin),
+        .None => .None,
+    }
+}
+
+pub fn PairingState.saved_origin(s: PairingState, hash: str) -> Option<str> {
+    match s.saved.get_view(hash) {
+        .Some(origin) => .Some(origin.to_owned()),
+        .None => .None,
+    }
+}
+
+pub fn PairingState.clear(mut s: PairingState) {
+    s.pending.clear()
+    s.sessions.clear()
+    s.saved.clear()
+}
+
+pub fn fingerprint<D: Digest>(crypto: D, token: str) -> str {
+    crypto.sha256_hex(std.bytes.of_str(token))
+}
+
+pub fn random_secret() -> str needs { std.sys.Random } fails { std.os.Errno } {
+    let bytes = std.sys.Random.bytes(32)?
+    std.enc.base64_str(bytes, std.enc.Base64.UrlNoPad)
+}
+
+pub fn parse_connections_json(bytes: [u8]) -> ConnectionsLoad {
+    let saved = Map.new<str, str>()
+    let parsed = try { std.json.Value.parse_bytes(bytes)? } catch { std.json.Bad { .. } => return ConnectionsLoad { saved, warning: true } }
+    match parsed {
+        .Object { keys, values } => {
+            let i: u64 = 0
+            while i < keys.len() {
+                let key = keys[i]
+                if is_lower_hex64(key) {
+                    match values[i] {
+                        .Str { value } => { saved.insert(key.clone(), value.clone()) }
+                        _ => {}
+                    }
+                }
+                i += 1
+            }
+            ConnectionsLoad { saved, warning: false }
+        }
+        .Null => ConnectionsLoad { saved, warning: true },
+        _ => ConnectionsLoad { saved, warning: false },
+    }
+}
+
+pub fn load_connections(file: str) -> ConnectionsLoad needs { std.sys.Fs } {
+    let empty = ConnectionsLoad { saved: Map.new<str, str>(), warning: false }
+    if file.is_empty() { return empty }
+    let stat = try { std.sys.Fs.lstat(file)? } catch { e => {
+        if e.kind == std.sys.IoKind.NotFound { return empty }
+        return ConnectionsLoad { saved: Map.new<str, str>(), warning: true }
+    }}
+    if stat.kind != std.sys.FileKind.File || stat.len > PAIRING_FILE_LIMIT { return empty }
+    let bytes = try { std.sys.Fs.read(file)? } catch { e => {
+        if e.kind == std.sys.IoKind.NotFound { return empty }
+        return ConnectionsLoad { saved: Map.new<str, str>(), warning: true }
+    }}
+    parse_connections_json(bytes)
+}
+
+pub fn serialize_connections(saved: Map<str, str>) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(123)
+    let first = true
+    let keys = Vec.new<str>()
+    for key in saved.keys_view() { keys.push(key.clone()) }
+    for key in keys {
+        if !first { out.push_byte(44) }
+        first = false
+        std.json.push_str(mut out, key)
+        out.push_byte(58)
+        match saved.get_view(key) {
+            .Some(v) => std.json.push_str(mut out, v),
+            .None => {}
+        }
+    }
+    out.push_byte(125)
+    out.to_str() ?? "{}"
+}
+
+pub fn persist_saved(file: str, saved: Map<str, str>, hash: str, origin: Option<str>, suffix: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let next = saved.clone()
+    match origin {
+        .Some(value) => { next.insert(hash.clone(), value.clone()) }
+        .None => {
+            match next.remove(hash.clone()) {
+                .Some(_) => {}
+                .None => return false,
+            }
+        }
+    }
+    let dir = parent_or(file, ".")
+    make_private_dir(dir, 0o700)?
+    let text = serialize_connections(next)
+    let tmp = file.clone()
+    tmp.push(".")
+    tmp.push(suffix)
+    defer remove_tree_quiet(tmp)
+    write_new_file(tmp, std.bytes.of_str(text), 0o600)?
+    std.sys.Fs.rename(tmp, file)?
+    true
+}
+
+pub fn pairing(file: str) -> Pairing<StdDigest> needs { std.sys.Fs, std.sys.Stdio } {
+    let load = load_connections(file)
+    if load.warning {
+        std.sys.Stdio.eprintln(PAIRING_WARNING)
+    }
+    Pairing {
+        file: file.clone(),
+        state: PairingState.new(load.saved),
+        crypto: StdDigest {},
+        warning: load.warning,
+    }
+}
+
+pub fn Pairing.supports_remember<D: Digest>(p: Pairing<D>) -> bool {
+    !p.file.is_empty()
+}
+
+pub fn Pairing.begin<D: Digest>(mut p: Pairing<D>, origin: str, remember: bool) -> Option<str> needs { std.sys.Clock, std.sys.Random } fails { std.os.Errno } {
+    let supports = !p.file.is_empty()
+    let now = now_ms()
+    purge_expired(mut p.state.pending, now)
+    if p.state.pending.len() >= PAIRING_PENDING_LIMIT { return .None }
+    let id = random_secret()?
+    p.state.pending.insert(id.clone(), Grant {
+        origin: origin.clone(),
+        expires: now + PAIRING_PENDING_MS,
+        remember: remember && supports,
+    })
+    .Some(id)
+}
+
+pub fn Pairing.approve<D: Digest>(mut p: Pairing<D>, id: str) -> Option<str> needs { std.sys.Clock, std.sys.Random, std.sys.Fs } fails { std.sys.IoError, std.os.Errno } {
+    let now = now_ms()
+    let grant = match p.state.take_pending(id, now) {
+        .Some(g) => g,
+        .None => return .None,
+    }
+    let token = random_secret()?
+    if !grant.remember {
+        return p.state.issue_session(grant.origin, now, token)
+    }
+    let hash = fingerprint(p.crypto, token)
+    let suffix = random_secret()?
+    let _ = persist_saved(p.file, p.state.saved, hash, .Some(grant.origin.clone()), suffix)?
+    p.state.set_saved(hash, grant.origin)
+    .Some(token)
+}
+
+pub fn bearer_token(authorization: str) -> Option<str> {
+    if !authorization.starts_with("Bearer ") { return .None }
+    if authorization.len() != 7 + 43 { return .None }
+    let token = authorization[7..].clone()
+    let i: u64 = 7
+    while i < authorization.len() {
+        let c = authorization.byte(i)
+        let digit = c >= 48 && c <= 57
+        let upper = c >= 65 && c <= 90
+        let lower = c >= 97 && c <= 122
+        if !(digit || upper || lower || c == 95 || c == 45) { return .None }
+        i += 1
+    }
+    .Some(token)
+}
+
+pub fn Pairing.authenticate<D: Digest>(mut p: Pairing<D>, origin: str, authorization: str) -> Option<str> needs { std.sys.Clock } {
+    let token = match bearer_token(authorization) {
+        .Some(t) => t,
+        .None => return .None,
+    }
+    if origin.is_empty() { return .None }
+    let now = now_ms()
+    match p.state.session_origin(token, now) {
+        .Some(session_origin) => {
+            if session_origin == origin { return .Some(token) }
+        }
+        .None => {}
+    }
+    let hash = fingerprint(p.crypto, token.clone())
+    match p.state.saved_origin(hash) {
+        .Some(saved_origin) => if saved_origin == origin { .Some(token) } else { .None },
+        .None => .None,
+    }
+}
+
+pub fn Pairing.session_only<D: Digest>(mut p: Pairing<D>, token: str) -> () needs { std.sys.Clock, std.sys.Random, std.sys.Fs } fails { std.sys.IoError, std.os.Errno } {
+    let hash = fingerprint(p.crypto, token.clone())
+    let origin = match p.state.saved_origin(hash) {
+        .Some(o) => o,
+        .None => return,
+    }
+    if origin.is_empty() { return }
+    let suffix = random_secret()?
+    let _ = persist_saved(p.file, p.state.saved, hash, .None, suffix)?
+    p.state.remove_saved(hash)
+    let now = now_ms()
+    p.state.sessions.insert(token.clone(), Grant {
+        origin,
+        expires: now + PAIRING_SESSION_MS,
+        remember: false,
+    })
+}
+
+pub fn Pairing.disconnect<D: Digest>(mut p: Pairing<D>, token: str) -> () needs { std.sys.Random, std.sys.Fs } fails { std.sys.IoError, std.os.Errno } {
+    let hash = fingerprint(p.crypto, token.clone())
+    if p.state.saved_origin(hash).is_some() {
+        let suffix = random_secret()?
+        let _ = persist_saved(p.file, p.state.saved, hash, .None, suffix)?
+        p.state.remove_saved(hash)
+    }
+    let _ = p.state.sessions.remove(token)
+}
+
+pub fn Pairing.clear<D: Digest>(mut p: Pairing<D>) {
+    p.state.clear()
+}
+
+pub fn is_uuid(s: str) -> bool {
+    if s.len() != 36 { return false }
+    let i: u64 = 0
+    while i < 36 {
+        let c = s.byte(i)
+        if i == 8 || i == 13 || i == 18 || i == 23 {
+            if c != 45 { return false }
+        } else {
+            let digit = c >= 48 && c <= 57
+            let upper = c >= 65 && c <= 70
+            let lower = c >= 97 && c <= 102
+            if !(digit || upper || lower) { return false }
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn hex_value(c: u8) -> Option<u8> {
+    if c >= 48 && c <= 57 { return .Some(c - 48) }
+    if c >= 65 && c <= 70 { return .Some(c - 55) }
+    if c >= 97 && c <= 102 { return .Some(c - 87) }
+    .None
+}
+
+priv fn decode_form(segment: str) -> str {
+    let bytes = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < segment.len() {
+        let c = segment.byte(i)
+        if c == 43 {
+            bytes.push_byte(32)
+            i += 1
+        } else if c == 37 && i + 2 < segment.len() {
+            let hi = hex_value(segment.byte(i + 1))
+            let lo = hex_value(segment.byte(i + 2))
+            match (hi, lo) {
+                (.Some(h), .Some(l)) => {
+                    bytes.push_byte((h << 4) | l)
+                    i += 3
+                }
+                _ => {
+                    bytes.push_byte(c)
+                    i += 1
+                }
+            }
+        } else {
+            bytes.push_byte(c)
+            i += 1
+        }
+    }
+    try { bytes.to_str()? } catch { std.Malformed { .. } => return segment.clone() }
+}
+
+pub fn parse_query(raw: str) -> Query {
+    let pairs = Vec.new<QueryPair>()
+    let start: u64 = 0
+    let i: u64 = 0
+    while i <= raw.len() {
+        if i == raw.len() || raw.byte(i) == 38 {
+            if i > start {
+                let segment = raw[start..i].clone()
+                let eq: Option<u64> = .None
+                let j: u64 = 0
+                while j < segment.len() {
+                    if segment.byte(j) == 61 { eq = .Some(j); break }
+                    j += 1
+                }
+                match eq {
+                    .Some(pos) => {
+                        pairs.push(QueryPair {
+                            key: decode_form(segment[0..pos].clone()),
+                            val: decode_form(segment[pos + 1..].clone()),
+                        })
+                    }
+                    .None => {
+                        pairs.push(QueryPair { key: decode_form(segment), val: "" })
+                    }
+                }
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+    Query { pairs }
+}
+
+pub fn Query.size(q: Query) -> u64 { q.pairs.len() }
+
+pub fn Query.get(q: Query, key: str) -> Option<str> {
+    let i: u64 = 0
+    while i < q.pairs.len() {
+        if q.pairs[i].key == key { return .Some(q.pairs[i].val.clone()) }
+        i += 1
+    }
+    .None
+}
+
+pub fn origins_has(origins: [str], origin: str) -> bool {
+    let i: u64 = 0
+    while i < origins.len() {
+        if origins[i] == origin { return true }
+        i += 1
+    }
+    false
+}
+
+pub struct ConnectRequest {
+    pub origin: str
+    pub nonce: str
+    pub remember: bool
+}
+
+pub fn connect_query_valid(query: Query, origins: [str], supports_remember: bool) -> Option<ConnectRequest> {
+    let origin = match query.get("origin") {
+        .Some(o) => o,
+        .None => return .None,
+    }
+    let nonce = match query.get("nonce") {
+        .Some(n) => n,
+        .None => return .None,
+    }
+    let remember = supports_remember && match query.get("remember") {
+        .Some(v) => v == "1",
+        .None => false,
+    }
+    let expected: u64 = if remember { 3 } else { 2 }
+    if query.size() != expected || !origins_has(origins, origin) || !is_uuid(nonce) { return .None }
+    .Some(ConnectRequest { origin, nonce, remember })
+}
+
+pub fn csp_header(nonce: str) -> str {
+    let out: str = "default-src 'none'; connect-src 'self'; script-src 'nonce-"
+    out.push(nonce)
+    out.push("'; style-src 'nonce-")
+    out.push(nonce)
+    out.push("'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
+    out
+}
+
+pub fn page_document(body: str, script: str, nonce: str) -> HttpPage {
+    let html: str = "<!doctype html>\n<html lang=\"en\"><head><meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>Humanoit Companion</title>\n<style nonce=\""
+    html.push(nonce)
+    html.push("\">\n")
+    html.push(r##"*{box-sizing:border-box}
+body{margin:0;min-height:100vh;display:grid;place-items:center;background:#1b1917;color:#f9f4ef;font:14px/1.5 system-ui,sans-serif}
+main{width:min(100%,470px);padding:24px}
+header{display:flex;align-items:center;gap:9px;font-size:13px;font-weight:600;color:#ffb492}
+svg{width:21px;height:21px}
+h1{font-size:21px;letter-spacing:-.55px;margin:20px 0 10px}
+p{color:#d6cec6;margin:10px 0}
+code{display:block;color:#ffb492;font-size:14px;overflow-wrap:anywhere;background:#110f0d;border:1px solid #433a34;border-radius:6px;padding:9px 12px}
+footer{display:flex;justify-content:flex-end;gap:10px;margin-top:20px}
+button{border-radius:6px;border:1px solid #53483f;padding:8px 16px;cursor:pointer;font:600 13px system-ui;background:#332f2b;color:inherit}
+#allow{background:#ffb492;color:#190e08;border-color:#ffb492}
+button:hover{filter:brightness(1.1)}
+button:focus-visible{outline:2px solid white;outline-offset:3px}
+button:disabled{opacity:.5;cursor:default}
+"##)
+    html.push("</style></head>\n<body><main><header><svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.7\" aria-hidden=\"true\"><rect x=\"2\" y=\"3\" width=\"20\" height=\"14\" rx=\"3\"/><path d=\"M8 21h8m-4-4v4M7 10l3 3 6-6\"/></svg>Humanoit Companion</header>\n")
+    html.push(body)
+    html.push("</main>")
+    if !script.is_empty() {
+        html.push("<script nonce=\"")
+        html.push(nonce)
+        html.push("\">")
+        html.push(script)
+        html.push("</script>")
+    }
+    html.push("</body></html>")
+    let headers = Vec.new<(str, str)>()
+    headers.push(("Content-Security-Policy", csp_header(nonce)))
+    headers.push(("Content-Type", "text/html; charset=utf-8"))
+    HttpPage { status: 200, headers, body: html }
+}
+
+pub fn ready_page_with_nonce(nonce: str) -> HttpPage {
+    let body: str = r##"<h1>Ready to connect</h1>
+<p>Return to Humanoit in your browser. If it doesn’t reconnect automatically, choose Connect. Allow local network access if prompted, then check the editor address before approving.</p>
+<p>Keep Humanoit Companion running while using native features. You can close this tab.</p>"##
+    page_document(body, "", nonce)
+}
+
+pub fn ready_page() -> HttpPage needs { std.sys.Random } fails { std.os.Errno } {
+    ready_page_with_nonce(random_secret()?)
+}
+
+@derive(Copy)
+pub struct ConnectOptions {
+    pub remember: bool
+    pub projects: bool
+}
+
+pub fn connect_page_html(origin: str, client_nonce: str, challenge: str, options: ConnectOptions, page_nonce: str) -> HttpPage {
+    let remember = options.remember
+    let projects = options.projects
+    let body: str = "<h1>Allow this editor to connect?</h1>\n<code>"
+    body.push(origin)
+    body.push("</code>\n<p>This site can bake cloth and voice, process hair locally, send prompts to a motion provider on this computer and change your provider settings. It can read verified character packages and install models or hair software. AI tools can send images to Google, Meshy or Tripo and incur charges.")
+    if projects {
+        body.push(" It can also list, read and save projects and exports in the Projects folder set for Companion.")
+    }
+    body.push("</p>\n<p role=\"status\">Only allow a site you trust. ")
+    if remember {
+        body.push("This browser can reconnect after Companion restarts until you choose Disconnect in Humanoit.")
+    } else {
+        body.push("Access ends when you disconnect, quit Companion or the temporary session expires.")
+    }
+    body.push("</p>\n<footer><button id=\"cancel\">Cancel</button><button id=\"allow\">Allow connection</button></footer>")
+    let script: str = r##"const allow=document.querySelector('#allow')
+const statusText=document.querySelector('[role=status]')
+const editor=window.opener
+document.querySelector('#cancel').onclick=()=>window.close()
+function retry(){
+  allow.disabled=true
+  statusText.textContent='Return to the editor and choose Connect again.'
+}
+if(!editor||editor.closed)retry()
+allow.onclick=async event=>{
+  if(!event.isTrusted||allow.disabled)return
+  allow.disabled=true
+  try{
+    if(editor.closed)return retry()
+    const response=await fetch('/v1/approve',{method:'POST',credentials:'omit',redirect:'error',
+      headers:{'X-Humanoit-Approval':'"##
+    script.push(challenge)
+    script.push("'}})\n    if(!response.ok)return retry()\n    const {token}=await response.json()\n    editor.postMessage({type:'humanoit-connected',nonce:'")
+    script.push(client_nonce)
+    script.push("',token},'")
+    script.push(origin)
+    script.push("')\n    window.close()\n  }catch{retry()}\n}`\n")
+    page_document(body, script, page_nonce)
+}
+
+pub fn connect_page<D: Digest>(mut p: Pairing<D>, raw_query: str, origins: [str], projects: bool) -> HttpPage needs { std.sys.Clock, std.sys.Random } fails { std.os.Errno } {
+    let query = parse_query(raw_query)
+    let req = match connect_query_valid(query, origins, !p.file.is_empty()) {
+        .Some(r) => r,
+        .None => return HttpPage { status: 400, headers: Vec.new<(str, str)>(), body: "" },
+    }
+    let challenge = match p.begin(req.origin.clone(), req.remember)? {
+        .Some(c) => c,
+        .None => return HttpPage { status: 429, headers: Vec.new<(str, str)>(), body: "" },
+    }
+    let page_nonce = random_secret()?
+    connect_page_html(req.origin, req.nonce, challenge, ConnectOptions { remember: req.remember, projects }, page_nonce)
+}

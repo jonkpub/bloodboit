@@ -1,0 +1,162 @@
+// Port of src/math/mesh.js. Geometry is right handed, Y up, facing +Z.
+// JS computes in double precision, rounding each *store* to the destination
+// typed array. In particular, rounding the cross product before adding it
+// changes the normal in a nearly cancelling fan.
+namespace humanoit.math
+
+pub struct Topology {
+    pub offsets: Vec<u32>
+    pub neighbors: Vec<u32>
+}
+
+pub struct Skin4 {
+    pub indices: Vec<u16>
+    pub weights: Vec<f32>
+}
+
+pub fn clamp(value: f64, lo: f64, hi: f64) -> f64 {
+    lo.maximum(hi.minimum(value))
+}
+
+pub fn smooth(a: f64, b: f64, x: f64) -> f64 {
+    let t = clamp((x - a) / (b - a), 0.0, 1.0)
+    t * t * (3.0 - 2.0 * t)
+}
+
+priv fn stored(value: f64, narrow: bool) -> f64 {
+    if narrow { value.to_f32().to_f64() } else { value }
+}
+
+priv fn accumulate(p: [f64], triangles: [u32], mut out: [f64], narrow: bool) {
+    for face in 0..triangles.len() / 3 {
+        let i = 3 * triangles[3 * face].to_u64()
+        let j = 3 * triangles[3 * face + 1].to_u64()
+        let k = 3 * triangles[3 * face + 2].to_u64()
+        let ax = p[j] - p[i]
+        let ay = p[j + 1] - p[i + 1]
+        let az = p[j + 2] - p[i + 2]
+        let bx = p[k] - p[i]
+        let by = p[k + 1] - p[i + 1]
+        let bz = p[k + 2] - p[i + 2]
+        let x = ay * bz - az * by
+        let y = az * bx - ax * bz
+        let z = ax * by - ay * bx
+        for v in [i, j, k] {
+            out[v] = stored(out[v] + x, narrow)
+            out[v + 1] = stored(out[v + 1] + y, narrow)
+            out[v + 2] = stored(out[v + 2] + z, narrow)
+        }
+    }
+}
+
+priv fn normalize(mut out: [f64], i: u64, narrow: bool) {
+    let x = out[i]
+    let y = out[i + 1]
+    let z = out[i + 2]
+    let length = (x * x + y * y + z * z).sqrt()
+    let inv = if length > 0.0 { 1.0 / length } else { 1.0 }
+    out[i] = stored(x * inv, narrow)
+    out[i + 1] = stored(y * inv, narrow)
+    out[i + 2] = stored(z * inv, narrow)
+}
+
+pub fn normals_into(p: [f64], triangles: [u32], mut out: [f64], narrow: bool) {
+    for v in mut out { v = 0.0 }
+    accumulate(p, triangles, mut out, narrow)
+    for i in 0..out.len() / 3 { normalize(mut out, i * 3, narrow) }
+}
+
+pub fn normals(p: [f64], triangles: [u32]) -> Vec<f64> {
+    let out = Vec.filled<f64>(p.len(), 0.0)
+    normals_into(p, triangles, mut out, true)
+    out
+}
+
+/// Offsets are the unique XYZ starts of all corners in the patch.
+/// Other vertices in out are deliberately left alone.
+pub fn patch_normals(p: [f64], triangles: [u32], offsets: [u32], mut out: [f64], narrow: bool) {
+    for offset in offsets {
+        let i = offset.to_u64()
+        out[i] = 0.0
+        out[i + 1] = 0.0
+        out[i + 2] = 0.0
+    }
+    accumulate(p, triangles, mut out, narrow)
+    for offset in offsets { normalize(mut out, offset.to_u64(), narrow) }
+}
+
+pub fn expand_into(src: [f64], indices: [u32], mut out: [f64]) {
+    for i in 0..indices.len() {
+        let k = 3 * indices[i].to_u64()
+        for axis in 0..3 { out[3 * i + axis] = src[k + axis] }
+    }
+}
+
+pub fn expand(src: [f64], indices: [u32]) -> Vec<f64> {
+    let out = Vec.filled<f64>(indices.len() * 3, 0.0)
+    expand_into(src, indices, mut out)
+    out
+}
+
+pub fn extent(pos: [f64], axis: u64) -> (f64, f64) {
+    let lo = std.f64.INFINITY
+    let hi = std.f64.NEG_INFINITY
+    let i = axis
+    while i < pos.len() {
+        if pos[i] < lo { lo = pos[i] }
+        if pos[i] > hi { hi = pos[i] }
+        i += 3
+    }
+    (lo, hi)
+}
+
+/// Two neighbors per incident face, in winding order. Duplicate neighbors
+/// across faces are intentional. The final offset also covers isolated points.
+pub fn topology_into(triangles: [u32], mut offsets: [u32], mut neighbors: [u32]) {
+    for v in mut offsets { v = 0 }
+    for vertex in triangles { offsets[vertex.to_u64() + 1] += 2 }
+    for i in 1..offsets.len() { offsets[i] += offsets[i - 1] }
+    let cursor = offsets.to_vec()
+    for face in 0..triangles.len() / 3 {
+        let start = 3 * face
+        for corner in 0..3 {
+            let v = triangles[start + corner]
+            let at = cursor[v].to_u64()
+            neighbors[at] = triangles[start + (corner + 1) % 3]
+            neighbors[at + 1] = triangles[start + (corner + 2) % 3]
+            cursor[v] += 2
+        }
+    }
+}
+
+pub fn topology(n: u64, triangles: [u32]) -> Topology {
+    let offsets = Vec.filled<u32>(n + 1, 0)
+    let neighbors = Vec.filled<u32>(triangles.len() * 2, 0)
+    topology_into(triangles, mut offsets, mut neighbors)
+    Topology { offsets, neighbors }
+}
+
+/// Select the first four influences per base vertex, preserving input order.
+pub fn skin_into(joints: [u32], weights: [f64], offsets: [u32], base: [u32],
+                 mut indices: [u16], mut values: [f32]) {
+    for i in 0..base.len() {
+        let v = base[i].to_u64()
+        let start = offsets[v].to_u64()
+        let end = std.num.min(start + 4, offsets[v + 1].to_u64())
+        let sum: f64 = 0.0
+        for q in start..end { sum += weights[q] }
+        for slot in 0..4 {
+            let q = start + slot
+            let k = i * 4 + slot
+            indices[k] = if q < end { (joints[q] & 65535).to_u16() } else { 0 }
+            values[k] = if q < end { (weights[q] / sum).to_f32() } else { 0.0 }
+        }
+    }
+}
+
+pub fn apply_skin4(joints: [u32], weights: [f64], offsets: [u32], base: [u32]) -> Skin4 {
+    let indices = Vec.filled<u16>(4 * base.len(), 0)
+    let values = Vec.filled<f32>(4 * base.len(), 0.0)
+    skin_into(joints, weights, offsets, base, mut indices, mut values)
+    Skin4 { indices, weights: values }
+}

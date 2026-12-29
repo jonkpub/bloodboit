@@ -1,0 +1,278 @@
+// Port of tests/platform/usage.test.mjs
+
+namespace humanoit.deploy
+
+const test_day: i64 = 86400000
+const test_start: i64 = 1797379199000
+const test_password: str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+const test_site: str = "https://humanoit.dev"
+const test_a: str = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+const test_b: str = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+const test_c: str = "cccccccc-cccc-4ccc-9ccc-cccccccccccc"
+
+priv fn usage_test_login_request(secret: str) -> HttpRequest {
+    let req = http_request("POST", "/usage/login")
+    req.set_header("Origin", test_site)
+    req.set_header("Content-Type", "application/x-www-form-urlencoded")
+    let body = "password="
+    body.push(secret)
+    req.body = std.bytes.of_str(body)
+    req
+}
+
+priv fn usage_test_login_origin(secret: str, origin: str) -> HttpRequest {
+    let req = usage_test_login_request(secret)
+    req.set_header("Origin", origin)
+    req
+}
+
+priv fn usage_test_activity_request(id: str, event: str) -> HttpRequest {
+    let req = http_request("POST", "/activity")
+    req.set_header("Origin", test_site)
+    req.set_header("Content-Type", "application/json")
+    let body = "{\"id\":\""
+    body.push(id)
+    body.push("\",\"event\":\"")
+    body.push(event)
+    body.push("\"}")
+    req.body = std.bytes.of_str(body)
+    req
+}
+
+priv fn usage_test_get(url: str, cookie: str) -> HttpRequest {
+    let req = http_request("GET", url)
+    if cookie.len() > 0 { req.set_header("Cookie", cookie) }
+    req
+}
+
+priv fn usage_test_cookie_header(res: HttpResponse) -> str {
+    let cookie = res.header("Set-Cookie") ?? ""
+    (cookie.split(";")[0]).clone()
+}
+
+test "distinct browsers per stage, UTC rollover, quiet days, rolling windows and restart" {
+    let time = test_start
+    let db = usage_store(time)
+    db.record(test_a, .Visit, time)
+    db.record(test_a, .Visit, time)
+    db.record(test_b, .Active, time)
+    db.record(test_b, .Ready, time)
+    db.record(test_b, .Active, time)
+    db.record(test_c, .Ready, time)
+    let early = db.report(time)
+    assert early.daily.len() == 1
+    assert early.daily[0].day == "2026-12-15"
+    assert early.daily[0].visitors == 3 && early.daily[0].new_visitors == 3
+    assert early.daily[0].returning_visitors == 0
+    assert early.daily[0].ready == 2 && early.daily[0].active == 1
+    assert early.daily[0].new_active == 1 && early.daily[0].returning_active == 0
+    let snap = db.close()
+    time += 1000
+    let db2 = usage_store_reopen(snap, time)
+    db2.record(test_a, .Ready, time)
+    db2.record(test_a, .Active, time)
+    db2.record(test_b, .Active, time)
+    db2.record(test_b, .Visit, time)
+    let next = db2.report(time)
+    assert next.daily.len() == 2
+    assert next.daily[0].day == "2026-12-16"
+    assert next.daily[0].visitors == 2 && next.daily[0].new_visitors == 0
+    assert next.daily[0].returning_visitors == 2
+    assert next.daily[0].ready == 2 && next.daily[0].active == 2
+    assert next.daily[0].new_active == 1 && next.daily[0].returning_active == 1
+    assert next.daily[1].day == "2026-12-15" && next.daily[1].visitors == 3
+    time += 6 * test_day
+    db2.record(test_a, .Visit, time)
+    let report = db2.report(time)
+    assert report.daily.len() == 8
+    assert report.daily[0].day == "2026-12-22"
+    assert report.daily[1].visitors == 0
+    assert report.week.visitors == 2 && report.week.ready == 2 && report.week.active == 2
+    assert report.month.visitors == 3 && report.month.ready == 3 && report.month.active == 2
+    time += 23 * test_day
+    let later = db2.report(time)
+    assert later.month.visitors == 2 && later.month.ready == 2 && later.month.active == 2
+    time += test_day
+    let latest = db2.report(time)
+    assert latest.month.visitors == 1 && latest.month.ready == 0 && latest.month.active == 0
+    assert latest.all.visitors == 3 && latest.all.ready == 3 && latest.all.active == 2
+}
+
+priv fn ut_status(mut routes: UsageRoutes, req: HttpRequest, now_ms: i64) -> u16 {
+    usage_routes_handle(mut routes, req, now_ms, "").status
+}
+
+test "sessions persist across restart, expire after 30 days and can be revoked" {
+    let time = test_start
+    let config = UsageRoutesConfig { file: "counts.sqlite", password: test_password, now_ms: time }
+    let fresh1 = "fresh-token-one"
+    let maybe = try { usage_routes(config)? }
+    assert maybe.is_ok()
+    if maybe.ok().unwrap_or(Option.None) is .Some(original) {
+        let login = usage_routes_handle(mut original, usage_test_login_request(test_password), time, fresh1)
+        assert login.status == 303
+        assert login.header("Location") == .Some("/usage/")
+        let sc = login.header("Set-Cookie") ?? ""
+        assert sc.contains("Path=/usage/; Secure; HttpOnly; SameSite=Lax; Max-Age=2592000")
+        assert !sc.contains(test_password)
+        let cookie = (sc.split(";")[0]).clone()
+        let snap = original.close()
+        let reopened_opt = try { usage_routes_from_snapshot(config, snap)? }
+        assert reopened_opt.is_ok()
+        if reopened_opt.ok().unwrap_or(Option.None) is .Some(reopened) {
+            time += 30 * test_day - 1
+            let ok_status = usage_routes_handle(mut reopened, usage_test_get("/usage/report.json", cookie), time, "").status
+            assert ok_status == 200
+            let bad_status = usage_routes_handle(mut reopened, usage_test_get("/usage/report.json", "${cookie}0"), time, "").status
+            assert bad_status == 401
+            let rotated_config = UsageRoutesConfig { file: "counts.sqlite", password: "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210", now_ms: time }
+            let rotated_opt = try { usage_routes_from_snapshot(rotated_config, snap)? }
+            assert rotated_opt.is_ok()
+            if rotated_opt.ok().unwrap_or(Option.None) is .Some(rotated) {
+                let rot_status = usage_routes_handle(mut rotated, usage_test_get("/usage/report.json", cookie), time, "").status
+                assert rot_status == 401
+            } else { assert false }
+            time += 1
+            let expired = usage_routes_handle(mut reopened, usage_test_get("/usage/report.json", cookie), time, "").status
+            assert expired == 401
+            let fresh2 = "fresh-token-two"
+            let fresh_login = usage_routes_handle(mut reopened, usage_test_login_request(test_password), time, fresh2)
+            assert fresh_login.status == 303
+            let fresh_cookie = ((fresh_login.header("Set-Cookie") ?? "").split(";")[0]).clone()
+            let logout_bad_origin = usage_test_login_request("")
+            logout_bad_origin.method = "POST"
+            logout_bad_origin.url = "/usage/logout"
+            logout_bad_origin.set_header("Origin", "https://example.org")
+            logout_bad_origin.set_header("Cookie", fresh_cookie)
+            assert usage_routes_handle(mut reopened, logout_bad_origin, time, "").status == 403
+            let after_bad = usage_routes_handle(mut reopened, usage_test_get("/usage/report.json", fresh_cookie), time, "").status
+            assert after_bad == 200
+            let logout = http_request("POST", "/usage/logout")
+            logout.set_header("Origin", test_site)
+            logout.set_header("Cookie", fresh_cookie)
+            let logged_out = usage_routes_handle(mut reopened, logout, time, "")
+            assert logged_out.status == 303
+            assert (logged_out.header("Set-Cookie") ?? "").contains("Max-Age=0")
+            let after = usage_routes_handle(mut reopened, usage_test_get("/usage/report.json", fresh_cookie), time, "").status
+            assert after == 401
+        } else { assert false }
+    } else { assert false }
+}
+
+test "only a strong configured secret enables login, with bounded attempts and same-origin forms" {
+    let bad = try { usage_routes(UsageRoutesConfig { file: ":memory:", password: "short", now_ms: test_start })? }
+    assert bad.is_err()
+    let missing = try { usage_routes(UsageRoutesConfig { file: "", password: test_password, now_ms: test_start })? }
+    assert missing.is_ok() && missing.ok().unwrap_or(Option.None).is_none()
+    let config = UsageRoutesConfig { file: ":memory:", password: test_password, now_ms: test_start }
+    let maybe = try { usage_routes(config)? }
+    assert maybe.is_ok()
+    if maybe.ok().unwrap_or(Option.None) is .Some(routes) {
+        assert ut_status(mut routes, usage_test_login_origin(test_password, "https://example.org"), test_start) == 403
+        let long = ""
+        for i in 0..513 { long.push("x") }
+        assert ut_status(mut routes, usage_test_login_request(long), test_start) == 413
+        let i: u64 = 0
+        while i < 7 {
+            let denied = usage_routes_handle(mut routes, usage_test_login_request("invalid"), test_start, "tok-b")
+            assert denied.status == 401
+            assert denied.header("Set-Cookie").is_none()
+            i += 1
+        }
+        assert ut_status(mut routes, usage_test_login_request(test_password), test_start) == 429
+    } else { assert false }
+}
+
+test "reports require a password and supply aggregate data only" {
+    let config = UsageRoutesConfig { file: ":memory:", password: test_password, now_ms: test_start }
+    let maybe = try { usage_routes(config)? }
+    assert maybe.is_ok()
+    if maybe.ok().unwrap_or(Option.None) is .Some(routes) {
+        let head = http_request("HEAD", "/activity")
+        let head_res = usage_routes_handle(mut routes, head, test_start, "")
+        assert head_res.status == 204
+        let wrong_origin = usage_test_activity_request(test_a, "active")
+        wrong_origin.set_header("Origin", "http://localhost")
+        assert usage_routes_handle(mut routes, wrong_origin, test_start, "").status == 403
+        let wrong_type = usage_test_activity_request(test_a, "active")
+        wrong_type.set_header("Content-Type", "text/plain")
+        assert usage_routes_handle(mut routes, wrong_type, test_start, "").status == 415
+        let extra = usage_test_activity_request(test_a, "active")
+        let extra_body = "{\"id\":\""
+        extra_body.push(test_a)
+        extra_body.push("\",\"event\":\"active\",\"project\":\"secret\"}")
+        extra.body = std.bytes.of_str(extra_body)
+        assert usage_routes_handle(mut routes, extra, test_start, "").status == 400
+        assert usage_routes_handle(mut routes, usage_test_activity_request(test_a, "other"), test_start, "").status == 400
+        assert usage_routes_handle(mut routes, usage_test_activity_request("name", "active"), test_start, "").status == 400
+        let long = ""
+        for i in 0..130 { long.push("x") }
+        let long_req = usage_test_activity_request(test_a, "active")
+        long_req.body = std.bytes.of_str(long)
+        assert usage_routes_handle(mut routes, long_req, test_start, "").status == 413
+        let dnt = usage_test_activity_request(test_a, "active")
+        dnt.set_header("DNT", "1")
+        assert usage_routes_handle(mut routes, dnt, test_start, "").status == 204
+        let gpc = usage_test_activity_request(test_a, "active")
+        gpc.set_header("Sec-GPC", "1")
+        assert usage_routes_handle(mut routes, gpc, test_start, "").status == 204
+        let guest_page = usage_routes_handle(mut routes, http_request("GET", "/usage/"), test_start, "")
+        assert guest_page.status == 200
+        assert guest_page.body.contains("Dashboard password")
+        assert !guest_page.body.contains("Active today")
+        assert ut_status(mut routes, http_request("GET", "/usage/report.json"), test_start) == 401
+        assert ut_status(mut routes, http_request("GET", "/usage/daily.csv"), test_start) == 401
+        let login = usage_routes_handle(mut routes, usage_test_login_request(test_password), test_start, "session-a")
+        assert login.status == 303
+        let cookie = ((login.header("Set-Cookie") ?? "").split(";")[0]).clone()
+        let i: u64 = 0
+        while i < 6 {
+            let req = usage_test_activity_request(test_a, "active")
+            req.set_header("Cookie", cookie)
+            assert usage_routes_handle(mut routes, req, test_start, "").status == 204
+            i += 1
+        }
+        let rep = usage_routes_handle(mut routes, usage_test_get("/usage/report.json", cookie), test_start, "")
+        assert rep.status == 200
+        assert rep.header("Cache-Control") == .Some("private, no-store")
+        assert rep.body == "{\"daily\":[{\"day\":\"2026-12-15\",\"visitors\":1,\"newVisitors\":1,\"returningVisitors\":0,\"ready\":1,\"active\":1,\"newActive\":1,\"returningActive\":0}],\"week\":{\"visitors\":1,\"ready\":1,\"active\":1},\"month\":{\"visitors\":1,\"ready\":1,\"active\":1},\"all\":{\"visitors\":1,\"ready\":1,\"active\":1}}"
+        let csv = usage_routes_handle(mut routes, usage_test_get("/usage/daily.csv", cookie), test_start, "")
+        assert csv.status == 200
+        assert csv.header("Content-Disposition") == .Some("attachment; filename=\"humanoit-daily.csv\"")
+        assert csv.body == "day,visitors,newVisitors,returningVisitors,ready,active,newActive,returningActive\r\n2026-12-15,1,1,0,1,1,1,0\r\n"
+        let page = usage_routes_handle(mut routes, usage_test_get("/usage/", cookie), test_start, "")
+        assert page.status == 200
+        assert page.body.contains("Active today")
+        assert page.body.contains("2026-12-15")
+        assert !page.body.contains(test_password)
+        assert !page.body.contains(test_a)
+        let security = usage_routes_handle(mut routes, usage_test_activity_request(test_a, "active"), test_start, "")
+        assert security.header("X-Content-Type-Options") == .Some("nosniff")
+        assert security.header("Referrer-Policy") == .Some("same-origin")
+        assert security.header("X-Robots-Tag") == .Some("noindex, nofollow")
+    } else { assert false }
+}
+
+test "serialized reports and pages match the JavaScript reference bytes" {
+    let time = test_start
+    let db = usage_store(time)
+    db.record(test_a, .Visit, time)
+    db.record(test_a, .Visit, time)
+    db.record(test_b, .Active, time)
+    db.record(test_b, .Ready, time)
+    db.record(test_b, .Active, time)
+    db.record(test_c, .Ready, time)
+    let report = db.report(time)
+    let json = usage_report_json(report)
+    let csv = usage_daily_csv(report)
+    let html = usage_page(report)
+    let login = usage_login("")
+    let hj = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(json).view_of()))
+    let hc = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(csv).view_of()))
+    let hh = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(html).view_of()))
+    let hl = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(login).view_of()))
+    assert hj == "c1bbd51cd7d8d54c0bd434cd0e4c3e055628c996714d6c990844f62e37432070"
+    assert hc == "1678fc3df10c06a09f0818dee1bf3df9348e62e26fa3662f3514b0b8a8235836"
+    assert hh == "3dc216e49ef7535937feb17569b239fbd16ac3cae8173809905d60ab0e847970"
+    assert hl == "fb37b0e54c04bde52079a426d80875e46f99737086d23d216af6e0cf3421882e"
+}

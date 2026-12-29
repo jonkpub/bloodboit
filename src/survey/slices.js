@@ -1,3 +1,5 @@
+import {engine,input,output,invoke} from '../blood.js'
+
 export const add = (a, b) => [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
 export const sub = (a, b) => [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
 export const mul = (v, s) => [v[0] * s, v[1] * s, v[2] * s]
@@ -16,127 +18,159 @@ const X = [1, 0, 0],
   Y = [0, 1, 0],
   zero = [0, 0, 0]
 const registry = new WeakMap()
+const encoder = new TextEncoder()
+const sectionNames = ['torso', 'leg', 'foot', 'arm', 'hand', 'head']
+
+function stringTable(names) {
+  const encoded = new Array(names.length)
+  let bytes = 0
+  for (let i = 0; i < names.length; i++) {
+    const value = encoder.encode(names[i])
+    encoded[i] = value
+    bytes += value.length
+  }
+  const data = new Uint8Array(bytes),
+    offsets = new Uint32Array(names.length + 1)
+  let at = 0
+  for (let i = 0; i < names.length; i++) {
+    offsets[i] = at
+    data.set(encoded[i], at)
+    at += encoded[i].length
+  }
+  offsets[names.length] = at
+  return {data, offsets}
+}
+
 export function sections(b) {
   if (registry.has(b)) return registry.get(b)
-  const { anchor, triangles, jointIds, offsets, jointNames } = b
-  const ids = ['torso', 'leg', 'foot', 'arm', 'hand', 'head']
-  const n = anchor.length / 3
-  const result = Object.fromEntries(ids.map((k) => [k, { vertices: [], edges: [] }]))
-  const flags = new Uint8Array(n)
-  for (let i = 0; i < n; i++) {
-    const x = anchor[3 * i],
-      y = anchor[3 * i + 1]
-    const name = jointNames[jointIds[offsets[i]]]
-    const arm = /^(upperarm|lowerarm|elbow|wrist|hand|thumb|index|middle|ring|pinky)_/.test(name)
-    const f = [
-      y > 0.69 && y < 1.38 && Math.abs(x) < 0.265 && !arm,
-      x > 0 && y < 0.91 && x < 0.26,
-      x > 0 && y < 0.155,
-      x > 0 && arm,
-      x > 0 && y < 1.11 && x > 0.31 && arm && !name.startsWith('thumb'),
-      y > 1.4 && Math.abs(x) < 0.125,
-    ]
-    for (let c = 0; c < f.length; c++)
-      if (f[c]) {
-        flags[i] |= 1 << c
-        result[ids[c]].vertices.push(i)
-      }
+  const {anchor, triangles, jointIds, offsets, jointNames} = b
+  if (!Array.isArray(jointNames) || !anchor || !triangles || !jointIds || !offsets)
+    throw RangeError('Invalid mesh dimensions or indices.')
+  const names = stringTable(jointNames)
+  const counts = new Uint32Array(12),
+    empty = new Uint32Array(0)
+  const fields = () => [
+    input(Float32Array, anchor),
+    input(Uint32Array, triangles),
+    input(Uint32Array, jointIds),
+    input(Uint32Array, offsets),
+    input(Uint8Array, names.data),
+    input(Uint32Array, names.offsets),
+    output(Uint32Array, counts),
+  ]
+  invoke(engine.humanoit_survey_sections, ...fields(), output(Uint32Array, empty), output(Uint32Array, empty))
+  let totalV = 0,
+    totalE = 0
+  for (let g = 0; g < 6; g++) {
+    totalV += counts[2 * g]
+    totalE += counts[2 * g + 1]
   }
-  for (let i = 0; i < triangles.length; i += 3) {
-    for (let k = 0; k < 3; k++) {
-      const a = triangles[i + k],
-        c = triangles[i + ((k + 1) % 3)]
-      if (a >= c) continue
-      const mask = flags[a] & flags[c]
-      for (let j = 0; j < ids.length; j++) if (mask & (1 << j)) result[ids[j]].edges.push(a, c)
-    }
-  }
-  for (const group of Object.values(result)) {
-    const remap = new Int32Array(n)
-    group.vertices.forEach((v, i) => (remap[v] = i))
-    group.edges = Uint32Array.from(group.edges, (i) => remap[i])
-    group.vertices = Uint32Array.from(group.vertices)
+  const vertices = new Uint32Array(totalV),
+    edges = new Uint32Array(totalE)
+  if (totalV || totalE)
+    invoke(engine.humanoit_survey_sections, ...fields(), output(Uint32Array, vertices), output(Uint32Array, edges))
+  const result = {}
+  let vp = 0,
+    ep = 0
+  for (let g = 0; g < 6; g++) {
+    const vn = counts[2 * g],
+      en = counts[2 * g + 1]
+    result[sectionNames[g]] = {vertices: vertices.slice(vp, vp + vn), edges: edges.slice(ep, ep + en)}
+    vp += vn
+    ep += en
   }
   registry.set(b, result)
   return result
 }
-function turn(a, b, c) {
-  return (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
-}
-function profile(points, level) {
-  if (points.length < 3) return null
-  points.sort((a, b) => a[0] - b[0] || a[1] - b[1])
-  const hull = []
-  let lo = Infinity,
-    hi = -Infinity
-  for (const p of points) {
-    if (p[1] < lo) lo = p[1]
-    if (p[1] > hi) hi = p[1]
-    while (hull.length >= 2 && turn(hull.at(-2), hull.at(-1), p) <= 0) hull.pop()
-    hull.push(p)
-  }
-  const pivot = hull.length
-  for (let k = points.length - 2; k >= 0; k--) {
-    const p = points[k]
-    while (hull.length > pivot && turn(hull.at(-2), hull.at(-1), p) <= 0) hull.pop()
-    hull.push(p)
-  }
-  let girth = 0
-  for (let i = 1; i < hull.length; i++)
-    girth += Math.hypot(hull[i][0] - hull[i - 1][0], hull[i][1] - hull[i - 1][1])
-  const left = points[0][0],
-    right = points.at(-1)[0]
-  return { level, left, right, lo, hi, width: right - left, depth: hi - lo, girth, hull }
-}
+
 export function frame(group, p, origin = zero, n = Y, across = X) {
-  const normal = unit(n),
-    y = unit(cross(across, normal)),
-    x = unit(cross(normal, y))
-  const N = group.vertices.length
-  const u = new Float64Array(N),
-    v = new Float64Array(N),
-    s = new Float64Array(N)
-  for (let i = 0; i < N; i++) {
-    const k = group.vertices[i] * 3,
-      a = p[k] * 1000 - origin[0],
-      b = p[k + 1] * 1000 - origin[1],
-      c = p[k + 2] * 1000 - origin[2]
-    u[i] = a * x[0] + b * x[1] + c * x[2]
-    v[i] = a * y[0] + b * y[1] + c * y[2]
-    s[i] = a * normal[0] + b * normal[1] + c * normal[2]
-  }
+  const vertices = group.vertices,
+    edges = group.edges
+  const count = vertices.length
+  const u = new Float64Array(count),
+    v = new Float64Array(count),
+    s = new Float64Array(count),
+    axes = new Float64Array(9)
+  invoke(
+    engine.humanoit_survey_frame,
+    input(Uint32Array, vertices),
+    input(Uint32Array, edges),
+    input(Float32Array, p),
+    input(Float64Array, origin),
+    input(Float64Array, n),
+    input(Float64Array, across),
+    output(Float64Array, u),
+    output(Float64Array, v),
+    output(Float64Array, s),
+    output(Float64Array, axes)
+  )
+  const x = [axes[0], axes[1], axes[2]],
+    y = [axes[3], axes[4], axes[5]],
+    normal = [axes[6], axes[7], axes[8]]
   function sweep(levels) {
     const order = [...levels].sort((a, b) => a - b)
-    const cuts = order.map(() => []),
-      e = group.edges
-    for (let k = 0; k < e.length; k += 2) {
-      const a = e[k],
-        b = e[k + 1],
-        low = Math.min(s[a], s[b]),
-        high = Math.max(s[a], s[b])
-      if (high <= order[0] || low > order[order.length - 1]) continue
-      let first = 0,
-        end = order.length
-      while (first < end) {
-        const mid = (first + end) >> 1
-        if (order[mid] < low) first = mid + 1
-        else end = mid
-      }
-      for (let i = first; i < order.length && order[i] < high; i++) {
-        const t = (order[i] - s[a]) / (s[b] - s[a])
-        cuts[i].push([u[a] + (u[b] - u[a]) * t, v[a] + (v[b] - v[a]) * t])
+    const list = new Float64Array(order.length)
+    for (let i = 0; i < order.length; i++) list[i] = order[i]
+    const req = new Uint32Array(2),
+      meta = new Float64Array(order.length * 8),
+      counts = new Uint32Array(order.length),
+      hull = new Float64Array(0)
+    const call = target =>
+      invoke(
+        engine.humanoit_survey_frame_sweep,
+        input(Float64Array, u),
+        input(Float64Array, v),
+        input(Float64Array, s),
+        input(Uint32Array, edges),
+        input(Float64Array, list),
+        output(Uint32Array, req),
+        output(Float64Array, meta),
+        output(Uint32Array, counts),
+        output(Float64Array, target)
+      )
+    call(hull)
+    let points = hull
+    if (req[1] > 0) {
+      points = new Float64Array(req[1] * 2)
+      call(points)
+    }
+    const profiles = new Array(req[0])
+    let offset = 0
+    for (let i = 0; i < req[0]; i++) {
+      const m = i * 8,
+        n = counts[i],
+        shape = new Array(n)
+      for (let k = 0; k < n; k++)
+        shape[k] = [points[2 * (offset + k)], points[2 * (offset + k) + 1]]
+      offset += n
+      profiles[i] = {
+        level: meta[m],
+        left: meta[m + 1],
+        right: meta[m + 2],
+        lo: meta[m + 3],
+        hi: meta[m + 4],
+        width: meta[m + 5],
+        depth: meta[m + 6],
+        girth: meta[m + 7],
+        hull: shape,
       }
     }
-    return cuts.map((pts, i) => profile(pts, order[i])).filter(Boolean)
+    return profiles
   }
   function cut(level) {
     return sweep([level])[0]
   }
   function run(a, b, N = 24) {
-    return sweep(Array.from({ length: N + 1 }, (_, i) => a + ((b - a) * i) / N))
+    return sweep(Array.from({length: N + 1}, (_, i) => a + ((b - a) * i) / N))
   }
-  return { u, v, s, x, y, normal, sweep, cut, run }
+  return {u, v, s, x, y, normal, sweep, cut, run}
 }
+
 export function extremum(rows, field, sign = 1) {
-  return rows.reduce((a, b) => (sign * b[field] > sign * a[field] ? b : a))
+  if (!rows.length) return rows.reduce((a, b) => (sign * b[field] > sign * a[field] ? b : a))
+  const values = new Float64Array(rows.length)
+  for (let i = 0; i < rows.length; i++) values[i] = rows[i][field]
+  const out = new Uint32Array(1)
+  invoke(engine.humanoit_survey_extremum_index, input(Float64Array, values), sign, output(Uint32Array, out))
+  return rows[out[0]]
 }

@@ -1,0 +1,517 @@
+// Port of src/motion/preview-decode.js
+namespace humanoit.motion
+
+pub struct DecodeOptions {
+    pub index: f64 = 0.0
+    pub buffer: Option<Vec<u8>> = .None
+    pub boundary: Option<PreviewSample> = .None
+    pub hidden: Vec<str> = []
+}
+
+pub struct DecodedFrame {
+    pub index: f64
+    pub id: u64
+    pub buffer: Vec<u8>
+    pub buffer_reused: bool
+    pub positions: Vec<Vec<f32>>
+    pub strain: Vec<Option<Vec<f32>>>
+    pub knit: Option<Vec<f32>>
+    pub motion: Option<Vec<f32>>
+    pub contact: Option<Vec<u8>>
+    pub joints: Vec<f32>
+    pub rotations: Vec<f32>
+    pub raw: Vec<f32>
+    pub feet: Option<FeetSample>
+    pub layer_key: Option<str>
+    pub layer_shadow: Option<Vec<u8>>
+    pub fan: Option<Vec<u8>>
+    pub support_a: Option<Vec<u8>>
+    pub support_b: Option<Vec<u8>>
+    pub support_mix: f64
+    pub bounds: Vec<Vec<f64>>
+    pub shading: Vec<Vec<f32>>
+    pub deferred: Vec<u64>
+    pub normal: Vec<f32>
+    pub pupil: f64
+    pub loads: Vec<f64>
+    pub calf_motion: Option<Vec<CalfChannel>>
+}
+
+pub struct PreviewDecoder {
+    body: DecodeBody
+    samples: Vec<PreviewSample>
+    layouts: Vec<PreviewLayout>
+    stride: f64
+    track: Option<DecodeTrack>
+    first: f64
+    items: Vec<LightItem>
+    coarse: CoarseFrame
+    current_layout: Option<u64>
+    detail: Option<PreviewPatch>
+    knit_size: u64
+    light: Option<LightTrack>
+    size_floats: u64
+}
+
+pub fn preview_decoder(body: DecodeBody, samples: Vec<PreviewSample>, layouts: Vec<PreviewLayout>,
+                       stride: f64, track: Option<DecodeTrack>, first: f64,
+                       items: Vec<LightItem>) -> PreviewDecoder {
+    let coarse = CoarseFrame {
+        positions: Vec.filled<f32>(body.anchor.len(), 0.0)
+        normals: Vec.filled<f32>(body.anchor.len(), 0.0)
+    }
+    PreviewDecoder {
+        body: body.clone()
+        samples: samples.clone()
+        layouts: layouts.clone()
+        stride: stride
+        track: track.clone()
+        first: first
+        items: items.clone()
+        coarse: coarse
+        current_layout: .None
+        detail: .None
+        knit_size: 0
+        light: .None
+        size_floats: 0
+    }
+}
+
+pub fn preview_decoder_simple(body: DecodeBody, samples: Vec<PreviewSample>, layouts: Vec<PreviewLayout>,
+                              stride: f64) -> PreviewDecoder {
+    preview_decoder(body, samples, layouts, stride, Option<DecodeTrack>.None, 0.0, Vec.new<LightItem>())
+}
+
+priv fn has_attr_name(mesh: MeshLayout, name: str) -> bool {
+    for a in mesh.attributes { if a.name == name { return true } }
+    false
+}
+
+priv fn valid_fan(fan: Option<Vec<u8>>, width: Option<u64>) -> bool {
+    match fan {
+        .Some(f) => {
+            if f.len() == 0 { return false }
+            match width {
+                .Some(w) => f.len() * 4 == w
+                .None => false
+            }
+        }
+        .None => false
+    }
+}
+
+priv fn hidden_has(hidden: Vec<str>, id: str) -> bool {
+    for h in hidden { if h == id { return true } }
+    false
+}
+
+priv fn write_f32_le(mut buf: Vec<u8>, offset: u64, v: f32) {
+    let bits = v.to_bits().to_u64()
+    buf[offset] = (bits & 255).to_u8()
+    buf[offset + 1] = ((bits >> 8) & 255).to_u8()
+    buf[offset + 2] = ((bits >> 16) & 255).to_u8()
+    buf[offset + 3] = ((bits >> 24) & 255).to_u8()
+}
+
+priv fn read_f32_le(buf: Vec<u8>, offset: u64) -> f32 {
+    if offset + 3 >= buf.len() { return 0.0 }
+    let bits = buf[offset].to_u64() | (buf[offset + 1].to_u64() << 8) |
+        (buf[offset + 2].to_u64() << 16) | (buf[offset + 3].to_u64() << 24)
+    f32.from_bits(bits.to_u32())
+}
+
+pub fn PreviewDecoder.decode(mut dec: PreviewDecoder, opts: DecodeOptions) -> DecodedFrame fails { DecodeError } {
+    let index = opts.index
+    let stride = dec.stride
+    let key = (index / stride).floor().to_i64()
+    if key < 0 { fail .MismatchedFaceKey }
+    let klen = dec.samples.len()
+    if klen == 0 || key.to_u64() >= klen { fail .MismatchedFaceKey }
+    let key_u = key.to_u64()
+    let a = dec.samples[key_u].clone()
+    let b = dec.samples[(key_u + 1) % klen].clone()
+    let id = match a.id { .Some(v) => v, .None => 0 }
+    if id >= dec.layouts.len() { fail .MismatchedFaceKey }
+    let header = dec.layouts[id].clone()
+    if dec.current_layout is .None || dec.current_layout.unwrap_or(0) != id || dec.layouts.len() == 0 {
+        dec.current_layout = .Some(id)
+        let meshes_now = layout_meshes(header)
+        let detail = match header.mask.clone() {
+            .Some(mask) => {
+                let p = create_patch(dec.body.clone(), mask, 2)?
+                match header.weights {
+                    .Some(w) => {
+                        let n = if w.len() < p.weights.len() { w.len() } else { p.weights.len() }
+                        for i in 0..n { p.weights[i] = w[i] }
+                    }
+                    .None => {}
+                }
+                Option<PreviewPatch>.Some(p)
+            }
+            .None => Option<PreviewPatch>.None
+        }
+        dec.detail = detail
+        dec.knit_size = knit_length(header)
+        dec.light = layer_light_track(dec.items.clone(), meshes_now)
+        let size: u64 = 0
+        for v in a.positions.clone() { size += v.len() }
+        if a.positions.len() > 0 { size += a.positions[0].len() }
+        if a.motion is .Some(v) { size += v.len() }
+        size += dec.knit_size
+        for mesh in meshes_now {
+            size += mesh.count * (if has_attr_name(mesh, "strain") { 4 } else { 3 })
+        }
+        dec.size_floats = size
+    }
+    let knit_size = dec.knit_size
+    let meshes_now = layout_meshes(header)
+    let step = index % stride
+    let global = dec.first + index
+    let interval = stride
+    if dec.track is .Some(tr) {
+        let m = stride
+        let n = tr.count - 1.0 - global + step
+        interval = if n < m { n } else { m }
+    }
+    let denom = if interval == 0.0 || interval.is_nan() { 1.0 } else { interval }
+    let next = if a.id == b.id { b.clone() } else { a.clone() }
+    let blend = step / denom
+    let boundary = opts.boundary.clone()
+    let is_join = false
+    if boundary is .Some(bd) {
+        if bd.id == a.id && key_u == klen - 2 && step != 0.0 && !step.is_nan() {
+            is_join = true
+        }
+    }
+    let last = if is_join {
+        match boundary.clone() { .Some(v) => v, .None => next.clone() }
+    } else { next.clone() }
+    let t_val = if is_join { step / stride } else { blend }
+    // Validate knit shapes before allocating the transfer buffer.
+    let ak = if a.knit is .Some(v) { v.len() } else { 0 }
+    let nk = if next.knit is .Some(v) { v.len() } else { 0 }
+    let lk = if last.knit is .Some(v) { v.len() } else { 0 }
+    if ak != knit_size || nk != knit_size || lk != knit_size { fail .MismatchedKnitSamples }
+    let awidth = if a.motion is .Some(v) { Option<u64>.Some(v.len()) } else { Option<u64>.None }
+    if (a.fan is .Some(_)) || (last.fan is .Some(_)) {
+        let alen = if a.motion is .Some(v) { v.len() } else { 0 }
+        let llen = if last.motion is .Some(v) { v.len() } else { 0 }
+        if !valid_fan(a.fan, awidth) || !valid_fan(last.fan, awidth) || llen != alen {
+            fail .MismatchedLockFan
+        }
+    }
+    let size_floats = dec.size_floats
+    let contact_size = a.contact_size
+    let support_len = if a.support is .Some(v) { v.len() } else { 0 }
+    let fan_len = if a.fan is .Some(v) { v.len() } else { 0 }
+    let light_size = match dec.light.clone() { .Some(l) => l.size, .None => 0 }
+    let support_offset = size_floats * 4 + contact_size
+    let fan_offset = support_offset + 2 * support_len
+    let light_offset = fan_offset + fan_len
+    let total_bytes = light_offset + light_size
+    let buffer = match opts.buffer.clone() {
+        .Some(b) => if b.len() == total_bytes { b.clone() } else { Vec.filled<u8>(total_bytes, 0) }
+        .None => Vec.filled<u8>(total_bytes, 0)
+    }
+    let buffer_reused = match opts.buffer {
+        .Some(b) => b.len() == total_bytes
+        .None => false
+    }
+    // Interpolate the sample fields.
+    let out_sample = a.clone()
+    out_sample.layout = .None
+    blend_sample_in_place(mut out_sample, next, blend)
+    if out_sample.feet is .None && a.feet is .Some(_) { out_sample.feet = a.feet.clone() }
+    // Sparse contact table at fractional or integer step.
+    let join_table: Option<Vec<u32>> = .None
+    if step == step.floor() && step >= 0.0 {
+        let si = step.to_u64()
+        if si < a.join_contacts.len() {
+            join_table = a.join_contacts[si].clone()
+        }
+    }
+    let contact_bytes: Option<Vec<u8>> = if a.contact is .Some(_) {
+        .Some(Vec.filled<u8>(contact_size, 128))
+    } else {
+        Option<Vec<u8>>.None
+    }
+    match join_table {
+        .Some(tbl) => {
+            match contact_bytes.clone() {
+                .Some(c) => {
+                    let cb = c.clone()
+                    blend_contacts(mut cb, tbl, tbl, 0.0)
+                    contact_bytes = .Some(cb)
+                }
+                .None => fail .MismatchedFaceKey
+            }
+        }
+        .None => {
+            if a.contact is .Some(_) {
+                match contact_bytes.clone() {
+                    .Some(c) => {
+                        let cb = c.clone()
+                        let ac = a.contact.clone().unwrap_or(Vec.new<u32>())
+                        let bc = match b.contact.clone() { .Some(v) => v, .None => Vec.new<u32>() }
+                        blend_contacts(mut cb, ac, bc, blend)
+                        contact_bytes = .Some(cb)
+                    }
+                    .None => {}
+                }
+            }
+        }
+    }
+    // Restore the sparse face deltas before the boundary join overrides.
+    if step != 0.0 && !step.is_nan() && step == step.floor() {
+        let eidx = (step - 1.0).to_u64()
+        if eidx < a.expressions.len() {
+            let track = match dec.track.clone() {
+                .Some(t) => t
+                .None => fail .MismatchedFaceKey
+            }
+            let start = (global * 263.0).trunc()
+            let s = if start < 0.0 { 0 } else { start.to_u64() }
+            let end = if s + 263 < track.raw.len() { s + 263 } else { track.raw.len() }
+            let raw_slice = if s < end { track.raw[s..end].to_vec() } else { Vec.new<f32>() }
+            restore_face_key(mut out_sample.positions, mut out_sample.raw, a.expressions[eidx].clone(), raw_slice)
+        }
+    }
+    if is_join {
+        let bd = match boundary.clone() { .Some(v) => v, .None => a.clone() };
+        if out_sample.motion is .Some(_) && a.motion is .Some(_) && bd.motion is .Some(_) {
+            let av = a.motion.clone().unwrap_or(Vec.new<f32>())
+            let bv = bd.motion.clone().unwrap_or(Vec.new<f32>())
+            let cur = out_sample.motion.clone().unwrap_or(Vec.new<f32>())
+            for i in 0..cur.len() {
+                if i < av.len() && i < bv.len() {
+                    cur[i] = mix_value_f32(av[i], bv[i], t_val)
+                }
+            }
+            out_sample.motion = .Some(cur)
+        }
+        if a.contact is .Some(_) && bd.contact is .Some(_) {
+            match contact_bytes.clone() {
+                .Some(c) => {
+                    let cb = c.clone()
+                    let ac = a.contact.clone().unwrap_or(Vec.new<u32>())
+                    let bc = bd.contact.clone().unwrap_or(Vec.new<u32>())
+                    blend_contacts(mut cb, ac, bc, t_val)
+                    contact_bytes = .Some(cb)
+                }
+                .None => fail .MismatchedFaceKey
+            }
+        }
+        for i in 6..out_sample.positions.len() {
+            if i < a.positions.len() && i < bd.positions.len() {
+                let cur = out_sample.positions[i].clone()
+                for k in 0..cur.len() {
+                    if k < a.positions[i].len() && k < bd.positions[i].len() {
+                        cur[k] = mix_value_f32(a.positions[i][k], bd.positions[i][k], t_val)
+                    }
+                }
+                out_sample.positions[i] = cur
+            }
+        }
+        for i in 0..out_sample.strain.len() {
+            if out_sample.strain[i] is .Some(_) && i < a.strain.len() && i < bd.strain.len() {
+                match (a.strain[i].clone(), bd.strain[i].clone()) {
+                    (.Some(av), .Some(bv)) => {
+                        let cur = match out_sample.strain[i].clone() { .Some(v) => v, .None => Vec.new<f32>() }
+                        for k in 0..cur.len() {
+                            if k < av.len() && k < bv.len() {
+                                cur[k] = mix_value_f32(av[k], bv[k], t_val)
+                            }
+                        }
+                        out_sample.strain[i] = .Some(cur)
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if out_sample.knit is .Some(_) && a.knit is .Some(_) && bd.knit is .Some(_) {
+            let av = a.knit.clone().unwrap_or(Vec.new<f32>())
+            let bv = bd.knit.clone().unwrap_or(Vec.new<f32>())
+            let cur = out_sample.knit.clone().unwrap_or(Vec.new<f32>())
+            for k in 0..cur.len() {
+                if k < av.len() && k < bv.len() { cur[k] = mix_value_f32(av[k], bv[k], t_val) }
+            }
+            out_sample.knit = .Some(cur)
+        }
+    }
+    // layer lighting
+    let layer_key: Option<str> = .None
+    let layer_shadow: Option<Vec<u8>> = .None
+    match dec.light.clone() {
+        .Some(lt) => {
+            layer_key = .Some(lt.key.clone())
+            let start_bytes = lt.read(a)
+            let shadow = if t_val == 0.0 || t_val.is_nan() {
+                start_bytes
+            } else {
+                let last_bytes = lt.read(last)
+                mix_fan(Vec.filled<u8>(lt.size, 0), start_bytes, last_bytes, t_val)
+            }
+            layer_shadow = .Some(shadow)
+        }
+        .None => {}
+    }
+    // lock fan
+    let out_fan: Option<Vec<u8>> = match a.fan.clone() {
+        .Some(fa) => {
+            let fb = match last.fan.clone() { .Some(v) => v, .None => Vec.new<u8>() }
+            .Some(mix_fan(Vec.filled<u8>(fa.len(), 0), fa, fb, t_val))
+        }
+        .None => Option<Vec<u8>>.None
+    }
+    // garment support
+    let support_a: Option<Vec<u8>> = .None
+    let support_b: Option<Vec<u8>> = .None
+    let support_mix = 0.0
+    match (a.support.clone(), last.support.clone()) {
+        (.Some(sa), .Some(sb)) => {
+            if sa.len() != sb.len() { fail .MismatchedSupport }
+            support_a = .Some(sa)
+            support_b = .Some(sb)
+            support_mix = t_val
+        }
+        (.Some(_), .None) => fail .MismatchedSupport,
+        _ => {}
+    }
+    // bounds and shading
+    let bounds = Vec.new<Vec<f64>>()
+    let empty_pos: Vec<f32> = []
+    for j in 0..meshes_now.len() {
+        let ai_ok = j + 6 < a.positions.len()
+        let li_ok = j + 6 < last.positions.len()
+        if ai_ok && li_ok {
+            bounds.push(envelope(a.positions[j + 6].view_of(), last.positions[j + 6].view_of(), t_val))
+        } else {
+            let empty_view = empty_pos.view_of()
+            bounds.push(envelope(empty_view, empty_view, t_val))
+        }
+    }
+    let shading = Vec.new<Vec<f32>>()
+    let deferred = Vec.new<u64>()
+    let shade_float_offset: u64 = 0
+    for v in out_sample.positions.clone() { shade_float_offset += v.len() }
+    for v in out_sample.strain.clone() {
+        if v is .Some(arr) { shade_float_offset += arr.len() }
+    }
+    if out_sample.knit is .Some(_) {
+        shade_float_offset += out_sample.knit.clone().unwrap_or(Vec.new<f32>()).len()
+    }
+    if out_sample.motion is .Some(_) {
+        shade_float_offset += out_sample.motion.clone().unwrap_or(Vec.new<f32>()).len()
+    }
+    let hidden_ids = opts.hidden.clone()
+    for j in 0..meshes_now.len() {
+        let mesh = meshes_now[j].clone()
+        let count = mesh.count
+        let hidden = hidden_has(hidden_ids, mesh.id)
+        if hidden {
+            deferred.push(j)
+            let vals = Vec.new<f32>()
+            let base = shade_float_offset * 4
+            for q in 0..count * 3 {
+                vals.push(read_f32_le(buffer, base + q * 4))
+            }
+            shading.push(vals)
+        } else {
+            let indices = match array_to_u32(mesh.index) { .Some(v) => v, .None => Vec.new<u32>() }
+            let src = if j + 6 < out_sample.positions.len() { out_sample.positions[j + 6].clone() } else { Vec.new<f32>() }
+            shading.push(decode_normals(src, indices, count * 3))
+        }
+        shade_float_offset += count * 3
+    }
+    let normal_len = if out_sample.positions.len() > 0 { out_sample.positions[0].len() } else { 0 }
+    let normal = match dec.detail.clone() {
+        .Some(p0) => {
+            let p = p0
+            p.positions = if out_sample.positions.len() > 0 { out_sample.positions[0].clone() } else { Vec.new<f32>() }
+            p.normals = Vec.filled<f32>(normal_len, 0.0)
+            let coarse = dec.coarse.clone()
+            let shades = finish_patch(mut p, mut coarse)
+            dec.detail = .Some(p)
+            dec.coarse = coarse
+            shades
+        }
+        .None => {
+            let src = if out_sample.positions.len() > 0 { out_sample.positions[0].clone() } else { Vec.new<f32>() }
+            decode_normals(src, dec.body.triangles.clone(), normal_len)
+        }
+    }
+    // Serialize the binary transfer buffer in the reference view order.
+    let fo: u64 = 0
+    for arr in out_sample.positions.clone() {
+        for v in arr { write_f32_le(mut buffer, fo * 4, v); fo += 1 }
+    }
+    for st in out_sample.strain.clone() {
+        match st {
+            .Some(arr) => { for v in arr { write_f32_le(mut buffer, fo * 4, v); fo += 1 } }
+            .None => {}
+        }
+    }
+    if out_sample.knit is .Some(_) {
+        for v in out_sample.knit.clone().unwrap_or(Vec.new<f32>()) { write_f32_le(mut buffer, fo * 4, v); fo += 1 }
+    }
+    if out_sample.motion is .Some(_) {
+        for v in out_sample.motion.clone().unwrap_or(Vec.new<f32>()) { write_f32_le(mut buffer, fo * 4, v); fo += 1 }
+    }
+    for j in 0..shading.len() {
+        let hidden = hidden_has(hidden_ids, meshes_now[j].id)
+        if !hidden {
+            for v in shading[j].clone() { write_f32_le(mut buffer, fo * 4, v); fo += 1 }
+        } else {
+            fo += shading[j].len()
+        }
+    }
+    for v in normal.clone() { write_f32_le(mut buffer, fo * 4, v); fo += 1 }
+    if contact_bytes is .Some(_) {
+        let cb = contact_bytes.clone().unwrap_or(Vec.new<u8>())
+        for i in 0..cb.len() {
+            if size_floats * 4 + i < buffer.len() { buffer[size_floats * 4 + i] = cb[i] }
+        }
+    }
+    if support_a is .Some(_) {
+        let sa = support_a.clone().unwrap_or(Vec.new<u8>())
+        let sb = support_b.clone().unwrap_or(Vec.new<u8>())
+        for i in 0..sa.len() { if support_offset + i < buffer.len() { buffer[support_offset + i] = sa[i] } }
+        for i in 0..sb.len() { if support_offset + sa.len() + i < buffer.len() { buffer[support_offset + sa.len() + i] = sb[i] } }
+    }
+    if out_fan is .Some(_) {
+        let f = out_fan.clone().unwrap_or(Vec.new<u8>())
+        for i in 0..f.len() { if fan_offset + i < buffer.len() { buffer[fan_offset + i] = f[i] } }
+    }
+    if layer_shadow is .Some(_) {
+        let s = layer_shadow.clone().unwrap_or(Vec.new<u8>())
+        for i in 0..s.len() { if light_offset + i < buffer.len() { buffer[light_offset + i] = s[i] } }
+    }
+    DecodedFrame {
+        index: index
+        id: id
+        buffer: buffer
+        buffer_reused: buffer_reused
+        positions: out_sample.positions
+        strain: out_sample.strain
+        knit: out_sample.knit
+        motion: out_sample.motion
+        contact: contact_bytes
+        joints: out_sample.joints
+        rotations: out_sample.rotations
+        raw: out_sample.raw
+        feet: out_sample.feet
+        layer_key: layer_key
+        layer_shadow: layer_shadow
+        fan: out_fan
+        support_a: support_a
+        support_b: support_b
+        support_mix: support_mix
+        bounds: bounds
+        shading: shading
+        deferred: deferred
+        normal: normal
+        pupil: out_sample.pupil.unwrap_or(0.0)
+        loads: out_sample.loads
+        calf_motion: out_sample.calf_motion
+    }
+}

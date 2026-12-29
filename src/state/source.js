@@ -1,26 +1,26 @@
 import {readRuntime} from '../epic/package-reader.js'
-// Only load a lossless source record if an export can use it. The lighter
-// library snapshots quantize face detail and omit a few archive-only fields.
-import {gunzipSync} from 'fflate'
-import hashes from './sources.json' with {type:'json'}
-const known=new Map(Object.entries(hashes).map(([name,id])=>[id,name]))
-export const originalName=(id,kind)=>{
-  const name=known.get(id)
-  return name?.endsWith('.'+kind)?name.slice(0,-kind.length-1):null
-}
+import records from './sources.json' with {type:'json'}
+import {engine,request,withBytes,withText,receive} from '../blood.js'
+import {response,view,decoder} from './transfer.js'
+
+// Source files are optional. Only read one after the preset and kind are
+// resolved against the installed revision index.
+const hashes=Object.entries(records).map(([file,digest])=>({file,digest}))
+export const originalName=(id,kind)=>typeof id==='string'&&typeof kind==='string'
+  ?request('state.name',{hashes,id,kind}):null
+
 export async function fingerprint(data){
-  const hash=new Uint8Array(await crypto.subtle.digest('SHA-256',data))
-  return Array.from(hash,v=>v.toString(16).padStart(2,'0')).join('')
+  return withBytes(view(data),(ptr,len)=>receive(64,
+    (out,n)=>engine.humanoit_state_fingerprint(ptr,len,out,n),
+    digest=>decoder.decode(digest),()=>Error('Invalid fingerprint response.')))
 }
 export async function originalBytes(preset,type){
-  if(!preset?.startsWith('ue:'))return null
-  const file=preset.slice(3)+'.'+type
-  if(!Object.hasOwn(hashes,file))return null
-  const key='presets/states/'+file+'.gz'
-  const raw=await readRuntime(key)
-  // Vite serves .gz with Content-Encoding. Some static hosts and the
-  // local verification tools serve the compressed bytes verbatim.
-  const bytes=raw[0]===31&&raw[1]===139?gunzipSync(raw):raw
-  if(await fingerprint(bytes)!==hashes[file])throw Error('Incorrect Creator state revision · '+file)
-  return bytes
+  if(typeof preset!=='string'||typeof type!=='string')return null
+  const target=request('state.target',{hashes,preset,kind:type})
+  if(!target)return null
+  const raw=await readRuntime(target.key)
+  return withText(target.file,(fp,fl)=>withText(target.digest,(dp,dl)=>withBytes(raw,(rp,rl)=>
+    receive(Math.max(1024,raw.length+64),
+      (out,n)=>engine.humanoit_state_original_bytes(fp,fl,dp,dl,rp,rl,out,n),
+      result=>response(result).slice(),()=>Error('Invalid Creator state.')))))
 }

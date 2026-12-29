@@ -1,3 +1,4 @@
+import {request} from '../blood.js'
 import {validAge,setAge} from '../character/age.js'
 import {checkPipelines,isFillPipeline} from '../studio/preview-pipelines.js'
 import {globalScale} from '../character/global-scale.js'
@@ -47,7 +48,7 @@ import {verifiedQuality} from '../studio/quality.js'
 import {normalizeCloseLights} from '../studio/close-light.js'
 import {readViewpoint} from '../studio/view.js'
 import {validateGroom,retiredCut} from '../hair-studio/curves.js'
-import {project,names,faceSettings,lookFor,presetsFor} from './models.js'
+import {project,faceSettings} from './models.js'
 import {donorsFor,knownEngine,savedEngine} from './studio-presets.js'
 import {poses as momentumPoses} from '../body/parameters.js'
 import {presets,poses} from '../epic/index.js'
@@ -56,22 +57,23 @@ import {legacyDetail} from '../survey/legacy.js'
 import {validateSections} from '../survey/sections.js'
 import {mergeSections} from './section-editor.js'
 import {clamp,slug} from './ui.js'
-import {unzipSync,zipSync,strToU8,strFromU8} from 'fflate'
+import {strToU8,strFromU8} from 'fflate'
+import {packProject,unpackProject} from '../platform/project-archive.js'
 
 const current='forma.current.v4'
 const json=key=>{try{return JSON.parse(localStorage.getItem(key))}catch{return null}}
-const forbidden=new Set(['prototype','__proto__','constructor'])
 function plain(x){return x!=null&&typeof x==='object'&&!Array.isArray(x)}
-function safe(v,level=0,rigEntry=false){
-  if(level>18)throw Error('Project nesting is too deep')
-  if(Array.isArray(v))return v.map(t=>safe(t,level+1))
-  if(plain(v))return Object.fromEntries(Object.entries(v).filter(([k])=>!forbidden.has(k)).map(([k,x])=>
-    [k,rigEntry&&k==='bytes'&&Number.isSafeInteger(x)&&x>0&&x<=100e6?x:safe(x,level+1,level===1&&rigSlots.includes(k))]))
-  if(typeof v==='string'&&v.length>2048)throw Error('Unexpected data in project')
-  if(typeof v==='number'&&(!Number.isFinite(v)||Math.abs(v)>1e7))throw Error('Invalid project value')
-  return v
+// JSON.stringify normally turns non-finite numbers into null. Keep an
+// out-of-range value so Blood can reject it at its original property path.
+function finiteNumber(_key,value){
+  return typeof value==='number'&&!Number.isFinite(value)?Number.MAX_VALUE:value
 }
-const okKey=k=>typeof k==='string'&&/^ue:[a-zA-Z0-9_-]+$/.test(k)
+function safe(value){
+  const {source,error}=request('editor.ordinary',value,finiteNumber)
+  if(error)throw Error(error)
+  return source
+}
+const okKey=k=>typeof k==='string'&&request('editor.native_preset',k)
 const core=['targets','detail','look','angles','head','digits','ranges','blend','material','attachments']
 export function nativeProject(entry,previous){
   const s=project('neutral')
@@ -79,9 +81,7 @@ export function nativeProject(entry,previous){
   s.prior=Array.from(entry.prior);s.sourceRaw=Array.from(entry.raw)
   s.pose=previous?.pose&&Object.hasOwn(poses,previous.pose)?previous.pose:'a'
   s.head.preset=entry.faceId||'neutral'
-  const f=(entry.values[28]||0)>0
-  s.look={...lookFor('neutral','epic'),...(f?{skin:'#e3b098',top:'#937782',shorts:'#594652',hairColor:'#61372b'}:
-    {skin:'#ecb99a',top:'#6e747d',shorts:'#41424c',hairColor:'#5f4132'})}
+  Object.assign(s.look,request('editor.imported_look',(entry.values[28]||0)>0))
   if(entry.look)Object.assign(s.look,entry.look)
   const features=namedFeatures(entry.id)
   if(features){
@@ -106,14 +106,8 @@ export function nativeProject(entry,previous){
   if(eyes){s.look.creatorEyes=checkedPair(eyes);s.look.eyeSource='creator'}
   return s
 }
-export function fixedLabel(name){
-  const [frame,height,shape]=name.split('_')
-  return [frame==='f'?'F':'M',{med:'Medium',srt:'Short',tal:'Tall'}[height],{nrw:'Average',unw:'Light',ovw:'Heavy'}[shape]].join(' · ')
-}
-export function labelOf(key){
-  if(key===athleticKey)return 'Athletic'
-  return names[key]||(/^ue:[fm]_/.test(key)?fixedLabel(key.slice(3)):key.replace(/^ue:/,''))
-}
+export const fixedLabel=name=>request('editor.fixed_label',name)
+export const labelOf=key=>request('editor.label',key)
 import {profile as dynamicsProfile} from '../dynamics/engine.js'
 export function normalizeProject(input,library){
   const engine=savedEngine(input)
@@ -141,9 +135,10 @@ export function normalizeProject(input,library){
   const source=safe(ordinary)
   if(offsets!==undefined)source.head.partOffsets={...offsets}
   if(plain(source.look))Object.assign(source.look,maps)
-  const key=engine==='epic'&&source.version===3&&source.preset==='petite'?'asian':source.preset||'neutral'
-  const native=engine==='epic'&&okKey(key)?library?.get(key):null
-  if(!native&&key!=='neutral'&&!presetsFor(engine).includes(key))throw Error('This project references an unavailable preset')
+  if(source.preset&&typeof source.preset!=='string')throw Error('This project references an unavailable preset')
+  const selected=request('editor.select_preset',{engine,preset:source.preset||'',version:source.version===3?3:0})
+  const key=selected.key,native=selected.native?library?.get(key):null
+  if(!native&&!selected.builtIn)throw Error('This project references an unavailable preset')
   const base=native?nativeProject(native):project(key,engine)
   const s={...base}
   if(faceLibrary!=null){
@@ -342,22 +337,12 @@ export function normalizeProject(input,library){
     // Legacy prototypes incorrectly used every preset input as a lock.
     s.targets=Object.fromEntries(Object.entries(s.targets).filter(([k,v])=>presets[key][k]!==v))
   }
-  if(!plain(s.translations)||Object.entries(s.translations).some(([name,v])=>!/^\w{1,80}$/.test(name)||!Array.isArray(v)||v.length!==3||!v.every(x=>Number.isFinite(x)&&Math.abs(x)<=4)))throw Error('The saved pose contains invalid translations')
-  for(const [name,v] of Object.entries(s.angles)){
-    if(engine==='momentum'&&/^\d+$/.test(name)&&Number.isFinite(v))continue
-    if(!Array.isArray(v)||v.length!==3||!v.every(x=>Number.isFinite(x)&&Math.abs(x)<=360))delete s.angles[name]
-  }
-  if(engine==='epic'){
-    for(const layer of s.layers){
-      if(!plain(layer))throw Error('Invalid body blend')
-      if(layer.anchor!=null&&(!Array.isArray(layer.anchor)||layer.anchor.length!==429||!layer.anchor.every(x=>Number.isFinite(x)&&Math.abs(x)<500)))throw Error('Invalid blend origin')
-      if(layer.pins!=null&&(!plain(layer.pins)||Object.entries(layer.pins).some(([id,v])=>!/^([0-9]|[12][0-9])$/.test(id)||[5,22].includes(+id)||!Number.isFinite(v)||Math.abs(v)>1000)))throw Error('Invalid blend pins')
-    }
-    for(const [k,v] of Object.entries(s.targets))if(!/^([0-9]|[12][0-9])$/.test(k)||[5,22].includes(+k)||!Number.isFinite(v)||Math.abs(v)>1000)delete s.targets[k]
-    if(s.poseOffsets!=null&&(!plain(s.poseOffsets)||Object.entries(s.poseOffsets).some(([name,v])=>!/^\w{1,80}$/.test(name)||!Array.isArray(v)||v.length!==6||!v.every((x,i)=>Number.isFinite(x)&&Math.abs(x)<=4&&(i<3||x>-.99)))))throw Error('The saved pose contains invalid joint offsets')
-    for(const [k,length] of [['prior',288],['solved',429],['sourceRaw',429]])if(s[k]!=null&&(!Array.isArray(s[k])||s[k].length!==length||!s[k].every(x=>Number.isFinite(x)&&Math.abs(x)<500)))throw Error('The '+k+' control vector is invalid')
-    s.reference=true
-  }
+  const {angles,translations,layers,targets,poseOffsets,prior,solved,sourceRaw}=s
+  const checked=request('editor.check_controls',{engine,angles,translations,layers,targets,poseOffsets,prior,solved,sourceRaw})
+  if(checked.error)throw Error(checked.error)
+  for(const key of checked.angles)delete s.angles[key]
+  for(const key of checked.targets)delete s.targets[key]
+  if(engine==='epic')s.reference=true
   s.ranges={...defaultRanges,...s.ranges}
   if('creatorFit' in s.ranges)s.ranges.creatorFit=s.ranges.creatorFit===true
   s.ranges.multiplier=clamp(+s.ranges.multiplier||2.5,1,5)
@@ -579,17 +564,15 @@ export const removeLipPreset=id=>tx('assets','readwrite',t=>t.delete('lip:'+id))
 
 // Keep the ordinary JSON budget even for files with a personalized surface.
 // The extra space only covers the fixed-size base64 chart and its key.
-const projectBudget=2e6,lipBudget=700000
 function projectLimit(doc){
   const chart=doc?.look?.lipMap
-  const extra=typeof chart==='string'?Math.min(lipBudget,chart.length+32):0
-  return projectBudget+extra
+  return request('editor.document_limit',typeof chart==='string'?chart.length:null)
 }
 function checkProjectSize(doc,length){
   if(length>projectLimit(doc))throw Error('This archive exceeds the local project budget')
 }
 function readDocument(bytes){
-  if(bytes.byteLength>projectBudget+lipBudget)throw Error('Choose a valid Humanoit file')
+  if(bytes.byteLength>request('editor.max_document'))throw Error('Choose a valid Humanoit file')
   const doc=JSON.parse(strFromU8(bytes))
   savedEngine(doc)
   checkProjectSize(doc,bytes.byteLength)
@@ -653,7 +636,7 @@ export async function bundle(s,thumbnail){
     const {includeMigration}=await import('../character/project-migration.js')
     await includeMigration(s,files)
   }
-  if(typeof Worker==='undefined')return zipSync(files,{level:1})
+  if(typeof Worker==='undefined')return packProject(files)
   const worker=new Worker(new URL('./project-zip-worker.js',import.meta.url),{type:'module'})
   try{
     return await new Promise((resolve,reject)=>{
@@ -679,15 +662,7 @@ async function prepareOlderProject(state,files,changed){
 export async function readProject(bytes,library,{referencesOnly=false,faceOnly=false}={}){
   if(bytes.byteLength>256e6)throw Error('The project is too large to load in this browser')
   if(bytes[0]===80&&bytes[1]===75){
-    let total=0
-    const files=unzipSync(bytes,{filter:f=>{
-      if(f.name!=='project.json'&&(faceOnly||!['faces.json','lips.json','wardrobe.json'].includes(f.name)&&!/^assets\/[a-f0-9]{64}$/.test(f.name)))return false
-      total+=f.originalSize
-      if(f.name==='lips.json'&&f.originalSize>lipLibraryBudget)throw Error('The lip preset library exceeds the project budget.')
-      if(total>350e6||f.name==='faces.json'&&f.originalSize>48e6||f.name==='wardrobe.json'&&f.originalSize>wardrobeBudget||f.name==='project.json'&&f.originalSize>projectBudget+lipBudget)throw Error('This archive exceeds the local project budget')
-      return true
-    }})
-    if(!files['project.json'])throw Error('The ZIP has no Humanoit project')
+    const files=unpackProject(bytes,{faceOnly})
     let doc=readDocument(files['project.json'])
     const previous=doc.preset
     if(faceOnly)return normalizeSavedProject(doc,library,normalizeProject)

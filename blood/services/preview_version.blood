@@ -1,0 +1,249 @@
+// Port of services/preview-version.mjs
+namespace humanoit.services
+
+pub struct VersionHashes {
+    pub hash: str
+    pub body_version: str
+    pub watched: Vec<str>
+}
+
+pub struct DynamicVersion {
+    pub version: str
+    pub body_version: str
+    pub lock_version: str
+    pub cloth_versions: Vec<(str, str)>
+    pub watched: Vec<str>
+}
+
+pub fn inputs_from_metafile(metafile_inputs: Vec<str>) -> Vec<str> {
+    let out = Vec.new<str>()
+    for item in metafile_inputs {
+        out.push(item.clone())
+    }
+    out.push("package-lock.json")
+    out.push("output/blood/humanoit.wasm")
+    out
+}
+
+priv fn private_lookup(private_inputs: Vec<(str, str)>, file: str) -> Option<str> {
+    let found: Option<str> = .None
+    for pair in private_inputs {
+        if pair.0 == file {
+            found = .Some(pair.1.clone())
+        }
+    }
+    found
+}
+
+priv fn resolve_preview_path(root: str, file: str) -> str {
+    humanoit.locations.resolve_lexical(std.path.host_flavor(), root, file)
+}
+
+priv fn cloth_bake_files() -> Vec<str> {
+    let out = Vec.new<str>()
+    for name in ["setup.sh", "garment.py", "garment_portable.py", "garment_cuda.py",
+        "solve.py", "knit_motion.py", "pullover.py", "apple_optimizer.py",
+        "fold.py", "body.py", "body.cpp"] {
+        out.push("scripts/cloth-bake/${name}")
+    }
+    out
+}
+
+priv fn bake_only_files() -> Vec<str> {
+    let out = Vec.new<str>()
+    for name in ["setup.sh", "solve.py", "knit_motion.py", "pullover.py", "apple_optimizer.py",
+        "fold.py", "body.py", "body.cpp"] {
+        out.push("scripts/cloth-bake/$name")
+    }
+    out
+}
+
+priv fn garment_bake_files() -> Vec<str> {
+    let out = Vec.new<str>()
+    for name in ["setup.sh", "garment.py", "garment_portable.py", "garment_cuda.py"] {
+        out.push("scripts/cloth-bake/${name}")
+    }
+    out
+}
+
+/// Hash sorted inputs exactly as versions() does. Missing files listed in
+/// private_inputs hash as the marker "unavailable" and are not watched.
+pub fn versions_core(
+    root: str,
+    files: Vec<str>,
+    private_inputs: Vec<(str, str)>,
+    read: str -> Option<Vec<u8>>,
+) -> VersionHashes fails { ServiceError } {
+    let names = Vec.new<str>()
+    for file in files {
+        names.push(file.clone())
+    }
+    for pair in private_inputs {
+        names.push(pair.0.clone())
+    }
+    names.sort()
+    let hash_input = std.bytes.Bytes.new()
+    let body_input = std.bytes.Bytes.new()
+    let watched = Vec.new<str>()
+    for file in names {
+        let private_path = private_lookup(private_inputs, file)
+        let is_private = private_path.is_some()
+        let path = match private_path {
+            .Some(value) => value,
+            .None => resolve_preview_path(root, file),
+        }
+        let read_result = read(path)
+        let bytes = match read_result {
+            .Some(data) => {
+                watched.push(path)
+                data
+            }
+            .None => {
+                if !is_private {
+                    fail .Message { text: "Missing preview input: $file" }
+                }
+                std.bytes.of_str("unavailable")
+            }
+        }
+        hash_input.push_str(file)
+        hash_input.push_byte(0)
+        hash_input.push_u64(bytes.len())
+        hash_input.push_byte(0)
+        hash_input.push_bytes(bytes)
+        let body_excluded = file.starts_with("src/hair-studio/") ||
+            file == "src/motion/sitting-hair.js" ||
+            file == "src/motion/preview-rest-settings.js"
+        if !body_excluded {
+            body_input.push_str(file)
+            body_input.push_byte(0)
+            body_input.push_u64(bytes.len())
+            body_input.push_byte(0)
+            body_input.push_bytes(bytes)
+        }
+    }
+    let hash_digest = std.crypto.sha256(hash_input.view_of())
+    let body_digest = std.crypto.sha256(body_input.view_of())
+    VersionHashes {
+        hash: std.enc.hex_str(hash_digest),
+        body_version: std.enc.hex_str(body_digest),
+        watched,
+    }
+}
+
+pub fn versions_host(
+    root: str,
+    files: Vec<str>,
+    private_inputs: Vec<(str, str)>,
+) -> VersionHashes needs { std.sys.Fs } fails { ServiceError } {
+    versions_core(root, files, private_inputs, { path => read_preview_file(path) })?
+}
+
+priv fn read_preview_file(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    try {
+        .Some(std.sys.Fs.read(path)?)
+    } catch { std.sys.IoError { .. } => .None }
+}
+
+pub fn preview_table_inputs(root: str, epic_root: str) -> Vec<(str, str)> {
+    let out = Vec.new<(str, str)>()
+    for key in epic_tables() {
+        out.push(("Tables/$key", resolve_table(root, epic_root, "src/$key")))
+    }
+    out
+}
+
+pub fn preview_versions_core(
+    root: str,
+    metafile_inputs: Vec<str>,
+    web: bool,
+    table_paths: Vec<(str, str)>,
+    read: str -> Option<Vec<u8>>,
+) -> VersionHashes fails { ServiceError } {
+    let input_files = inputs_from_metafile(metafile_inputs)
+    let files = Vec.new<str>()
+    for file in input_files {
+        files.push(file.clone())
+    }
+    for file in cloth_bake_files() {
+        files.push(file.clone())
+    }
+    let private_inputs = if web {
+        Vec.new<(str, str)>()
+    } else {
+        table_paths
+    }
+    versions_core(root, files, private_inputs, read)?
+}
+
+pub fn preview_version(
+    root: str,
+    metafile_inputs: Vec<str>,
+    table_paths: Vec<(str, str)>,
+    read: str -> Option<Vec<u8>>,
+) -> str fails { ServiceError } {
+    let result = preview_versions_core(root, metafile_inputs, false, table_paths, read)?
+    result.hash
+}
+
+pub fn cloth_versions(
+    root: str,
+    read: str -> Option<Vec<u8>>,
+) -> Vec<(str, str)> fails { ServiceError } {
+    let out = Vec.new<(str, str)>()
+    let garment = versions_core(root, garment_bake_files(), [], read)?
+    out.push(("/api/clothing/nedo/garment", garment.hash))
+    let bake = versions_core(root, bake_only_files(), [], read)?
+    out.push(("/api/clothing/bake", bake.hash))
+    out
+}
+
+pub fn preview_plugin_id() -> str {
+    "virtual:dynamic-version"
+}
+
+pub fn preview_plugin_resolve_id(source: str) -> Option<str> {
+    if source != preview_plugin_id() { return .None }
+    let nul = std.text.from_scalar(0)
+    .Some("$nul$source")
+}
+
+pub fn preview_plugin_load_core(
+    root: str,
+    web: bool,
+    section_metafile_inputs: Vec<str>,
+    lock_metafile_inputs: Vec<str>,
+    table_paths: Vec<(str, str)>,
+    read: str -> Option<Vec<u8>>,
+) -> DynamicVersion fails { ServiceError } {
+    let preview = preview_versions_core(root, section_metafile_inputs, web, table_paths, read)?
+    let lock = versions_core(root, inputs_from_metafile(lock_metafile_inputs), [], read)?
+    let cloth = cloth_versions(root, read)?
+    let watched = Vec.new<str>()
+    for path in preview.watched {
+        watched.push(path.clone())
+    }
+    for path in lock.watched {
+        watched.push(path.clone())
+    }
+    DynamicVersion {
+        version: preview.hash,
+        body_version: preview.body_version,
+        lock_version: lock.hash,
+        cloth_versions: cloth,
+        watched,
+    }
+}
+
+pub fn preview_plugin_module(version: DynamicVersion) -> str {
+    let cloth = "{"
+    let first = true
+    for pair in version.cloth_versions {
+        if !first { cloth.push(",") }
+        first = false
+        cloth.push(json_quote(pair.0))
+        cloth.push(":")
+        cloth.push(json_quote(pair.1))
+    }
+    cloth.push("}")
+    "export default ${json_quote(version.version)}\nexport const bodyVersion=${json_quote(version.body_version)}\nexport const lockVersion=${json_quote(version.lock_version)}\nexport const clothVersions=$cloth"
+}

@@ -1,0 +1,101 @@
+// Port of src/skin/body-variation.js
+//
+// A solid, repeating material sampled in bind space. Three channels are
+// separable cubic B-spline filtered 46^3 grids stored as 8x6 tiles of 48 px
+// slices (2 px gutter) inside the 384 px dermis map.
+namespace humanoit.skin
+
+pub const BODY_MAP_SIZE: u64 = 384
+pub const BODY_MAP_TILES: u64 = 8
+pub const BODY_MAP_PITCH: u64 = 48
+pub const BODY_MAP_N: u64 = 46
+pub const BODY_MAP_VOXELS: u64 = 46 * 46 * 46
+
+priv fn lcg_next(mut seed: u64) -> f64 {
+    seed = (seed * 1664525 + 1013904223) % 4294967296
+    seed.to_f64() / 4294967296.0
+}
+
+pub fn body_patch_map_into(mut out: [u8]) {
+    for i in 0..out.len() { out[i] = 0 }
+    let tiles = BODY_MAP_TILES
+    let pitch = BODY_MAP_PITCH
+    let n = BODY_MAP_N
+    let map_size = BODY_MAP_SIZE
+    let voxels = BODY_MAP_VOXELS
+    let seed: u64 = 152023
+    let a = Vec.filled<f32>(voxels, 0.0)
+    let b = Vec.filled<f32>(voxels, 0.0)
+    for channel in 0..3u64 {
+        for i in 0..voxels {
+            a[i] = (lcg_next(mut seed) - 0.5).to_f32()
+        }
+        for stride in [1u64, n, n * n] {
+            for i in 0..voxels {
+                let k = (i / stride) % n
+                let lo = if k != 0 { i - stride } else { i + (n - 1) * stride }
+                let hi = if k < n - 1 { i + stride } else { i - (n - 1) * stride }
+                let sum = a[lo].to_f64() + 4.0 * a[i].to_f64() + a[hi].to_f64()
+                b[i] = (sum / 6.0).to_f32()
+            }
+            let c = b
+            b = a
+            a = c
+        }
+        for z in 0..n {
+            for j in 0..pitch {
+                for i in 0..pitch {
+                    let k = (z % tiles) * pitch + i + ((z / tiles) * pitch + j) * map_size
+                    let x = (i + n - 1) % n
+                    let y = (j + n - 1) % n
+                    let sample = a[(z * n + y) * n + x].to_f64()
+                    let encoded = 128.0 + 125.0 * (sample * 3.6).tanh()
+                    out[4 * k + channel] = (encoded + 0.5).floor().to_u8()
+                }
+            }
+        }
+    }
+}
+
+pub fn body_patch_map() -> Vec<u8> {
+    let bytes = Vec.filled<u8>(BODY_MAP_SIZE * BODY_MAP_SIZE * 4, 0)
+    body_patch_map_into(mut bytes)
+    bytes
+}
+
+pub fn body_patch_glsl() -> str {
+    let text = """
+uniform vec4 skinPatches;
+vec3 patchSlice(vec2 xy,float z){
+  vec2 tile=vec2(mod(z,8.),floor(z/8.));
+  vec2 uv=(tile*48.+1.5+xy)/384.;
+  return textureLod(dermis,vec3(uv,2.),0.).rgb;
+}
+vec3 patchVolume(vec3 p){
+  vec3 coord=mod(p,46.);
+  float z=floor(coord.z);
+  vec3 v=mix(patchSlice(coord.xy,z),patchSlice(coord.xy,mod(z+1.,46.)),fract(coord.z));
+  return (v-128./255.)*6.6;
+}
+vec3 bodyVariation(vec3 p){
+  // Avoid facial and neck skin. Keep the pattern on the same tissue
+  // as it bends, irrespective of projection, seams or library tile size.
+  float weight=1.-smoothstep(1.285,1.425,p.y);
+  if(max(skinPatches.x,skinPatches.y)<=0.)return vec3(1.);
+  vec3 q=p*skinPatches.z+vec3(.764,1.327,1.891)*skinPatches.w;
+  float px=max(length(dFdx(q)),length(dFdy(q)));
+  if(weight<=0.)return vec3(1.);
+  // Rotate and decorrelate each octave. Fade it as its spacing drops
+  // below a pixel, without lowering the contrast of larger patches.
+  vec3 broad=patchVolume(q)*(.66*(1.-smoothstep(.45,1.6,px)));
+  vec3 mid=patchVolume(2.61*q.zxy+16.77)*(.62*(1.-smoothstep(.17,.61,px)));
+  vec3 fine=patchVolume(5.93*q.yzx+8.19)*(.44*(1.-smoothstep(.076,.27,px)));
+  vec3 field=broad+mid.gbr+fine.brg;
+  float pigment=clamp(field.r+.18*(field.b*field.b-.75),-2.8,2.8)*skinPatches.x;
+  float flush=clamp(field.g+.22*field.g*field.b,-2.8,2.8)*skinPatches.y;
+  return exp(-weight*(pigment*vec3(.082,.105,.124)+flush*vec3(-.018,.049,.033)));
+}
+"""
+
+    "\n${text}\n"
+}

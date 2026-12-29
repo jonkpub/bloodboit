@@ -1,0 +1,129 @@
+// Port of src/head/landmark-support.js
+namespace humanoit.head
+
+@derive(Copy)
+pub struct LandmarkSample {
+    pub vertex: u64
+    pub weight: f64
+}
+
+priv struct SupportRing {
+    vertex: u64
+    neighbors: Vec<u64>
+}
+
+priv fn ring_contains(values: [u64], value: u64) -> bool {
+    for v in values {
+        if v == value {
+            return true
+        }
+    }
+    false
+}
+
+priv fn support_distance(native: [f64], v: u64, u: u64) -> f64 {
+    let i = 3 * v
+    let j = 3 * u
+    hypot3(native[i] - native[j], native[i + 1] - native[j + 1], native[i + 2] - native[j + 2])
+}
+
+/// marker_vertices are the vertex ids stored under db.markers, in object
+/// order. native is the fitted template in centimetres (or metres for a scan).
+pub fn landmark_supports(
+    marker_vertices: [u64],
+    native: [f64],
+    relief_row: [u32],
+    relief_index: [u32],
+    landmark_quads: Option<[u32]>,
+    mirror: MirrorSource,
+) -> Map<u64, Vec<LandmarkSample>> fails { Error } {
+    let rings: Vec<SupportRing> = []
+    let lookup = Map.new<u64, u64>()
+    for v in marker_vertices {
+        if lookup.lookup(v) is .None {
+            lookup.insert(v, rings.len())
+            rings.push(SupportRing { vertex: v, neighbors: [] })
+        }
+    }
+    if landmark_quads is .Some(q) {
+        let i: u64 = 0
+        while i + 3 < q.len() {
+            for j in 0..4 {
+                let v = q[i + j].to_u64()
+                if lookup.lookup(v) is .Some(slot) {
+                    let next = q[i + (j + 1) % 4].to_u64()
+                    let prev = q[i + (j + 3) % 4].to_u64()
+                    if !ring_contains(rings[slot].neighbors, next) {
+                        rings[slot].neighbors.push(next)
+                    }
+                    if !ring_contains(rings[slot].neighbors, prev) {
+                        rings[slot].neighbors.push(prev)
+                    }
+                }
+            }
+            i += 4
+        }
+    }
+    let result = Map.new<u64, Vec<LandmarkSample>>()
+    for ri in 0..rings.len() {
+        let v = rings[ri].vertex
+        let ids: Vec<u64> = if landmark_quads is .Some(_) {
+            let sorted = rings[ri].neighbors.clone()
+            sorted.sort()
+            sorted
+        } else {
+            let start = relief_row[v].to_u64()
+            let end = relief_row[v + 1].to_u64()
+            let total = relief_index.len()
+            let from = if start < total { start } else { total }
+            let to = if end < total { end } else { total }
+            let list: Vec<u64> = []
+            if to > from {
+                for k in from..to {
+                    list.push(relief_index[k].to_u64())
+                }
+            }
+            list
+        }
+        let m = mirror_vertex(mirror, v)
+        let ring: Vec<LandmarkSample> = []
+        let sum: f64 = 0.0
+        for u in ids {
+            let mu = mirror_vertex(mirror, u)
+            let d: f64 = if m is .Some(mv) && mu is .Some(mu_v) {
+                support_distance(native, v, u) + support_distance(native, mv, mu_v)
+            } else {
+                std.f64.NAN
+            }
+            if d > 0.0 {
+                let weight = 1.0 / d
+                ring.push(LandmarkSample { vertex: u, weight })
+                sum += weight
+            }
+        }
+        if ring.len() == 0 || !sum.is_finite() {
+            fail Error { message: "Invalid facial landmark support" }
+        }
+        let scale = (1.0 / 65536.0) / sum
+        for sample in mut ring {
+            sample.weight *= scale
+        }
+        result.insert(v, ring)
+    }
+    result
+}
+
+pub fn landmark_position(positions: [f64], vertex: u64, support: [LandmarkSample]) -> Vec3 {
+    let i = 3 * vertex
+    let x = positions[i]
+    let y = positions[i + 1]
+    let z = positions[i + 2]
+    let target = Vec3.new(x, y, z)
+    for sample in support {
+        let j = 3 * sample.vertex
+        target.x += sample.weight * (positions[j] - x)
+        target.y += sample.weight * (positions[j + 1] - y)
+        target.z += sample.weight * (positions[j + 2] - z)
+    }
+    target
+}

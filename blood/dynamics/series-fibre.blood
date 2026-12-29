@@ -1,0 +1,217 @@
+// Port of src/dynamics/series-fibre.js
+namespace humanoit.dynamics
+
+const packing: f64 = 0.004
+const core: f64 = 0.15
+const passive_scale: f64 = 1.0 / (4.0f64.exp() - 1.0)
+
+pub struct FibreUnit {
+    pub name: str
+    pub l0: f64
+    pub width: f64
+    pub tendon: f64
+    pub max: f64
+}
+
+
+@derive(Copy)
+pub struct FibrePath {
+    pub projection: f64
+    pub arm: f64
+    pub knee_arm: f64
+}
+
+pub struct FibreResult {
+    pub name: str
+    pub activation: f64
+    pub force: f64
+    pub active: f64
+    pub passive: f64
+    pub fibre: f64
+    pub ratio: f64
+    pub velocity: f64
+    pub slack: f64
+    pub strain: f64
+    pub extension: f64
+    pub energy: f64
+    pub moment: f64
+    pub knee_moment: f64
+    pub arm: f64
+    pub error: f64
+}
+
+priv fn clamp(v: f64, lo: f64, hi: f64) -> f64 {
+    let a = if v < lo { lo } else { v }
+    if a > hi { hi } else { a }
+}
+
+/// Unilateral Hill equilibrium along a projected path. Lengths are in
+/// optimal fibre lengths; dt>0 enables shortening-rate damping and history.
+pub fn equilibrium(
+    u: FibreUnit,
+    path: FibrePath,
+    activation: f64,
+    previous_fibre: f64,
+    dt: f64
+) -> FibreResult {
+    let w = u.width / u.l0
+    let p = path.projection / u.l0
+    let s = 0.049 * u.tendon / u.l0
+    let span = (0.36 - w * w).sqrt()
+    let gap0 = span - p
+    let gap = if gap0 > 0.0 { gap0 } else { 0.0 }
+    let free = span - 0.28 * span * gap / (gap + 0.28 * span)
+    let before = if dt != 0.0 { previous_fibre / u.l0 } else { 0.0 }
+    let rate = if dt != 0.0 { 1.0 / (10.0 * dt) } else { 0.0 }
+    let lag0 = before - 10.0 * dt
+    let lag = if lag0 < 0.0 { 0.0 } else if lag0 > 1.0 { 1.0 } else { lag0 }
+    let core2 = core * core
+    let lag2w = lag * lag - w * w
+    let lower = (if core2 > lag2w { core2 } else { lag2w }).sqrt()
+
+    let mut_lo2 = lower
+    let hi0 = if free > p { free } else { p }
+    let mut_hi2 = if mut_lo2 > hi0 { mut_lo2 } else { hi0 }
+    let mut_y = mut_hi2
+    let mut_r: f64 = 0.0
+    let mut_cos: f64 = 0.0
+    let mut_passive: f64 = 0.0
+    let mut_tension: f64 = 0.0
+    let mut_error: f64 = 0.0
+    let mut_active: f64 = 0.0
+
+    let mut_j: u64 = 0
+    while mut_j < 48 {
+        let r = (w * w + mut_y * mut_y).sqrt()
+        let cos = mut_y / r
+        let speed = (r - before) * rate
+        let deficit = (r - 1.0) / 0.47
+        let fv0 = if speed < 0.0 {
+            let num0 = 1.0 + speed
+            let num = if num0 > 0.0 { num0 } else { 0.0 }
+            num / (1.0 - 3.0 * speed)
+        } else {
+            1.0 + 0.5 * speed / (0.1 + speed)
+        }
+        let fl = (-deficit * deficit).exp()
+        let active = activation * fl * fv0
+        let passive = if r <= 1.0 {
+            0.0
+        } else {
+            let rf = (r - 1.0) / 0.6
+            let capped = if rf < 1.0 { rf } else { 1.0 }
+            ((4.0 * capped).exp() - 1.0) * passive_scale
+        }
+        let t0 = p - mut_y
+        let t = if t0 > 0.0 { t0 / s } else { 0.0 }
+        let k = 2.0 * t / s
+        let c = if mut_y < free { (free - mut_y) / (mut_y - core) } else { 0.0 }
+        let tension = t * t
+        let pull = (active + passive) * cos
+        let resistance = tension + packing * c * c
+        let error = pull - resistance
+        mut_r = r
+        mut_cos = cos
+        mut_passive = passive
+        mut_tension = tension
+        mut_error = error
+        mut_active = active
+
+        if error.abs() < 1e-10 || mut_j == 47 || mut_hi2 - mut_lo2 < 1e-13 {
+            break
+        }
+        let dv = if speed < 0.0 {
+            if speed <= -1.0 {
+                0.0
+            } else {
+                let d = 1.0 - 3.0 * speed
+                4.0 / (d * d)
+            }
+        } else {
+            let d = 0.1 + speed
+            0.05 / (d * d)
+        }
+        let dp = if r <= 1.0 || r >= 1.6 {
+            0.0
+        } else {
+            (passive + passive_scale) * 4.0 / 0.6
+        }
+        let da = activation * fl * dv * rate - 2.0 * active * deficit / 0.47
+        let slope = (da + dp) * cos * cos + (active + passive) * w * w / (r * r * r)
+        let brace = if c != 0.0 {
+            2.0 * packing * c * (1.0 + c) / (mut_y - core)
+        } else {
+            0.0
+        }
+        if error > 0.0 {
+            mut_hi2 = mut_y
+        } else {
+            mut_lo2 = mut_y
+        }
+        let a = pull.sqrt()
+        let b = resistance.sqrt()
+        let term_a = if a != 0.0 { slope / (2.0 * a) } else { 0.0 }
+        let term_b = if b != 0.0 {
+            (k + brace) / (2.0 * b)
+        } else if mut_y >= p {
+            1.0 / s
+        } else {
+            0.0
+        }
+        let derivative = term_a + term_b
+        let next = mut_y - (a - b) / derivative
+        mut_y = if mut_j < 11 && next > mut_lo2 && next < mut_hi2 {
+            next
+        } else {
+            (mut_lo2 + mut_hi2) * 0.5
+        }
+        mut_j += 1
+    }
+
+    let force = u.max * mut_tension
+    let extension = s * u.l0 * mut_tension.sqrt()
+    let fibre = mut_r * u.l0
+    let c_out = if mut_y < free { (free - mut_y) / (mut_y - core) } else { 0.0 }
+    let active_out0 = mut_active * mut_cos - packing * c_out * c_out
+    let active_out = u.max * (if active_out0 > 0.0 { active_out0 } else { 0.0 })
+    let elastic = mut_passive * u.max * mut_cos
+    let velocity = if dt != 0.0 { (fibre - previous_fibre) / dt } else { 0.0 }
+    let slack0 = mut_y - p
+    let slack = (if slack0 > 0.0 { slack0 } else { 0.0 }) * u.l0
+    FibreResult {
+        name: u.name.clone(),
+        activation,
+        force,
+        active: active_out,
+        passive: elastic,
+        fibre,
+        ratio: mut_r,
+        velocity,
+        slack,
+        strain: extension / u.tendon,
+        extension,
+        energy: force * extension / 3.0,
+        moment: path.arm * force,
+        knee_moment: path.knee_arm * force,
+        arm: path.arm,
+        error: u.max * mut_error.abs(),
+    }
+}
+
+/// Available capacity matters only near release. Avoid a second equilibrium
+/// on ordinary taut paths.
+pub fn availability(
+    u: FibreUnit,
+    path: FibrePath,
+    activation: f64,
+    previous_fibre: f64,
+    dt: f64
+) -> f64 {
+    if u.max <= 0.0 || path.projection <= core * u.l0 {
+        return 0.0
+    }
+    if path.projection >= 0.65 * u.l0 {
+        return 1.0
+    }
+    equilibrium(u, path, activation, previous_fibre, dt).force / u.max
+}

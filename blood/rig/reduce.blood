@@ -1,0 +1,470 @@
+// Port of src/rig/reduce.js
+namespace humanoit.rig
+
+pub const WEIGHT_LIMIT: u64 = 24
+
+@derive(Copy)
+pub struct Influence {
+    pub bone: u64
+    pub weight: f64
+}
+
+@derive(Copy)
+pub struct ReduceOptions {
+    pub lambda: f64
+    pub fit: f64
+}
+
+pub fn ReduceOptions.default() -> ReduceOptions {
+    ReduceOptions { lambda: 1.0, fit: 0.85 }
+}
+
+pub struct ReduceMesh {
+    pub positions: Vec<f32>
+    pub teeth: Vec<f32>
+    pub eye_left: Vec<f32>
+    pub eye_right: Vec<f32>
+    pub lashes: Vec<f32>
+}
+
+pub struct ReduceSpace {
+    pub root: Mat4
+    pub model: Mat4
+    pub face_end: u64
+}
+
+pub struct ReduceInput {
+    pub body_bone_count: u64
+    pub bone_count: u64
+    pub bone_inverses: Vec<Mat4>
+    pub mesh: ReduceMesh
+    pub space: ReduceSpace
+    pub raw_controls: Vec<str>
+    pub entries: Vec<PoseEntry>
+    pub full: Vec<Vec<Influence>>
+    pub top: Vec<Vec<Influence>>
+    pub capture_reference: bool
+}
+
+pub struct ReduceResult {
+    pub changed: u64
+    pub omitted: u64
+    pub top: Vec<Vec<Influence>>
+    pub reference: Option<Vec<f32>>
+    pub reference_count: u64
+}
+
+pub trait ReduceMetric {
+    fn mix_row(mut m: Self, idx: u64, full: [Influence]) -> Vec<Influence>;
+    fn add_row(mut m: Self, idx: u64, all: [Influence], n: u64, mut g: [f64], factor: f64);
+}
+
+@derive(Copy)
+pub struct NoMetric {}
+
+impl ReduceMetric for NoMetric {
+    fn mix_row(mut m: Self, idx: u64, full: [Influence]) -> Vec<Influence> { full.to_vec() }
+    fn add_row(mut m: Self, idx: u64, all: [Influence], n: u64, mut g: [f64], factor: f64) {}
+}
+
+pub fn compact_rows(rows: [f64], n: u64, length: u64, mut used: [u8], mut index: [i32], mut packed: [f64]) -> u64 {
+    for k in 0..length { used[k] = 0 }
+    for a in 0..n {
+        let o = a * length
+        for k in 0..length {
+            if rows[o + k] != 0.0 { used[k] = 1 }
+        }
+    }
+    let m: u64 = 0
+    for k in 0..length {
+        if used[k] != 0 {
+            index[m] = k.to_i32()
+            m += 1
+        }
+    }
+    for a in 0..n {
+        let o = a * length
+        let q = a * m
+        for t in 0..m {
+            packed[q + t] = rows[o + index[t].to_u64()]
+        }
+    }
+    m
+}
+
+pub fn best_four_into(G: [f64], n: u64, mut w: [f64]) {
+    for i in 0..w.len() { w[i] = 0.0 }
+    if n == 0 { return }
+    let size = if n > WEIGHT_LIMIT { n } else { WEIGHT_LIMIT }
+    let P = Vec.filled<f64>(size, 0.0)
+    let F = Vec.filled<f64>(size, 0.0)
+    let C = Vec.filled<f64>(size, 0.0)
+    let H = Vec.filled<f64>(size, 0.0)
+    let S = Vec.filled<f64>(size, 0.0)
+    let E = Vec.filled<f64>(size * size, 0.0)
+    let best: f64 = 1.0 / 0.0
+    let mut_best = best
+    let x: f64 = 0.0
+    let y: f64 = 0.0
+    let z: f64 = 0.0
+    let t: f64 = 0.0
+    let I: i64 = -1
+    let J: i64 = -1
+    let K: i64 = -1
+    let L: i64 = -1
+    for i in 0..n {
+        let a = i * n
+        let r = G[a + i]
+        if r < mut_best {
+            mut_best = r
+            x = 1.0
+            y = 0.0
+            z = 0.0
+            t = 0.0
+            I = i.to_i64()
+            J = -1
+            K = -1
+            L = -1
+        }
+        let l = i + 1
+        while l < n {
+            P[l] = r - G[a + l]
+            F[l] = G[l * n + l] - r + 2.0 * P[l]
+            l += 1
+        }
+        let k = i + 1
+        while k < n {
+            let c = k * n
+            let v = P[k]
+            let l2 = k + 1
+            while l2 < n {
+                E[c + l2] = G[c + l2] - r + v + P[l2]
+                l2 += 1
+            }
+            k += 1
+        }
+        let j = i + 1
+        while j < n {
+            let b = j * n
+            let u = P[j]
+            let A = F[j]
+            if A > 1e-15 {
+                let f = u / A
+                let e = r - u * f
+                if f > 0.0 && f < 1.0 && e < mut_best {
+                    mut_best = e
+                    x = 1.0 - f
+                    y = f
+                    z = 0.0
+                    t = 0.0
+                    I = i.to_i64()
+                    J = j.to_i64()
+                    K = -1
+                    L = -1
+                }
+                let l3 = j + 1
+                while l3 < n {
+                    let q = G[b + l3] - r + u + P[l3]
+                    let h = q / A
+                    C[l3] = q
+                    H[l3] = h
+                    S[l3] = F[l3] - q * h
+                    l3 += 1
+                }
+                let k2 = j + 1
+                while k2 < n {
+                    let c2 = k2 * n
+                    let v2 = P[k2]
+                    let B = C[k2]
+                    let d = H[k2]
+                    let Q = F[k2] - B * d
+                    if Q > 1e-15 {
+                        let s = v2 - B * f
+                        let h2 = s / Q
+                        let g = f - d * h2
+                        let beta = e - s * h2
+                        if g > 0.0 && h2 > 0.0 && g + h2 < 1.0 && beta < mut_best {
+                            mut_best = beta
+                            x = 1.0 - g - h2
+                            y = g
+                            z = h2
+                            t = 0.0
+                            I = i.to_i64()
+                            J = j.to_i64()
+                            K = k2.to_i64()
+                            L = -1
+                        }
+                        let l4 = k2 + 1
+                        while l4 < n {
+                            let Ekl = E[c2 + l4]
+                            let Hl = H[l4]
+                            let U = Ekl - Hl * B
+                            let V = U / Q
+                            let W = S[l4] - U * V
+                            if W > 1e-15 {
+                                let R = P[l4] - C[l4] * g - Ekl * h2
+                                let T = R / W
+                                if T > 0.0 && T < 1.0 {
+                                    let Z = h2 - V * T
+                                    let Y = g + (d * V - Hl) * T
+                                    let X = 1.0 - T - Z - Y
+                                    if X > 0.0 && Y > 0.0 && Z > 0.0 {
+                                        let err = beta - R * T
+                                        if err < mut_best {
+                                            mut_best = err
+                                            x = X
+                                            y = Y
+                                            z = Z
+                                            t = T
+                                            I = i.to_i64()
+                                            J = j.to_i64()
+                                            K = k2.to_i64()
+                                            L = l4.to_i64()
+                                        }
+                                    }
+                                }
+                            }
+                            l4 += 1
+                        }
+                    }
+                    k2 += 1
+                }
+            }
+            j += 1
+        }
+    }
+    if I >= 0 && I.to_u64() < w.len() { w[I.to_u64()] = x }
+    if J >= 0 && J.to_u64() < w.len() { w[J.to_u64()] = y }
+    if K >= 0 && K.to_u64() < w.len() { w[K.to_u64()] = z }
+    if L >= 0 && L.to_u64() < w.len() { w[L.to_u64()] = t }
+}
+
+pub fn best_four(G: [f64], n: u64) -> Vec<f64> {
+    let size = if n > WEIGHT_LIMIT { n } else { WEIGHT_LIMIT }
+    let w = Vec.filled<f64>(size, 0.0)
+    best_four_into(G, n, mut w)
+    w
+}
+
+pub fn build_vertices(mesh: ReduceMesh, space: ReduceSpace) -> Vec<f32> {
+    let out = Vec.filled<f32>(VERTICES * 3, 0.0)
+    let main_len = if mesh.positions.len() < HEAD * 3 { mesh.positions.len() } else { HEAD * 3 }
+    for i in 0..main_len { out[i] = mesh.positions[i] }
+    copy_transformed(mut out, mesh.teeth, HEAD, space.model)
+    copy_transformed(mut out, mesh.eye_left, LEFT, space.model)
+    copy_transformed(mut out, mesh.eye_right, RIGHT, space.model)
+    copy_transformed(mut out, mesh.lashes, LIDS, space.model)
+    out
+}
+
+priv fn copy_transformed(mut out: [f32], src: [f32], offset: u64, model: Mat4) {
+    let i: u64 = 0
+    while i < src.len() {
+        let p = mat4_apply(model, v3(src[i].to_f64(), src[i + 1].to_f64(), src[i + 2].to_f64()))
+        let at = 3 * offset + i
+        out[at] = p.x.to_f32()
+        out[at + 1] = p.y.to_f32()
+        out[at + 2] = p.z.to_f32()
+        i += 3
+    }
+}
+
+priv fn fill_pred(mut pred: [f64]) {
+    for k in 0..pred.len() { pred[k] = 0.0 }
+}
+
+pub fn reduce_weights(
+    input: ReduceInput,
+    options: ReduceOptions,
+    pose: [f32] -> Vec<f32>,
+    world: [f32] -> Vec<Mat4>,
+    progress: f64 -> (),
+) -> ReduceResult fails { RigError } {
+    let metric = NoMetric {}
+    let (result, _) = reduce_weights_with_metric(input, options, false, move metric, pose, world, progress)?
+    result
+}
+
+pub fn reduce_weights_with_metric<M: ReduceMetric>(
+    input: ReduceInput,
+    options: ReduceOptions,
+    use_metric: bool,
+    move metric: M,
+    pose: [f32] -> Vec<f32>,
+    world: [f32] -> Vec<Mat4>,
+    progress: f64 -> (),
+) -> (ReduceResult, M) fails { RigError } {
+    let raw_frames: Vec<Vec<f32>> = []
+    for entry in input.entries {
+        raw_frames.push(pose_raw(input.raw_controls, entry.channels, 1.0)?)
+    }
+    let count = raw_frames.len()
+    let dim = 3 * count
+    let stride = 12 * count
+    let zero = Vec.filled<f32>(RAW_CONTROL_COUNT, 0.0)
+    let neutral = pose(zero)
+    let neutral_len = neutral.len()
+    let ref = Vec.filled<f32>(neutral_len * count, 0.0)
+    let poses_world = Vec.filled<f32>(input.bone_count * stride, 0.0)
+    let rot = mat3_from_mat4(input.space.root)
+    let extra = mat3_from_mat4(input.space.model)
+    for frame in 0..count {
+        let raw = raw_frames[frame]
+        let posed = pose(raw)
+        let target = Vec.filled<f32>(neutral_len, 0.0)
+        let copy_len = if posed.len() < neutral_len { posed.len() } else { neutral_len }
+        for j in 0..copy_len { target[j] = posed[j] }
+        let fi = frame
+        let mut_j: u64 = 0
+        while mut_j + 2 < neutral_len {
+            let dx = target[mut_j].to_f64() - neutral[mut_j].to_f64()
+            let dy = target[mut_j + 1].to_f64() - neutral[mut_j + 1].to_f64()
+            let dz = target[mut_j + 2].to_f64() - neutral[mut_j + 2].to_f64()
+            let mat = if mut_j < input.space.face_end * 3 { rot } else { extra }
+            let p = mat3_apply(mat, v3(dx, dy, dz))
+            let at = (mut_j / 3) * dim + fi * 3
+            if at + 2 < ref.len() {
+                ref[at] = (p.x * 1000.0).to_f32()
+                ref[at + 1] = (p.y * 1000.0).to_f32()
+                ref[at + 2] = (p.z * 1000.0).to_f32()
+            }
+            mut_j += 3
+        }
+        let worlds = world(raw)
+        for i in input.body_bone_count..input.bone_count {
+            let e = mat4_mul(worlds[i], input.bone_inverses[i]).e
+            for r in 0..3 {
+                let base = i * stride + 12 * frame + 4 * r
+                if base + 3 < poses_world.len() {
+                    let e0 = if r == 0 { e[r] - 1.0 } else { e[r] }
+                    let e1 = if r == 1 { e[r + 4] - 1.0 } else { e[r + 4] }
+                    let e2 = if r == 2 { e[r + 8] - 1.0 } else { e[r + 8] }
+                    poses_world[base] = (e0 * 1000.0).to_f32()
+                    poses_world[base + 1] = (e1 * 1000.0).to_f32()
+                    poses_world[base + 2] = (e2 * 1000.0).to_f32()
+                    poses_world[base + 3] = (e[r + 12] * 1000.0).to_f32()
+                }
+            }
+        }
+        if frame % 12 == 0 {
+            let ratio = if count > 0 { frame.to_f64() / count.to_f64() } else { 0.0 }
+            progress(0.4 * ratio)
+        }
+    }
+    let pos = build_vertices(input.mesh, input.space)
+    let vertex_count = pos.len() / 3
+    let top: Vec<Vec<Influence>> = input.top.clone()
+    if top.len() < vertex_count {
+        let need = vertex_count - top.len()
+        top.reserve(need)
+        for _ in 0..need { top.push([]) }
+    }
+    let g = Vec.filled<f64>(WEIGHT_LIMIT * WEIGHT_LIMIT, 0.0)
+    let w = Vec.filled<f64>(WEIGHT_LIMIT, 0.0)
+    let rows = Vec.filled<f64>(dim * WEIGHT_LIMIT, 0.0)
+    let pred = Vec.filled<f64>(dim, 0.0)
+    let packed = Vec.filled<f64>(dim * WEIGHT_LIMIT, 0.0)
+    let used = Vec.filled<u8>(dim, 0)
+    let index = Vec.filled<i32>(dim, 0)
+    let changed: u64 = 0
+    let omitted: u64 = 0
+    for idx in 0..vertex_count {
+        if idx % 4096 == 0 {
+            let frac = idx.to_f64() / vertex_count.to_f64()
+            progress(0.4 + 0.6 * frac)
+        }
+        if idx >= input.full.len() { continue }
+        let base_all = input.full[idx].clone()
+        let all: Vec<Influence> = if use_metric {
+            ReduceMetric.mix_row(mut metric, idx, base_all)
+        } else {
+            base_all
+        }
+        let n = if all.len() < WEIGHT_LIMIT { all.len() } else { WEIGHT_LIMIT }
+        if n < 2 { continue }
+        let mut_has_facial = false
+        for a in 0..all.len() {
+            if all[a].bone >= input.body_bone_count { mut_has_facial = true }
+        }
+        if !mut_has_facial { continue }
+        let j = idx * 3
+        let x = pos[j].to_f64()
+        let y = pos[j + 1].to_f64()
+        let z = pos[j + 2].to_f64()
+        let at = idx * dim
+        let max: f64 = 0.0
+        fill_pred(mut pred)
+        for a in 0..all.len() {
+            let bone = all[a].bone
+            let weight = all[a].weight
+            for k in 0..dim {
+                let i = bone * stride + 4 * k
+                let d = poses_world[i].to_f64() * x + poses_world[i + 1].to_f64() * y +
+                    poses_world[i + 2].to_f64() * z + poses_world[i + 3].to_f64()
+                pred[k] += d * weight
+                if a < n { rows[a * dim + k] = d }
+                if d.abs() > max { max = d.abs() }
+            }
+        }
+        if max < 0.02 && (!use_metric || idx >= HEAD) { continue }
+        for k in 0..dim {
+            pred[k] += options.fit * (ref[at + k].to_f64() - pred[k])
+        }
+        for a in 0..n {
+            for k in 0..dim {
+                rows[a * dim + k] -= pred[k]
+            }
+        }
+        let moving = compact_rows(rows, n, dim, mut used, mut index, mut packed)
+        for a in 0..n {
+            for c in 0..=a {
+                let dot: f64 = 0.0
+                let p = a * moving
+                let q = c * moving
+                for k in 0..moving {
+                    dot += packed[p + k] * packed[q + k]
+                }
+                let pa = if !use_metric && all[a].bone < input.body_bone_count { 250.0 } else { options.lambda }
+                let pc = if !use_metric && all[c].bone < input.body_bone_count { 250.0 } else { options.lambda }
+                let val = dot + (if a == c { pa } else { 0.0 }) - pa * all[a].weight - pc * all[c].weight
+                g[a * n + c] = val
+                g[c * n + a] = val
+            }
+        }
+        if use_metric && idx < HEAD {
+            ReduceMetric.add_row(mut metric, idx, all, n, mut g, 0.45)
+        }
+        best_four_into(g, n, mut w)
+        let row: Vec<Influence> = []
+        for a in 0..n {
+            if w[a] > 0.0 {
+                row.push(Influence { bone: all[a].bone, weight: w[a] })
+            }
+        }
+        // Stable insertion sort, descending weight (JS Array.prototype.sort is stable).
+        let z_i: u64 = 1
+        while z_i < row.len() {
+            let item = row[z_i]
+            let mut_j2 = z_i
+            while mut_j2 > 0 && row[mut_j2 - 1].weight < item.weight {
+                row[mut_j2] = row[mut_j2 - 1]
+                mut_j2 -= 1
+            }
+            row[mut_j2] = item
+            z_i += 1
+        }
+        if row.len() == 0 || row.len() > 4 {
+            fail RigError { message: "Unstable skin reduction" }
+        }
+        for item in row {
+            if !item.weight.is_finite() {
+                fail RigError { message: "Unstable skin reduction" }
+            }
+        }
+        std.mem.replace(mut top[idx], move row)
+        if all.len() > WEIGHT_LIMIT { omitted += 1 }
+        changed += 1
+    }
+    let reference: Option<Vec<f32>> = if input.capture_reference { .Some(poses_world.clone()) } else { .None }
+    (ReduceResult { changed, omitted, top, reference, reference_count: count }, metric)
+}

@@ -1,0 +1,552 @@
+// Port of src/hair-studio/strand-spans.js
+namespace humanoit.hair
+
+/// Pack one absolute start knot, four bits of local phase and six bits of
+/// stride. A wide shot can skip two knots, so the stride reaches 36 twelfths.
+pub const fractions: u64 = 12
+
+const max_parts: u64 = fractions
+const average_parts: u64 = 3
+const bins: u64 = 16
+const pattern_width: u64 = 2 * bins + 1
+
+@derive(Copy)
+pub enum SpanError {
+    InvalidFiberPath
+    InvalidSpanCount
+    MissingSkipMask
+    InvalidGuideDelta
+    InvalidSlotDirectory
+}
+
+pub struct SpanPatterns {
+    pub errors: Vec<f32>
+    pub masks: Vec<u16>
+}
+
+pub struct SpanDivision {
+    pub choices: Vec<u16>
+    pub total: u64
+    pub unit: f64
+}
+
+pub struct OrderFibers {
+    pub out: Vec<f32>
+    pub ids: Vec<u16>
+    pub inner: Option<Vec<u8>>
+    pub times: Option<Vec<f32>>
+}
+
+@derive(Copy)
+pub struct OrderGeometry {
+    pub bounding_box_max_y: f64
+}
+
+pub struct BakedSpans {
+    pub codes: Vec<u32>
+    pub bends: Vec<u32>
+}
+
+priv fn sp_max2(a: f64, b: f64) -> f64 {
+    if a > b { a } else if b > a { b } else if a == b { a } else { std.f64.NAN }
+}
+
+priv fn sp_min2(a: f64, b: f64) -> f64 {
+    if a < b { a } else if b < a { b } else if a == b { a } else { std.f64.NAN }
+}
+
+priv fn sp_clamp01(x: f64) -> f64 {
+    if x < 0.0 { 0.0 } else if x > 1.0 { 1.0 } else { x }
+}
+
+priv fn sp_square(e: f64, h: f64, jb: f64, t: f64) -> f64 {
+    e * e + 2.0 * e * h * jb * t + h * h * t * t
+}
+
+/// For cubic p(t), write -p''(t)/8 = E + H*(2t-1). The midpoint's
+/// deviation from the straight span [s,t] equals
+/// (t-s)^2 * (E + H*(s+t-1)). The relative lengths and angle of E and
+/// H determine the best split. Cache a table of these normalized shapes.
+pub fn span_patterns() -> SpanPatterns {
+    let stride = fractions + 1
+    let table_len = (bins + 1) * pattern_width * (max_parts + 1)
+    let errors = Vec.filled<f32>(table_len, 0.0)
+    let masks = Vec.filled<u16>(table_len, 0)
+    let cost = Vec.filled<f64>(stride * stride, 0.0)
+    for i in 0..=bins {
+        for jj in 0..pattern_width {
+            let jf = jj.to_f64() - bins.to_f64()
+            let jb = jf / bins.to_f64()
+            let e = i.to_f64() / bins.to_f64()
+            let h = 1.0 - e
+            let q = (i * pattern_width + jj) * (max_parts + 1)
+            for u in 0..fractions {
+                for v in u + 1..=fractions {
+                    let len = (v - u).to_f64() / fractions.to_f64()
+                    let t = (v + u).to_f64() / fractions.to_f64() - 1.0
+                    let straight = sp_square(e, h, jb, t)
+                    let left = 0.5625 * sp_square(e, h, jb, t - len / 6.0)
+                    let right = 0.5625 * sp_square(e, h, jb, t + len / 6.0)
+                    let worst = sp_max2(straight, sp_max2(left, right))
+                    cost[u * stride + v] = worst * std.f64.pow(len, 4.0)
+                }
+            }
+            let best = Vec.filled<f64>(stride, std.f64.INFINITY)
+            let path = Vec.filled<u16>(stride, 0)
+            best[0] = 0.0
+            for k in 1..=max_parts {
+                let v: i64 = fractions.to_i64()
+                while v >= k.to_i64() {
+                    let vu = v.to_u64()
+                    let error = std.f64.INFINITY
+                    let mask: u16 = 0
+                    let u = k - 1
+                    while u < vu {
+                        let candidate = sp_max2(best[u], cost[u * stride + vu])
+                        if candidate < error {
+                            error = candidate
+                            mask = path[u] | (1u16 << u.to_u16())
+                        }
+                        u += 1
+                    }
+                    best[vu] = error
+                    path[vu] = mask
+                    v -= 1
+                }
+                errors[q + k] = best[fractions].to_f32()
+                masks[q + k] = path[fractions]
+            }
+        }
+    }
+    SpanPatterns { errors, masks }
+}
+
+/// Choose the number of spans per chord from the local fitting tolerance.
+pub fn choose_spans(out: [f32], highest: f64) -> SpanDivision fails { SpanError } {
+    if out.len() % (knots * 3) != 0 {
+        fail .InvalidFiberPath
+    }
+    let patterns = span_patterns()
+    let errors = patterns.errors
+    let masks = patterns.masks
+    let count = out.len() / 3
+    let choices = Vec.filled<u16>(count, 0)
+    let sizes = Vec.filled<u32>(max_parts + 1, 0)
+    let budget = count / knots * (knots - 1) * average_parts
+    let total: u64 = 0
+    let max_bend: f64 = 0.0
+    let i: u64 = 0
+    while i < count {
+        let lx: f64 = 0.0
+        let ly: f64 = 0.0
+        let lz: f64 = 0.0
+        let p = i
+        let p_end = i + knots - 1
+        while p < p_end {
+            let j = 3 * p
+            let k = j + 3
+            let r = if p == i + knots - 2 { k } else { k + 3 }
+            let x = out[k].to_f64() - out[j].to_f64()
+            let y = out[k + 1].to_f64() - out[j + 1].to_f64()
+            let z = out[k + 2].to_f64() - out[j + 2].to_f64()
+            let len = (x * x + y * y + z * z).sqrt()
+            if p == i {
+                let denom = if len != 0.0 && !len.is_nan() { len } else { 1.0 }
+                let scale = 1.0 / denom
+                lx = x * scale
+                ly = y * scale
+                lz = z * scale
+            }
+            let rx = out[r].to_f64() - out[j].to_f64()
+            let ry = out[r + 1].to_f64() - out[j + 1].to_f64()
+            let rz = out[r + 2].to_f64() - out[j + 2].to_f64()
+            let rlen = (rx * rx + ry * ry + rz * rz).sqrt()
+            let rdenom = if rlen != 0.0 && !rlen.is_nan() { rlen } else { 1.0 }
+            let rscale = 1.0 / rdenom
+            rx *= rscale
+            ry *= rscale
+            rz *= rscale
+            let ex = (lx - rx) * len * 0.125
+            let ey = (ly - ry) * len * 0.125
+            let ez = (lz - rz) * len * 0.125
+            let hx = (2.0 * x - (rx + lx) * len) * 0.375
+            let hy = (2.0 * y - (ry + ly) * len) * 0.375
+            let hz = (2.0 * z - (rz + lz) * len) * 0.375
+            let y0 = 0.5 * (out[j + 1].to_f64() + out[k + 1].to_f64())
+            let crown = sp_clamp01((y0 - 1.6) / 0.06)
+            let lift = crown * sp_clamp01((y0 - highest + 0.040) / 0.020)
+            let tol = sp_min2(0.00018 - 0.00010 * crown - 0.00006 * lift,
+                sp_max2(0.00001, len * 0.02))
+            let width = len / (0.018 - 0.010 * lift)
+            let floor = tol * width * width
+            let e = (ex * ex + ey * ey + ez * ez + floor * floor).sqrt()
+            let h = (hx * hx + hy * hy + hz * hz).sqrt()
+            let magnitude = e + h
+            let mdenom = if magnitude != 0.0 && !magnitude.is_nan() { magnitude } else { 1.0 }
+            let bin = (bins.to_f64() * e / mdenom + 0.5).floor()
+            let edenom = e * h
+            let adiv = if edenom != 0.0 && !edenom.is_nan() { edenom } else { 1.0 }
+            let angle = (bins.to_f64() * (ex * hx + ey * hy + ez * hz) / adiv + 0.5).floor()
+            let q_signed = (bin * pattern_width.to_f64() + angle + bins.to_f64()) * (max_parts + 1).to_f64()
+            let q = q_signed.to_u64()
+            let parts: u64 = 1
+            while parts < max_parts && magnitude * magnitude * errors[q + parts].to_f64() > tol * tol {
+                parts += 1
+            }
+            choices[p] = (q + parts).to_u16()
+            sizes[parts] += 1
+            total += parts
+            let bend = e + h / 3.0
+            if bend > max_bend {
+                max_bend = bend
+            }
+            lx = rx
+            ly = ry
+            lz = rz
+            p += 1
+        }
+        i += knots
+    }
+    let k = max_parts
+    while total > budget && k > 0 {
+        let remaining = total - budget
+        let size_k = sizes[k].to_u64()
+        let drop = if remaining < size_k { remaining } else { size_k }
+        let due: u64 = 0
+        for idx in 0..count {
+            if choices[idx].to_u64() % (max_parts + 1) == k {
+                due += drop
+                if due >= sizes[k].to_u64() {
+                    choices[idx] -= 1
+                    due -= sizes[k].to_u64()
+                }
+            }
+        }
+        sizes[k - 1] += drop.to_u32()
+        total -= drop
+        k -= 1
+    }
+    for idx in 0..count {
+        choices[idx] = masks[choices[idx].to_u64()]
+    }
+    let bend_unit = if max_bend == 0.0 || max_bend.is_nan() { 1.0 } else { max_bend }
+    SpanDivision { choices, total, unit: bend_unit / 511.0 }
+}
+
+/// The two endpoints of the drawn line have a real Hermite offset from
+/// the original chord. Store their mean displacement in 3 signed 10-bit
+/// fields. Project it with the view each frame, after moving the knots.
+pub fn bake_spans(fibers: OrderFibers, division: SpanDivision) -> BakedSpans fails { SpanError } {
+    let total = division.total
+    let codes = Vec.filled<u32>(total, 0)
+    let bends = Vec.filled<u32>(total, 0)
+    let unit = division.unit
+    let out = fibers.out
+    let ids = fibers.ids
+    let index: u64 = 0
+    for i in 0..ids.len() {
+        for j in 0..knots - 1 {
+            let p = i * knots + j
+            let a = p * 3
+            let b = a + 3
+            let prev = if j == 0 { a } else { a - 3 }
+            let next = if j == knots - 2 { b } else { b + 3 }
+            let x = out[b].to_f64() - out[a].to_f64()
+            let y = out[b + 1].to_f64() - out[a + 1].to_f64()
+            let z = out[b + 2].to_f64() - out[a + 2].to_f64()
+            let d = (x * x + y * y + z * z).sqrt()
+            let lx = out[b].to_f64() - out[prev].to_f64()
+            let ly = out[b + 1].to_f64() - out[prev + 1].to_f64()
+            let lz = out[b + 2].to_f64() - out[prev + 2].to_f64()
+            let rx = out[next].to_f64() - out[a].to_f64()
+            let ry = out[next + 1].to_f64() - out[a + 1].to_f64()
+            let rz = out[next + 2].to_f64() - out[a + 2].to_f64()
+            let llen = (lx * lx + ly * ly + lz * lz).sqrt()
+            let rlen = (rx * rx + ry * ry + rz * rz).sqrt()
+            let l = d / if llen != 0.0 && !llen.is_nan() { llen } else { 1.0 }
+            let r = d / if rlen != 0.0 && !rlen.is_nan() { rlen } else { 1.0 }
+            let mx = l * lx - x
+            let my = l * ly - y
+            let mz = l * lz - z
+            let nx = x - r * rx
+            let ny = y - r * ry
+            let nz = z - r * rz
+            let mask: u32 = (division.choices[p].to_u32() & 0xFFFF_FFFE) | (1u32 << 12)
+            let left: u64 = 0
+            while mask != 0 {
+                let right = mask.trailing_zeros().to_u64()
+                if index >= total {
+                    fail .InvalidSpanCount
+                }
+                codes[index] = (p.to_u32() << 10) | (left.to_u32() << 6) | (right - left).to_u32()
+                let t = left.to_f64() / fractions.to_f64()
+                let s = right.to_f64() / fractions.to_f64()
+                let one_minus_s = 1.0 - s
+                let one_minus_t = 1.0 - t
+                let u = 0.5 * (s * one_minus_s * one_minus_s + t * one_minus_t * one_minus_t) / unit
+                let v = 0.5 * (s * s * one_minus_s + t * t * one_minus_t) / unit
+                let dx = (u * mx + v * nx + 0.5).floor()
+                let dy = (u * my + v * ny + 0.5).floor()
+                let dz = (u * mz + v * nz + 0.5).floor()
+                let dxu = dx.to_i64().to_u32()
+                let dyu = dy.to_i64().to_u32()
+                let dzu = dz.to_i64().to_u32()
+                let layer: u32 = if fibers.inner is .Some(inner) {
+                    if i < inner.len() && inner[i] != 0 { 0 } else { 1 }
+                } else { 1 }
+                bends[index] = (dxu << 22) | ((dyu & 1023) << 12) | ((dzu & 1023) << 2) | layer
+                index += 1
+                left = right
+                mask &= mask - 1
+            }
+        }
+    }
+    if index != total {
+        fail .InvalidSpanCount
+    }
+    BakedSpans { codes, bends }
+}
+
+priv fn sp_sign10(bits: u32) -> i64 {
+    let low = (bits & 1023).to_i64()
+    if low >= 512 { low - 1024 } else { low }
+}
+
+pub struct SpanOrder {
+    pub division: SpanDivision
+    out: Vec<f32>
+    ids: Vec<u16>
+    inner: Option<Vec<u8>>
+    times: Option<Vec<f32>>
+    guide_samples: u64
+    keys: Vec<u16>,
+    cursor: Vec<u32>,
+    depth: Vec<f32>,
+    guide_depth: Vec<f32>,
+    full: BakedSpans,
+    wide_codes: Option<Vec<u32>>,
+    pub near_words: Option<Vec<u32>>,
+    pub far_words: Option<Vec<u32>>,
+    pub near_version: u64,
+    pub far_version: u64,
+    pub active_wide: Option<bool>,
+    pub instance_count: u64,
+}
+
+/// The per-camera work is a single projection per knot, a linear pass over
+/// the pre-baked spans and a stable counting sort into the active texture.
+pub fn strand_order(geometry: OrderGeometry, move fibers: OrderFibers, guide_samples: u64) -> SpanOrder fails { SpanError } {
+    let division = choose_spans(fibers.out, geometry.bounding_box_max_y)?
+    let total = division.total
+    let full = bake_spans(fibers, division)?
+    let depth_len = fibers.ids.len() * knots
+    SpanOrder {
+        division,
+        out: fibers.out,
+        ids: fibers.ids,
+        inner: fibers.inner,
+        times: fibers.times,
+        guide_samples,
+        keys: Vec.filled<u16>(total, 0),
+        cursor: Vec.filled<u32>(16384, 0),
+        depth: Vec.filled<f32>(depth_len, 0.0),
+        guide_depth: Vec.filled<f32>(guide_samples, 0.0),
+        full,
+        wide_codes: .None,
+        near_words: .None,
+        far_words: .None,
+        near_version: 0,
+        far_version: 0,
+        active_wide: .None,
+        instance_count: 0
+    }
+}
+
+pub fn SpanOrder.dispose(mut order: SpanOrder) {
+        order.near_words = .None
+        order.far_words = .None
+        order.active_wide = .None
+    }
+
+pub fn SpanOrder.active_words(order: SpanOrder) -> Option<[u32]> {
+        if order.active_wide is .Some(wide) {
+            if wide {
+                if order.far_words is .Some(v) { .Some(v) } else { .None }
+            } else {
+                if order.near_words is .Some(v) { .Some(v) } else { .None }
+            }
+        } else {
+            .None
+        }
+    }
+
+pub fn SpanOrder.order(mut order: SpanOrder, wide: bool, direction: [f64], delta: [f32], offsets: Option<[u8]>, slots: Option<[u32]>, skip_wide: Option<[u8]>) -> u64 fails { SpanError } {
+        if guides_over(delta.len(), order.guide_samples * 4) {
+            fail .InvalidGuideDelta
+        }
+        if slots is .Some(directory) {
+            if directory.len() < order.depth.len() {
+                fail .InvalidSlotDirectory
+            }
+        }
+        let x = direction[0] * 2000.0
+        let y = direction[1] * 2000.0
+        let z = direction[2] * 2000.0
+        let origin = 4096.5 - x * 0.0 - y * 1.61 - z * 0.01
+        let j: u64 = 0
+        let k: u64 = 0
+        while j < order.guide_depth.len() {
+            order.guide_depth[j] = (x * delta[k].to_f64() + y * delta[k + 1].to_f64() + z * delta[k + 2].to_f64()).to_f32()
+            j += 1
+            k += 4
+        }
+        let p: u64 = 0
+        let k3: u64 = 0
+        for i in 0..order.ids.len() {
+            let guide = order.ids[i].to_u64() * knots
+            for knot in 0..knots {
+                let t: f64 = if order.times is .Some(times) { times[p].to_f64() } else { knot.to_f64() }
+                let a = t.to_i64()
+                let au = a.to_u64()
+                let d = order.guide_depth[guide + au].to_f64()
+                let moved = if t == a.to_f64() {
+                    d
+                } else {
+                    d + (order.guide_depth[guide + au + 1].to_f64() - d) * (t - a.to_f64())
+                }
+                order.depth[p] = (origin + x * order.out[k3].to_f64() + y * order.out[k3 + 1].to_f64() +
+                    z * order.out[k3 + 2].to_f64() + moved).to_f32()
+                p += 1
+                k3 += 3
+            }
+        }
+        if offsets is .Some(channels) {
+            for idx in 0..order.depth.len() {
+                let slot: i64 = if slots is .Some(directory) {
+                    directory[idx].to_i64() - 1
+                } else {
+                    idx.to_i64()
+                }
+                if slot >= 0 {
+                    let c = 4 * slot.to_u64()
+                    let push = 0.001 * (x * (channels[c].to_f64() - 128.0) +
+                        y * (channels[c + 1].to_f64() - 128.0) +
+                        z * (channels[c + 2].to_f64() - 128.0))
+                    order.depth[idx] = (order.depth[idx].to_f64() + push).to_f32()
+                }
+            }
+        }
+        for c in 0..order.cursor.len() {
+            order.cursor[c] = 0
+        }
+        let size: u64 = order.division.total
+        if wide {
+            if skip_wide is .None {
+                fail .MissingSkipMask
+            }
+            let total_capacity = order.ids.len() * (knots - 1)
+            if order.wide_codes.is_none() {
+                order.wide_codes = .Some(Vec.filled<u32>(total_capacity, 0))
+            }
+            let wide_codes = order.wide_codes.take().unwrap_or(Vec.new<u32>())
+            size = 0
+            for i in 0..order.ids.len() {
+                let a = i * knots
+                let layer: i64 = if order.inner is .Some(inner) {
+                    if i < inner.len() && inner[i] != 0 { 0 } else { 1 }
+                } else { 1 }
+                for knot in 1..knots {
+                    let b = i * knots + knot
+                    let skip = false
+                    if skip_wide is .Some(mask) {
+                        if b < mask.len() {
+                            skip = mask[b] != 0
+                        }
+                    }
+                    if skip {
+                        continue
+                    }
+                    let mid = (order.depth[a].to_f64() + order.depth[b].to_f64()) * 0.5
+                    let clamped = if mid < 0.0 { 0.0 } else if mid > 8191.0 { 8191.0 } else { mid }
+                    let key = ((clamped.to_i64() << 1) | layer).to_u64()
+                    order.keys[size] = key.to_u16()
+                    order.cursor[key] += 1
+                    if size >= total_capacity {
+                        fail .InvalidSpanCount
+                    }
+                    wide_codes[size] = (a.to_u32() << 10) | ((b - a).to_u32() * fractions.to_u32())
+                    size += 1
+                    a = b
+                }
+            }
+            let rows = (size + 1023) / 1024
+            let need = rows * 1024
+            let words = order.far_words.take().unwrap_or(Vec.new<u32>())
+            if words.len() < need {
+                words = Vec.filled<u32>(need, 0)
+            }
+            let first: u32 = 0
+            for c in 0..order.cursor.len() {
+                let n = order.cursor[c]
+                order.cursor[c] = first
+                first += n
+            }
+            for idx in 0..size {
+                let bin = order.keys[idx].to_u64()
+                let slot = order.cursor[bin].to_u64()
+                words[slot] = wide_codes[idx]
+                order.cursor[bin] += 1
+            }
+            order.far_words = .Some(words)
+            order.far_version += 1
+            order.active_wide = .Some(true)
+            order.instance_count = size
+        } else {
+            let rows = (order.division.total + 1023) / 1024
+            let need = rows * 1024
+            let words = order.near_words.take().unwrap_or(Vec.new<u32>())
+            if words.len() < need {
+                words = Vec.filled<u32>(need, 0)
+            }
+            let ax = x * order.division.unit
+            let ay = y * order.division.unit
+            let az = z * order.division.unit
+            for idx in 0..size {
+                let c = order.full.codes[idx]
+                let pp = (c >> 10).to_u64()
+                let s = order.full.bends[idx]
+                let d = order.depth[pp].to_f64()
+                let f = ((c >> 5) & 30) + (c & 63)
+                let dx = sp_sign10(s >> 22)
+                let dy = sp_sign10((s >> 12) & 1023)
+                let dz = sp_sign10((s >> 2) & 1023)
+                let bend = ax * dx.to_f64() + ay * dy.to_f64() + az * dz.to_f64()
+                let mid = d + (order.depth[pp + 1].to_f64() - d) * f.to_f64() / (2.0 * fractions.to_f64()) + bend
+                let clamped = if mid < 0.0 { 0.0 } else if mid > 8191.0 { 8191.0 } else { mid }
+                let key = ((clamped.to_i64() << 1) | (s & 1).to_i64()).to_u64()
+                order.keys[idx] = key.to_u16()
+                order.cursor[key] += 1
+            }
+            let first: u32 = 0
+            for c in 0..order.cursor.len() {
+                let n = order.cursor[c]
+                order.cursor[c] = first
+                first += n
+            }
+            for idx in 0..size {
+                let bin = order.keys[idx].to_u64()
+                let slot = order.cursor[bin].to_u64()
+                words[slot] = order.full.codes[idx]
+                order.cursor[bin] += 1
+            }
+            order.near_words = .Some(words)
+            order.near_version += 1
+            order.active_wide = .Some(false)
+            order.instance_count = size
+        }
+    size
+}
+
+priv fn guides_over(have: u64, need: u64) -> bool {
+    have < need
+}

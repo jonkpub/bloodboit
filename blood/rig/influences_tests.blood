@@ -1,0 +1,214 @@
+// Port of the Three.js influence adapter test from tests/rig/calibration.test.mjs
+namespace humanoit.rig
+
+priv fn base_shader() -> str {
+    "#include <skinbase_vertex>\n#include <skinnormal_vertex>\n#include <skinning_vertex>\n"
+}
+
+priv fn sample_material() -> SkinMaterial {
+    SkinMaterial {
+        vertex_shader: base_shader(),
+        custom_program_cache_key: "base",
+        needs_update: false,
+    }
+}
+
+priv fn sample_scene(extra_weights: [f32], extra_joints: [u32], base_weights: [f32]) -> SkinScene {
+    let bw: Vec<f32> = []
+    for i in 0..base_weights.len() { bw.push(base_weights[i]) }
+    let ew: Vec<f32> = []
+    for i in 0..extra_weights.len() { ew.push(extra_weights[i]) }
+    let ej: Vec<u32> = []
+    for i in 0..extra_joints.len() { ej.push(extra_joints[i]) }
+    let geo = SkinGeometry {
+        setup: false,
+        base_weights: move bw,
+        base_joints: [0, 1, 2, 3],
+        extras: [SkinSet { weights: move ew, joints: move ej }],
+    }
+    let mesh = FullSkinMesh {
+        is_skinned: true,
+        geometry: 0,
+        installed: false,
+        materials: [sample_material()],
+        material_array: false,
+        depth_shader: base_shader(),
+        distance_shader: base_shader(),
+        depth_material: .None,
+        distance_material: .None,
+        bind_matrix: mat4_identity(),
+        bind_matrix_inverse: mat4_identity(),
+        bounding_box_valid: true,
+        bounding_sphere_valid: true,
+    }
+    SkinScene { geometries: [geo], meshes: [mesh] }
+}
+
+priv fn sample_pose(geometry: SkinGeometry) -> SkinPose {
+    let worlds: Vec<Mat4> = [
+        mat4_identity(),
+        mat4_identity(),
+        mat4_identity(),
+        mat4_identity(),
+        mat4_from_translation(v3(0.0, 0.0, 2.0)),
+    ]
+    let inv: Vec<Mat4> = [
+        mat4_identity(),
+        mat4_identity(),
+        mat4_identity(),
+        mat4_identity(),
+        mat4_identity(),
+    ]
+    SkinPose {
+        bones_world: worlds,
+        bone_inverses: inv,
+        bind_matrix: mat4_identity(),
+        bind_matrix_inverse: mat4_identity(),
+    }
+}
+
+test "influences: adapter reconstructs a moving fifth influence after loader normalization" {
+    let scene = sample_scene([0.125, 0.0, 0.0, 0.0], [4, 0, 0, 0], [0.25, 0.25, 0.25, 0.25])
+    assert enable_full_skin(mut scene)? == 1
+    assert enable_full_skin(mut scene)? == 0
+    assert scene.meshes[0].installed
+    assert !scene.meshes[0].bounding_box_valid && !scene.meshes[0].bounding_sphere_valid
+    let w0 = scene.geometries[0].base_weights[0].to_f64()
+    assert (w0 - 0.21875).abs() < 1e-6
+    let pose = sample_pose(scene.geometries[0])
+    let moved = apply_bone_transform(scene.geometries[0], pose, 0, v3(0.0, 0.0, 0.0))
+    assert (moved.x).abs() < 1e-9 && (moved.y).abs() < 1e-9 && (moved.z - 0.25).abs() < 1e-9
+    assert scene.meshes[0].materials[0].custom_program_cache_key == "base|joined-2"
+    assert scene.meshes[0].materials[0].needs_update
+    assert scene.meshes[0].depth_material is .Some(_)
+    assert scene.meshes[0].distance_material is .Some(_)
+    let depth = scene.meshes[0].depth_material ?? sample_material()
+    assert depth.custom_program_cache_key == "|joined-2"
+    assert depth.vertex_shader.contains("attribute vec4 weights_1;")
+    assert depth.vertex_shader.contains("attribute vec4 joints_1;")
+    assert depth.vertex_shader.contains("joinedSkin += weights_1.x * getBoneMatrix(joints_1.x);")
+    assert depth.vertex_shader.contains("mat4 skinMatrix = bindMatrixInverse * joinedSkin * bindMatrix;")
+    assert depth.vertex_shader.contains("#include <skinbase_vertex>\n      mat4 joinedSkin")
+    assert !depth.vertex_shader.contains("#include <skinnormal_vertex>")
+    assert !depth.vertex_shader.contains("#include <skinning_vertex>")
+}
+
+test "influences: invalid skin weights and distributions fail" {
+    let negative = sample_scene([0.1, 0.0, 0.0, 0.0], [4, 0, 0, 0], [-0.1, 0.25, 0.25, 0.25])
+    let e1 = try {
+        let _ = enable_full_skin(mut negative)?
+        false
+    } catch {
+        RigError { message } => message == "Invalid skin weights."
+    }
+    assert e1
+    let nan = sample_scene([0.1, 0.0, 0.0, 0.0], [4, 0, 0, 0], [0.0 / 0.0, 0.25, 0.25, 0.25])
+    let e2 = try {
+        let _ = enable_full_skin(mut nan)?
+        false
+    } catch {
+        RigError { message } => message == "Invalid skin weights."
+    }
+    assert e2
+    let tail = sample_scene([1.5, 0.0, 0.0, 0.0], [4, 0, 0, 0], [0.25, 0.25, 0.25, 0.25])
+    let e3 = try {
+        let _ = enable_full_skin(mut tail)?
+        false
+    } catch {
+        RigError { message } => message == "Invalid GLB influence distribution."
+    }
+    assert e3
+    let zero = sample_scene([0.0, 0.0, 0.0, 0.0], [4, 0, 0, 0], [0.0, 0.0, 0.0, 0.0])
+    let e4 = try {
+        let _ = enable_full_skin(mut zero)?
+        false
+    } catch {
+        RigError { message } => message == "Invalid GLB influence distribution."
+    }
+    assert e4
+}
+
+test "influences: a single influence set is left untouched" {
+    let geo = SkinGeometry {
+        setup: false,
+        base_weights: [-1.0, 0.0, 0.0, 0.0],
+        base_joints: [0, 0, 0, 0],
+        extras: [],
+    }
+    let mesh = FullSkinMesh {
+        is_skinned: true,
+        geometry: 0,
+        installed: false,
+        materials: [sample_material()],
+        material_array: false,
+        depth_shader: base_shader(),
+        distance_shader: base_shader(),
+        depth_material: .None,
+        distance_material: .None,
+        bind_matrix: mat4_identity(),
+        bind_matrix_inverse: mat4_identity(),
+        bounding_box_valid: true,
+        bounding_sphere_valid: true,
+    }
+    let scene = SkinScene { geometries: [geo], meshes: [mesh] }
+    assert enable_full_skin(mut scene)? == 0
+    assert !scene.meshes[0].installed
+    assert scene.geometries[0].base_weights[0] == -1.0
+}
+
+test "influences: skips non-skinned meshes and material arrays patch every entry" {
+    let geo = SkinGeometry {
+        setup: false,
+        base_weights: [0.25, 0.25, 0.25, 0.25],
+        base_joints: [0, 1, 2, 3],
+        extras: [SkinSet { weights: [0.125, 0.0, 0.0, 0.0], joints: [4, 0, 0, 0] }],
+    }
+    let mesh = FullSkinMesh {
+        is_skinned: false,
+        geometry: 0,
+        installed: false,
+        materials: [sample_material()],
+        material_array: false,
+        depth_shader: base_shader(),
+        distance_shader: base_shader(),
+        depth_material: .None,
+        distance_material: .None,
+        bind_matrix: mat4_identity(),
+        bind_matrix_inverse: mat4_identity(),
+        bounding_box_valid: true,
+        bounding_sphere_valid: true,
+    }
+    let array_mesh = FullSkinMesh {
+        is_skinned: true,
+        geometry: 0,
+        installed: false,
+        materials: [sample_material(), sample_material()],
+        material_array: true,
+        depth_shader: base_shader(),
+        distance_shader: base_shader(),
+        depth_material: .None,
+        distance_material: .None,
+        bind_matrix: mat4_identity(),
+        bind_matrix_inverse: mat4_identity(),
+        bounding_box_valid: true,
+        bounding_sphere_valid: true,
+    }
+    let scene = SkinScene { geometries: [geo], meshes: [mesh, array_mesh] }
+    assert enable_full_skin(mut scene)? == 1
+    assert !scene.meshes[0].installed
+    assert scene.meshes[1].installed
+    assert scene.meshes[1].materials.len() == 2
+    assert scene.meshes[1].materials[0].custom_program_cache_key == "base|joined-2"
+    assert scene.meshes[1].materials[1].custom_program_cache_key == "base|joined-2"
+}
+
+test "influences: patch_vertex_shader handles one set without extra declarations" {
+    let shader = patch_vertex_shader(base_shader(), 1)
+    assert !shader.contains("weights_1")
+    assert shader.contains("mat4 joinedSkin = skinWeight.x * boneMatX")
+    let mat = patch_material(sample_material(), 3)
+    assert mat.vertex_shader.contains("weights_2")
+    assert mat.vertex_shader.contains("joints_2")
+    assert mat.custom_program_cache_key == "base|joined-3"
+    assert sample_material().vertex_shader.contains("#include <skinbase_vertex>")
+}

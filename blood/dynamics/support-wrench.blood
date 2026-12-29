@@ -1,0 +1,686 @@
+// Port of src/dynamics/support-wrench.js (with required body-momentum helpers)
+namespace humanoit.dynamics
+
+@derive(Copy)
+pub struct Wrench {
+    pub force: (f64, f64, f64)
+    pub moment: (f64, f64, f64)
+}
+
+pub struct BodyLink {
+    pub name: str
+    pub p: (f64, f64, f64)
+    pub pivot: (f64, f64, f64)
+    pub force: (f64, f64, f64)
+    pub spin: (f64, f64, f64)
+}
+
+pub struct WrenchBody {
+    pub centre: (f64, f64, f64)
+    pub force: (f64, f64, f64)
+    pub moment: (f64, f64, f64)
+    pub links: Vec<BodyLink>
+    pub duration: f64
+    pub travel: (f64, f64, f64)
+    pub turn: (f64, f64, f64)
+}
+
+pub struct SolePatch {
+    pub id: u32
+    pub name: str
+    pub x: f64
+    pub y: f64
+    pub z: f64
+    pub k: f64
+}
+
+pub struct Sole {
+    pub floor: f64
+    pub patches: Vec<SolePatch>
+}
+
+pub struct ContactCell {
+    pub id: u32
+    pub name: str
+    pub p: (f64, f64, f64)
+    pub k: f64
+    pub sink: f64
+    pub normal: f64
+    pub force: (f64, f64, f64)
+}
+
+pub struct GroundContacts {
+    pub left: Vec<ContactCell>
+    pub right: Vec<ContactCell>
+}
+
+pub struct HipLoad {
+    pub p: (f64, f64, f64)
+    pub force: (f64, f64, f64)
+    pub spin: (f64, f64, f64)
+}
+
+pub struct Transfer {
+    pub arms: Vec<Wrench>
+    pub hips: Vec<HipLoad>
+    pub upper: Wrench
+    pub pelvis: Wrench
+}
+
+@derive(Copy)
+pub struct DriverWork {
+    pub step: f64
+    pub net: f64
+    pub positive: f64
+    pub negative: f64
+}
+
+@derive(Copy)
+pub struct RootDriver {
+    pub translation: f64
+    pub rotation: f64,
+    pub power: f64,
+    pub work: DriverWork,
+}
+
+pub struct GroundSupport {
+    pub contacts: GroundContacts
+    pub cop: Option<(f64, f64, f64)>
+    pub applied: Wrench
+    pub residual: Wrench
+    pub transfer: Transfer
+    pub driver: RootDriver
+}
+
+priv struct Pad {
+    x: f64
+    z: f64
+    id: u32
+    name: str
+    p: (f64, f64, f64)
+    k: f64
+    sink: f64
+    normal: f64
+    force: (f64, f64, f64)
+    start: f64
+    depth: f64
+    sole: u8
+}
+
+@derive(Copy)
+priv struct PressureState {
+    a: f64
+    b: f64
+    cx: f64
+    cz: f64
+    potential: f64
+    xx: f64
+    zz: f64
+    xz: f64
+}
+
+@derive(Copy)
+priv struct TiltStep {
+    a: f64
+    b: f64
+}
+
+priv fn add3(a: (f64, f64, f64), b: (f64, f64, f64)) -> (f64, f64, f64) {
+    (a.0 + b.0, a.1 + b.1, a.2 + b.2)
+}
+
+priv fn sub3(a: (f64, f64, f64), b: (f64, f64, f64)) -> (f64, f64, f64) {
+    (a.0 - b.0, a.1 - b.1, a.2 - b.2)
+}
+
+priv fn cross3(a: (f64, f64, f64), b: (f64, f64, f64)) -> (f64, f64, f64) {
+    (
+        a.1 * b.2 - a.2 * b.1,
+        a.2 * b.0 - a.0 * b.2,
+        a.0 * b.1 - a.1 * b.0,
+    )
+}
+
+priv fn dot3(a: (f64, f64, f64), b: (f64, f64, f64)) -> f64 {
+    a.0 * b.0 + a.1 * b.1 + a.2 * b.2
+}
+
+priv fn max2(a: f64, b: f64) -> f64 { if a > b { a } else { b } }
+priv fn min2(a: f64, b: f64) -> f64 { if a < b { a } else { b } }
+
+priv fn clamp3_s(x: f64, lo: f64, hi: f64) -> f64 {
+    let a = if x < hi { x } else { hi }
+    if a > lo { a } else { lo }
+}
+
+priv fn sw_smooth_range(a: f64, b: f64, x: f64) -> f64 {
+    let u = clamp3_s((x - a) / (b - a), 0.0, 1.0)
+    u * u * (3.0 - 2.0 * u)
+}
+
+priv fn is_finite(x: f64) -> bool {
+    x - x == 0.0
+}
+
+priv fn sw_pow_two_thirds(x: f64) -> f64 {
+    if x == 0.0 { return 0.0 }
+    if x < 0.0 || x != x { return 0.0 / 0.0 }
+    let y0 = if x > 1.0 { x } else { 1.0 }
+    let y = y0
+    let i: u64 = 0
+    while i < 64 {
+        y = (2.0 * y + x / (y * y)) / 3.0
+        i += 1
+    }
+    y * y
+}
+
+priv fn solve_tilt(
+    xx: f64,
+    zz: f64,
+    xz: f64,
+    u: f64,
+    v: f64,
+    reg: f64
+) -> (f64, f64, bool) {
+    let d = (xx + reg) * (zz + reg) - xz * xz
+    let a = (u * (zz + reg) - v * xz) / d
+    let b = (v * (xx + reg) - u * xz) / d
+    let limit_sq = 0.055 * 0.055
+    (a, b, a * a + b * b > limit_sq)
+}
+
+priv fn tilt_step(s: PressureState, dx: f64, dz: f64) -> TiltStep {
+    let u = dx + s.xx * s.a + s.xz * s.b
+    let v = dz + s.xz * s.a + s.zz * s.b
+    let first = solve_tilt(s.xx, s.zz, s.xz, u, v, 0.0)
+    let a = first.0
+    let b = first.1
+    if first.2 {
+        let l: f64 = 0.0
+        let h: f64 = (u * u + v * v).sqrt() / 0.055
+        let j: u64 = 0
+        while j < 23 {
+            let m = (l + h) * 0.5
+            let r = solve_tilt(s.xx, s.zz, s.xz, u, v, m)
+            if r.2 { l = m } else { h = m }
+            j += 1
+        }
+        let last = solve_tilt(s.xx, s.zz, s.xz, u, v, h)
+        a = last.0
+        b = last.1
+    }
+    TiltStep { a, b }
+}
+
+priv fn pressure(
+    mut pads: [Pad],
+    total: f64,
+    x: f64,
+    z: f64,
+    a: f64,
+    b: f64
+) -> PressureState {
+    let high: f64 = -1.0e308
+    let peak_index: u64 = 0
+    let pi: u64 = 0
+    while pi < pads.len() {
+        pads[pi].depth = pads[pi].start + a * pads[pi].x + b * pads[pi].z
+        if pads[pi].depth > high {
+            high = pads[pi].depth
+            peak_index = pi
+        }
+        pi += 1
+    }
+    let lo = -high
+    let peak_k = pads[peak_index].k
+    let ratio = total / (2.35 * peak_k)
+    let root = sw_pow_two_thirds(ratio)
+    let increment = 0.001 * min2(4.0, root)
+    let hi = lo + increment
+    let sink = hi
+    let j: u64 = 0
+    while j < 38 {
+        let n: f64 = 0.0
+        let k: f64 = 0.0
+        let sx: f64 = 0.0
+        let sz: f64 = 0.0
+        let xx: f64 = 0.0
+        let zz: f64 = 0.0
+        let xz: f64 = 0.0
+        let cx: f64 = 0.0
+        let cz: f64 = 0.0
+        let energy: f64 = 0.0
+        let idx: u64 = 0
+        while idx < pads.len() {
+            let raw_s = pads[idx].depth + sink
+            let s = if raw_s > 0.0 { raw_s } else { 0.0 }
+            pads[idx].sink = s
+            if s == 0.0 || s != s {
+                pads[idx].normal = 0.0
+            } else {
+                let mm = s * 1000.0
+                let depth = if pads[idx].id < 4 {
+                    9.0
+                } else if pads[idx].id < 7 {
+                    6.0
+                } else {
+                    5.0
+                }
+                let h = 2.35 * pads[idx].k * mm * mm.sqrt()
+                let r = mm / depth
+                let r2 = r * r
+                let e = h * r2 * r2
+                let f = h + e
+                let w = (1.5 * h + 5.5 * e) / s
+                pads[idx].normal = f
+                k += w
+                sx += w * pads[idx].x
+                sz += w * pads[idx].z
+                xx += w * pads[idx].x * pads[idx].x
+                xz += w * pads[idx].x * pads[idx].z
+                zz += w * pads[idx].z * pads[idx].z
+                n += f
+                cx += f * pads[idx].x
+                cz += f * pads[idx].z
+                energy += s * (h / 2.5 + e / 6.5)
+            }
+            idx += 1
+        }
+        if (n - total).abs() < 1e-9 * total || j == 37 {
+            let q: u64 = 0
+            while q < pads.len() {
+                pads[q].normal *= total / n
+                q += 1
+            }
+            return PressureState {
+                a,
+                b,
+                cx: cx / n,
+                cz: cz / n,
+                potential: energy / total - sink - a * x - b * z,
+                xx: (xx - sx * sx / k) / n + 0.0001,
+                zz: (zz - sz * sz / k) / n + 0.0001,
+                xz: (xz - sx * sz / k) / n,
+            }
+        }
+        if n < total && sink == hi {
+            hi += hi - lo
+            sink = hi
+        } else {
+            if n < total { lo = sink } else { hi = sink }
+            let next = sink + (total - n) / k
+            sink = if next > lo && next < hi { next } else { (lo + hi) * 0.5 }
+        }
+        j += 1
+    }
+    PressureState {
+        a,
+        b,
+        cx: 0.0,
+        cz: 0.0,
+        potential: 0.0,
+        xx: 0.0,
+        zz: 0.0,
+        xz: 0.0,
+    }
+}
+
+priv fn distribute(mut pads: [Pad], total: f64, x: f64, z: f64) -> PressureState {
+    let s = pressure(mut pads, total, x, z, 0.0, 0.0)
+    let j: u64 = 0
+    while j < 20 {
+        let dx = x - s.cx
+        let dz = z - s.cz
+        if dx * dx + dz * dz < 1e-12 {
+            break
+        }
+        let step = tilt_step(s, dx, dz)
+        let da = step.a - s.a
+        let db = step.b - s.b
+        if da * da + db * db < 1e-14 {
+            break
+        }
+        let slope = dx * da + dz * db
+        if !(slope > 0.0) {
+            break
+        }
+        let next: Option<PressureState> = .None
+        let t: f64 = 1.0
+        while t >= 1.0 / 1024.0 {
+            let q = pressure(mut pads, total, x, z, s.a + t * da, s.b + t * db)
+            if q.potential < s.potential - 1e-4 * t * slope {
+                next = .Some(q)
+                break
+            }
+            t *= 0.5
+        }
+        if next is .Some(q) {
+            s = q
+        } else {
+            pressure(mut pads, total, x, z, s.a, s.b)
+            break
+        }
+        j += 1
+    }
+    s
+}
+
+priv fn traction(
+    mut pads: [Pad],
+    n: f64,
+    cx: f64,
+    cz: f64,
+    x: f64,
+    z: f64,
+    yaw: f64,
+    mu: f64
+) {
+    let norm = (x * x + z * z).sqrt()
+    let denom = max2(1e-10, norm)
+    let factor = min2(1.0, mu * n / denom)
+    let gain = factor / n
+    let u = x * gain
+    let v = z * gain
+    let radius: f64 = 0.0
+    let idx: u64 = 0
+    while idx < pads.len() {
+        let ddx = pads[idx].x - cx
+        let ddz = pads[idx].z - cz
+        radius += pads[idx].normal * (ddx * ddx + ddz * ddz)
+        idx += 1
+    }
+    let twist = if radius > 1e-10 {
+        (yaw - n * (cz * u - cx * v)) / radius
+    } else {
+        0.0
+    }
+    let scale: f64 = 1.0
+    let spare = max2(0.0, mu * mu - u * u - v * v)
+    idx = 0
+    while idx < pads.len() {
+        if !(pads[idx].normal == 0.0 || pads[idx].normal != pads[idx].normal) {
+            let dx = (pads[idx].z - cz) * twist
+            let dz = (cx - pads[idx].x) * twist
+            let dot = dx * u + dz * v
+            let t = dx * dx + dz * dz
+            if t > 1e-14 {
+                let root = (dot * dot + t * spare).sqrt()
+                let candidate = (root - dot) / t
+                if candidate < scale {
+                    scale = candidate
+                }
+            }
+        }
+        idx += 1
+    }
+    idx = 0
+    while idx < pads.len() {
+        let normal = pads[idx].normal
+        let fx = normal * (u + scale * twist * (pads[idx].z - cz))
+        let fz = normal * (v + scale * twist * (cx - pads[idx].x))
+        pads[idx].force = (fx, normal, fz)
+        idx += 1
+    }
+}
+
+priv fn sum_wrench_cells(cells: [ContactCell], about: (f64, f64, f64)) -> Wrench {
+    let force: (f64, f64, f64) = (0.0, 0.0, 0.0)
+    let moment: (f64, f64, f64) = (0.0, 0.0, 0.0)
+    let i: u64 = 0
+    while i < cells.len() {
+        let c = cells[i]
+        force = add3(force, c.force)
+        let spin: (f64, f64, f64) = (0.0, 0.0, 0.0)
+        moment = add3(moment, add3(spin, cross3(sub3(c.p, about), c.force)))
+        i += 1
+    }
+    Wrench { force, moment }
+}
+
+priv fn sum_wrench_links(links: [BodyLink], ids: [u64], about: (f64, f64, f64)) -> Wrench {
+    let force: (f64, f64, f64) = (0.0, 0.0, 0.0)
+    let moment: (f64, f64, f64) = (0.0, 0.0, 0.0)
+    let k: u64 = 0
+    while k < ids.len() {
+        let l = links[ids[k]]
+        force = add3(force, l.force)
+        moment = add3(moment, add3(l.spin, cross3(sub3(l.p, about), l.force)))
+        k += 1
+    }
+    Wrench { force, moment }
+}
+
+priv fn proximal_loads(body: WrenchBody, contacts: GroundContacts) -> Transfer {
+    let links = body.links
+    let trunk = links[0].pivot
+    let upper_ids: Vec<u64> = Vec.new()
+    let i: u64 = 0
+    while i < links.len() {
+        let name = links[i].name
+        let leg = name.starts_with("foot_") || name.starts_with("shank_")
+            || name.starts_with("thigh_")
+        if !leg {
+            upper_ids.push(i)
+        }
+        i += 1
+    }
+    let arms: Vec<Wrench> = Vec.new()
+    let hips: Vec<HipLoad> = Vec.new()
+    let side: u64 = 0
+    while side < 2 {
+        let suffix = if side == 0 { "_l" } else { "_r" }
+        let arm_ids: Vec<u64> = Vec.new()
+        let leg_ids: Vec<u64> = Vec.new()
+        let q: u64 = 0
+        while q < links.len() {
+            let name = links[q].name
+            let ends = name.ends_with(suffix)
+            if ends {
+                let in_upper = false
+                let uidx: u64 = 0
+                while uidx < upper_ids.len() {
+                    if upper_ids[uidx] == q { in_upper = true }
+                    uidx += 1
+                }
+                if in_upper {
+                    arm_ids.push(q)
+                } else {
+                    leg_ids.push(q)
+                }
+            }
+            q += 1
+        }
+        if arm_ids.len() > 0 {
+            let arm_about = links[arm_ids[0]].pivot
+            arms.push(sum_wrench_links(links, arm_ids, arm_about))
+        }
+        if leg_ids.len() > 0 {
+            let leg_about = links[leg_ids[0]].pivot
+            let load = sum_wrench_links(links, leg_ids, leg_about)
+            let ground = if side == 0 {
+                sum_wrench_cells(contacts.left, leg_about)
+            } else {
+                sum_wrench_cells(contacts.right, leg_about)
+            }
+            hips.push(HipLoad {
+                p: leg_about,
+                force: sub3(load.force, ground.force),
+                spin: sub3(load.moment, ground.moment),
+            })
+        }
+        side += 1
+    }
+    let upper_links = sum_wrench_links(links, upper_ids, trunk)
+    let pelvis_force: (f64, f64, f64) = (0.0, 0.0, 0.0)
+    let pelvis_moment: (f64, f64, f64) = (0.0, 0.0, 0.0)
+    let k: u64 = 0
+    while k < upper_ids.len() {
+        let l = links[upper_ids[k]]
+        pelvis_force = add3(pelvis_force, l.force)
+        pelvis_moment = add3(pelvis_moment, add3(l.spin, cross3(sub3(l.p, trunk), l.force)))
+        k += 1
+    }
+    k = 0
+    while k < hips.len() {
+        let h = hips[k]
+        pelvis_force = add3(pelvis_force, h.force)
+        pelvis_moment = add3(pelvis_moment, add3(h.spin, cross3(sub3(h.p, trunk), h.force)))
+        k += 1
+    }
+    Transfer {
+        arms,
+        hips,
+        upper: upper_links,
+        pelvis: Wrench { force: pelvis_force, moment: pelvis_moment },
+    }
+}
+
+priv fn sw_truthy(x: f64) -> bool { x != 0.0 && x == x }
+
+priv fn root_driver(
+    body: WrenchBody,
+    pelvis: Wrench,
+    prior: Option<RootDriver>
+) -> RootDriver {
+    let translation = dot3(pelvis.force, body.travel)
+    let rotation = dot3(pelvis.moment, body.turn)
+    let step = translation + rotation
+    let last: Option<RootDriver> = if sw_truthy(body.duration) { prior } else { .None }
+    let (net0, pos0, neg0): (f64, f64, f64) = if last is .Some(prev) {
+        (prev.work.net, prev.work.positive, prev.work.negative)
+    } else {
+        (0.0, 0.0, 0.0)
+    }
+    let positive = pos0 + if step > 0.0 { step } else { 0.0 }
+    let negative = neg0 + if step < 0.0 { step } else { 0.0 }
+    let power = if sw_truthy(body.duration) { step / body.duration } else { 0.0 }
+    RootDriver {
+        translation,
+        rotation,
+        power,
+        work: DriverWork {
+            step,
+            net: net0 + step,
+            positive,
+            negative,
+        },
+    }
+}
+
+/// One ground plane, two compliant soles. Only feet marked as supporting
+/// may deliver a wrench. Infeasible parts remain visible on the clip.
+pub fn ground_support(
+    body: WrenchBody,
+    soles: [Sole],
+    contact: [f64; 2],
+    mu: f64,
+    previous_driver: Option<RootDriver>,
+    total_override: Option<f64>
+) -> GroundSupport {
+    let centre = body.centre
+    let force = body.force
+    let moment = body.moment
+    let pads: Vec<Pad> = Vec.new()
+    let has_floor = false
+    let floor: f64 = 0.0
+    let si: u64 = 0
+    while si < soles.len() && si < 2 {
+        if contact[si] > 0.0 {
+            let candidate = soles[si].floor
+            if !has_floor {
+                floor = candidate
+                has_floor = true
+            } else if candidate != candidate {
+                floor = candidate
+            } else if candidate < floor {
+                floor = candidate
+            }
+        }
+        si += 1
+    }
+    let default_total = max2(0.0, force.1) * max2(contact[0], contact[1])
+    let total = match total_override {
+        .Some(v) => v,
+        .None => default_total,
+    }
+    let cop: Option<(f64, f64, f64)> = .None
+    if total > 1e-8 && has_floor && is_finite(floor) {
+        let i: u64 = 0
+        while i < soles.len() && i < 2 {
+            if contact[i] > 0.0 {
+                let sole = soles[i]
+                let pl: u64 = 0
+                while pl < sole.patches.len() {
+                    let patch = sole.patches[pl]
+                    if patch.k > 0.0 {
+                        let cell_force: (f64, f64, f64) = (0.0, 0.0, 0.0)
+                        pads.push(Pad {
+                            x: patch.x - centre.0,
+                            z: patch.z - centre.2,
+                            id: patch.id,
+                            name: patch.name.clone(),
+                            p: (patch.x, floor, patch.z),
+                            k: patch.k * contact[i],
+                            sink: 0.0,
+                            normal: 0.0,
+                            force: cell_force,
+                            start: floor - patch.y,
+                            depth: 0.0,
+                            sole: i.to_u8(),
+                        })
+                    }
+                    pl += 1
+                }
+            }
+            i += 1
+        }
+        let h = centre.1 - floor
+        let x = (moment.2 - h * force.0) / total
+        let z = (-moment.0 - h * force.2) / total
+        if pads.len() > 0 {
+            let state = distribute(mut pads, total, x, z)
+            cop = .Some((centre.0 + state.cx, floor, centre.2 + state.cz))
+            traction(mut pads, total, state.cx, state.cz, force.0, force.2, moment.1, mu)
+        }
+    }
+    let left: Vec<ContactCell> = Vec.new()
+    let right: Vec<ContactCell> = Vec.new()
+    let contacts = GroundContacts { left, right }
+    let qi: u64 = 0
+    while qi < pads.len() {
+        let p = pads[qi]
+        let cell = ContactCell {
+            id: p.id,
+            name: p.name.clone(),
+            p: p.p,
+            k: p.k,
+            sink: p.sink,
+            normal: p.normal,
+            force: p.force,
+        }
+        if p.sole == 0 {
+            contacts.left.push(cell)
+        } else {
+            contacts.right.push(cell)
+        }
+        qi += 1
+    }
+    let all_force = add3(
+        sum_wrench_cells(contacts.left, centre).force,
+        sum_wrench_cells(contacts.right, centre).force,
+    )
+    let left_w = sum_wrench_cells(contacts.left, centre)
+    let right_w = sum_wrench_cells(contacts.right, centre)
+    let applied = Wrench {
+        force: all_force,
+        moment: add3(left_w.moment, right_w.moment),
+    }
+    let residual = Wrench {
+        force: sub3(body.force, applied.force),
+        moment: sub3(body.moment, applied.moment),
+    }
+    let transfer = proximal_loads(body, contacts)
+    let driver = root_driver(body, transfer.pelvis, previous_driver)
+    GroundSupport { contacts, cop, applied, residual, transfer, driver }
+}

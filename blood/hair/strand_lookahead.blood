@@ -1,0 +1,284 @@
+// Port of src/hair-studio/strand-lookahead.js
+namespace humanoit.hair
+
+@derive(Copy)
+pub struct LookaheadStats {
+    pub requests: u64 = 0
+    pub hits: u64 = 0
+    pub misses: u64 = 0
+}
+
+@derive(Copy)
+pub struct LookaheadAxis {
+    pub x: f64
+    pub y: f64
+    pub z: f64
+}
+
+@derive(Copy)
+pub struct LookaheadTicket {
+    pub id: u64
+    pub x: f64
+    pub y: f64
+    pub z: f64
+}
+
+pub struct LookaheadResult {
+    pub size: u64
+    pub words: Vec<u32>
+    pub motion: Vec<f32>
+    pub contact: Option<Vec<u8>>
+}
+
+pub enum SlotUpdate {
+    Unchanged
+    Clear
+    Set { values: Vec<u32> }
+}
+
+pub struct LookaheadRequest {
+    pub ticket_id: u64
+    pub axis: LookaheadAxis
+    pub motion: Vec<f32>
+    pub contact: Option<Vec<u8>>
+    pub words: Option<Vec<u32>>
+    pub plan: Option<SpanPlan>
+    pub slots: SlotUpdate
+    pub fibers: Option<PreviewFibers>
+    pub guide_samples: Option<u64>
+}
+
+pub struct LookaheadDispatch {
+    pub ticket: LookaheadTicket
+    pub request: LookaheadRequest
+}
+
+pub struct StrandLookahead {
+    fibers: PreviewFibers
+    guide_samples: u64,
+    has_worker: bool,
+    failed: bool,
+    busy: bool,
+    plan_token: Option<u64>,
+    slots_state: Option<Vec<u32>>,
+    slots_initialized: bool,
+    ticket: Option<LookaheadTicket>,
+    result: Option<LookaheadResult>,
+    next_ticket_id: u64,
+    pub stats: LookaheadStats,
+}
+
+/// These views belong to the decoder's full outfit buffer. Transfer only
+/// the two channels needed for sorting and recycle them with the result.
+pub fn copy_channel_f32(source: [f32], move spare: Option<Vec<f32>>) -> Vec<f32> {
+    match move spare {
+        .Some(values) => {
+            if values.len() == source.len() {
+                let out = values
+                for i in 0..source.len() {
+                    out[i] = source[i]
+                }
+                out
+            } else {
+                source.to_vec()
+            }
+        }
+        .None => source.to_vec()
+    }
+}
+
+pub fn copy_channel_u8(source: [u8], move spare: Option<Vec<u8>>) -> Vec<u8> {
+    match move spare {
+        .Some(values) => {
+            if values.len() == source.len() {
+                let out = values
+                for i in 0..source.len() {
+                    out[i] = source[i]
+                }
+                out
+            } else {
+                source.to_vec()
+            }
+        }
+        .None => source.to_vec()
+    }
+}
+
+pub fn StrandLookahead.new(move fibers: PreviewFibers, guide_samples: u64) -> StrandLookahead {
+    StrandLookahead {
+        fibers,
+        guide_samples,
+        has_worker: false,
+        failed: false,
+        busy: false,
+        plan_token: .None,
+        slots_state: .None,
+        slots_initialized: false,
+        ticket: .None,
+        result: .None,
+        next_ticket_id: 0,
+        stats: LookaheadStats {}
+    }
+}
+
+pub fn strand_lookahead(move fibers: PreviewFibers, guide_samples: u64) -> StrandLookahead {
+    StrandLookahead.new(fibers, guide_samples)
+}
+
+priv fn la_slots_equal(a: Option<Vec<u32>>, b: Option<Vec<u32>>) -> bool {
+    match (a, b) {
+        (.None, .None) => true,
+        (.Some(x), .Some(y)) => {
+            if x.len() != y.len() {
+                false
+            } else {
+                let i: u64 = 0
+                let same = true
+                while i < x.len() {
+                    if x[i] != y[i] {
+                        same = false
+                    }
+                    i += 1
+                }
+                same
+            }
+        }
+        _ => false
+    }
+}
+
+/// The decoder is one sample ahead. Sort that sample while the playhead
+/// waits. Never queue jobs or wait for a late result on the render thread.
+pub fn StrandLookahead.request(mut la: StrandLookahead, target: SpanPlan, axis: [f64],
+    motion: [f32], contact: Option<Vec<u8>>, directory: Option<Vec<u32>>) -> Option<LookaheadDispatch> {
+    if la.busy || la.failed {
+        return .None
+    }
+    let old = la.result.take()
+    let old_motion: Option<Vec<f32>> = .None
+    let old_contact: Option<Vec<u8>> = .None
+    let old_words: Option<Vec<u32>> = .None
+    if old is .Some(result) {
+        let LookaheadResult { words, motion: spare_motion, contact: spare_contact, .. } = result
+        old_words = .Some(words)
+        old_motion = .Some(spare_motion)
+        if spare_contact is .Some(values) {
+            old_contact = .Some(values)
+        }
+    }
+    let copied_motion = copy_channel_f32(motion, move old_motion)
+    let copied_contact: Option<Vec<u8>> = .None
+    if contact is .Some(source) {
+        if source.len() > 0 {
+            copied_contact = .Some(copy_channel_u8(source, move old_contact))
+        }
+    }
+    let first = !la.has_worker
+    if first {
+        la.has_worker = true
+    }
+    let plan_update: Option<SpanPlan> = .None
+    if la.plan_token != .Some(target.token) {
+        plan_update = .Some(target.clone())
+        la.plan_token = .Some(target.token)
+    }
+    let normal: Option<Vec<u32>> = if directory is .Some(dir) && dir.len() > 0 {
+        .Some(dir.clone())
+    } else {
+        .None
+    }
+    let slots_update: SlotUpdate = .Unchanged
+    if !la.slots_initialized || !la_slots_equal(la.slots_state, normal) {
+        if normal is .Some(values) {
+            slots_update = SlotUpdate.Set { values: values.clone() }
+        } else {
+            slots_update = SlotUpdate.Clear
+        }
+        la.slots_state = normal
+        la.slots_initialized = true
+    }
+    la.busy = true
+    la.stats.requests += 1
+    la.next_ticket_id += 1
+    let ticket_id = la.next_ticket_id
+    let ticket = LookaheadTicket {
+        id: ticket_id,
+        x: axis[0],
+        y: axis[1],
+        z: axis[2]
+    }
+    la.ticket = .Some(ticket)
+    let request = LookaheadRequest {
+        ticket_id,
+        axis: LookaheadAxis { x: axis[0], y: axis[1], z: axis[2] },
+        motion: copied_motion,
+        contact: copied_contact,
+        words: old_words,
+        plan: plan_update,
+        slots: slots_update,
+        fibers: if first { .Some(la.fibers.clone()) } else { .None },
+        guide_samples: if first { .Some(la.guide_samples) } else { .None }
+    }
+    .Some(LookaheadDispatch { ticket, request })
+}
+
+pub fn StrandLookahead.complete(mut la: StrandLookahead, move result: LookaheadResult) {
+    la.busy = false
+    la.result = .Some(result)
+}
+
+pub fn StrandLookahead.dispose(mut la: StrandLookahead) {
+    la.has_worker = false
+    la.plan_token = .None
+    la.slots_state = .None
+    la.slots_initialized = false
+    la.ticket = .None
+    la.result = .None
+    la.busy = false
+}
+
+pub fn StrandLookahead.fail(mut la: StrandLookahead) {
+    StrandLookahead.dispose(mut la)
+    la.failed = true
+}
+
+pub fn StrandLookahead.consume(mut la: StrandLookahead, key: Option<LookaheadTicket>,
+    mut order: PreviewOrder, direction: [f64]) -> Option<u64> {
+    let key_ok = if key is .Some(k) && la.ticket is .Some(t) {
+        k.id == t.id
+    } else {
+        false
+    }
+    let dir_ok = false
+    if key is .Some(k) {
+        let dx = direction[0] - k.x
+        let dy = direction[1] - k.y
+        let dz = direction[2] - k.z
+        dir_ok = dx * dx + dy * dy + dz * dz < 1e-16
+    }
+    let target_ok = if la.plan_token is .Some(token) {
+        order.transition.target_token == .Some(token)
+    } else {
+        false
+    }
+    if !key_ok || la.result.is_none() || !target_ok || order.transition.pending() || !dir_ok {
+        la.stats.misses += 1
+        return .None
+    }
+    la.stats.hits += 1
+    PreviewOrder.direct(mut order)
+    if la.result is .Some(result) {
+        let size = result.size
+        let needed = size * 2
+        let have = result.words.len()
+        let count = if have < needed { have } else { needed }
+        let i: u64 = 0
+        while i < count {
+            order.words[i] = result.words[i]
+            i += 1
+        }
+        order.texture_version += 1
+        return .Some(size)
+    }
+    .None
+}

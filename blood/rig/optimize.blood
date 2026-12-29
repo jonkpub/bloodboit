@@ -1,0 +1,645 @@
+// Port of src/rig/optimize.js
+namespace humanoit.rig
+
+pub struct Attribute {
+    pub name: str
+    pub item_size: u64
+    pub normalized: bool
+    pub interleaved: bool
+    pub values: Vec<f32>
+}
+
+pub struct MorphGroup {
+    pub name: str
+    pub targets: Vec<Attribute>
+}
+
+@derive(Copy)
+pub struct GeometryGroup {
+    pub start: u64
+    pub count: u64
+    pub material_index: u64 = 0
+}
+
+pub struct Geometry {
+    pub attributes: Vec<Attribute>
+    pub index: Option<Vec<u32>>
+    pub morph_attributes: Vec<MorphGroup>
+    pub morph_targets_relative: bool
+    pub groups: Vec<GeometryGroup>
+    pub bounding_box: Option<[f64; 6]>
+    pub bounding_sphere: Option<[f64; 4]>
+}
+
+@derive(Copy)
+pub struct SimplifyOptions {
+    pub ratio: f64 = 0.5
+    pub error: f64 = 0.01
+    pub lock_border: bool = true
+}
+
+pub fn SimplifyOptions.default() -> SimplifyOptions {
+    SimplifyOptions { ratio: 0.5, error: 0.01, lock_border: true }
+}
+
+@derive(Copy)
+pub struct SimplifyResult {
+    pub simplified: bool
+    pub triangles_before: u64
+    pub triangles_after: u64
+    pub vertices_before: u64
+    pub vertices_after: u64
+    pub error: f64
+}
+
+pub struct OptimizeNode {
+    pub is_mesh: bool
+    pub geometry: Option<u64>
+    pub face_hair: bool
+    pub children: Vec<u64>
+}
+
+pub struct OptimizeScene {
+    pub nodes: Vec<OptimizeNode>
+    pub root: u64
+    pub geometries: Vec<Geometry>
+    pub ultrahuman: Option<UltrahumanMeta>
+}
+
+@derive(Copy)
+pub struct OptimizeStats {
+    pub meshes: u64
+    pub triangles_before: u64
+    pub triangles_after: u64
+    pub vertices_before: u64
+    pub vertices_after: u64
+}
+
+@derive(Copy)
+priv struct Tri {
+    a: u32
+    b: u32
+    c: u32
+    alive: bool
+}
+
+pub fn expression_locks(groups: [MorphGroup], count: u64) -> Option<Vec<u8>> {
+    let has_locks = false
+    let locks: Vec<u8> = []
+    for group in groups {
+        for target in group.targets {
+            let item_size = target.item_size
+            if item_size == 0 || target.values.len() == 0 { continue }
+            let uniform = for i in 0..target.values.len() {
+                if target.values[i] != target.values[i % item_size] { break false }
+            } else { true }
+            if uniform { continue }
+            if !has_locks {
+                locks = Vec.filled<u8>(count, 0)
+                has_locks = true
+            }
+            for i in 0..target.values.len() {
+                if target.values[i] != 0.0 {
+                    locks[i / item_size] = 1
+                }
+            }
+        }
+    }
+    if has_locks { .Some(locks) } else { .None }
+}
+
+priv fn vert(positions: [f64], i: u32) -> Vec3 {
+    let k = i.to_u64() * 3
+    v3(positions[k], positions[k + 1], positions[k + 2])
+}
+
+priv fn eval_quad(quad: [f64], offset: u64, p: Vec3) -> f64 {
+    let q0 = quad[offset]
+    let q1 = quad[offset + 1]
+    let q2 = quad[offset + 2]
+    let q3 = quad[offset + 3]
+    let q4 = quad[offset + 4]
+    let q5 = quad[offset + 5]
+    let q6 = quad[offset + 6]
+    let q7 = quad[offset + 7]
+    let q8 = quad[offset + 8]
+    let q9 = quad[offset + 9]
+    q0 * p.x * p.x + 2.0 * q1 * p.x * p.y + 2.0 * q2 * p.x * p.z + 2.0 * q3 * p.x +
+        q4 * p.y * p.y + 2.0 * q5 * p.y * p.z + 2.0 * q6 * p.y +
+        q7 * p.z * p.z + 2.0 * q8 * p.z + q9
+}
+
+priv fn add_quad_plane(mut quad: [f64], v: u64, nx: f64, ny: f64, nz: f64, d: f64, w: f64) {
+    let o = v * 10
+    quad[o] += nx * nx * w
+    quad[o + 1] += nx * ny * w
+    quad[o + 2] += nx * nz * w
+    quad[o + 3] += nx * d * w
+    quad[o + 4] += ny * ny * w
+    quad[o + 5] += ny * nz * w
+    quad[o + 6] += ny * d * w
+    quad[o + 7] += nz * nz * w
+    quad[o + 8] += nz * d * w
+    quad[o + 9] += d * d * w
+}
+
+priv fn edge_key(a: u32, b: u32) -> u64 {
+    let lo = if a < b { a } else { b }
+    let hi = if a < b { b } else { a }
+    (lo.to_u64() << 32) | hi.to_u64()
+}
+
+priv fn add_edge_count(mut counts: Map<u64, u64>, a: u32, b: u32) {
+    let key = edge_key(a, b)
+    let old = counts.lookup(key) ?? 0
+    counts.insert(key, old + 1)
+}
+
+priv fn mark_boundary(mut boundary: [u8], counts: Map<u64, u64>, a: u32, b: u32) {
+    let key = edge_key(a, b)
+    if counts.lookup(key) is .Some(c) {
+        if c == 1 {
+            boundary[a.to_u64()] = 1
+            boundary[b.to_u64()] = 1
+        }
+    }
+}
+
+priv fn add_neighbor(mut neighbors: Vec<Vec<u32>>, u: u32, v: u32) {
+    if !neighbors[u.to_u64()].contains(v) {
+        neighbors[u.to_u64()].push(v)
+    }
+}
+
+priv fn tri_contains(t: Tri, v: u32) -> bool {
+    t.a == v || t.b == v || t.c == v
+}
+
+priv fn collapse_orientation_ok(
+    tris: [Tri],
+    incident: [u32],
+    remove: u32,
+    keep: u32,
+    positions: [f64],
+    locks: [u8],
+) -> bool {
+    for ti in incident {
+        let t = tris[ti.to_u64()]
+        if !t.alive { continue }
+        let va = t.a
+        let vb = t.b
+        let vc = t.c
+        if (va != remove && locks[va.to_u64()] != 0) ||
+            (vb != remove && locks[vb.to_u64()] != 0) ||
+            (vc != remove && locks[vc.to_u64()] != 0) {
+            return false
+        }
+        if va == keep || vb == keep || vc == keep { continue }
+        let pa = vert(positions, va)
+        let pb = vert(positions, vb)
+        let pc = vert(positions, vc)
+        let old_n = v3_cross(v3_sub(pb, pa), v3_sub(pc, pa))
+        let qa = if va == remove { vert(positions, keep) } else { pa }
+        let qb = if vb == remove { vert(positions, keep) } else { pb }
+        let qc = if vc == remove { vert(positions, keep) } else { pc }
+        let new_n = v3_cross(v3_sub(qb, qa), v3_sub(qc, qa))
+        if v3_length_sq(new_n) <= 1e-24 { return false }
+        if v3_dot(old_n, new_n) <= 0.0 { return false }
+    }
+    true
+}
+
+priv fn simplify_mesh(
+    indices: [u32],
+    positions: [f64],
+    vertex_count: u64,
+    target: u64,
+    error_bound: f64,
+    lock_border: bool,
+    locks_in: Option<Vec<u8>>,
+) -> (Vec<u32>, f64) {
+    let tris: Vec<Tri> = []
+    let i_count = indices.len()
+    let t: u64 = 0
+    while t + 2 < i_count {
+        tris.push(Tri { a: indices[t], b: indices[t + 1], c: indices[t + 2], alive: true })
+        t += 3
+    }
+    let locks = match locks_in {
+        .Some(l) => {
+            let out = Vec.filled<u8>(vertex_count, 0)
+            for i in 0..l.len() {
+                if i < vertex_count { out[i] = l[i] }
+            }
+            out
+        }
+        .None => Vec.filled<u8>(vertex_count, 0),
+    }
+    let boundary = Vec.filled<u8>(vertex_count, 0)
+    if lock_border {
+        let edges = Map.new<u64, u64>()
+        for tri in tris {
+            add_edge_count(mut edges, tri.a, tri.b)
+            add_edge_count(mut edges, tri.b, tri.c)
+            add_edge_count(mut edges, tri.c, tri.a)
+        }
+        for tri in tris {
+            mark_boundary(mut boundary, edges, tri.a, tri.b)
+            mark_boundary(mut boundary, edges, tri.b, tri.c)
+            mark_boundary(mut boundary, edges, tri.c, tri.a)
+        }
+    }
+    let quad = Vec.filled<f64>(vertex_count * 10, 0.0)
+    for tri in tris {
+        let pa = vert(positions, tri.a)
+        let pb = vert(positions, tri.b)
+        let pc = vert(positions, tri.c)
+        let n = v3_cross(v3_sub(pb, pa), v3_sub(pc, pa))
+        let len = v3_length(n)
+        if len == 0.0 { continue }
+        let area = 0.5 * len
+        let unit = v3_scale(n, 1.0 / len)
+        let d = -v3_dot(unit, pa)
+        add_quad_plane(mut quad, tri.a.to_u64(), unit.x, unit.y, unit.z, d, area)
+        add_quad_plane(mut quad, tri.b.to_u64(), unit.x, unit.y, unit.z, d, area)
+        add_quad_plane(mut quad, tri.c.to_u64(), unit.x, unit.y, unit.z, d, area)
+    }
+    let active_indices = i_count
+    let result_error: f64 = 0.0
+    while active_indices > target && active_indices >= 3 {
+        let neighbors: Vec<Vec<u32>> = []
+        let incident: Vec<Vec<u32>> = []
+        for _ in 0..vertex_count {
+            neighbors.push([])
+            incident.push([])
+        }
+        for ti in 0..tris.len() {
+            if !tris[ti].alive { continue }
+            let tri = tris[ti]
+            add_neighbor(mut neighbors, tri.a, tri.b)
+            add_neighbor(mut neighbors, tri.a, tri.c)
+            add_neighbor(mut neighbors, tri.b, tri.a)
+            add_neighbor(mut neighbors, tri.b, tri.c)
+            add_neighbor(mut neighbors, tri.c, tri.a)
+            add_neighbor(mut neighbors, tri.c, tri.b)
+            incident[tri.a.to_u64()].push(ti.to_u32())
+            incident[tri.b.to_u64()].push(ti.to_u32())
+            incident[tri.c.to_u64()].push(ti.to_u32())
+        }
+        let best_keep: i64 = -1
+        let best_remove: i64 = -1
+        let best_error: f64 = 1.0e300
+        for ti in 0..tris.len() {
+            if !tris[ti].alive { continue }
+            let tri = tris[ti]
+            let vs: [u32; 3] = [tri.a, tri.b, tri.c]
+            for e in 0..3 {
+                let u = vs[e]
+                let v = vs[(e + 1) % 3]
+                if u == v { continue }
+                if locks[u.to_u64()] != 0 || locks[v.to_u64()] != 0 { continue }
+                if lock_border && (boundary[u.to_u64()] != 0 || boundary[v.to_u64()] != 0) { continue }
+                let inc_edge: u64 = 0
+                for it in incident[v.to_u64()] {
+                    let tt = tris[it.to_u64()]
+                    if tt.alive && tri_contains(tt, u) { inc_edge += 1 }
+                }
+                if inc_edge < 1 || inc_edge > 2 { continue }
+                let common: u64 = 0
+                for x in neighbors[u.to_u64()] {
+                    if neighbors[v.to_u64()].contains(x) { common += 1 }
+                }
+                if common != inc_edge { continue }
+                for dir in 0..2 {
+                    let keep = if dir == 0 { u } else { v }
+                    let remove = if dir == 0 { v } else { u }
+                    let kp = vert(positions, keep)
+                    let cost = eval_quad(quad, u.to_u64() * 10, kp) + eval_quad(quad, v.to_u64() * 10, kp)
+                    if cost < 0.0 { cost = 0.0 }
+                    let err = cost.sqrt()
+                    if err > error_bound { continue }
+                    if err > best_error { continue }
+                    let ok = collapse_orientation_ok(
+                        tris,
+                        incident[remove.to_u64()],
+                        remove,
+                        keep,
+                        positions,
+                        locks,
+                    )
+                    if !ok { continue }
+                    if err < best_error || (err == best_error && (best_keep < 0 || keep.to_u64() < best_keep.to_u64())) {
+                        best_error = err
+                        best_keep = keep.to_i64()
+                        best_remove = remove.to_i64()
+                    }
+                }
+            }
+        }
+        if best_keep < 0 { break }
+        let keep = best_keep.to_u32()
+        let remove = best_remove.to_u32()
+        for ti in 0..tris.len() {
+            if !tris[ti].alive { continue }
+            let tri = tris[ti]
+            if !tri_contains(tri, remove) { continue }
+            let na = if tri.a == remove { keep } else { tri.a }
+            let nb = if tri.b == remove { keep } else { tri.b }
+            let nc = if tri.c == remove { keep } else { tri.c }
+            if na == nb || nb == nc || na == nc {
+                tris[ti].alive = false
+                active_indices -= 3
+            } else {
+                tris[ti] = Tri { a: na, b: nb, c: nc, alive: true }
+            }
+        }
+        for k in 0..10 {
+            quad[keep.to_u64() * 10 + k] += quad[remove.to_u64() * 10 + k]
+        }
+        if best_error > result_error { result_error = best_error }
+    }
+    let out: Vec<u32> = []
+    for tri in tris {
+        if tri.alive {
+            out.push(tri.a)
+            out.push(tri.b)
+            out.push(tri.c)
+        }
+    }
+    (out, result_error)
+}
+
+priv fn remap_attribute(attr: Attribute, remap: [i64], unique: u64, old_count: u64) -> Attribute {
+    let item_size = attr.item_size
+    let values = Vec.filled<f32>(unique * item_size, 0.0)
+    for old in 0..old_count {
+        let next = remap[old]
+        if next < 0 { continue }
+        let from = old * item_size
+        let to = next.to_u64() * item_size
+        for k in 0..item_size {
+            if from + k < attr.values.len() && to + k < values.len() {
+                values[to + k] = attr.values[from + k]
+            }
+        }
+    }
+    Attribute {
+        name: attr.name.clone(),
+        item_size,
+        normalized: attr.normalized,
+        interleaved: false,
+        values,
+    }
+}
+
+priv fn compute_bounds(mut geometry: Geometry) {
+    let pos_idx: i64 = -1
+    for i in 0..geometry.attributes.len() {
+        if geometry.attributes[i].name == "position" {
+            pos_idx = i.to_i64()
+            break
+        }
+    }
+    if pos_idx < 0 { return }
+    let attr = geometry.attributes[pos_idx.to_u64()]
+    if attr.values.len() < 3 { return }
+    let item = if attr.item_size == 0 { 3 } else { attr.item_size }
+    let count = attr.values.len() / item
+    let mut_min_x = attr.values[0].to_f64()
+    let mut_min_y = attr.values[1].to_f64()
+    let mut_min_z = attr.values[2].to_f64()
+    let mut_max_x = mut_min_x
+    let mut_max_y = mut_min_y
+    let mut_max_z = mut_min_z
+    for i in 0..count {
+        let o = i * item
+        let x = attr.values[o].to_f64()
+        let y = attr.values[o + 1].to_f64()
+        let z = attr.values[o + 2].to_f64()
+        if x < mut_min_x { mut_min_x = x }
+        if y < mut_min_y { mut_min_y = y }
+        if z < mut_min_z { mut_min_z = z }
+        if x > mut_max_x { mut_max_x = x }
+        if y > mut_max_y { mut_max_y = y }
+        if z > mut_max_z { mut_max_z = z }
+    }
+    geometry.bounding_box = .Some([mut_min_x, mut_min_y, mut_min_z, mut_max_x, mut_max_y, mut_max_z])
+    let cx = (mut_min_x + mut_max_x) * 0.5
+    let cy = (mut_min_y + mut_max_y) * 0.5
+    let cz = (mut_min_z + mut_max_z) * 0.5
+    let radius: f64 = 0.0
+    for i in 0..count {
+        let o = i * item
+        let dx = attr.values[o].to_f64() - cx
+        let dy = attr.values[o + 1].to_f64() - cy
+        let dz = attr.values[o + 2].to_f64() - cz
+        let d = (dx * dx + dy * dy + dz * dz).sqrt()
+        if d > radius { radius = d }
+    }
+    geometry.bounding_sphere = .Some([cx, cy, cz, radius])
+}
+
+pub fn simplify_geometry(mut geometry: Geometry, options: SimplifyOptions) -> SimplifyResult fails { RigError } {
+    if !(options.ratio > 0.0 && options.ratio <= 1.0) ||
+        !(options.error >= 0.0 && options.error.is_finite()) {
+        fail RigError { message: "Choose a simplification ratio in (0, 1] and a finite error bound." }
+    }
+    let pos_idx: i64 = -1
+    for i in 0..geometry.attributes.len() {
+        if geometry.attributes[i].name == "position" {
+            pos_idx = i.to_i64()
+            break
+        }
+    }
+    let index_len = match geometry.index {
+        .Some(idx) => idx.len(),
+        .None => 0,
+    }
+    let has_index = geometry.index is .Some(_)
+    let triangles_before = if has_index { index_len / 3 } else { 0 }
+    let vertices_before = if pos_idx >= 0 {
+        let a = geometry.attributes[pos_idx.to_u64()]
+        if a.item_size > 0 { a.values.len() / a.item_size } else { 0 }
+    } else {
+        0
+    }
+    let target_count: u64 = 0
+    for group in geometry.morph_attributes {
+        target_count += group.targets.len()
+    }
+    let mut_interleaved = false
+    for attr in geometry.attributes {
+        if attr.interleaved { mut_interleaved = true }
+    }
+    for group in geometry.morph_attributes {
+        for attr in group.targets {
+            if attr.interleaved { mut_interleaved = true }
+        }
+    }
+    let bad_group = if geometry.groups.len() > 0 {
+        geometry.groups[0].start != 0 || geometry.groups[0].count != index_len
+    } else {
+        false
+    }
+    if options.ratio == 1.0 || !has_index || pos_idx < 0 || index_len < 9 ||
+        geometry.groups.len() > 1 || bad_group ||
+        (target_count > 0 && !geometry.morph_targets_relative) || mut_interleaved {
+        return SimplifyResult {
+            simplified: false,
+            triangles_before,
+            triangles_after: triangles_before,
+            vertices_before,
+            vertices_after: vertices_before,
+            error: 0.0,
+        }
+    }
+    let before_vertices = vertices_before
+    let before_triangles = triangles_before
+    let target_f = ((index_len.to_f64() * options.ratio) / 3.0).floor() * 3.0
+    let target = target_f.to_u64()
+    if target < 3 { target = 3 }
+    let locks = expression_locks(geometry.morph_attributes, before_vertices)
+    let positions = Vec.filled<f64>(before_vertices * 3, 0.0)
+    let pos_attr = geometry.attributes[pos_idx.to_u64()]
+    let pos_item = if pos_attr.item_size == 0 { 3 } else { pos_attr.item_size }
+    for i in 0..before_vertices {
+        for c in 0..3 {
+            let src = i * pos_item + c
+            if src < pos_attr.values.len() {
+                positions[i * 3 + c] = pos_attr.values[src].to_f64()
+            }
+        }
+    }
+    let idx = match geometry.index {
+        .Some(v) => v.clone(),
+        .None => [],
+    }
+    let (simplified, result_error) = simplify_mesh(
+        idx,
+        positions,
+        before_vertices,
+        target,
+        options.error,
+        options.lock_border,
+        locks,
+    )
+    if simplified.len() < 3 || simplified.len() >= index_len {
+        return SimplifyResult {
+            simplified: false,
+            triangles_before: before_triangles,
+            triangles_after: before_triangles,
+            vertices_before,
+            vertices_after: before_vertices,
+            error: result_error,
+        }
+    }
+    let remap = Vec.filled<i64>(before_vertices, -1)
+    let compact_index: Vec<u32> = []
+    let unique: u64 = 0
+    for old in simplified {
+        let oi = old.to_u64()
+        if oi >= remap.len() { continue }
+        if remap[oi] < 0 {
+            remap[oi] = unique.to_i64()
+            unique += 1
+        }
+        compact_index.push(remap[oi].to_u64().to_u32())
+    }
+    for ai in 0..geometry.attributes.len() {
+        let old_attr = geometry.attributes[ai].clone()
+        let next_attr = remap_attribute(old_attr, remap, unique, before_vertices)
+        geometry.attributes[ai] = next_attr
+    }
+    for gi in 0..geometry.morph_attributes.len() {
+        let targets = geometry.morph_attributes[gi].targets.clone()
+        let new_targets: Vec<Attribute> = []
+        for target in targets {
+            new_targets.push(remap_attribute(target, remap, unique, before_vertices))
+        }
+        let name = geometry.morph_attributes[gi].name.clone()
+        geometry.morph_attributes[gi] = MorphGroup { name, targets: new_targets }
+    }
+    geometry.index = .Some(compact_index.clone())
+    if geometry.groups.len() == 1 {
+        geometry.groups[0].count = compact_index.len()
+    }
+    compute_bounds(mut geometry)
+    SimplifyResult {
+        simplified: true,
+        triangles_before: before_triangles,
+        triangles_after: compact_index.len() / 3,
+        vertices_before,
+        vertices_after: unique,
+        error: result_error,
+    }
+}
+
+priv fn traverse_scene(
+    nodes: [OptimizeNode],
+    index: u64,
+    mut seen: Vec<u64>,
+    mut ribbons: Vec<u64>,
+    mut order: Vec<u64>,
+) {
+    let node = nodes[index]
+    if node.is_mesh {
+        if node.geometry is .Some(g) {
+            if !seen.contains(g) {
+                seen.push(g)
+                if node.face_hair { ribbons.push(g) }
+                order.push(g)
+            }
+        }
+    }
+    for child in node.children {
+        traverse_scene(nodes, child, mut seen, mut ribbons, mut order)
+    }
+}
+
+pub fn optimize_game_scene(mut scene: OptimizeScene, options: SimplifyOptions) -> OptimizeStats fails { RigError } {
+    let seen: Vec<u64> = []
+    let ribbons: Vec<u64> = []
+    let order: Vec<u64> = []
+    if scene.nodes.len() > 0 {
+        traverse_scene(scene.nodes, scene.root, mut seen, mut ribbons, mut order)
+    }
+    let mut_meshes: u64 = 0
+    let mut_tri_before: u64 = 0
+    let mut_tri_after: u64 = 0
+    let mut_vert_before: u64 = 0
+    let mut_vert_after: u64 = 0
+    for gid in order {
+        let gi = gid
+        if gi >= scene.geometries.len() { continue }
+        let opts = if ribbons.contains(gid) {
+            SimplifyOptions { ratio: 1.0, ..options }
+        } else {
+            options
+        }
+        let result = simplify_geometry(mut scene.geometries[gi], opts)?
+        if result.simplified { mut_meshes += 1 }
+        mut_tri_before += result.triangles_before
+        mut_tri_after += result.triangles_after
+        mut_vert_before += result.vertices_before
+        mut_vert_after += result.vertices_after
+    }
+    let stats = OptimizeStats {
+        meshes: mut_meshes,
+        triangles_before: mut_tri_before,
+        triangles_after: mut_tri_after,
+        vertices_before: mut_vert_before,
+        vertices_after: mut_vert_after,
+    }
+    if scene.ultrahuman is .Some(_) {
+        let meta = match scene.ultrahuman {
+            .Some(m) => m.clone(),
+            .None => UltrahumanMeta {},
+        }
+        meta.lod_set = true
+        meta.lod_ratio = options.ratio
+        meta.lod_triangles_before = stats.triangles_before
+        meta.lod_triangles_after = stats.triangles_after
+        scene.ultrahuman = .Some(meta)
+    }
+    stats
+}

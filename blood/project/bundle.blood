@@ -1,0 +1,180 @@
+// Project containers from src/platform/project-file.js and src/app/storage.js.
+// Keep the ZIP in compressed form between operations. A read checks every
+// member (including any migration records), without extracting paths to disk.
+namespace humanoit.project
+
+@derive(std.Json)
+pub struct Summary {
+    pub name: str = ""
+    pub engine: str = "epic"
+    pub preset: str = "neutral"
+    pub version: u64 = 0
+    pub scale: f64 = 1.0
+    pub attachments: u64 = 0
+    pub thumbnail: bool = false
+}
+
+pub struct Bundle {
+    pub summary: Summary
+    priv archive: zip.Archive
+}
+
+priv fn limits() -> zip.Options {
+    zip.Options {
+        max_entries: MAX_MEMBERS,
+        max_archive_bytes: ARCHIVE_LIMIT,
+        max_entry_bytes: INFLATED_LIMIT,
+        max_inflated_bytes: INFLATED_LIMIT,
+        max_inflate_bytes: INFLATED_LIMIT,
+    }
+}
+
+pub fn entry_limit(path: str) -> u64 {
+    match path {
+        "project.json" => DOCUMENT_LIMIT,
+        "faces.json" => 48_000_000,
+        "wardrobe.json" => 32_000_000,
+        "lips.json" => 25_000_000,
+        "thumbnail.jpg" => THUMBNAIL_LIMIT,
+        _ => if path.starts_with("assets/") && valid_id(path[7..path.len()]) { INFLATED_LIMIT } else { 0 },
+    }
+}
+
+priv fn member(archive: zip.Archive, path: str) -> Vec<u8> fails { Error } {
+    archive.bytes(path, limits()) catch { _ => fail Error.InvalidArchive }
+}
+
+pub fn Bundle.document(b: Bundle) -> Vec<u8> fails { Error } {
+    member(b.archive, "project.json")?
+}
+
+pub fn Bundle.to_bytes(b: Bundle) -> Vec<u8> { zip.Archive.to_bytes(b.archive) }
+
+pub fn digest(data: [u8]) -> str {
+    let hash = std.crypto.sha256(data)
+    let hex = ""
+    std.enc.push_hex(mut hex, hash, 32)
+    hex
+}
+
+// Count UTF-16 code units just as the editor does for a lip map.
+priv fn document_budget(doc: std.json.Cursor) -> u64 fails { std.json.Bad } {
+    let .Some(look) = doc.opt_field("look")? else { return humanoit.editor.BASE_BUDGET }
+    if !(look.kind()? is .Object) { return humanoit.editor.BASE_BUDGET }
+    let .Some(chart) = look.opt_field("lipMap")? else { return humanoit.editor.BASE_BUDGET }
+    if !(chart.kind()? is .Str) { return humanoit.editor.BASE_BUDGET }
+    humanoit.editor.document_limit(.Some(humanoit.editor.utf16_length(chart.as_str()?)))
+}
+
+priv fn check_unique(doc: std.json.Cursor) fails { Error, std.json.Bad } {
+    let cursor = doc
+    let keys: Vec<str> = []
+    while cursor.next_field()? is .Some(field) { keys.push(field.key_str()?) }
+    keys.sort()
+    for i in 1..keys.len() {
+        if keys[i - 1] == keys[i] { fail Error.InvalidDocument }
+    }
+}
+
+priv fn inspect_document(archive: zip.Archive, raw: [u8]) -> Summary fails { Error, std.json.Bad } {
+    let cursor = std.json.Cursor.new(raw)
+    let .Some(doc) = cursor.next_doc()? else { fail Error.InvalidDocument }
+    if cursor.next_doc()?.is_some() || !(doc.kind()? is .Object) { fail Error.InvalidDocument }
+    check_unique(doc)?
+    if raw.len() > document_budget(doc)? { fail Error.TooLarge }
+    let preset = doc.opt_str("preset")? ?? ""
+    if preset.is_empty() {
+        let .Some(targets) = doc.opt_field("targets")? else { fail Error.InvalidDocument }
+        if !(targets.kind()? is .Object) { fail Error.InvalidDocument }
+    }
+    let engine = if doc.get_field("engine")? is .Some(field) { field.as_str()? } else { "epic" }
+    let .Some(kind) = humanoit.editor.engine(engine) else { fail Error.UnsupportedEngine }
+    if !humanoit.editor.check_controls(kind, doc)?.error.is_empty() { fail Error.InvalidDocument }
+    let scale = doc.f64_or("globalScale", 1.0) ?? 1.0
+    let summary = Summary {
+        name: doc.str_or("name", "")?,
+        version: doc.u64_or("version", 0)?,
+        engine,
+        preset: if preset.is_empty() { "neutral" } else { preset.clone() },
+        scale: if scale.is_finite() { scale.clamp(0.1, 10.0) } else { 1.0 },
+    }
+
+    // Require both sides of each library reference and verify its exact bytes.
+    for (path, key) in [
+        ("faces.json", "faceLibraryHash"),
+        ("lips.json", "lipLibraryHash"),
+        ("wardrobe.json", "wardrobeHash"),
+    ] {
+        let present = archive.find(path).is_some()
+        if doc.get_field(key)? is .Some(field) {
+            if !present { fail Error.InvalidLibrary }
+            let hash = field.as_str()?
+            let data = member(archive, path)?
+            if !valid_id(hash) || digest(data) != hash { fail Error.InvalidLibrary }
+            let library = std.json.Cursor.new(data)
+            let .Some(content) = library.next_doc()? else { fail Error.InvalidLibrary }
+            if library.next_doc()?.is_some() { fail Error.InvalidLibrary }
+            if path != "wardrobe.json" {
+                let items = content
+                let count: u64 = 0
+                let max: u64 = if path == "faces.json" { 64 } else { 32 }
+                while items.next_elem()?.is_some() {
+                    count += 1
+                    if count > max { fail Error.InvalidLibrary }
+                }
+            }
+        } else if present { fail Error.InvalidLibrary }
+    }
+    if doc.opt_field("attachments")? is .Some(attachments) {
+        check_unique(attachments)?
+        let items = attachments
+        while items.next_field()? is .Some(field) {
+            let record = field.value
+            check_unique(record)?
+            let id = record.field("id")?.as_str()?
+            if !valid_id(id) || archive.find("assets/$id").is_none() {
+                fail Error.MissingAttachment
+            }
+            summary.attachments += 1
+        }
+    }
+    summary
+}
+
+priv fn checked(move archive: zip.Archive) -> Bundle fails { Error } {
+    for entry in archive.entries() {
+        let limit = entry_limit(entry.path)
+        if limit == 0 { fail .InvalidArchive }
+        if entry.uncompressed_size > limit { fail .TooLarge }
+    }
+    let raw = member(archive, "project.json")?
+    let summary = inspect_document(archive, raw) catch {
+        std.json.Bad { .. } => fail Error.InvalidDocument,
+        _ => ?,
+    }
+    // Deduplicate the expensive digest check when slots share an attachment.
+    for entry in archive.entries() {
+        let path = entry.path
+        if path.starts_with("assets/") {
+            if digest(member(archive, path)?) != path[7..path.len()] { fail .MissingAttachment }
+        } else if path == "thumbnail.jpg" {
+            if !valid_thumbnail(member(archive, path)?) { fail .InvalidThumbnail }
+            summary.thumbnail = true
+        }
+    }
+    Bundle { summary, archive }
+}
+
+pub fn load(bytes: [u8]) -> Bundle fails { Error } {
+    if bytes.len() > ARCHIVE_LIMIT { fail .TooLarge }
+    if bytes.len() >= 2 && bytes[0] == 'P' && bytes[1] == 'K' {
+        let archive = zip.Archive.from_bytes_with(bytes, limits()) catch {
+            _ => fail Error.InvalidArchive,
+        }
+        return checked(move archive)?
+    }
+    if bytes.len() > DOCUMENT_LIMIT { fail .TooLarge }
+    let archive = zip.Archive.new()
+    archive.put("project.json", bytes, .Deflated) catch { _ => fail Error.InvalidArchive }
+    checked(move archive)?
+}

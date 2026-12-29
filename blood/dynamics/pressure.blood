@@ -1,0 +1,521 @@
+// Port of src/dynamics/pressure.js (solver)
+namespace humanoit.dynamics
+
+pub fn PressureSolver.solve(
+    mut s: PressureSolver,
+    mut frame: Frame,
+    tools: PressureTools,
+    softness: Softness,
+    mut pressure: [f64]
+) -> PressureOutput {
+    let load_tools = LoadTools {
+        garments: tools.garments.clone(),
+        contact_time: tools.contact_time,
+        contact_at_present: tools.contact_at_present,
+        samples: tools.samples.clone(),
+        elastic_edges: tools.elastic_edges.clone(),
+        patches: tools.patches.clone(),
+        active_sources: tools.active_sources.clone(),
+        damping: tools.damping,
+        elasticity: tools.elasticity,
+    }
+    let build = s.loads.build(load_tools, softness)
+    let load_count = build.fields.len()
+    let extras: Vec<ExtraField> = Vec.new()
+    if load_count > 0 {
+        let results: Vec<LoadResult> = Vec.new()
+        let ri: u64 = 0
+        while ri < load_count {
+            results.push(build.fields[ri].result)
+            ri += 1
+        }
+        frame.garment_pressure = .Some(results)
+    }
+    if tools.cuff is .Some(cuff_level) {
+        let legs_soft = softness.get(.Legs)
+        if legs_soft > 0.0 {
+            let side_list = [VertexSide.Left, VertexSide.Right]
+            for side in side_list {
+                let maybe = cuff_field(
+                    s.body.anchor,
+                    s.ids,
+                    s.regions,
+                    frame.joints,
+                    side,
+                    cuff_level,
+                    legs_soft,
+                )
+                if maybe is .Some(f) {
+                    extras.push(f)
+                }
+            }
+        }
+    }
+    if tools.ring is .Some(ring_tool) {
+        let kz = part_zone(ring_tool.part)
+        let maybe = band_field(frame, s.ids, s.regions, ring_tool, softness.get(kz))
+        if maybe is .Some(f) {
+            extras.push(f)
+        }
+    }
+    if tools.probe is .Some(probe_tool) {
+        let vzone: Zone = if probe_tool.vertex < s.ids.zone.len() {
+            s.ids.zone[probe_tool.vertex]
+        } else {
+            .Torso
+        }
+        let comp = softness.get(vzone)
+        let f = probe_field(frame, s.body, probe_tool, comp, tools.seated)
+        extras.push(f)
+    }
+    if tools.support_plane is .Some(plane_tool) {
+        let n = s.body.anchor.len() / 3
+        let comp = Vec.filled<f64>(n, 0.0)
+        let qi: u64 = 0
+        while qi < n {
+            let z: Zone = if qi < s.ids.zone.len() { s.ids.zone[qi] } else { Zone.Torso }
+            comp[qi] = softness.get(z)
+            qi += 1
+        }
+        let maybe = support_field(frame.positions, comp, plane_tool)
+        if maybe is .Some(sf) {
+            let f = empty_extra(.Plane)
+            extras.push(ExtraField {
+                kind: .Plane,
+                points: sf.points.clone(),
+                limit: sf.limit,
+                refine: false,
+                plane: .Some(sf),
+                ..f
+            })
+        }
+    }
+    let extra_count = extras.len()
+    let total = load_count + extra_count
+    if total == 0 {
+        return PressureOutput { bands: Vec.new(), probe: .None }
+    }
+    let n = s.mask.len()
+    let wi: u64 = 0
+    while wi < n {
+        s.weights[wi] = 0.0
+        s.mask[wi] = 0
+        wi += 1
+    }
+    let refine = false
+    let broad = false
+    let fi: u64 = 0
+    while fi < total {
+        if fi < load_count {
+            let field: LoadField = build.fields[fi].clone()
+            if field.limit > 0.0 {
+                if !field.refine {
+                    broad = true
+                } else {
+                    let si: u64 = 0
+                    while si < field.support.len() {
+                        let idx = field.support[si].to_u64()
+                        if idx < n { s.mask[idx] = 1 }
+                        si += 1
+                    }
+                    let pi: u64 = 0
+                    while pi < field.points.len() {
+                        let idx = field.points[pi].to_u64()
+                        if idx < n {
+                            s.mask[idx] = 1
+                            refine = true
+                            let weight = build.falloff(fi, frame.positions, 3 * idx)
+                            let lim = clamp01_ld(field.limit / 0.001)
+                            let val = weight * lim
+                            if val > s.weights[idx] { s.weights[idx] = val }
+                        }
+                        pi += 1
+                    }
+                }
+            }
+        } else {
+            let ei = fi - load_count
+            let extra = extras[ei]
+            if extra.limit > 0.0 {
+                if !extra.refine {
+                    broad = true
+                } else {
+                    let pi: u64 = 0
+                    while pi < extra.points.len() {
+                        let idx = extra.points[pi].to_u64()
+                        if idx < n {
+                            s.mask[idx] = 1
+                            refine = true
+                            let weight = extra_falloff(extra, frame.positions, 3 * idx)
+                            let lim = clamp01_ld(extra.limit / 0.001)
+                            let val = weight * lim
+                            if val > s.weights[idx] { s.weights[idx] = val }
+                        }
+                        pi += 1
+                    }
+                }
+            }
+        }
+        fi += 1
+    }
+    let patch_meta: Option<PatchInfo> = .None
+    let region_parents: Option<PatchParents> = .None
+    if refine {
+        let layout = s.patch_maker.patch(s.mask)
+        let count = layout.count
+        let base = n
+        let patch = PatchInfo {
+            id: layout.id,
+            base,
+            count,
+            parents: layout.parents.clone(),
+            triangles: layout.triangles.clone(),
+            positions: Vec.filled<f64>(3 * count, 0.0),
+            normals: Vec.filled<f64>(3 * count, 0.0),
+            weights: Vec.filled<f64>(count, 0.0),
+        }
+        patch.reconstruct(frame.positions, frame.normals, s.weights)
+        region_parents = .Some(PatchParents {
+            id: layout.id,
+            base,
+            count,
+            parents: layout.parents.clone(),
+        })
+        if s.member.len() < count {
+            s.member = Vec.filled<u8>(count, 0)
+            s.coord = Vec.filled<f64>(count, 0.0)
+            s.contact = Vec.filled<f64>(count, 0.0)
+        }
+        patch_meta = .Some(patch)
+    }
+    if broad {
+        let fi2: u64 = 0
+        while fi2 < total {
+            if fi2 < load_count {
+                let field: LoadField = build.fields[fi2].clone()
+                if !field.refine {
+                    let pi: u64 = 0
+                    while pi < field.points.len() {
+                        let idx = field.points[pi].to_u64()
+                        if idx < n { s.mask[idx] = 1 }
+                        pi += 1
+                    }
+                }
+            } else {
+                let extra = extras[fi2 - load_count]
+                if !extra.refine {
+                    let pi: u64 = 0
+                    while pi < extra.points.len() {
+                        let idx = extra.points[pi].to_u64()
+                        if idx < n { s.mask[idx] = 1 }
+                        pi += 1
+                    }
+                }
+            }
+            fi2 += 1
+        }
+    }
+    let patched = patch_meta.is_some()
+    let pview: PatchInfo = match patch_meta {
+        .Some(v) => v,
+        .None => pinfo_dummy(),
+    }
+    let surface_pos: Vec<f64> = if patched {
+        pview.positions.clone()
+    } else {
+        frame.positions.clone()
+    }
+    let surface_norm: Vec<f64> = if patched {
+        pview.normals.clone()
+    } else {
+        frame.normals.clone()
+    }
+    let surface_tris: Vec<u32> = if patched {
+        pview.triangles.clone()
+    } else {
+        s.body.triangles.clone()
+    }
+    let surface_count = surface_pos.len() / 3
+    let stack: Vec<f64> = if total > 1 {
+        Vec.filled<f64>(surface_count, 0.0)
+    } else {
+        Vec.new()
+    }
+    let use_map = tools.pressure_map && load_count > 0
+    let preview = create_pressure_preview()
+    if use_map {
+        preview.begin(surface_pos)
+    }
+
+    // Apply load fields.
+    let li: u64 = 0
+    while li < load_count {
+        let field: LoadField = build.fields[li].clone()
+        if field.path_present || field.prepare_local {
+            build.prepare_field(li, region_parents)
+        }
+        let mi: u64 = 0
+        while mi < n && mi < s.member.len() {
+            s.member[mi] = 0
+            mi += 1
+        }
+        let has_coord = field.has_plane
+        let has_response = field.has_response
+        let pi: u64 = 0
+        while pi < field.points.len() {
+            let idx = field.points[pi]
+            let i = idx.to_u64()
+            if i < s.member.len() {
+                s.member[i] = 1
+            }
+            if has_coord {
+                let cval = field.coordinate(i)
+                if i < s.coord.len() { s.coord[i] = cval }
+            }
+            if has_response {
+                let rval = if i < field.response.len() { field.response[i] } else { 1.0 }
+                if i < s.contact.len() { s.contact[i] = rval }
+            }
+            let y = if has_coord {
+                if i < s.coord.len() { s.coord[i] } else { 0.0 }
+            } else {
+                0.0
+            }
+            let weight = if has_response {
+                if i < s.contact.len() { s.contact[i] } else { 1.0 }
+            } else {
+                1.0
+            }
+            let value = build.apply_field(
+                li,
+                mut surface_pos,
+                3 * i,
+                y,
+                weight,
+                surface_norm,
+                mut stack,
+            )
+            if use_map {
+                if i < preview.traction.len() { preview.traction[i] += value }
+            } else if i < pressure.len() {
+                let mapped = 1.0 - ind_expm1(-12.0 * value)
+                if mapped > pressure[i] { pressure[i] = mapped }
+            }
+            pi += 1
+        }
+        if patched {
+            let count = pview.count
+            let j: u64 = 0
+            let ci = n
+            while j < pview.parents.len() && ci < count {
+                let a = pview.parents[j].to_u64()
+                let b = pview.parents[j + 1].to_u64()
+                let mem = if a < s.member.len() && b < s.member.len() {
+                    s.member[a] & s.member[b]
+                } else {
+                    0
+                }
+                if ci < s.member.len() { s.member[ci] = mem }
+                if mem != 0 {
+                    if has_coord {
+                        let cval = (s.coord[a] + s.coord[b]) * 0.5
+                        s.coord[ci] = cval
+                    }
+                    if has_response {
+                        let rval = (s.contact[a] + s.contact[b]) * 0.5
+                        s.contact[ci] = rval
+                    }
+                    let y = if has_coord { s.coord[ci] } else { 0.0 }
+                    let weight = if has_response { s.contact[ci] } else { 1.0 }
+                    let value = build.apply_field(
+                        li,
+                        mut surface_pos,
+                        3 * ci,
+                        y,
+                        weight,
+                        surface_norm,
+                        mut stack,
+                    )
+                    if use_map {
+                        if ci < preview.traction.len() { preview.traction[ci] += value }
+                    } else if ci < pressure.len() {
+                        let mapped = 1.0 - ind_expm1(-12.0 * value)
+                        if mapped > pressure[ci] { pressure[ci] = mapped }
+                    }
+                }
+                ci += 1
+                j += 2
+            }
+        }
+        li += 1
+    }
+
+    // Apply extra fields and finish each in order.
+    let ei: u64 = 0
+    while ei < extra_count {
+        let kind = extras[ei].kind
+        if kind is .Probe {
+            let active = extras[ei].probe_balance && extras[ei].probe_depth > 0.0 && patched
+            if active {
+                let count = pview.count
+                extras[ei].probe_travel = Vec.filled<f64>(count, 0.0)
+                extras[ei].probe_support = Vec.filled<f64>(count, 0.0)
+                extras[ei].probe_tris = pview.triangles.clone()
+                let pn = Vec.filled<f64>(3 * count, 0.0)
+                let qi: u64 = 0
+                while qi < pn.len() && qi < surface_norm.len() {
+                    pn[qi] = surface_norm[qi]
+                    qi += 1
+                }
+                extras[ei].probe_normals = pn
+                extras[ei].probe_active = true
+            } else {
+                extras[ei].probe_active = false
+            }
+        }
+        let has_coord = extra_has_coord(extras[ei])
+        let mi: u64 = 0
+        while mi < n && mi < s.member.len() {
+            s.member[mi] = 0
+            mi += 1
+        }
+        let pts = extras[ei].points.clone()
+        let pi: u64 = 0
+        while pi < pts.len() {
+            let idx = pts[pi]
+            let i = idx.to_u64()
+            if i < s.member.len() { s.member[i] = 1 }
+            if has_coord {
+                let cval = extra_coordinate(extras[ei], i)
+                if i < s.coord.len() { s.coord[i] = cval }
+            }
+            let y = if has_coord {
+                if i < s.coord.len() { s.coord[i] } else { 0.0 }
+            } else {
+                0.0
+            }
+            let extra_copy: ExtraField = extras[ei].clone()
+            let value = extra_apply(mut extra_copy, mut surface_pos, 3 * i, y, 1.0, surface_norm)
+            if i < pressure.len() && value > pressure[i] { pressure[i] = value }
+            extras[ei] = extra_copy
+            pi += 1
+        }
+        if patched {
+            let count = pview.count
+            let j: u64 = 0
+            let ci = n
+            while j < pview.parents.len() && ci < count {
+                let a = pview.parents[j].to_u64()
+                let b = pview.parents[j + 1].to_u64()
+                let mem = if a < s.member.len() && b < s.member.len() {
+                    s.member[a] & s.member[b]
+                } else {
+                    0
+                }
+                if ci < s.member.len() { s.member[ci] = mem }
+                if mem != 0 {
+                    if has_coord {
+                        let cval = (s.coord[a] + s.coord[b]) * 0.5
+                        s.coord[ci] = cval
+                    }
+                    let y = if has_coord { s.coord[ci] } else { 0.0 }
+                    let extra_copy: ExtraField = extras[ei].clone()
+                    let value = extra_apply(
+                        mut extra_copy,
+                        mut surface_pos,
+                        3 * ci,
+                        y,
+                        1.0,
+                        surface_norm,
+                    )
+                    if ci < pressure.len() && value > pressure[ci] { pressure[ci] = value }
+                    extras[ei] = extra_copy
+                }
+                ci += 1
+                j += 2
+            }
+        }
+        if kind is .Ring {
+            finish_ring(mut extras[ei])
+        } else if kind is .Probe {
+            finish_probe(mut extras[ei], mut surface_pos)
+        }
+        ei += 1
+    }
+
+    if use_map {
+        preview.display(surface_pos, surface_tris, mut pressure)
+    }
+    if patched || broad {
+        let i: u64 = 0
+        while i < s.regions.feet.len() {
+            let idx = s.regions.feet[i].to_u64()
+            if idx < s.mask.len() && s.mask[idx] != 0 && 3 * idx + 1 < surface_pos.len() {
+                if surface_pos[3 * idx + 1] < 0.0 {
+                    surface_pos[3 * idx + 1] = 0.0
+                }
+            }
+            i += 1
+        }
+    }
+    if patched {
+        let j: u64 = 0
+        let ci = n
+        while j < pview.parents.len() && ci < pview.count {
+            let id = pview.parents[j].to_u64()
+            let mem = if id < n {
+                if id < s.ids.zone.len() && s.ids.zone[id] is .Feet { 1 } else { 0 }
+            } else if id < s.member.len() {
+                s.member[id]
+            } else {
+                0
+            }
+            if ci < s.member.len() { s.member[ci] = mem }
+            if mem != 0 && 3 * ci + 1 < surface_pos.len() {
+                if surface_pos[3 * ci + 1] < 0.0 {
+                    surface_pos[3 * ci + 1] = 0.0
+                }
+            }
+            ci += 1
+            j += 2
+        }
+        let finished = PatchInfo {
+            id: pview.id,
+            base: pview.base,
+            count: pview.count,
+            parents: pview.parents.clone(),
+            triangles: pview.triangles.clone(),
+            positions: surface_pos,
+            normals: surface_norm,
+            weights: pview.weights.clone(),
+        }
+        let out_patch = finish_patch(move finished, mut frame, s.body.clone(), mut s.mask)
+        frame.refinement = .Some(out_patch)
+    } else if broad {
+        frame.positions = surface_pos
+        refresh_contact_normals(frame.positions, mut frame.normals, s.body.clone(), mut s.mask)
+    } else {
+        frame.positions = surface_pos
+    }
+
+    let bands: Vec<RingResult> = Vec.new()
+    let probe_out: Option<ProbeResult> = .None
+    let oi: u64 = 0
+    while oi < extras.len() {
+        if extras[oi].kind is .Ring {
+            bands.push(RingResult {
+                center: extras[oi].center,
+                loop_points: extras[oi].ring_loop.clone(),
+                peak: extras[oi].ring_peak,
+            })
+        } else if extras[oi].kind is .Probe {
+            probe_out = .Some(ProbeResult {
+                center: extras[oi].probe_center,
+                radius: extras[oi].probe_radius,
+                peak: extras[oi].probe_peak,
+            })
+        }
+        oi += 1
+    }
+    PressureOutput { bands, probe: probe_out }
+}

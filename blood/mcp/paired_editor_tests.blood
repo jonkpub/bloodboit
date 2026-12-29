@@ -1,0 +1,75 @@
+// Tests for paired-editor storage, permissions and rotation.
+namespace humanoit.mcp
+
+test "paired editor saves atomically, rotates profiles and keeps private file modes" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("humanoit-pair-")?
+        defer std.test.TempDir.close_quiet(move t)
+        let root = t.path()
+        let origin = "http://127.0.0.1:5850"
+        let store = paired_editor_new(PairedEditorSpec { server_path: "/srv/server.mjs", origin: origin.clone(), client: "one", dir: root.clone() })
+        let first = "1".repeat(64)
+        let second = "2".repeat(64)
+
+        let invalid = paired_editor_new(PairedEditorSpec { server_path: "/srv/server.mjs", origin: origin.clone(), client: "one", dir: std.path.join(root, "fresh") })
+        assert !paired_save(invalid, 5867, "6f1c5a8e-2d6f-4a0c-9e4b-0d0f3a2e1b7c")
+        assert !(std.sys.Fs.exists(std.path.join(root, "fresh")) ?? false)
+        assert std.sys.Fs.list(root)?.len() == 0
+
+        assert paired_save(store, 5867, first)
+        let file = paired_editor_file_path(store)
+        let info = std.sys.Fs.stat(file)?
+        assert (info.mode & 0o077) == 0
+        assert paired_load(paired_editor_new(PairedEditorSpec { server_path: "/srv/server.mjs", origin: origin.clone(), client: "one", dir: root.clone() })) == .Some(PairedRecord { port: 5867, key: first.clone() })
+        assert paired_load(paired_editor_new(PairedEditorSpec { server_path: "/srv/server.mjs", origin: origin.clone(), client: "two", dir: root.clone() })) is .None
+        assert paired_load(paired_editor_new(PairedEditorSpec { server_path: "/srv/server.mjs", origin: "http://localhost:5850", client: "one", dir: root.clone() })) is .None
+
+        assert paired_save(store, 5867, second)
+        let files = std.sys.Fs.list(root)?
+        assert files.len() == 1
+        assert paired_revoke(store, first) == false
+        assert paired_load(store) == .Some(PairedRecord { port: 5867, key: second.clone() })
+        assert paired_revoke(store, second)
+        assert paired_load(store) is .None
+        assert std.sys.Fs.list(root)?.len() == 0
+    }
+}
+
+test "paired editor creates nested application directories with private modes" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("humanoit-dir-")?
+        defer std.test.TempDir.close_quiet(move t)
+        let nested = std.path.join(t.path(), "Humanoit/MCP")
+        let store = paired_editor_new(PairedEditorSpec { server_path: "/srv/server.mjs", origin: "https://studio.example.org", client: "profile", dir: nested.clone() })
+        let key = "a".repeat(64)
+        assert paired_save(store, 15867, key)
+        let mcp_info = std.sys.Fs.stat(nested)?
+        let parent_info = std.sys.Fs.stat(std.path.join(t.path(), "Humanoit"))?
+        assert (mcp_info.mode & 0o077) == 0
+        assert (parent_info.mode & 0o077) == 0
+        assert paired_load(store) == .Some(PairedRecord { port: 15867, key })
+    }
+}
+
+test "paired editor refuses a directory that is a regular file and corrupted records" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("humanoit-bad-")?
+        defer std.test.TempDir.close_quiet(move t)
+        let root = t.path()
+        let blocker = std.path.join(root, "blocker")
+        let data: Vec<u8> = std.bytes.of_str("not a directory")
+        std.sys.Fs.write(blocker, data)?
+        let key = "b".repeat(64)
+        let blocked = paired_editor_new(PairedEditorSpec { server_path: "/srv/server.mjs", origin: "https://studio.example.org", client: "one", dir: blocker.clone() })
+        assert !paired_save(blocked, 5867, key)
+        assert paired_load(blocked) is .None
+        assert !paired_revoke(blocked, key)
+
+        let store = paired_editor_new(PairedEditorSpec { server_path: "/srv/server.mjs", origin: "https://studio.example.org", client: "two", dir: root.clone() })
+        let path = paired_editor_file_path(store)
+        let bad: Vec<u8> = std.bytes.of_str("{\"port\":5867,\"key\":\"short\"}")
+        std.sys.Fs.write(path, bad)?
+        assert paired_load(store) is .None
+        assert !paired_revoke(store, "b".repeat(64))
+    }
+}

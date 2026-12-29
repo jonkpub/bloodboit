@@ -1,0 +1,109 @@
+// Port of src/motion/preview-section.js
+namespace humanoit.motion
+
+pub enum SectionError {
+    MissingClip
+    Encode
+}
+
+pub struct BakeArgs {
+    pub body: DataValue = .Object([])
+    pub model: DataValue = .Object([])
+    pub state: DataValue = .Object([])
+    pub items: Vec<OutfitItem> = []
+    pub template: str = "standard"
+    pub fit: DataValue = .Object([])
+    pub cuff: Option<f64> = .None
+    pub db: DataValue = .Object([])
+    pub start: i64 = 0
+    pub end: i64 = 0
+    pub fps: f64 = 30.0
+    pub warm: u64 = 0
+    pub overlap: u64 = 0
+}
+
+pub struct SectionPrepared {
+    pub length: f64
+}
+
+pub struct SectionStepRequest {
+    pub index: i64
+    pub time: f64
+    pub pose_time: f64
+    pub first: bool
+    pub delta_t: f64
+    pub contact_time: f64
+    pub garments: Vec<OutfitItem>
+}
+
+pub struct SectionStep {
+    pub frame: FrameInput
+    pub meshes: Vec<MeshInput>
+}
+
+pub struct BakeResult {
+    pub samples: Vec<PreviewSample>
+    pub start: i64
+    pub first_index: i64
+    pub emitted_samples: Vec<PreviewSample>
+}
+
+/// Host boundary for the dynamics, garment layers and worker message port.
+pub trait SectionHost {
+    fn prepare(mut h: Self, args: BakeArgs) -> SectionPrepared;
+    fn step(mut h: Self, request: SectionStepRequest) -> SectionStep;
+    fn emit_step(mut h: Self);
+    fn emit_samples(mut h: Self, samples: Vec<PreviewSample>, start: i64);
+}
+
+pub fn reverse_items(items: Vec<OutfitItem>) -> Vec<OutfitItem> {
+    let out = Vec.new<OutfitItem>()
+    for i in 0..items.len() {
+        let idx = items.len() - 1 - i
+        out.push(items[idx].clone())
+    }
+    out
+}
+
+pub fn bake<H: SectionHost>(args: BakeArgs, mut host: H) -> BakeResult fails { SectionError } {
+    let prepared = host.prepare(args.clone())
+    let garments = reverse_items(args.items)
+    let first = args.start - args.warm.to_i64() - args.overlap.to_i64()
+    let samples = Vec.new<PreviewSample>()
+    let step = first
+    while step < args.end {
+        let t = step.to_f64() / args.fps
+        let is_first = step == first
+        let delta_t = if is_first { 0.0 } else { 1.0 / args.fps }
+        let contact_time = (step - first).to_f64() * 1000.0 / args.fps
+        let pose_time = if step < 0 { prepared.length + t } else { t }
+        let request = SectionStepRequest {
+            index: step
+            time: t
+            pose_time: pose_time
+            first: is_first
+            delta_t: delta_t
+            contact_time: contact_time
+            garments: garments.clone()
+        }
+        let outcome = host.step(request)
+        host.emit_step()
+        if step >= args.start - args.overlap.to_i64() {
+            let enc = encode_preview()
+            let res = try enc.encode(outcome.frame, outcome.meshes, Option<Vec<f32>>.None)
+            let sample = match res {
+                .Ok(v) => v,
+                .Err(_) => fail .Encode
+            }
+            samples.push(sample)
+        }
+        step += 1
+    }
+    host.emit_samples(samples.clone(), args.start)
+    BakeResult {
+        samples: samples.clone()
+        start: args.start
+        first_index: first
+        emitted_samples: samples
+    }
+}

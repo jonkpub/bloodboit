@@ -1,0 +1,636 @@
+// Port of src/hair-studio/scissors.js
+namespace humanoit.hair
+
+@derive(Copy)
+pub struct TrimBase {
+    pub has_fibers: bool
+    pub links_len: u64
+    pub cascade: bool
+    pub src_len: u64
+}
+
+/// Fiber key from trim.js used as the scissors hit identity.
+pub fn fiber_key(base: TrimBase, count: u64, i: u64) -> u64 {
+    if base.has_fibers {
+        let value = (i.to_f64() * base.links_len.to_f64() / count.to_f64()).floor()
+        return value.to_u64()
+    }
+    if !base.cascade {
+        return i
+    }
+    let stride = knots * 3
+    let n = base.src_len.to_f64() / stride.to_f64()
+    let g = (i.to_f64() * n / count.to_f64()).floor()
+    let start = (g * count.to_f64() / n).ceil()
+    let value = (i.to_f64() - start) * n + g
+    if value < 0.0 { 0 } else { value.to_u64() }
+}
+
+pub struct TileGrid {
+    pub cols: u64
+    pub rows: u64
+    pub cells: u64
+    pub size: f64
+    starts: Vec<u32>
+    items: Vec<u32>
+    box: Vec<i32>
+    always: Vec<u32>
+    count: u64
+}
+
+pub fn segment_tiles_default(p: [f32], w: f64, h: f64, perspective: bool) -> TileGrid {
+    segment_tiles(p, w, h, perspective, 32.0)
+}
+
+pub fn segment_tiles(p: [f32], w: f64, h: f64, perspective: bool, size: f64) -> TileGrid {
+    let cols_raw = (w / size).ceil()
+    let rows_raw = (h / size).ceil()
+    let cols = if cols_raw < 1.0 { 1u64 } else { cols_raw.to_u64() }
+    let rows = if rows_raw < 1.0 { 1u64 } else { rows_raw.to_u64() }
+    let cells = cols * rows
+    let count = p.len() / 3
+    let box = Vec.filled<i32>(count * 4, 0)
+    let starts = Vec.filled<u32>(cells + 1, 0)
+    let always = Vec.new<u32>()
+    let k: u64 = 1
+    while k < count {
+        box[4 * k] = -1
+        if k % knots == 0 {
+            k += 1
+            continue
+        }
+        let i = 3 * k
+        let ax = p[i - 3].to_f64()
+        let ay = p[i - 2].to_f64()
+        let bx = p[i].to_f64()
+        let by = p[i + 1].to_f64()
+        if perspective && (p[i - 1] <= 0.0 || p[i + 2] <= 0.0) {
+            k += 1
+            continue
+        }
+        if !(ax.is_finite() && ay.is_finite() && bx.is_finite() && by.is_finite()) {
+            always.push(k.to_u32())
+            k += 1
+            continue
+        }
+        let a = sc_col(ax.min(bx), cols, size)
+        let b = sc_col(ax.max(bx), cols, size)
+        let c = sc_row(ay.min(by), rows, size)
+        let d = sc_row(ay.max(by), rows, size)
+        if (b - a + 1) * (d - c + 1) > 64 {
+            always.push(k.to_u32())
+            k += 1
+            continue
+        }
+        box[4 * k] = a.to_i32()
+        box[4 * k + 1] = b.to_i32()
+        box[4 * k + 2] = c.to_i32()
+        box[4 * k + 3] = d.to_i32()
+        let y = c
+        while y <= d {
+            let x = a
+            while x <= b {
+                let cell = x + y * cols
+                starts[cell + 1] += 1
+                x += 1
+            }
+            y += 1
+        }
+        k += 1
+    }
+    for c in 0..cells {
+        starts[c + 1] += starts[c]
+    }
+    let items = Vec.filled<u32>(starts[cells].to_u64(), 0)
+    let fill = starts.slice(0, cells)
+    let k2: u64 = 1
+    while k2 < count {
+        if box[4 * k2] >= 0 {
+            let a = box[4 * k2].to_u64()
+            let b = box[4 * k2 + 1].to_u64()
+            let c = box[4 * k2 + 2].to_u64()
+            let d = box[4 * k2 + 3].to_u64()
+            let y = c
+            while y <= d {
+                let x = a
+                while x <= b {
+                    let cell = x + y * cols
+                    let pos = fill[cell].to_u64()
+                    items[pos] = k2.to_u32()
+                    fill[cell] = (pos + 1).to_u32()
+                    x += 1
+                }
+                y += 1
+            }
+        }
+        k2 += 1
+    }
+    TileGrid { cols, rows, cells, size, starts, items, box, always, count }
+}
+
+priv fn sc_col(x: f64, cols: u64, size: f64) -> u64 {
+    let raw = (x / size).floor()
+    if raw < 0.0 {
+        0
+    } else if raw > (cols - 1).to_f64() {
+        cols - 1
+    } else {
+        raw.to_u64()
+    }
+}
+
+priv fn sc_row(y: f64, rows: u64, size: f64) -> u64 {
+    let raw = (y / size).floor()
+    if raw < 0.0 {
+        0
+    } else if raw > (rows - 1).to_f64() {
+        rows - 1
+    } else {
+        raw.to_u64()
+    }
+}
+
+pub fn TileGrid.segments(tiles: TileGrid, left: f64, top: f64, right: f64, bottom: f64) -> Option<Vec<u32>> {
+    if !(left <= right && top <= bottom) {
+        return .None
+    }
+    let a = sc_col(left, tiles.cols, tiles.size)
+    let b = sc_col(right, tiles.cols, tiles.size)
+    let c = sc_row(top, tiles.rows, tiles.size)
+    let d = sc_row(bottom, tiles.rows, tiles.size)
+    if 2 * (b - a + 1) * (d - c + 1) > tiles.cells {
+        return .None
+    }
+    let mask_len = (tiles.count + 31) / 32
+    let mask = Vec.filled<u32>(mask_len, 0)
+    let lo: i64 = mask_len.to_i64()
+    let hi: i64 = -1
+    let y = c
+    while y <= d {
+        let x = a
+        while x <= b {
+            let cell = x + y * tiles.cols
+            let start = tiles.starts[cell].to_u64()
+            let end = tiles.starts[cell + 1].to_u64()
+            let idx = start
+            while idx < end {
+                let k = tiles.items[idx].to_u64()
+                let word = k >> 5
+                let bit = (k & 31).to_u32()
+                mask[word] |= 1u32 << bit
+                if word.to_i64() < lo { lo = word.to_i64() }
+                if word.to_i64() > hi { hi = word.to_i64() }
+                idx += 1
+            }
+            x += 1
+        }
+        y += 1
+    }
+    for k in tiles.always {
+        let ku = k.to_u64()
+        let word = ku >> 5
+        let bit = (ku & 31).to_u32()
+        mask[word] |= 1u32 << bit
+        if word.to_i64() < lo { lo = word.to_i64() }
+        if word.to_i64() > hi { hi = word.to_i64() }
+    }
+    let found = Vec.new<u32>()
+    if hi >= lo {
+        let w = lo
+        while w <= hi {
+            let wu = w.to_u64()
+            let bits = mask[wu]
+            mask[wu] = 0
+            let bbits = bits
+            while bbits != 0 {
+                let bit = bbits.trailing_zeros().to_u64()
+                bbits ^= 1u32 << bit.to_u32()
+                found.push(((wu << 5) | bit).to_u32())
+            }
+            w += 1
+        }
+    }
+    .Some(found)
+}
+
+pub fn TileGrid.fibers(tiles: TileGrid, left: f64, top: f64, right: f64, bottom: f64) -> Option<Vec<u32>> {
+    let list = tiles.segments(left, top, right, bottom) ?? Vec.new<u32>()
+    if !(left <= right && top <= bottom) {
+        return .None
+    }
+    if 2 * (sc_col(right, tiles.cols, tiles.size) - sc_col(left, tiles.cols, tiles.size) + 1) *
+        (sc_row(bottom, tiles.rows, tiles.size) - sc_row(top, tiles.rows, tiles.size) + 1) > tiles.cells {
+        return .None
+    }
+    let out = Vec.new<u32>()
+    for k in list {
+        let fiber = k.to_u64() / knots
+        let last: i64 = if out.len() == 0 { -1 } else { out[out.len() - 1].to_i64() }
+        if last != fiber.to_i64() {
+            out.push(fiber.to_u32())
+        }
+    }
+    .Some(out)
+}
+
+@derive(Copy)
+pub struct Vec2 {
+    pub x: f64
+    pub y: f64
+}
+
+@derive(Copy)
+pub struct FiberHit {
+    pub key: u64
+    pub t: f64
+    pub u: f64
+}
+
+pub struct FiberHits {
+    pub entries: Vec<FiberHit>
+}
+
+pub fn FiberHits.len(hits: FiberHits) -> u64 {
+    hits.entries.len()
+}
+
+pub fn FiberHits.get(hits: FiberHits, key: u64) -> Option<FiberHit> {
+    for i in 0..hits.entries.len() {
+        if hits.entries[i].key == key {
+            return .Some(hits.entries[i])
+        }
+    }
+    .None
+}
+
+pub fn FiberHits.keys(hits: FiberHits) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    for hit in hits.entries {
+        out.push(hit.key)
+    }
+    out
+}
+
+pub struct CrossingFibers {
+    pub ids: Vec<u16>
+    pub times: Option<Vec<f32>>
+}
+
+pub struct ScissorProjection {
+    pub points: Vec<f32>
+    pub perspective: bool
+    pub fibers: CrossingFibers
+    pub base: TrimBase
+    pub zones: Vec<u8>
+    pub w: f64
+    pub h: f64
+    pub tiles: Option<TileGrid>
+    pub depth_pixels: Vec<u8>
+    pub depth_width: u64
+    pub depth_height: u64
+    pub depth_inverse: Vec<f64>
+}
+
+pub struct ProjectBoundary {
+    pub out: Vec<f32>
+    pub ids: Vec<u16>
+    pub times: Option<Vec<f32>>
+    pub base: TrimBase
+    pub zones: Vec<u8>
+    pub local: Vec<f64>
+    pub projection: Vec<f64>
+    pub perspective: bool
+    pub w: f64
+    pub h: f64
+    pub depth_pixels: Vec<u8>
+    pub depth_width: u64,
+    pub depth_height: u64,
+    pub depth_inverse: Vec<f64>,
+}
+
+/// Pure part of the scissors depth buffer reader. Pixels come from a
+/// rendered depth target; projection inverse is column-major.
+pub fn scene_depth_at(pixels: [u8], width: u64, height: u64, w: f64, h: f64,
+    inverse: [f64], x: f64, y: f64) -> f64 {
+    if x < 0.0 || y < 0.0 || x >= w || y >= h {
+        return std.f64.NEG_INFINITY
+    }
+    let px = x.floor().to_i64()
+    let py = y.floor().to_i64()
+    let col = if px < 0 { 0u64 } else { px.to_u64() }
+    let row = if py < 0 { 0u64 } else { py.to_u64() }
+    let i = 4 * ((height - 1 - row) * width + col)
+    if i + 3 >= pixels.len() {
+        return std.f64.NAN
+    }
+    let p0 = pixels[i].to_f64()
+    let p1 = pixels[i + 1].to_f64()
+    let p2 = pixels[i + 2].to_f64()
+    let p3 = pixels[i + 3].to_f64()
+    if pixels[i] == 255 && pixels[i + 1] == 255 && pixels[i + 2] == 255 && pixels[i + 3] == 255 {
+        return std.f64.INFINITY
+    }
+    let z = (p0 + (p1 + (p2 + p3 / 255.0) / 256.0) / 256.0) / 128.0 - 1.0
+    -(inverse[10] * z + inverse[14]) / (inverse[11] * z + inverse[15])
+}
+
+priv fn sc_matrix_apply(m: [f64], x: f64, y: f64, z: f64) -> (f64, f64, f64) {
+    let w = 1.0 / (m[3] * x + m[7] * y + m[11] * z + m[15])
+    ((m[0] * x + m[4] * y + m[8] * z + m[12]) * w,
+        (m[1] * x + m[5] * y + m[9] * z + m[13]) * w,
+        (m[2] * x + m[6] * y + m[10] * z + m[14]) * w)
+}
+
+/// Pure core of project(stage, studio, w, h). The modifier callback stands
+/// in for studio.contact.project and studio.scalp.project on the fitted rig.
+pub fn project(move boundary: ProjectBoundary, apply_modifier: bool,
+    modifier: (mut [f32], u64, u64) -> ()) -> ScissorProjection {
+    let a = boundary.out.clone()
+    let len = a.len()
+    let i: u64 = 0
+    while i < len {
+        let j = (i / 3) % knots
+        if j != 0 && apply_modifier {
+            modifier(mut a, i, j)
+        }
+        let x = a[i].to_f64()
+        let y = a[i + 1].to_f64()
+        let z = a[i + 2].to_f64()
+        let (lx, ly, lz) = sc_matrix_apply(boundary.local, x, y, z)
+        a[i + 2] = (-lz).to_f32()
+        let (px, py, _pz) = sc_matrix_apply(boundary.projection, lx, ly, lz)
+        a[i] = ((1.0 + px) * boundary.w * 0.5).to_f32()
+        a[i + 1] = ((1.0 - py) * boundary.h * 0.5).to_f32()
+        i += 3
+    }
+    let tiles = segment_tiles(a.view_of(), boundary.w, boundary.h, boundary.perspective, 32.0)
+    ScissorProjection {
+        points: a,
+        perspective: boundary.perspective,
+        fibers: CrossingFibers { ids: boundary.ids, times: boundary.times },
+        base: boundary.base,
+        zones: boundary.zones,
+        w: boundary.w,
+        h: boundary.h,
+        tiles: .Some(tiles),
+        depth_pixels: boundary.depth_pixels,
+        depth_width: boundary.depth_width,
+        depth_height: boundary.depth_height,
+        depth_inverse: boundary.depth_inverse
+    }
+}
+
+priv fn sc_js_round(x: f64) -> f64 {
+    (x + 0.5).floor()
+}
+
+@derive(Copy)
+struct ScCandidate {
+    id: u64
+    slot: u64
+    z: f64
+    t: f64
+    u: f64
+}
+
+/// Intersect the blade with actual fiber segments, including mid-segment
+/// hits. Compare depths locally along the line, not across the whole stroke.
+pub fn crossings(projection: ScissorProjection, start: Vec2, end: Vec2, zone: u8,
+    reach: f64, guide_filter: Option<Vec<u8>>, depth: (f64, f64) -> f64) -> FiberHits {
+    let p = projection.points
+    let dx = end.x - start.x
+    let dy = end.y - start.y
+    let length = (dx * dx + dy * dy).sqrt()
+    let out = FiberHits { entries: Vec.new() }
+    if length < 3.0 {
+        return out
+    }
+    let near_len = length.ceil().to_u64() + 1
+    let near = Vec.filled<f32>(near_len, std.f32.INFINITY)
+    let candidates = Vec.new<ScCandidate>()
+    let left = if start.x < end.x { start.x } else { end.x }
+    let right = if start.x > end.x { start.x } else { end.x }
+    let top = if start.y < end.y { start.y } else { end.y }
+    let bottom = if start.y > end.y { start.y } else { end.y }
+    let list_opt: Option<Vec<u32>> = if projection.tiles is .Some(grid) {
+        grid.segments(left, top, right, bottom)
+    } else {
+        .None
+    }
+    let items = if list_opt is .Some(list) {
+        list
+    } else {
+        let all = Vec.new<u32>()
+        let count = p.len() / 3
+        let idx: u64 = 1
+        while idx < count {
+            all.push(idx.to_u32())
+            idx += 1
+        }
+        all
+    }
+    for raw_item in items {
+        let item = raw_item.to_u64()
+        let i = 3 * item
+        let j = item % knots
+        if j == 0 {
+            continue
+        }
+        let ax = p[i - 3].to_f64()
+        let ay = p[i - 2].to_f64()
+        let bx = p[i].to_f64()
+        let by = p[i + 1].to_f64()
+        if ax < left && bx < left {
+            continue
+        }
+        if ax > right && bx > right {
+            continue
+        }
+        if ay < top && by < top {
+            continue
+        }
+        if ay > bottom && by > bottom {
+            continue
+        }
+        let sx = bx - ax
+        let sy = by - ay
+        let x = ax - start.x
+        let y = ay - start.y
+        let det = dx * sy - dy * sx
+        if det.abs() < 1e-8 {
+            continue
+        }
+        let u = (x * sy - y * sx) / det
+        let v = (x * dy - y * dx) / det
+        if u < 0.0 || u > 1.0 || v < 0.0 || v > 1.0 {
+            continue
+        }
+        let z0 = p[i - 1].to_f64()
+        let z1 = p[i + 2].to_f64()
+        if projection.perspective && (z0 <= 0.0 || z1 <= 0.0) {
+            continue
+        }
+        let f = if projection.perspective {
+            v * z0 / ((1.0 - v) * z1 + v * z0)
+        } else {
+            v
+        }
+        let z = z0 + (z1 - z0) * f
+        if z > depth(start.x + u * dx, start.y + u * dy) + 0.0005 {
+            continue
+        }
+        let slot_f = sc_js_round(u * length)
+        let slot = if slot_f < 0.0 { 0u64 } else { slot_f.to_u64() }
+        if slot < near.len() {
+            let current = near[slot].to_f64()
+            if z < current {
+                near[slot] = z.to_f32()
+            }
+        }
+        let id = item / knots
+        let guide = projection.fibers.ids[id].to_u64()
+        if zone != 0 && projection.zones[guide] != zone {
+            continue
+        }
+        if guide_filter is .Some(filter) {
+            if guide >= filter.len() || filter[guide] == 0 {
+                continue
+            }
+        }
+        let jf = j.to_f64()
+        let a: f64 = if projection.fibers.times is .Some(times) {
+            if item - 1 < times.len() { times[item - 1].to_f64() } else { jf - 1.0 }
+        } else {
+            jf - 1.0
+        }
+        let b: f64 = if projection.fibers.times is .Some(times) {
+            if item < times.len() { times[item].to_f64() } else { jf }
+        } else {
+            jf
+        }
+        let t = a + (b - a) * f
+        let last_index = (id + 1) * knots - 1
+        let last_time: f64 = if projection.fibers.times is .Some(times) {
+            if last_index < times.len() { times[last_index].to_f64() } else { (knots - 1).to_f64() }
+        } else {
+            (knots - 1).to_f64()
+        }
+        if t > 0.0001 && t < last_time - 0.0001 {
+            candidates.push(ScCandidate { id, slot, z, t, u })
+        }
+    }
+    for cand in candidates {
+        if cand.z > near[cand.slot].to_f64() + reach {
+            continue
+        }
+        let key = fiber_key(projection.base, projection.fibers.ids.len(), cand.id)
+        let found: i64 = -1
+        let idx: u64 = 0
+        while idx < out.entries.len() {
+            if out.entries[idx].key == key {
+                found = idx.to_i64()
+                break
+            }
+            idx += 1
+        }
+        if found < 0 {
+            out.entries.push(FiberHit { key, t: cand.t, u: cand.u })
+        } else {
+            let fi = found.to_u64()
+            if cand.t < out.entries[fi].t {
+                out.entries[fi].t = cand.t
+                out.entries[fi].u = cand.u
+            }
+        }
+    }
+    out
+}
+
+/// Typed UI boundary for the scissors pointer down gate.
+@derive(Copy)
+pub struct ScissorsPointer {
+    pub button: u8
+    pub alt_key: bool
+    pub drag_active: bool
+}
+
+@derive(Copy)
+pub struct ScissorsGuards {
+    pub root_visible: bool
+    pub mesh_visible: bool
+    pub preview_or_playback: bool
+}
+
+pub struct ScissorsUi {
+    pub zone: u8
+    pub cut_depth: f64
+    pub guide_filter: Option<Vec<u8>>
+}
+
+@derive(Copy)
+pub enum ScissorsStart {
+    Ignore
+    Pause
+    Start
+}
+
+pub fn scissors_start(pointer: ScissorsPointer, guards: ScissorsGuards, ui: ScissorsUi) -> ScissorsStart {
+    if pointer.button != 0 || pointer.alt_key || pointer.drag_active ||
+        !guards.root_visible || !guards.mesh_visible {
+        return .Ignore
+    }
+    if ui.guide_filter is .Some(filter) {
+        if filter.len() == 0 {
+            return .Ignore
+        }
+    }
+    if guards.preview_or_playback {
+        return .Pause
+    }
+    .Start
+}
+
+pub const scissors_pause_message: str = "Pause playback before cutting hair."
+
+@derive(Copy)
+pub struct TrimCut {
+    pub key: u64
+    pub t: f64
+}
+
+pub fn cut_list(hits: FiberHits) -> Vec<TrimCut> {
+    let cuts = Vec.new<TrimCut>()
+    for hit in hits.entries {
+        cuts.push(TrimCut { key: hit.key, t: hit.t })
+    }
+    cuts
+}
+
+pub fn hit_label(count: u64) -> str {
+    if count == 1 {
+        "1 strand"
+    } else {
+        "$count strands"
+    }
+}
+
+pub fn trimmed_message(count: u64) -> str {
+    if count == 1 {
+        "Trimmed 1 strand."
+    } else {
+        "Trimmed $count strands."
+    }
+}
+
+pub fn no_hits_message(brush: bool) -> str {
+    if brush {
+        "No visible strands under the brush."
+    } else {
+        "No visible strands crossed the line."
+    }
+}
+
+pub fn scissors_should_cancel(view_token: u64, filter_token: u64,
+    current_view_token: u64, current_filter_token: u64) -> bool {
+    view_token != current_view_token || filter_token != current_filter_token
+}

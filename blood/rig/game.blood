@@ -1,0 +1,515 @@
+// Port of src/rig/game.js
+namespace humanoit.rig
+
+pub struct NamePair {
+    pub key: str
+    pub name: str
+}
+
+pub struct GameRigProfile {
+    pub id: str
+    pub naming: str
+    pub names: Vec<NamePair>
+    pub twists: Vec<NamePair>
+}
+
+pub struct GameRigOptions {
+    pub profile: str
+    pub preserve_twists: bool
+}
+
+pub fn GameRigOptions.default() -> GameRigOptions {
+    GameRigOptions { profile: "mixamo", preserve_twists: false }
+}
+
+pub struct GameNode {
+    pub name: str
+    pub parent: i64
+    pub position: Vec3
+    pub quaternion: Quat
+    pub scale: Vec3
+    pub world: Mat4
+    pub is_bone: bool
+}
+
+pub fn GameNode.bone(name: str, parent: i64, position: Vec3, quaternion: Quat) -> GameNode {
+    GameNode {
+        name: name.clone(),
+        parent,
+        position,
+        quaternion,
+        scale: v3(1.0, 1.0, 1.0),
+        world: mat4_identity(),
+        is_bone: true,
+    }
+}
+
+pub fn GameNode.group(name: str, parent: i64) -> GameNode {
+    GameNode {
+        name: name.clone(),
+        parent,
+        position: v3_zero(),
+        quaternion: quat_identity(),
+        scale: v3(1.0, 1.0, 1.0),
+        world: mat4_identity(),
+        is_bone: false,
+    }
+}
+
+pub struct GameMesh {
+    pub skinned: bool
+    pub skeleton_id: u64
+    pub geometry_id: u64
+    pub skin_index_item_size: u64
+    pub skin_weight_item_size: u64
+    pub skin_indices: Vec<u32>
+    pub skin_weights: Vec<f32>
+    pub positions: Vec<f32>
+    pub morph_deltas: Vec<Vec<f32>>
+    pub bind_matrix: Mat4
+    pub bind_matrix_inverse: Mat4
+}
+
+pub struct GameRig {
+    pub root: u64
+    pub bones: Vec<u64>
+    pub skeleton_id: u64
+    pub bone_inverses: Vec<Mat4>
+    pub segment_drivers: Vec<i64>
+}
+
+pub struct GameScene {
+    pub nodes: Vec<GameNode>
+    pub meshes: Vec<GameMesh>
+    pub ultrahuman: Option<UltrahumanMeta>
+}
+
+priv fn add_pair(mut pairs: Vec<NamePair>, key: str, name: str) {
+    pairs.push(NamePair { key: key.clone(), name: name.clone() })
+}
+
+priv fn build_name_pairs(mode: u64) -> Vec<NamePair> {
+    let pairs: Vec<NamePair> = []
+    let base_keys: [str; 6] = ["pelvis", "spine_01", "spine_03", "spine_05", "neck_01", "head"]
+    let mixamo_base: [str; 6] = ["mixamorigHips", "mixamorigSpine", "mixamorigSpine1", "mixamorigSpine2", "mixamorigNeck", "mixamorigHead"]
+    let godot_base: [str; 6] = ["Hips", "Spine", "Chest", "UpperChest", "Neck", "Head"]
+    for i in 0..6 {
+        if mode == 0 { add_pair(mut pairs, base_keys[i], mixamo_base[i]) }
+        else if mode == 1 { add_pair(mut pairs, base_keys[i], godot_base[i]) }
+        else { add_pair(mut pairs, base_keys[i], base_keys[i]) }
+    }
+    let limbs: [str; 8] = ["clavicle", "upperarm", "lowerarm", "hand", "thigh", "calf", "foot", "ball"]
+    let mixamo_limbs: [str; 8] = ["Shoulder", "Arm", "ForeArm", "Hand", "UpLeg", "Leg", "Foot", "ToeBase"]
+    let godot_limbs: [str; 8] = ["Shoulder", "UpperArm", "LowerArm", "Hand", "UpperLeg", "LowerLeg", "Foot", "Toes"]
+    let digits: [str; 5] = ["Thumb", "Index", "Middle", "Ring", "Pinky"]
+    let lowers: [str; 5] = ["thumb", "index", "middle", "ring", "pinky"]
+    let phalanx_thumb: [str; 3] = ["Metacarpal", "Proximal", "Distal"]
+    let phalanx_default: [str; 3] = ["Proximal", "Intermediate", "Distal"]
+    for side_i in 0..2 {
+        let side = if side_i == 0 { "Left" } else { "Right" }
+        let s = if side_i == 0 { "l" } else { "r" }
+        for i in 0..8 {
+            let key = limbs[i].clone()
+            key.push("_")
+            key.push(s)
+            if mode == 0 {
+                let name = "mixamorig"
+                name.push(side)
+                name.push(mixamo_limbs[i])
+                add_pair(mut pairs, key, name)
+            } else if mode == 1 {
+                let name = side.clone()
+                name.push(godot_limbs[i])
+                add_pair(mut pairs, key, name)
+            } else {
+                add_pair(mut pairs, key, key)
+            }
+        }
+        for d in 0..5 {
+            let phalanx = if d == 0 { phalanx_thumb } else { phalanx_default }
+            let godot_digit = if d == 4 { "Little" } else { digits[d] }
+            for j in 1..=3 {
+                let key = lowers[d].clone()
+                key.push("_0")
+                key.push_u64(j)
+                key.push("_")
+                key.push(s)
+                if mode == 0 {
+                    let name = "mixamorig"
+                    name.push(side)
+                    name.push("Hand")
+                    name.push(digits[d])
+                    name.push_u64(j)
+                    add_pair(mut pairs, key, name)
+                } else if mode == 1 {
+                    let name = side.clone()
+                    name.push(godot_digit)
+                    name.push(phalanx[j - 1])
+                    add_pair(mut pairs, key, name)
+                } else {
+                    add_pair(mut pairs, key, key)
+                }
+            }
+        }
+    }
+    pairs
+}
+
+priv fn build_twist_pairs(mode: u64) -> Vec<NamePair> {
+    let pairs: Vec<NamePair> = []
+    let twists: [str; 4] = ["upperarm_twist_01", "lowerarm_twist_01", "thigh_twist_01", "calf_twist_01"]
+    let mixamo_twists: [str; 4] = ["ArmTwist", "ForeArmTwist", "UpLegTwist", "LegTwist"]
+    let godot_twists: [str; 4] = ["UpperArmTwist", "LowerArmTwist", "UpperLegTwist", "LowerLegTwist"]
+    for side_i in 0..2 {
+        let side = if side_i == 0 { "Left" } else { "Right" }
+        let s = if side_i == 0 { "l" } else { "r" }
+        for t in 0..4 {
+            let key = twists[t].clone()
+            key.push("_")
+            key.push(s)
+            if mode == 0 {
+                let name = "mixamorig"
+                name.push(side)
+                name.push(mixamo_twists[t])
+                add_pair(mut pairs, key, name)
+            } else if mode == 1 {
+                let name = "mixamorig:"
+                name.push(side)
+                name.push(mixamo_twists[t])
+                add_pair(mut pairs, key, name)
+            } else if mode == 2 {
+                let name = side.clone()
+                name.push(godot_twists[t])
+                add_pair(mut pairs, key, name)
+            } else {
+                add_pair(mut pairs, key, key)
+            }
+        }
+    }
+    pairs
+}
+
+priv fn colonize(pairs: Vec<NamePair>) -> Vec<NamePair> {
+    let out: Vec<NamePair> = []
+    for p in pairs {
+        let name = p.name.replace("mixamorig", "mixamorig:")
+        out.push(NamePair { key: p.key.clone(), name })
+    }
+    out
+}
+
+pub fn game_rig_profiles() -> Vec<GameRigProfile> {
+    let mixamo_names = build_name_pairs(0)
+    let colon_names = colonize(mixamo_names)
+    let mixamo_twists = build_twist_pairs(0)
+    let colon_twists = colonize(mixamo_twists)
+    [
+        GameRigProfile { id: "mixamo", naming: "Mixamo", names: mixamo_names, twists: mixamo_twists },
+        GameRigProfile { id: "mixamoColon", naming: "Mixamo (mixamorig: prefix)", names: colon_names, twists: colon_twists },
+        GameRigProfile { id: "godot", naming: "Godot Humanoid", names: build_name_pairs(1), twists: build_twist_pairs(2) },
+        GameRigProfile { id: "ue5", naming: "UE5 Mannequin", names: build_name_pairs(2), twists: build_twist_pairs(3) },
+    ]
+}
+
+priv fn lookup_pair(pairs: [NamePair], key: str) -> Option<str> {
+    for p in pairs {
+        if p.key == key { return .Some(p.name.clone()) }
+    }
+    .None
+}
+
+priv fn contains_u64(xs: [u64], value: u64) -> bool {
+    for x in xs { if x == value { return true } }
+    false
+}
+
+priv fn index_of_u64(xs: [u64], value: u64) -> i64 {
+    for i in 0..xs.len() {
+        if xs[i] == value { return i.to_i64() }
+    }
+    -1
+}
+
+priv fn compute_world(nodes: [GameNode], i: u64) -> Mat4 {
+    let n = nodes[i]
+    let local = mat4_compose(n.position, n.quaternion, n.scale)
+    if n.parent < 0 {
+        local
+    } else {
+        mat4_mul(compute_world(nodes, n.parent.to_u64()), local)
+    }
+}
+
+pub fn update_world(mut scene: GameScene) {
+    for i in 0..scene.nodes.len() {
+        let w = compute_world(scene.nodes, i)
+        scene.nodes[i].world = w
+    }
+}
+
+priv fn attach_node(mut scene: GameScene, child: u64, new_parent: u64) {
+    let old_world = scene.nodes[child].world
+    let parent_world = scene.nodes[new_parent].world
+    let local = mat4_mul(mat4_invert(parent_world), old_world)
+    let (pos, quat, scale) = mat4_decompose(local)
+    scene.nodes[child].parent = new_parent.to_i64()
+    scene.nodes[child].position = pos
+    scene.nodes[child].quaternion = quat
+    scene.nodes[child].scale = scale
+}
+
+priv fn ancestor_raw(scene: GameScene, start: u64, kept: [u64]) -> i64 {
+    let cur: i64 = start.to_i64()
+    while cur >= 0 {
+        let idx = cur.to_u64()
+        if contains_u64(kept, idx) { return cur }
+        if !scene.nodes[idx].is_bone { return cur }
+        cur = scene.nodes[idx].parent
+    }
+    -1
+}
+
+priv fn remap_skin(mut mesh: GameMesh, palette: [u64]) fails { RigError } {
+    if mesh.skin_index_item_size != 4 || mesh.skin_weight_item_size != 4 {
+        fail RigError { message: "Expected four skin influences per vertex." }
+    }
+    let ids = mesh.skin_indices.clone()
+    let weights = mesh.skin_weights.clone()
+    let i: u64 = 0
+    while i < ids.len() {
+        let end = i
+        let total: f64 = 0.0
+        let j = i
+        while j < i + 4 {
+            let w = weights[j].to_f64()
+            if w == 0.0 {
+                j += 1
+                continue
+            }
+            let raw_id = ids[j].to_u64()
+            if raw_id >= palette.len() {
+                fail RigError { message: "Invalid game skin influence." }
+            }
+            let id = palette[raw_id]
+            if !(w > 0.0 && w.is_finite()) {
+                fail RigError { message: "Invalid game skin influence." }
+            }
+            let mut_pos = i
+            let mut_found = false
+            let mut_scan = i
+            while mut_scan < end {
+                if ids[mut_scan] == id.to_u32() {
+                    mut_pos = mut_scan
+                    mut_found = true
+                    break
+                }
+                mut_scan += 1
+            }
+            if !mut_found {
+                ids[end] = id.to_u32()
+                weights[end] = w.to_f32()
+                end += 1
+            } else {
+                weights[mut_pos] = (weights[mut_pos].to_f64() + w).to_f32()
+            }
+            j += 1
+        }
+        let mut_total = total
+        let t = i
+        while t < end {
+            mut_total += weights[t].to_f64()
+            t += 1
+        }
+        if mut_total == 0.0 {
+            fail RigError { message: "Missing game skin influences." }
+        }
+        let p = i
+        while p < end {
+            weights[p] = (weights[p].to_f64() / mut_total).to_f32()
+            p += 1
+        }
+        let z = end
+        while z < i + 4 {
+            ids[z] = 0
+            weights[z] = 0.0
+            z += 1
+        }
+        i += 4
+    }
+    mesh.skin_indices = ids
+    mesh.skin_weights = weights
+}
+
+pub fn reduce_game_rig(mut out: GameScene, mut rig: GameRig, options: GameRigOptions) fails { RigError } {
+    let profiles = game_rig_profiles()
+    let spec_index: i64 = -1
+    for i in 0..profiles.len() {
+        if profiles[i].id == options.profile {
+            spec_index = i.to_i64()
+            break
+        }
+    }
+    if spec_index < 0 {
+        let msg = "Unsupported game rig profile: "
+        msg.push(options.profile)
+        fail RigError { message: msg }
+    }
+    let spec = profiles[spec_index.to_u64()]
+    update_world(mut out)
+    for required in spec.names {
+        let count: u64 = 0
+        for bone_node in rig.bones {
+            if out.nodes[bone_node].name == required.key { count += 1 }
+        }
+        if count != 1 {
+            fail RigError { message: "Missing or duplicate joint in game skeleton." }
+        }
+    }
+    let optional: Vec<NamePair> = if options.preserve_twists { spec.twists.clone() } else { [] }
+    let kept: Vec<u64> = []
+    let kept_names: Vec<str> = []
+    for bone_node in rig.bones {
+        let original = out.nodes[bone_node].name.clone()
+        let target = lookup_pair(spec.names, original)
+        if target is .None {
+            target = lookup_pair(optional, original)
+        }
+        if target is .Some(name) {
+            kept.push(bone_node)
+            kept_names.push(name)
+        }
+    }
+    for a in 0..kept.len() {
+        for b in (a + 1)..kept.len() {
+            if out.nodes[kept[a]].name == out.nodes[kept[b]].name {
+                fail RigError { message: "Duplicate optional joint in game skeleton." }
+            }
+        }
+    }
+    let hips_pos: u64 = 0
+    for k in 0..kept.len() {
+        if out.nodes[kept[k]].name == "pelvis" {
+            hips_pos = k
+            break
+        }
+    }
+    let palette: Vec<u64> = []
+    for bi in 0..rig.bones.len() {
+        let start = rig.bones[bi]
+        if bi < rig.segment_drivers.len() {
+            let d = rig.segment_drivers[bi]
+            if d >= 0 && d.to_u64() < rig.bones.len() {
+                start = rig.bones[d.to_u64()]
+            }
+        }
+        let ancestor = ancestor_raw(out, start, kept)
+        let chosen: Option<u64> = .None
+        if ancestor >= 0 {
+            let pos = index_of_u64(kept, ancestor.to_u64())
+            if pos >= 0 { chosen = .Some(pos.to_u64()) }
+        }
+        palette.push(chosen ?? hips_pos)
+    }
+    let converted: Vec<u64> = []
+    for mi in 0..out.meshes.len() {
+        if !out.meshes[mi].skinned || contains_u64(converted, out.meshes[mi].geometry_id) {
+            continue
+        }
+        if out.meshes[mi].skeleton_id != rig.skeleton_id {
+            fail RigError { message: "Unexpected second skeleton in game export." }
+        }
+        remap_skin(mut out.meshes[mi], palette)?
+        converted.push(out.meshes[mi].geometry_id)
+    }
+    for ki in 0..kept.len() {
+        let node = kept[ki]
+        let parent = out.nodes[node].parent
+        if parent >= 0 {
+            let new_parent = ancestor_raw(out, parent.to_u64(), kept)
+            if new_parent != parent && new_parent >= 0 {
+                attach_node(mut out, node, new_parent.to_u64())
+            }
+        }
+    }
+    for ki in 0..kept.len() {
+        out.nodes[kept[ki]].name = kept_names[ki].clone()
+    }
+    for bi in 0..rig.bones.len() {
+        let bone_node = rig.bones[bi]
+        if contains_u64(kept, bone_node) { continue }
+        let target = kept[palette[bi]]
+        let children: Vec<u64> = []
+        for ni in 0..out.nodes.len() {
+            if out.nodes[ni].parent == bone_node.to_i64() && !out.nodes[ni].is_bone {
+                children.push(ni)
+            }
+        }
+        for child in children {
+            attach_node(mut out, child, target)
+        }
+    }
+    for bi in 0..rig.bones.len() {
+        let bone_node = rig.bones[bi]
+        if !contains_u64(kept, bone_node) {
+            out.nodes[bone_node].parent = -1
+        }
+    }
+    update_world(mut out)
+    rig.bones = kept.clone()
+    rig.bone_inverses = []
+    for node in kept {
+        rig.bone_inverses.push(mat4_invert(out.nodes[node].world))
+    }
+    let meta = match out.ultrahuman {
+        .Some(m) => m.clone(),
+        .None => UltrahumanMeta {},
+    }
+    meta.preset = "game"
+    meta.profile = spec.id.clone()
+    meta.naming = spec.naming.clone()
+    meta.up = "Y"
+    meta.joints = kept.len()
+    meta.body = kept.len()
+    meta.face = 0
+    meta.shared = 0
+    meta.limitations = [
+        "Retarget animation to the fitted A-pose",
+        "Facial animation uses blendshapes only",
+        "No independent Mouth Close pose",
+        "No tongueRoll channel",
+    ]
+    out.ultrahuman = .Some(meta)
+}
+
+pub fn vertex_position(scene: GameScene, rig: GameRig, mesh_index: u64, vertex: u64, morph_weights: [f64]) -> Vec3 {
+    let mesh = scene.meshes[mesh_index]
+    let pos = v3(
+        mesh.positions[3 * vertex].to_f64(),
+        mesh.positions[3 * vertex + 1].to_f64(),
+        mesh.positions[3 * vertex + 2].to_f64(),
+    )
+    for t in 0..mesh.morph_deltas.len() {
+        if t < morph_weights.len() {
+            let weight = morph_weights[t]
+            if weight != 0.0 {
+                let delta = mesh.morph_deltas[t]
+                pos.x += delta[3 * vertex].to_f64() * weight
+                pos.y += delta[3 * vertex + 1].to_f64() * weight
+                pos.z += delta[3 * vertex + 2].to_f64() * weight
+            }
+        }
+    }
+    let src = mat4_apply(mesh.bind_matrix, pos)
+    let result = v3_zero()
+    for i in 0..4 {
+        let at = 4 * vertex + i
+        let w = mesh.skin_weights[at].to_f64()
+        if w == 0.0 { continue }
+        let slot = mesh.skin_indices[at].to_u64()
+        let bone = rig.bones[slot]
+        let m = mat4_mul(scene.nodes[bone].world, rig.bone_inverses[slot])
+        let p = mat4_apply(m, src)
+        result = v3_add_scaled(mut result, p, w)
+    }
+    mat4_apply(mesh.bind_matrix_inverse, result)
+}

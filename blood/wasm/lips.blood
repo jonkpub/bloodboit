@@ -1,0 +1,567 @@
+// WebAssembly boundary for humanoit.lips. All numeric loops and validation
+// stay in the domain library; these exports only decode buffers and map errors.
+namespace humanoit.wasm
+
+priv fn lips_map_error_code(e: humanoit.lips.LipMapError) -> i32 {
+    match e {
+        .Source => -1,
+        .Size => -2,
+        .Map => -3,
+        .Encoding => -4,
+        .Material => -5,
+        .LowerColor => -6,
+    }
+}
+
+priv fn lips_surface_map_code(e: humanoit.lips.LipMapError) -> i32 {
+    match e {
+        .Source => -201,
+        .Size => -202,
+        .Map => -203,
+        .Encoding => -204,
+        .Material => -205,
+        .LowerColor => -206,
+    }
+}
+
+priv fn lips_surface_error_code(e: humanoit.lips.SurfaceError) -> i32 {
+    match e {
+        .LipOrder => -101,
+        .ChartOrder => -102,
+        .VisibleSurface => -103,
+        .BadChartSize => -104,
+        .GeneratedBase => -105,
+        .UnusableDetail => -106,
+        .CloserCrop => -107,
+        .GeneratedImage => -108,
+        .TextureRatio => -109,
+        .BadImage => -110,
+    }
+}
+
+priv fn lips_projection_error_code(e: humanoit.lips.ProjectionError) -> i32 {
+    match e {
+        .Corners => -1,
+        .WiderMouth => -2,
+        .CurveOrder => -3,
+        .NoCurves => -4,
+    }
+}
+
+priv fn lips_text(data: [u8]) -> Option<str> {
+    let value = std.text.from_utf8_slice(data) catch { std.Malformed { .. } => return .None }
+    .Some(value)
+}
+
+@export("humanoit_lips_map_dims")
+pub fn lips_map_dims(mut out: [u32]) -> bool {
+    if out.len() != 2 { return false }
+    out[0] = humanoit.lips.lip_map_width.to_u32()
+    out[1] = humanoit.lips.lip_map_height.to_u32()
+    true
+}
+
+@export("humanoit_lips_pack_lip_map")
+pub fn lips_pack_lip_map(bytes: [u8], source_text: [u8], mut out: [u8]) -> i32 {
+    let .Some(source) = lips_text(source_text) else { return -1 }
+    let text = humanoit.lips.pack_lip_map(bytes, source) catch { e => return lips_map_error_code(e) }
+    if text.len() > 0x7fff_ffff { return -90 }
+    if out.len() >= text.len() {
+        for i in 0..text.len() { out[i] = text.byte(i) }
+    }
+    text.len().to_i32()
+}
+
+@export("humanoit_lips_unpack_lip_map")
+pub fn lips_unpack_lip_map(value_text: [u8], mut out_bytes: [u8], mut out_source: [u8]) -> i32 {
+    if out_bytes.len() != 512 * 256 * 4 || out_source.len() < 9 { return -90 }
+    let .Some(value) = lips_text(value_text) else { return -3 }
+    let map = humanoit.lips.unpack_lip_map(value) catch { e => return lips_map_error_code(e) }
+    if map.bytes.len() != out_bytes.len() { return -90 }
+    for i in 0..map.bytes.len() { out_bytes[i] = map.bytes[i] }
+    if map.source.len() > out_source.len() { return -90 }
+    for i in 0..map.source.len() { out_source[i] = map.source.byte(i) }
+    map.source.len().to_i32()
+}
+
+@export("humanoit_lips_validate_look")
+pub fn lips_validate_look(map_text: [u8], color_text: [u8], numbers: [f64], flags: u32) -> i32 {
+    if numbers.len() != 5 { return -90 }
+    let lip_map: Option<str> = if (flags & 1) != 0 {
+        match lips_text(map_text) {
+            .Some(value) => .Some(value),
+            .None => .Some(""),
+        }
+    } else if (flags & 2) != 0 {
+        .Some("")
+    } else {
+        .None
+    }
+    let color: Option<str> = if (flags & 128) != 0 {
+        match lips_text(color_text) {
+            .Some(value) => .Some(value),
+            .None => .Some(""),
+        }
+    } else if (flags & 256) != 0 {
+        .Some("")
+    } else {
+        .None
+    }
+    let strength: Option<f64> = if (flags & 4) != 0 { .Some(numbers[0]) } else { .None }
+    let mix: Option<f64> = if (flags & 8) != 0 { .Some(numbers[1]) } else { .None }
+    let scattering: Option<f64> = if (flags & 16) != 0 { .Some(numbers[2]) } else { .None }
+    let definition: Option<f64> = if (flags & 32) != 0 { .Some(numbers[3]) } else { .None }
+    let wetness: Option<f64> = if (flags & 64) != 0 { .Some(numbers[4]) } else { .None }
+    let look = humanoit.lips.LipLook {
+        lip_map,
+        lip_lower_color: color,
+        lip_map_strength: strength,
+        lip_lower_mix: mix,
+        lip_scattering: scattering,
+        lip_definition: definition,
+        lip_wetness: wetness,
+    }
+    humanoit.lips.validate_lip_look(look) catch { e => return lips_map_error_code(e) }
+    0
+}
+
+@export("humanoit_lips_seam")
+pub fn lips_seam(mut out: [u32]) -> bool {
+    let rows = humanoit.lips.lip_seam()
+    if rows.len() != 2 || rows[0].len() != 13 || rows[1].len() != 13 || out.len() != 26 { return false }
+    let i: u64 = 0
+    while i < 13 {
+        out[i] = rows[0][i]
+        out[13 + i] = rows[1][i]
+        i += 1
+    }
+    true
+}
+
+priv fn lips_project_x(x: f64, y: f64, z: f64, cy: f64, sy: f64, cp: f64, sp: f64, cr: f64, sr: f64) -> f64 {
+    cr * (cy * x - sy * z) + sr * (cp * y + sp * (sy * x + cy * z))
+}
+
+@export("humanoit_lips_register_chart")
+pub fn lips_register_chart(chart: [u8], anchor: [f64], engine_text: [u8], positions: [f64], view: [f64], mut out: [u8]) -> i32 {
+    if chart.len() != 512 * 256 * 4 || out.len() != chart.len() || view.len() != 3 || anchor.len() % 3 != 0 {
+        return -90
+    }
+    let .Some(engine) = lips_text(engine_text) else { return -90 }
+    let required = anchor.len()
+    if required < 12075 * 3 { required = 12075 * 3 }
+    if positions.len() < required { return -90 }
+    if engine == "epic" && anchor.len() < 21064 * 3 { return -90 }
+    let cy = view[0].cos()
+    let sy = view[0].sin()
+    let cp = view[1].cos()
+    let sp = view[1].sin()
+    let cr = view[2].cos()
+    let sr = view[2].sin()
+    let a = 3 * 12074
+    let b = 3 * 6135
+    let left = lips_project_x(positions[a], positions[a + 1], positions[a + 2], cy, sy, cp, sp, cr, sr)
+    let right = lips_project_x(positions[b], positions[b + 1], positions[b + 2], cy, sy, cp, sp, cr, sr)
+    if !(right - left > 0.012) { return 0 }
+    let result = humanoit.lips.register_chart(
+        chart,
+        humanoit.lips.RegistrationBody { anchor: anchor.to_vec(), engine },
+        positions,
+        humanoit.lips.ViewAngles { yaw: view[0], pitch: view[1], roll: view[2] }
+    )
+    if result.len() != out.len() { return -90 }
+    for i in 0..result.len() { out[i] = result[i] }
+    1
+}
+
+priv struct LipsRig {
+    rig: humanoit.lips.LipRig
+    max_vertex: u64
+}
+
+priv fn lips_decode_rig(spec: [u32]) -> Option<LipsRig> {
+    if spec.len() < 6 { return .None }
+    let profile_only = spec[0] != 0
+    let has_curves = spec[1] != 0
+    let ph_len = spec[2].to_u64()
+    let up_len = spec[3].to_u64()
+    let lo_len = spec[4].to_u64()
+    let pairs = spec[5].to_u64()
+    if ph_len > 1_000_000 || up_len > 1_000_000 || lo_len > 1_000_000 || pairs > 1_000_000 {
+        return .None
+    }
+    let total = 6 + pairs * 2 + ph_len + up_len + lo_len
+    if total != spec.len() { return .None }
+    let pairs_start: u64 = 6
+    let ph_start = pairs_start + pairs * 2
+    let up_start = ph_start + ph_len
+    let lo_start = up_start + up_len
+    let max_id: u64 = 12691
+    if max_id < 12074 { max_id = 12074 }
+    if max_id < 6135 { max_id = 6135 }
+    if max_id < 3896 { max_id = 3896 }
+    let p: u64 = 0
+    while p < pairs {
+        let id = spec[pairs_start + p * 2].to_u64()
+        let mate = spec[pairs_start + p * 2 + 1].to_u64()
+        if id > 100_000 || mate > 100_000 { return .None }
+        if id > max_id { max_id = id }
+        if mate > max_id { max_id = mate }
+        p += 1
+    }
+    let ph: Vec<u32> = []
+    let up: Vec<u32> = []
+    let lo: Vec<u32> = []
+    if has_curves {
+        let i: u64 = 0
+        while i < ph_len {
+            let id = spec[ph_start + i].to_u64()
+            if id > 100_000 { return .None }
+            if id > max_id { max_id = id }
+            ph.push(spec[ph_start + i])
+            i += 1
+        }
+        i = 0
+        while i < up_len {
+            let id = spec[up_start + i].to_u64()
+            if id > 100_000 { return .None }
+            if id > max_id { max_id = id }
+            up.push(spec[up_start + i])
+            i += 1
+        }
+        i = 0
+        while i < lo_len {
+            let id = spec[lo_start + i].to_u64()
+            if id > 100_000 { return .None }
+            if id > max_id { max_id = id }
+            lo.push(spec[lo_start + i])
+            i += 1
+        }
+    }
+    let mirror = Vec.filled<u32>(max_id + 1, 0)
+    let i: u64 = 0
+    while i < mirror.len() {
+        mirror[i] = i.to_u32()
+        i += 1
+    }
+    p = 0
+    while p < pairs {
+        let id = spec[pairs_start + p * 2].to_u64()
+        mirror[id] = spec[pairs_start + p * 2 + 1]
+        p += 1
+    }
+    let curves: Option<humanoit.lips.LipCurves> = if has_curves {
+        .Some(humanoit.lips.LipCurves { philtrum_l: ph, upper_outer_l: up, lower_outer_l: lo })
+    } else {
+        .None
+    }
+    let rig = humanoit.lips.LipRig { mirror, profile_only, curves }
+    .Some(LipsRig { rig, max_vertex: max_id })
+}
+
+priv fn lips_decode_trace(data: [f64]) -> Option<humanoit.lips.LipTrace> {
+    if data.len() < 9 { return .None }
+    let counts: [u64; 4] = [0, 0, 0, 0]
+    let total: u64 = 0
+    let i: u64 = 0
+    while i < 4 {
+        let v = data[i]
+        if !v.is_finite() || v < 0.0 || v.floor() != v || v > 10_000_000.0 { return .None }
+        counts[i] = v.to_u64()
+        total += counts[i]
+        i += 1
+    }
+    if total > 10_000_000 { return .None }
+    if data.len() != 9 + total * 2 { return .None }
+    let curves: Vec<Vec<(f64, f64)>> = []
+    let at: u64 = 9
+    let c: u64 = 0
+    while c < 4 {
+        let pts: Vec<(f64, f64)> = []
+        let j: u64 = 0
+        while j < counts[c] {
+            pts.push((data[at], data[at + 1]))
+            at += 2
+            j += 1
+        }
+        curves.push(pts)
+        c += 1
+    }
+    let flags = data[4]
+    if !flags.is_finite() || flags < 0.0 || flags.floor() != flags || flags > 7.0 { return .None }
+    let f = flags.to_u64()
+    let face: Option<humanoit.lips.TraceFace> = if f == 0 {
+        .None
+    } else {
+        let center: Option<(f64, f64)> = if (f & 1) != 0 { .Some((data[5], data[6])) } else { .None }
+        let eye_width: Option<f64> = if (f & 2) != 0 { .Some(data[7]) } else { .None }
+        let eye_angle: Option<f64> = if (f & 4) != 0 { .Some(data[8]) } else { .None }
+        .Some(humanoit.lips.TraceFace { eye_center: center, eye_width, eye_angle })
+    }
+    .Some(humanoit.lips.LipTrace {
+        upper: curves[0].clone(),
+        inner_upper: curves[1].clone(),
+        inner_lower: curves[2].clone(),
+        lower: curves[3].clone(),
+        face,
+    })
+}
+
+@export("humanoit_lips_projection_prepare")
+pub fn lips_projection_prepare(spec: [u32], trace_data: [f64]) -> i32 {
+    let .Some(decoded) = lips_decode_rig(spec) else { return -90 }
+    let .Some(trace) = lips_decode_trace(trace_data) else { return -90 }
+    let proj = humanoit.lips.lip_projection(decoded.rig, trace) catch { e => return lips_projection_error_code(e) }
+    if proj.portrait { 1 } else { 0 }
+}
+
+@export("humanoit_lips_projection_project")
+pub fn lips_projection_project(spec: [u32], trace_data: [f64], positions: [f64], offset_f64: [f64], offset_f32: [f32], yaw: f64, pitch: f64, mut meta: [u32], mut out: [f64]) -> i32 {
+    if meta.len() < 8 { return -90 }
+    let .Some(decoded) = lips_decode_rig(spec) else { return -90 }
+    let .Some(trace) = lips_decode_trace(trace_data) else { return -90 }
+    let proj = humanoit.lips.lip_projection(decoded.rig, trace) catch { e => return lips_projection_error_code(e) }
+    if positions.len() < (decoded.max_vertex + 1) * 3 { return -90 }
+    let offset: Option<humanoit.lips.PositionOffset> = if offset_f64.len() > 0 {
+        .Some(humanoit.lips.PositionOffset { xyz: offset_f64.to_vec() })
+    } else if offset_f32.len() > 0 {
+        let values = Vec.filled<f64>(offset_f32.len(), 0.0)
+        let k: u64 = 0
+        while k < offset_f32.len() {
+            values[k] = offset_f32[k].to_f64()
+            k += 1
+        }
+        .Some(humanoit.lips.PositionOffset { xyz: values })
+    } else {
+        .None
+    }
+    let result = proj.project(positions, humanoit.lips.ProjectionAngles { yaw, pitch }, offset)
+    let lu = result.lines.upper.len()
+    let liu = result.lines.inner_upper.len()
+    let lil = result.lines.inner_lower.len()
+    let ll = result.lines.lower.len()
+    let res_len = result.residual.len()
+    let needed = 9 + res_len + 2 * (lu + liu + lil + ll)
+    if out.len() < needed { return -91 }
+    out[0] = result.view.yaw
+    out[1] = result.view.pitch
+    out[2] = result.view.roll
+    out[3] = result.view.height
+    out[4] = result.view.x
+    out[5] = result.view.y
+    out[6] = result.placement.width_error ?? 0.0
+    out[7] = result.placement.level_error ?? 0.0
+    out[8] = result.error
+    let at: u64 = 9
+    let i: u64 = 0
+    while i < res_len {
+        out[at] = result.residual[i]
+        at += 1
+        i += 1
+    }
+    i = 0
+    while i < lu {
+        let p = result.lines.upper[i]
+        out[at] = p.0
+        out[at + 1] = p.1
+        at += 2
+        i += 1
+    }
+    i = 0
+    while i < liu {
+        let p = result.lines.inner_upper[i]
+        out[at] = p.0
+        out[at + 1] = p.1
+        at += 2
+        i += 1
+    }
+    i = 0
+    while i < lil {
+        let p = result.lines.inner_lower[i]
+        out[at] = p.0
+        out[at + 1] = p.1
+        at += 2
+        i += 1
+    }
+    i = 0
+    while i < ll {
+        let p = result.lines.lower[i]
+        out[at] = p.0
+        out[at + 1] = p.1
+        at += 2
+        i += 1
+    }
+    meta[0] = lu.to_u32()
+    meta[1] = liu.to_u32()
+    meta[2] = lil.to_u32()
+    meta[3] = ll.to_u32()
+    meta[4] = res_len.to_u32()
+    meta[5] = if result.placement.portrait { 1 } else { 0 }
+    meta[6] = if result.placement.width_error is .Some(_) { 1 } else { 0 }
+    meta[7] = if result.placement.level_error is .Some(_) { 1 } else { 0 }
+    0
+}
+
+@export("humanoit_lips_unwrap_lips")
+pub fn lips_unwrap_lips(data: [u8], width: u32, height: u32, trace_data: [f64], mut chart: [u8], mut colors: [f64]) -> i32 {
+    if chart.len() != 512 * 256 * 4 || colors.len() != 6 { return -900 }
+    let w = width.to_u64()
+    let h = height.to_u64()
+    if w == 0 || h == 0 || w > 1_000_000 || h > 1_000_000 || w * h > 100_000_000 || data.len() != w * h * 4 {
+        return -110
+    }
+    let .Some(trace) = lips_decode_trace(trace_data) else { return -900 }
+    let image = humanoit.lips.RgbaImage { width: w, height: h, data: data.to_vec() }
+    let result = humanoit.lips.unwrap_lips(image, trace) catch { e => return lips_surface_error_code(e) }
+    if result.chart.len() != chart.len() || result.colors.len() < 2 { return -900 }
+    for i in 0..result.chart.len() { chart[i] = result.chart[i] }
+    let k: u64 = 0
+    while k < 2 {
+        let color = result.colors[k]
+        colors[3 * k] = color.0
+        colors[3 * k + 1] = color.1
+        colors[3 * k + 2] = color.2
+        k += 1
+    }
+    0
+}
+
+@export("humanoit_lips_surface_exposure")
+pub fn lips_surface_exposure(trace_data: [f64], mut out: [f64]) -> i32 {
+    if out.len() != 1 { return -900 }
+    let .Some(trace) = lips_decode_trace(trace_data) else { return -900 }
+    let n = trace.upper.len()
+    if n == 0 || trace.inner_upper.len() != n || trace.inner_lower.len() != n || trace.lower.len() != n {
+        return -900
+    }
+    out[0] = humanoit.lips.surface_exposure(trace)
+    0
+}
+
+priv fn lips_write_hex(mut out: [u8], offset: u64, value: Option<str>) {
+    let text = value ?? "#000000"
+    if text.len() == 7 {
+        let i: u64 = 0
+        while i < 7 {
+            out[offset + i] = text.byte(i)
+            i += 1
+        }
+    } else {
+        out[offset] = '#'
+        let i: u64 = 1
+        while i < 7 {
+            out[offset + i] = '0'
+            i += 1
+        }
+    }
+}
+
+priv fn lips_write_look(look: humanoit.lips.LipLook, mut meta: [f64], mut colors: [u8], mut map_out: [u8]) -> i32 {
+    meta[0] = look.lip_map_strength ?? 0.0
+    meta[1] = look.lip_lower_mix ?? 0.0
+    meta[2] = look.lip_tint ?? 0.0
+    meta[3] = look.lip_gradient ?? 0.0
+    meta[4] = look.lip_gloss ?? 0.0
+    meta[5] = look.lip_definition ?? 0.0
+    meta[6] = look.lip_scattering ?? 0.0
+    meta[7] = look.lip_feather ?? 0.0
+    meta[8] = look.lip_corners ?? 0.0
+    meta[9] = look.lip_fine ?? 0.0
+    meta[10] = look.lip_bounce ?? 0.0
+    meta[11] = look.lip_depth ?? 0.0
+    meta[12] = look.lower_lip_shade ?? 0.0
+    lips_write_hex(mut colors, 0, look.lip_color)
+    lips_write_hex(mut colors, 7, look.lip_lower_color)
+    let map_text = look.lip_map ?? ""
+    if map_text.len() > map_out.len() { return -900 }
+    for i in 0..map_text.len() { map_out[i] = map_text.byte(i) }
+    map_text.len().to_i32()
+}
+
+@export("humanoit_lips_estimate_surface")
+pub fn lips_estimate_surface(chart: [u8], colors: [f64], exposure: f64, mut meta: [f64], mut color_out: [u8], mut map_out: [u8]) -> i32 {
+    if chart.len() != 512 * 256 * 4 || colors.len() != 6 || meta.len() < 16 || color_out.len() < 14 { return -900 }
+    let color_rows: Vec<(f64, f64, f64)> = []
+    color_rows.push((colors[0], colors[1], colors[2]))
+    color_rows.push((colors[3], colors[4], colors[5]))
+    let result = humanoit.lips.Unwrapped { chart: chart.to_vec(), colors: color_rows }
+    let look = humanoit.lips.estimate_surface(result, exposure) catch { e => return lips_surface_map_code(e) }
+    lips_write_look(look, mut meta, mut color_out, mut map_out)
+}
+
+@export("humanoit_lips_add_generated_height")
+pub fn lips_add_generated_height(lip_map_text: [u8], rgba: [u8], mut map_out: [u8]) -> i32 {
+    let .Some(map_text) = lips_text(lip_map_text) else { return -203 }
+    let look = humanoit.lips.LipLook { lip_map: .Some(map_text) }
+    let result = humanoit.lips.add_generated_height(look, rgba) catch {
+        humanoit.lips.SurfaceError.LipOrder => return -101,
+        humanoit.lips.SurfaceError.ChartOrder => return -102,
+        humanoit.lips.SurfaceError.VisibleSurface => return -103,
+        humanoit.lips.SurfaceError.BadChartSize => return -104,
+        humanoit.lips.SurfaceError.GeneratedBase => return -105,
+        humanoit.lips.SurfaceError.UnusableDetail => return -106,
+        humanoit.lips.SurfaceError.CloserCrop => return -107,
+        humanoit.lips.SurfaceError.GeneratedImage => return -108,
+        humanoit.lips.SurfaceError.TextureRatio => return -109,
+        humanoit.lips.SurfaceError.BadImage => return -110,
+        humanoit.lips.LipMapError.Source => return -201,
+        humanoit.lips.LipMapError.Size => return -202,
+        humanoit.lips.LipMapError.Map => return -203,
+        humanoit.lips.LipMapError.Encoding => return -204,
+        humanoit.lips.LipMapError.Material => return -205,
+        humanoit.lips.LipMapError.LowerColor => return -206,
+    }
+    let .Some(map_value) = result.lip_map else { return -900 }
+    if map_value.len() > map_out.len() { return -900 }
+    for i in 0..map_value.len() { map_out[i] = map_value.byte(i) }
+    map_value.len().to_i32()
+}
+
+@export("humanoit_lips_capture_lips_core")
+pub fn lips_capture_lips_core(image_data: [u8], width: u32, height: u32, trace_data: [f64], has_projection: bool, anchor: [f64], engine_text: [u8], positions: [f64], view: [f64], mut out_chart: [u8], mut meta: [f64], mut color_out: [u8], mut map_out: [u8]) -> i32 {
+    if out_chart.len() != 512 * 256 * 4 || meta.len() < 16 || color_out.len() < 14 { return -900 }
+    let w = width.to_u64()
+    let h = height.to_u64()
+    if w == 0 || h == 0 || w > 1_000_000 || h > 1_000_000 || w * h > 100_000_000 || image_data.len() != w * h * 4 {
+        return -110
+    }
+    let .Some(trace) = lips_decode_trace(trace_data) else { return -900 }
+    let projection: Option<humanoit.lips.ChartProjection> = if has_projection {
+        if view.len() != 3 || anchor.len() % 3 != 0 { return -900 }
+        let .Some(engine) = lips_text(engine_text) else { return -900 }
+        let required = anchor.len()
+        if required < 12075 * 3 { required = 12075 * 3 }
+        if positions.len() < required { return -900 }
+        if engine == "epic" && anchor.len() < 21064 * 3 { return -900 }
+        .Some(humanoit.lips.ChartProjection {
+            anchor: anchor.to_vec(),
+            engine,
+            positions: positions.to_vec(),
+            view: humanoit.lips.ViewAngles { yaw: view[0], pitch: view[1], roll: view[2] },
+        })
+    } else {
+        .None
+    }
+    let image = humanoit.lips.RgbaImage { width: w, height: h, data: image_data.to_vec() }
+    let captured = humanoit.lips.capture_lips_core(image, trace, projection) catch {
+        humanoit.lips.SurfaceError.LipOrder => return -101,
+        humanoit.lips.SurfaceError.ChartOrder => return -102,
+        humanoit.lips.SurfaceError.VisibleSurface => return -103,
+        humanoit.lips.SurfaceError.BadChartSize => return -104,
+        humanoit.lips.SurfaceError.GeneratedBase => return -105,
+        humanoit.lips.SurfaceError.UnusableDetail => return -106,
+        humanoit.lips.SurfaceError.CloserCrop => return -107,
+        humanoit.lips.SurfaceError.GeneratedImage => return -108,
+        humanoit.lips.SurfaceError.TextureRatio => return -109,
+        humanoit.lips.SurfaceError.BadImage => return -110,
+        humanoit.lips.LipMapError.Source => return -201,
+        humanoit.lips.LipMapError.Size => return -202,
+        humanoit.lips.LipMapError.Map => return -203,
+        humanoit.lips.LipMapError.Encoding => return -204,
+        humanoit.lips.LipMapError.Material => return -205,
+        humanoit.lips.LipMapError.LowerColor => return -206,
+    }
+    if captured.chart.len() != out_chart.len() { return -900 }
+    for i in 0..captured.chart.len() { out_chart[i] = captured.chart[i] }
+    lips_write_look(captured.look, mut meta, mut color_out, mut map_out)
+}

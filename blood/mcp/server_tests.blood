@@ -1,0 +1,547 @@
+// End-to-end synthetic MCP request, pairing, discovery, cancellation and expiry tests for server.blood.
+namespace humanoit.mcp
+
+const S_ORIGIN: str = "http://127.0.0.1:5850"
+const S_CODE: str = "6f1c5a8e-2d6f-4a0c-9e4b-0d0f3a2e1b7c"
+const S_NONCE_A: str = "11111111-2222-4333-8444-555555555555"
+const S_NONCE_B: str = "22222222-3333-4444-8555-666666666666"
+const S_CATALOG: str = "eeeeeeee-1111-4222-8333-ffffffffffff"
+const S_CALL_1: str = "aaaaaaaa-1111-4222-8333-bbbbbbbbbbbb"
+const S_CALL_2: str = "aaaaaaaa-1111-4222-8333-cccccccccccc"
+const S_CALL_3: str = "aaaaaaaa-1111-4222-8333-dddddddddddd"
+
+struct ServerConnect {
+    conn: u64
+    signature: str
+    proof: ServerOutput
+}
+
+priv fn fallback_catalog_tools() -> Vec<CatalogTool> {
+    let schema = json_value_parse(r#"{"type":"object"}"#) ?? std.json.Value.Null
+    let fallback = Vec.new<CatalogTool>()
+    fallback.push(CatalogTool {
+        name: "humanoit_inspect",
+        description: "Inspect editor",
+        input_schema: schema.clone(),
+        output_schema: schema,
+        read_only: false,
+        destructive: false,
+        open_world: false,
+    })
+    fallback
+}
+
+priv fn base_guides() -> Vec<(str, str)> {
+    [("guide", "Base guide"), ("beard", "Base beard")]
+}
+
+priv fn new_server() -> ServerState fails { McpError } {
+    server_new(
+        S_ORIGIN,
+        5867,
+        default_tool_table(),
+        fallback_catalog_tools(),
+        base_guides(),
+        "Fallback hair",
+        "Synthetic instructions",
+        "1.4.0",
+        false,
+    )?
+}
+
+priv fn request_text(id: str, method: str, params_json: str) -> str {
+    let params = json_value_parse(params_json) ?? std.json.Value.Null
+    let out = Vec.new<(str, std.json.Value)>()
+    out.push(("jsonrpc", std.json.Value.Str("2.0")))
+    out.push(("id", std.json.Value.Str(id.clone())))
+    out.push(("method", std.json.Value.Str(method.clone())))
+    out.push(("params", params))
+    std.json.Value.encode(json_object_from(out))
+}
+
+priv fn notification_text(method: str, params_json: str) -> str {
+    let params = json_value_parse(params_json) ?? std.json.Value.Null
+    let out = Vec.new<(str, std.json.Value)>()
+    out.push(("jsonrpc", std.json.Value.Str("2.0")))
+    out.push(("method", std.json.Value.Str(method.clone())))
+    out.push(("params", params))
+    std.json.Value.encode(json_object_from(out))
+}
+
+priv fn hello_json(nonce: str) -> str {
+    let out = Vec.new<(str, std.json.Value)>()
+    out.push(("nonce", std.json.Value.Str(nonce.clone())))
+    std.json.Value.encode(json_object_from(out))
+}
+
+priv fn proof_json(signature: str) -> str {
+    let out = Vec.new<(str, std.json.Value)>()
+    out.push(("signature", std.json.Value.Str(signature.clone())))
+    std.json.Value.encode(json_object_from(out))
+}
+
+priv fn s_result_reply(id: str, result_json: str) -> str {
+    let value = json_value_parse(result_json) ?? std.json.Value.Null
+    let out = Vec.new<(str, std.json.Value)>()
+    out.push(("id", std.json.Value.Str(id.clone())))
+    out.push(("result", value))
+    std.json.Value.encode(json_object_from(out))
+}
+
+priv fn s_progress_reply(id: str, message: str) -> str {
+    let out = Vec.new<(str, std.json.Value)>()
+    out.push(("id", std.json.Value.Str(id.clone())))
+    out.push(("progress", std.json.Value.Str(message.clone())))
+    std.json.Value.encode(json_object_from(out))
+}
+
+priv fn parse_json(text: str) -> std.json.Value {
+    json_value_parse(text) ?? std.json.Value.Null
+}
+
+priv fn output_value(out: ServerOutput, index: u64) -> std.json.Value {
+    parse_json(out.outputs[index].clone())
+}
+
+priv fn effect_texts(out: ServerOutput) -> Vec<str> {
+    let texts = Vec.new<str>()
+    for i in 0..out.effects.len() {
+        match out.effects[i] {
+            .SendText { text, .. } => texts.push(text.clone()),
+            _ => (),
+        }
+    }
+    texts
+}
+
+priv fn opened_port(out: ServerOutput) -> Option<u64> {
+    for i in 0..out.effects.len() {
+        match out.effects[i] {
+            .OpenListener { port } => return .Some(port),
+            _ => (),
+        }
+    }
+    .None
+}
+
+priv fn has_close_effect(out: ServerOutput) -> bool {
+    for i in 0..out.effects.len() {
+        if out.effects[i] is .CloseListener { return true }
+    }
+    false
+}
+
+priv fn has_save_effect(out: ServerOutput) -> bool {
+    for i in 0..out.effects.len() {
+        if out.effects[i] is .SavePairing { return true }
+    }
+    false
+}
+
+priv fn has_revoke_effect(out: ServerOutput) -> bool {
+    for i in 0..out.effects.len() {
+        if out.effects[i] is .RevokePairing { return true }
+    }
+    false
+}
+
+priv fn connect_server(mut state: ServerState, key: str, nonce: str, catalog_id: str, now: u64) -> ServerConnect {
+    let conn = server_accept_connection(mut state, now) ?? 0
+    let hello = hello_json(nonce)
+    let hello_out = server_on_message(mut state, conn, false, hello.len(), hello, now, catalog_id)
+    let texts = effect_texts(hello_out)
+    let signature = if texts.len() > 0 {
+        (json_field(parse_json(texts[0].clone()), "signature") ?? std.json.Value.Null).as_str() ?? ""
+    } else { "" }
+    let proof = proof_json(sign(key, nonce, "editor"))
+    let proof_out = server_on_message(mut state, conn, false, proof.len(), proof, now, catalog_id)
+    ServerConnect { conn, signature, proof: proof_out }
+}
+
+priv fn initialize_server(mut state: ServerState, now: u64) {
+    let init = request_text("init-1", "initialize", r#"{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"synthetic","version":"1"}}"#)
+    let output = server_handle_message(mut state, init, now, S_CALL_1, S_CATALOG)
+    assert output.outputs.len() == 1
+    let ready = notification_text("notifications/initialized", "{}")
+    let ready_out = server_handle_message(mut state, ready, now, S_CALL_1, S_CATALOG)
+    assert ready_out.outputs.len() == 0
+    assert state.initialized
+}
+
+priv fn live_catalog_json() -> str {
+    // humanoit_inspect schema matches the fallback schema exactly, so it stays on the built-in validator.
+    // The added action has a new schema, so it uses the forwarded envelope validator.
+    return r##"{"version":1,"tools":[{"name":"humanoit_inspect","description":"Inspect editor","inputSchema":{"type":"object"},"outputSchema":{"type":"object"},"annotations":{"readOnlyHint":false,"destructiveHint":false,"openWorldHint":false}},{"name":"humanoit_new_editor_action","description":"New action","inputSchema":{"type":"object"},"outputSchema":{"type":"object"},"annotations":{"readOnlyHint":true,"destructiveHint":false,"openWorldHint":false}}],"guides":{"wizard":"Current editor instructions"},"hairBrief":"Current prompt"}"##
+}
+
+test "server initializes, lists synthetic guides and tools, routes prompts and resources" {
+    let state = new_server()?
+    let init = request_text("init-1", "initialize", r#"{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"synthetic","version":"1"}}"#)
+    let init_out = server_handle_message(mut state, init, 100, S_CALL_1, S_CATALOG)
+    assert init_out.outputs.len() == 1
+    let init_response = output_value(init_out, 0)
+    let init_result = json_field(init_response, "result") ?? std.json.Value.Null
+    assert (json_field(init_result, "protocolVersion") ?? std.json.Value.Null).as_str() == .Some("2025-06-18")
+    assert (json_field(init_result, "instructions") ?? std.json.Value.Null).as_str() == .Some("Synthetic instructions")
+    let server_info = json_field(init_result, "serverInfo") ?? std.json.Value.Null
+    assert (json_field(server_info, "name") ?? std.json.Value.Null).as_str() == .Some("humanoit")
+    assert (json_field(server_info, "version") ?? std.json.Value.Null).as_str() == .Some("1.4.0")
+    let caps = json_field(init_result, "capabilities") ?? std.json.Value.Null
+    assert (json_field(json_field(caps, "tools") ?? std.json.Value.Null, "listChanged") ?? std.json.Value.Null).as_bool() == .Some(true)
+    assert (json_field(json_field(caps, "resources") ?? std.json.Value.Null, "listChanged") ?? std.json.Value.Null).as_bool() == .Some(true)
+
+    let ready_out = server_handle_message(mut state, notification_text("notifications/initialized", "{}"), 101, S_CALL_1, S_CATALOG)
+    assert ready_out.outputs.len() == 0 && state.initialized
+    let tools_out = server_handle_message(mut state, request_text("tools-1", "tools/list", "{}"), 102, S_CALL_1, S_CATALOG)
+    let tools_result = json_field(output_value(tools_out, 0), "result") ?? std.json.Value.Null
+    let tools = json_field(tools_result, "tools") ?? std.json.Value.Null
+    assert tools.is_array() && tools.len() == 2
+    let pair_tool = json_field(tools, "0") ?? std.json.Value.Null
+    let _ = pair_tool
+    if tools.at_view(0) is .Some(first) {
+        assert (json_field(first.clone(), "name") ?? std.json.Value.Null).as_str() == .Some("humanoit_pair")
+        assert (json_field(first.clone(), "description") ?? std.json.Value.Null).as_str() == .Some(PAIR_TOOL_DESCRIPTION)
+        assert json_deep_equal(json_field(first, "inputSchema") ?? std.json.Value.Null, pair_tool_schema())
+    } else { assert false }
+    if tools.at_view(1) is .Some(second) {
+        assert (json_field(second.clone(), "name") ?? std.json.Value.Null).as_str() == .Some("humanoit_inspect")
+        let annotations = json_field(second, "annotations") ?? std.json.Value.Null
+        assert (json_field(annotations, "readOnlyHint") ?? std.json.Value.Null).as_bool() == .Some(false)
+    } else { assert false }
+
+    let resources_out = server_handle_message(mut state, request_text("r-1", "resources/list", "{}"), 103, S_CALL_1, S_CATALOG)
+    let resources = json_field(json_field(output_value(resources_out, 0), "result") ?? std.json.Value.Null, "resources") ?? std.json.Value.Null
+    assert resources.len() == 2
+    if resources.at_view(0) is .Some(item) {
+        assert (json_field(item.clone(), "name") ?? std.json.Value.Null).as_str() == .Some("guide")
+        assert (json_field(item.clone(), "uri") ?? std.json.Value.Null).as_str() == .Some("humanoit://guide")
+        assert (json_field(item, "mimeType") ?? std.json.Value.Null).as_str() == .Some("text/markdown")
+    } else { assert false }
+    let templates_out = server_handle_message(mut state, request_text("t-1", "resources/templates/list", "{}"), 104, S_CALL_1, S_CATALOG)
+    let templates = json_field(json_field(output_value(templates_out, 0), "result") ?? std.json.Value.Null, "resourceTemplates") ?? std.json.Value.Null
+    assert templates.is_array() && templates.len() == 0
+
+    let read_out = server_handle_message(mut state, request_text("r-2", "resources/read", r#"{"uri":"humanoit://guide"}"#), 105, S_CALL_1, S_CATALOG)
+    let read_contents = json_field(json_field(output_value(read_out, 0), "result") ?? std.json.Value.Null, "contents") ?? std.json.Value.Null
+    if read_contents.at_view(0) is .Some(item) {
+        assert (json_field(item.clone(), "uri") ?? std.json.Value.Null).as_str() == .Some("humanoit://guide")
+        assert (json_field(item.clone(), "mimeType") ?? std.json.Value.Null).as_str() == .Some("text/markdown")
+        assert (json_field(item, "text") ?? std.json.Value.Null).as_str() == .Some("Base guide")
+    } else { assert false }
+    let read_bad = server_handle_message(mut state, request_text("r-3", "resources/read", r#"{"uri":"humanoit://missing"}"#), 106, S_CALL_1, S_CATALOG)
+    let read_bad_error = json_field(output_value(read_bad, 0), "error") ?? std.json.Value.Null
+    assert (json_field(read_bad_error, "code") ?? std.json.Value.Null).as_i64() == .Some(-32603)
+    assert (json_field(read_bad_error, "message") ?? std.json.Value.Null).as_str() == .Some("Unknown Humanoit guide.")
+
+    let prompts_out = server_handle_message(mut state, request_text("p-1", "prompts/list", "{}"), 107, S_CALL_1, S_CATALOG)
+    let prompts = json_field(json_field(output_value(prompts_out, 0), "result") ?? std.json.Value.Null, "prompts") ?? std.json.Value.Null
+    assert prompts.len() == 3
+    if prompts.at_view(0) is .Some(item) {
+        assert (json_field(item.clone(), "name") ?? std.json.Value.Null).as_str() == .Some("beard")
+        assert (json_field(item, "description") ?? std.json.Value.Null).as_str() == .Some("Fit and verify per-root beard and mustache density from front and profile photos")
+    } else { assert false }
+    let hair_out = server_handle_message(mut state, request_text("p-2", "prompts/get", r#"{"name":"hair"}"#), 108, S_CALL_1, S_CATALOG)
+    let hair_messages = json_field(json_field(output_value(hair_out, 0), "result") ?? std.json.Value.Null, "messages") ?? std.json.Value.Null
+    if hair_messages.at_view(0) is .Some(message) {
+        assert (json_field(message.clone(), "role") ?? std.json.Value.Null).as_str() == .Some("user")
+        let content = json_field(message, "content") ?? std.json.Value.Null
+        assert (json_field(content, "type") ?? std.json.Value.Null).as_str() == .Some("text")
+        assert (json_field(content, "text") ?? std.json.Value.Null).as_str() == .Some("Fallback hair")
+    } else { assert false }
+    let beard_out = server_handle_message(mut state, request_text("p-3", "prompts/get", r#"{"name":"beard"}"#), 109, S_CALL_1, S_CATALOG)
+    let beard_messages = json_field(json_field(output_value(beard_out, 0), "result") ?? std.json.Value.Null, "messages") ?? std.json.Value.Null
+    if beard_messages.at_view(0) is .Some(message) {
+        let content = json_field(message, "content") ?? std.json.Value.Null
+        assert (json_field(content, "text") ?? std.json.Value.Null).as_str() == .Some("Base beard")
+    } else { assert false }
+    let bad_prompt = server_handle_message(mut state, request_text("p-4", "prompts/get", r#"{"name":"other"}"#), 110, S_CALL_1, S_CATALOG)
+    assert (json_field(json_field(output_value(bad_prompt, 0), "error") ?? std.json.Value.Null, "message") ?? std.json.Value.Null).as_str() == .Some("Unknown prompt.")
+
+    let malformed = server_handle_message(mut state, "{bad", 111, S_CALL_1, S_CATALOG)
+    assert (json_field(json_field(output_value(malformed, 0), "error") ?? std.json.Value.Null, "code") ?? std.json.Value.Null).as_i64() == .Some(-32700)
+    let unknown = server_handle_message(mut state, request_text("u-1", "unknown/method", "{}"), 112, S_CALL_1, S_CATALOG)
+    assert (json_field(json_field(output_value(unknown, 0), "error") ?? std.json.Value.Null, "code") ?? std.json.Value.Null).as_i64() == .Some(-32601)
+    let notification = server_handle_message(mut state, notification_text("notifications/progress", "{}"), 113, S_CALL_1, S_CATALOG)
+    assert notification.outputs.len() == 0
+    let ping = server_handle_message(mut state, request_text("ping-1", "ping", "{}"), 114, S_CALL_1, S_CATALOG)
+    assert json_field(output_value(ping, 0), "result") is .Some(_)
+}
+
+test "server pairs end-to-end, waits for catalog, routes progress and images, and updates live guides" {
+    let state = new_server()?
+    initialize_server(mut state, 100)
+    let before_pair = server_handle_message(mut state, request_text("1", "tools/call", r#"{"name":"humanoit_inspect","arguments":{}}"#), 110, S_CALL_1, S_CATALOG)
+    assert json_field(output_value(before_pair, 0), "result") is .Some(_)
+    let before_text = json_field(json_field(output_value(before_pair, 0), "result") ?? std.json.Value.Null, "content") ?? std.json.Value.Null
+    if before_text.at_view(0) is .Some(item) {
+        assert (json_field(item.clone(), "type") ?? std.json.Value.Null).as_str() == .Some("text")
+        assert (json_field(item, "text") ?? std.json.Value.Null).as_str() == .Some("Enable MCP in Humanoit and call humanoit_pair first.")
+    } else { assert false }
+    let pair_bad = server_handle_message(mut state, request_text("2", "tools/call", r#"{"name":"humanoit_pair","arguments":{"code":"not-a-uuid"}}"#), 111, S_CALL_1, S_CATALOG)
+    let bad_content = json_field(json_field(output_value(pair_bad, 0), "result") ?? std.json.Value.Null, "content") ?? std.json.Value.Null
+    if bad_content.at_view(0) is .Some(item) {
+        assert (json_field(item, "text") ?? std.json.Value.Null).as_str() == .Some("Invalid pair request.")
+    } else { assert false }
+
+    let pair_out = server_handle_message(mut state, request_text("3", "tools/call", r#"{"name":"humanoit_pair","arguments":{"code":"6f1c5a8e-2d6f-4a0c-9e4b-0d0f3a2e1b7c"}}"#), 120, S_CALL_1, S_CATALOG)
+    assert pair_out.outputs.len() == 0
+    assert opened_port(pair_out) == .Some(5867)
+    assert server_verify_connection(state, S_ORIGIN, "127.0.0.1:5867", ENDPOINT, 0)
+    assert !server_verify_connection(state, "https://evil.example", "127.0.0.1:5867", ENDPOINT, 0)
+    let connected = connect_server(mut state, S_CODE, S_NONCE_A, S_CATALOG, 130)
+    assert connected.signature == sign(S_CODE, S_NONCE_A, "bridge")
+    assert connected.proof.outputs.len() == 0
+    assert effect_texts(connected.proof).len() == 1
+    assert effect_texts(connected.proof)[0] == bridge_catalog_request(S_CATALOG)
+
+    // Requests that await catalog.ready stay pending; the hair prompt does not await it.
+    let waiting_read = server_handle_message(mut state, request_text("read-wait", "resources/read", r#"{"uri":"humanoit://guide"}"#), 140, S_CALL_2, S_CATALOG)
+    assert waiting_read.outputs.len() == 0
+    let waiting_prompt = server_handle_message(mut state, request_text("prompt-wait", "prompts/get", r#"{"name":"beard"}"#), 141, S_CALL_2, S_CATALOG)
+    assert waiting_prompt.outputs.len() == 0
+    let hair_now = server_handle_message(mut state, request_text("hair-now", "prompts/get", r#"{"name":"hair"}"#), 142, S_CALL_2, S_CATALOG)
+    let hair_texts = json_field(json_field(output_value(hair_now, 0), "result") ?? std.json.Value.Null, "messages") ?? std.json.Value.Null
+    if hair_texts.at_view(0) is .Some(message) {
+        assert (json_field(json_field(message, "content") ?? std.json.Value.Null, "text") ?? std.json.Value.Null).as_str() == .Some("Fallback hair")
+    } else { assert false }
+
+    let catalog_reply = s_result_reply(S_CATALOG, live_catalog_json())
+    let catalog_out = server_on_message(mut state, connected.conn, false, catalog_reply.len(), catalog_reply, 150, S_CATALOG)
+    assert catalog_out.outputs.len() == 5
+    let note_tools = output_value(catalog_out, 0)
+    assert (json_field(note_tools, "method") ?? std.json.Value.Null).as_str() == .Some("notifications/tools/list_changed")
+    let note_resources = output_value(catalog_out, 1)
+    assert (json_field(note_resources, "method") ?? std.json.Value.Null).as_str() == .Some("notifications/resources/list_changed")
+    let pair_response = json_field(output_value(catalog_out, 2), "result") ?? std.json.Value.Null
+    if pair_response.get_view("structuredContent") is .Some(value) {
+        assert (json_field(value.to_owned(), "connected") ?? std.json.Value.Null).as_bool() == .Some(true)
+    } else { assert false }
+    let pair_content = json_field(pair_response, "content") ?? std.json.Value.Null
+    if pair_content.at_view(0) is .Some(item) {
+        assert (json_field(item, "text") ?? std.json.Value.Null).as_str() == .Some("{\"connected\":true}")
+    } else { assert false }
+    let read_response = json_field(output_value(catalog_out, 3), "result") ?? std.json.Value.Null
+    let read_contents = json_field(read_response, "contents") ?? std.json.Value.Null
+    if read_contents.at_view(0) is .Some(item) {
+        assert (json_field(item, "text") ?? std.json.Value.Null).as_str() == .Some("Base guide")
+    } else { assert false }
+    let prompt_response = json_field(output_value(catalog_out, 4), "result") ?? std.json.Value.Null
+    let prompt_messages = json_field(prompt_response, "messages") ?? std.json.Value.Null
+    if prompt_messages.at_view(0) is .Some(message) {
+        assert (json_field(json_field(message, "content") ?? std.json.Value.Null, "text") ?? std.json.Value.Null).as_str() == .Some("Base beard")
+    } else { assert false }
+
+    let live_tools_out = server_handle_message(mut state, request_text("tools-2", "tools/list", "{}"), 160, S_CALL_2, S_CATALOG)
+    let live_tools = json_field(json_field(output_value(live_tools_out, 0), "result") ?? std.json.Value.Null, "tools") ?? std.json.Value.Null
+    assert live_tools.len() == 3
+    if live_tools.at_view(2) is .Some(item) {
+        assert (json_field(item, "name") ?? std.json.Value.Null).as_str() == .Some("humanoit_new_editor_action")
+    } else { assert false }
+    let live_resources_out = server_handle_message(mut state, request_text("r-2", "resources/list", "{}"), 161, S_CALL_2, S_CATALOG)
+    let live_resources = json_field(json_field(output_value(live_resources_out, 0), "result") ?? std.json.Value.Null, "resources") ?? std.json.Value.Null
+    assert live_resources.len() == 3
+    if live_resources.at_view(2) is .Some(item) {
+        assert (json_field(item, "uri") ?? std.json.Value.Null).as_str() == .Some("humanoit://wizard")
+    } else { assert false }
+    let live_read_out = server_handle_message(mut state, request_text("r-3", "resources/read", r#"{"uri":"humanoit://wizard"}"#), 162, S_CALL_2, S_CATALOG)
+    let live_contents = json_field(json_field(output_value(live_read_out, 0), "result") ?? std.json.Value.Null, "contents") ?? std.json.Value.Null
+    if live_contents.at_view(0) is .Some(item) {
+        assert (json_field(item, "text") ?? std.json.Value.Null).as_str() == .Some("Current editor instructions")
+    } else { assert false }
+    let live_hair = server_handle_message(mut state, request_text("p-hair", "prompts/get", r#"{"name":"hair"}"#), 163, S_CALL_2, S_CATALOG)
+    let live_hair_messages = json_field(json_field(output_value(live_hair, 0), "result") ?? std.json.Value.Null, "messages") ?? std.json.Value.Null
+    if live_hair_messages.at_view(0) is .Some(message) {
+        assert (json_field(json_field(message, "content") ?? std.json.Value.Null, "text") ?? std.json.Value.Null).as_str() == .Some("Current prompt")
+    } else { assert false }
+
+    // Added tool uses the forwarded record/image envelope and reports progress.
+    let call_out = server_handle_message(mut state, request_text("7", "tools/call", r#"{"name":"humanoit_new_editor_action","arguments":{"count":2},"_meta":{"progressToken":"tok-1"}}"#), 170, S_CALL_3, S_CATALOG)
+    assert call_out.outputs.len() == 0
+    let packets = effect_texts(call_out)
+    let packet = parse_json(packets[0].clone())
+    assert (json_field(packet, "id") ?? std.json.Value.Null).as_str() == .Some(S_CALL_3)
+    assert (json_field(packet, "name") ?? std.json.Value.Null).as_str() == .Some("humanoit_new_editor_action")
+    let packet_args = json_field(packet, "args") ?? std.json.Value.Null
+    assert (json_field(packet_args, "count") ?? std.json.Value.Null).as_u64() == .Some(2)
+
+    let progress = s_progress_reply(S_CALL_3, "Rendering")
+    let progress_out = server_on_message(mut state, connected.conn, false, progress.len(), progress, 180, S_CATALOG)
+    assert progress_out.outputs.len() == 1
+    let note = output_value(progress_out, 0)
+    assert (json_field(note, "method") ?? std.json.Value.Null).as_str() == .Some("notifications/progress")
+    let note_params = json_field(note, "params") ?? std.json.Value.Null
+    assert (json_field(note_params, "progressToken") ?? std.json.Value.Null).as_str() == .Some("tok-1")
+    assert (json_field(note_params, "progress") ?? std.json.Value.Null).as_u64() == .Some(1)
+    assert (json_field(note_params, "message") ?? std.json.Value.Null).as_str() == .Some("Rendering")
+
+    let result = s_result_reply(S_CALL_3, r#"{"ok":true,"image":{"mimeType":"image/png","data":"AAAA"}}"#)
+    let resolved_out = server_on_message(mut state, connected.conn, false, result.len(), result, 190, S_CATALOG)
+    assert resolved_out.outputs.len() == 1
+    let tool_response = json_field(output_value(resolved_out, 0), "result") ?? std.json.Value.Null
+    let content = json_field(tool_response, "content") ?? std.json.Value.Null
+    assert content.len() == 2
+    if content.at_view(0) is .Some(item) {
+        assert (json_field(item.clone(), "type") ?? std.json.Value.Null).as_str() == .Some("text")
+        assert (json_field(item, "text") ?? std.json.Value.Null).as_str() == .Some("{\"ok\":true}")
+    } else { assert false }
+    if content.at_view(1) is .Some(item) {
+        assert (json_field(item.clone(), "type") ?? std.json.Value.Null).as_str() == .Some("image")
+        assert (json_field(item, "mimeType") ?? std.json.Value.Null).as_str() == .Some("image/png")
+    } else { assert false }
+    let structured = json_field(tool_response, "structuredContent") ?? std.json.Value.Null
+    assert (json_field(structured, "ok") ?? std.json.Value.Null).as_bool() == .Some(true)
+
+    let unknown_call = server_handle_message(mut state, request_text("8", "tools/call", r#"{"name":"humanoit_capture","arguments":{}}"#), 200, S_CALL_1, S_CATALOG)
+    let unknown_content = json_field(json_field(output_value(unknown_call, 0), "result") ?? std.json.Value.Null, "content") ?? std.json.Value.Null
+    if unknown_content.at_view(0) is .Some(item) {
+        assert (json_field(item, "text") ?? std.json.Value.Null).as_str() == .Some("Unknown editor command.")
+    } else { assert false }
+}
+
+test "server rejects invalid output, enforces one pending call, handles disconnect, reconnect and cancel" {
+    let state = new_server()?
+    initialize_server(mut state, 100)
+    let _ = server_handle_message(mut state, request_text("1", "tools/call", r#"{"name":"humanoit_pair","arguments":{"code":"6f1c5a8e-2d6f-4a0c-9e4b-0d0f3a2e1b7c"}}"#), 110, S_CALL_1, S_CATALOG)
+    let connected = connect_server(mut state, S_CODE, S_NONCE_A, S_CATALOG, 120)
+    let catalog_reply = s_result_reply(S_CATALOG, live_catalog_json())
+    let _ = server_on_message(mut state, connected.conn, false, catalog_reply.len(), catalog_reply, 130, S_CATALOG)
+
+    let inspect_call = server_handle_message(mut state, request_text("call-1", "tools/call", r#"{"name":"humanoit_inspect","arguments":{},"_meta":{"progressToken":5}}"#), 140, S_CALL_1, S_CATALOG)
+    assert inspect_call.outputs.len() == 0
+    let blocked = server_handle_message(mut state, request_text("call-2", "tools/call", r#"{"name":"humanoit_inspect","arguments":{}}"#), 141, S_CALL_2, S_CATALOG)
+    let blocked_content = json_field(json_field(output_value(blocked, 0), "result") ?? std.json.Value.Null, "content") ?? std.json.Value.Null
+    if blocked_content.at_view(0) is .Some(item) {
+        assert (json_field(item, "text") ?? std.json.Value.Null).as_str() == .Some("Wait for the previous editor command.")
+    } else { assert false }
+    let bad_result = s_result_reply(S_CALL_1, r#"{"access":"inspect","panel":"Body","engine":"epic","busy":false,"hairColor":null,"garments":[],"unknown":true}"#)
+    let bad_out = server_on_message(mut state, connected.conn, false, bad_result.len(), bad_result, 150, S_CATALOG)
+    assert bad_out.outputs.len() == 1
+    let bad_content = json_field(json_field(output_value(bad_out, 0), "result") ?? std.json.Value.Null, "content") ?? std.json.Value.Null
+    if bad_content.at_view(0) is .Some(item) {
+        assert (json_field(item, "text") ?? std.json.Value.Null).as_str() == .Some(INVALID_RESULT)
+    } else { assert false }
+    assert state.bridge.has_peer
+
+    // A sent read interrupted by editor suspension rejects, then a read may wait for reconnect.
+    let interrupted_call = server_handle_message(mut state, request_text("call-3", "tools/call", r#"{"name":"humanoit_inspect","arguments":{}}"#), 160, S_CALL_2, S_CATALOG)
+    assert interrupted_call.outputs.len() == 0
+    let disconnected = server_on_socket_close(mut state, connected.conn, 4001, 170)
+    assert disconnected.outputs.len() == 3
+    assert (json_field(output_value(disconnected, 0), "method") ?? std.json.Value.Null).as_str() == .Some("notifications/tools/list_changed")
+    assert (json_field(output_value(disconnected, 1), "method") ?? std.json.Value.Null).as_str() == .Some("notifications/resources/list_changed")
+    let disconnected_content = json_field(json_field(output_value(disconnected, 2), "result") ?? std.json.Value.Null, "content") ?? std.json.Value.Null
+    if disconnected_content.at_view(0) is .Some(item) {
+        assert (json_field(item, "text") ?? std.json.Value.Null).as_str() == .Some(WIRE_DISCONNECTED)
+    } else { assert false }
+    let write_call = server_handle_message(mut state, request_text("call-4", "tools/call", r#"{"name":"humanoit_open_panel","arguments":{"panel":"Hair"}}"#), 180, S_CALL_3, S_CATALOG)
+    let write_text = json_field(json_field(json_field(output_value(write_call, 0), "result") ?? std.json.Value.Null, "content") ?? std.json.Value.Null, "text") ?? std.json.Value.Null
+    let _ = write_text
+    let write_content = json_field(json_field(output_value(write_call, 0), "result") ?? std.json.Value.Null, "content") ?? std.json.Value.Null
+    if write_content.at_view(0) is .Some(item) {
+        assert (json_field(item, "text") ?? std.json.Value.Null).as_str() == .Some(DISCONNECTED_WRITE)
+    } else { assert false }
+
+    let waiting_read = server_handle_message(mut state, request_text("call-5", "tools/call", r#"{"name":"humanoit_inspect","arguments":{},"_meta":{"progressToken":"wait-token"}}"#), 190, S_CALL_1, S_CATALOG)
+    assert waiting_read.outputs.len() == 1
+    let wait_note = output_value(waiting_read, 0)
+    assert (json_field(wait_note, "method") ?? std.json.Value.Null).as_str() == .Some("notifications/progress")
+    assert (json_field(json_field(wait_note, "params") ?? std.json.Value.Null, "message") ?? std.json.Value.Null).as_str() == .Some("Waiting for the editor to reconnect…")
+    let rotated = sign(S_CODE, S_NONCE_A, "wizard-reload")
+    let reopened = connect_server(mut state, rotated, S_NONCE_B, S_CATALOG, 200)
+    assert reopened.signature == sign(rotated, S_NONCE_B, "bridge")
+    let reopened_packets = effect_texts(reopened.proof)
+    assert reopened_packets.len() == 2
+    assert reopened_packets[0] == bridge_catalog_request(S_CATALOG)
+    let packet = parse_json(reopened_packets[1].clone())
+    assert (json_field(packet, "id") ?? std.json.Value.Null).as_str() == .Some(S_CALL_1)
+    assert (json_field(packet, "name") ?? std.json.Value.Null).as_str() == .Some("humanoit_inspect")
+    let state_result = r#"{"access":"inspect","panel":"Body","engine":"epic","busy":false,"hairColor":null,"garments":[]}"#
+    let reply = s_result_reply(S_CALL_1, state_result)
+    let resumed = server_on_message(mut state, reopened.conn, false, reply.len(), reply, 210, S_CATALOG)
+    assert resumed.outputs.len() == 1
+    let resumed_result = json_field(output_value(resumed, 0), "result") ?? std.json.Value.Null
+    let resumed_struct = json_field(resumed_result, "structuredContent") ?? std.json.Value.Null
+    assert (json_field(resumed_struct, "access") ?? std.json.Value.Null).as_str() == .Some("inspect")
+
+    // Cancellation notification aborts the sent read and drains its future reply.
+    let cancel_call = server_handle_message(mut state, request_text("call-6", "tools/call", r#"{"name":"humanoit_inspect","arguments":{}}"#), 220, S_CALL_2, S_CATALOG)
+    assert cancel_call.outputs.len() == 0
+    let cancel_note = notification_text("notifications/cancelled", r#"{"requestId":"call-6"}"#)
+    let cancelled = server_handle_message(mut state, cancel_note, 230, S_CALL_3, S_CATALOG)
+    assert cancelled.outputs.len() == 1
+    let cancel_content = json_field(json_field(output_value(cancelled, 0), "result") ?? std.json.Value.Null, "content") ?? std.json.Value.Null
+    if cancel_content.at_view(0) is .Some(item) {
+        assert (json_field(item, "text") ?? std.json.Value.Null).as_str() == .Some(COMMAND_CANCELLED)
+    } else { assert false }
+    let still_pending = server_handle_message(mut state, request_text("call-7", "tools/call", r#"{"name":"humanoit_inspect","arguments":{}}"#), 240, S_CALL_1, S_CATALOG)
+    let still_content = json_field(json_field(output_value(still_pending, 0), "result") ?? std.json.Value.Null, "content") ?? std.json.Value.Null
+    if still_content.at_view(0) is .Some(item) {
+        assert (json_field(item, "text") ?? std.json.Value.Null).as_str() == .Some("Wait for the previous editor command.")
+    } else { assert false }
+    let drain = s_result_reply(S_CALL_2, state_result)
+    let drained = server_on_message(mut state, reopened.conn, false, drain.len(), drain, 250, S_CATALOG)
+    assert drained.outputs.len() == 0
+    let shutdown = server_shutdown(mut state)
+    assert has_close_effect(shutdown)
+}
+
+test "server times out pairing, warns on failed save, restores profile and logs debug names" {
+    let state = new_server()?
+    initialize_server(mut state, 100)
+    let pair_call = server_handle_message(mut state, request_text("pair-timeout", "tools/call", r#"{"name":"humanoit_pair","arguments":{"code":"6f1c5a8e-2d6f-4a0c-9e4b-0d0f3a2e1b7c"}}"#), 110, S_CALL_1, S_CATALOG)
+    assert pair_call.outputs.len() == 0 && opened_port(pair_call) == .Some(5867)
+    let expired = server_tick(mut state, 20110)
+    assert expired.outputs.len() == 1
+    assert has_close_effect(expired)
+    let timeout_content = json_field(json_field(output_value(expired, 0), "result") ?? std.json.Value.Null, "content") ?? std.json.Value.Null
+    if timeout_content.at_view(0) is .Some(item) {
+        assert (json_field(item, "text") ?? std.json.Value.Null).as_str() == .Some("Pairing timed out. Enable MCP in the editor and check the origin and local network permission.")
+    } else { assert false }
+
+    // Save failure still connects and adds the session-only warning to the pair response.
+    let state = new_server()?
+    initialize_server(mut state, 100)
+    let store = paired_editor_new(PairedEditorSpec { server_path: "/srv/server.mjs", origin: S_ORIGIN, client: "profile", dir: "/fixture/unused" })
+    let _ = server_restore(mut state, store, .None, 105)
+    assert state.bridge.unavailable == .Some(NO_SAVED_PAIRING.clone())
+    let pair_call = server_handle_message(mut state, request_text("pair-save", "tools/call", r#"{"name":"humanoit_pair","arguments":{"code":"6f1c5a8e-2d6f-4a0c-9e4b-0d0f3a2e1b7c"}}"#), 110, S_CALL_1, S_CATALOG)
+    assert pair_call.outputs.len() == 0
+    let connected = connect_server(mut state, S_CODE, S_NONCE_A, S_CATALOG, 120)
+    assert has_save_effect(connected.proof)
+    assert connected.proof.outputs.len() == 0
+    let saved_failed = server_on_save_result(mut state, false)
+    assert saved_failed.outputs.len() == 0
+    assert state.bridge.session_only
+    let catalog_reply = s_result_reply(S_CATALOG, live_catalog_json())
+    let catalog_out = server_on_message(mut state, connected.conn, false, catalog_reply.len(), catalog_reply, 130, S_CATALOG)
+    assert catalog_out.outputs.len() == 3
+    let pair_response = json_field(output_value(catalog_out, 2), "result") ?? std.json.Value.Null
+    let pair_content = json_field(pair_response, "content") ?? std.json.Value.Null
+    if pair_content.at_view(0) is .Some(item) {
+        assert (json_field(item, "text") ?? std.json.Value.Null).as_str() == .Some("{\"connected\":true,\"warning\":\"The local MCP server could not save this pairing. Keep this process running and check that Humanoit can write to its application data folder.\"}")
+    } else { assert false }
+    let structured = json_field(pair_response, "structuredContent") ?? std.json.Value.Null
+    assert (json_field(structured, "warning") ?? std.json.Value.Null).as_str() == .Some(SAVE_WARNING)
+
+    // Profile identity and resume restore open the saved loopback port.
+    assert client_identity(.Some("--profile=12345678-1234-1234-1234-123456789abc"), .Some("client")) == .Some("--profile=12345678-1234-1234-1234-123456789abc")
+    assert client_identity(.Some("--profile=BAD"), .Some("client")) == .Some("client")
+    assert client_identity(.None, .Some("")) is .None
+    assert !is_profile_argument("--profile=12345678-1234-1234-1234-123456789ABC")
+    let restored = new_server()?
+    let store2 = paired_editor_new(PairedEditorSpec { server_path: "/srv/server.mjs", origin: S_ORIGIN, client: "--profile=12345678-1234-1234-1234-123456789abc", dir: "/fixture/unused" })
+    let out = server_initialized(mut restored, .Some("--profile=12345678-1234-1234-1234-123456789abc"), .Some("client"), .Some(store2), .Some(PairedRecord { port: 15867, key: S_CODE.clone() }), 200)
+    assert out.outputs.len() == 0
+    assert opened_port(out) == .Some(15867)
+    assert restored.bridge.listening && restored.bridge.suspended && restored.bridge.listen_port == 15867
+    assert restored.initialized
+    let revoked = server_on_socket_close(mut restored, 0, 1000, 210)
+    let _ = revoked
+
+    // Debug logging is host-facing and tools/call still routes normally.
+    let debug_state = server_new(S_ORIGIN, 5867, default_tool_table(), fallback_catalog_tools(), base_guides(), "Fallback hair", "Synthetic instructions", "1.4.0", true)?
+    let debug_out = server_handle_message(mut debug_state, request_text("d-1", "tools/call", r#"{"name":"humanoit_inspect","arguments":{}}"#), 100, S_CALL_1, S_CATALOG)
+    assert debug_out.logs.len() == 1 && debug_out.logs[0] == "[humanoit] humanoit_inspect"
+    let missing_out = server_handle_message(mut debug_state, request_text("d-2", "tools/call", r#"{"arguments":{}}"#), 101, S_CALL_1, S_CATALOG)
+    assert missing_out.logs.len() == 1 && missing_out.logs[0] == "[humanoit] undefined"
+}

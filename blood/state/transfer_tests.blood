@@ -1,0 +1,166 @@
+// Tests for the packed state transfer layouts used at the WASM boundary.
+namespace humanoit.state
+
+priv fn tt_floats(n: u64, mod: u64, sub: u64, mul: f32) -> Vec<f32> {
+    let out = Vec.filled<f32>(n, 0.0)
+    let i: u64 = 0
+    while i < n {
+        out[i] = ((i % mod).to_f32() - sub.to_f32()) * mul
+        i += 1
+    }
+    out
+}
+
+priv fn tt_body() -> BodyState {
+    let targets: Vec<TargetMeasurement> = []
+    targets.push(TargetMeasurement { name: "Height", value: 172.5 })
+    let locks: Vec<u32> = []
+    locks.push(3)
+    locks.push(579)
+    BodyState {
+        version: 15,
+        gui: tt_floats(580, 13, 5, 0.25),
+        targets,
+        v: tt_floats(3 * BODY_VERTICES, 17, 8, 0.125),
+        j: tt_floats(3 * BODY_BONES, 7, 3, 0.0625),
+        seam: tt_floats(3 * BODY_VERTICES, 19, 9, 0.125),
+        positions: tt_floats(3 * BODY_VERTICES, 23, 11, 0.0625),
+        joints: tt_floats(3 * BODY_BONES, 11, 5, 0.125),
+        axes: tt_floats(3 * 3 * BODY_BONES, 5, 2, 0.0625),
+        delta: 0.5,
+        floor: true,
+        locks,
+        face_blend: 0.25,
+        face_state: .Some(tt_floats(1397, 7, 3, 0.125)),
+        scale: 1.0,
+        evaluate_pose: true,
+        state_type: 4,
+    }
+}
+
+priv fn tt_face() -> FaceState {
+    let patches: Vec<FacePatch> = []
+    let p: u64 = 0
+    while p < 22 {
+        let center = tt_floats(3, 5, 2, 0.25)
+        let quaternion: Vec<f32> = if p % 2 == 0 {
+            [1.0, 0.0, 0.0, 0.0]
+        } else {
+            [0.0, 1.0, 0.0, 0.0]
+        }
+        patches.push(FacePatch {
+            scale: 1.0 + p.to_f32() * 0.125,
+            center,
+            quaternion,
+            weights: tt_floats(FACE_COUNTS[p][0], 9, 4, 0.0625),
+            offsets: tt_floats(3 * FACE_COUNTS[p][1], 13, 6, 0.125),
+        })
+        p += 1
+    }
+    let markers = Vec.filled<u32>(24049, 0)
+    let i: u64 = 0
+    while i < 24049 {
+        markers[i] = i.to_u32()
+        i += 1
+    }
+    let lods: Vec<u32> = []
+    let normals: Vec<f32> = if false {
+        []
+    } else {
+        lods.push(LOD_COUNTS[0].to_u32())
+        lods.push(LOD_COUNTS[1].to_u32())
+        lods.push(LOD_COUNTS[2].to_u32())
+        lods.push(LOD_COUNTS[3].to_u32())
+        tt_floats(3 * 73823, 17, 8, 0.0625)
+    }
+    FaceState {
+        version: 3,
+        patches,
+        points: tt_floats(3 * 30705, 19, 9, 0.0625),
+        markers,
+        factor: 1.0,
+        symmetry: true,
+        evaluate_body: true,
+        orientation: 0,
+        normals,
+        lods,
+    }
+}
+
+test "transfer: packed body state round-trips archive bytes and fields" {
+    let original = tt_body()
+    let archive = write_body_state(original)?
+    let packed = pack_body_state(original)
+    let restored = unpack_body_state(packed)?
+    assert std.bytes.eq(write_body_state(restored)?, archive)
+    let again = read_body_state(archive)?
+    assert again.targets.len() == 1 && again.targets[0].name == "Height"
+    assert again.targets[0].value == 172.5
+    assert again.gui[0] == -1.25
+    assert again.positions.len() == 3 * BODY_VERTICES
+    assert again.face_state is .Some(fs) && fs.len() == 1397
+    assert again.locks.view_of() == [3, 579]
+    assert again.floor && again.evaluate_pose && again.state_type == 4
+}
+
+test "transfer: packed face state round-trips patches, markers and normals" {
+    let original = tt_face()
+    let archive = write_face_state(original)?
+    let restored = unpack_face_state(pack_face_state(original))?
+    assert std.bytes.eq(write_face_state(restored)?, archive)
+    let again = read_face_state(archive)?
+    assert again.patches.len() == 22
+    assert again.patches[3].weights.len() == FACE_COUNTS[3][0]
+    assert again.patches[3].quaternion.view_of() == [0.0, 1.0, 0.0, 0.0]
+    assert again.markers.len() == 24049 && again.markers[24049 - 1] == 24048
+    assert again.normals.len() == 3 * 73823
+    assert again.lods.view_of() == [54412, 13575, 4597, 1239]
+    assert again.symmetry && again.evaluate_body && again.orientation == 0
+}
+
+test "transfer: packed state rejects truncation and oversized vector lengths" {
+    let packed = pack_body_state(tt_body())
+    let cut = packed[0..packed.len() - 1]
+    let r = try unpack_body_state(cut)
+    assert r.is_err()
+    let empty: [u8] = []
+    let r0 = try unpack_body_state(empty)
+    assert r0.is_err()
+    // Claim a huge first vector without supplying its bytes.
+    let bogus: [u8] = [4, 0, 0, 0, 255, 255, 255, 255]
+    let r1 = try unpack_body_state(bogus)
+    assert r1.is_err()
+    let face_bogus: [u8] = [0, 0, 0, 0, 255, 255, 255, 255]
+    let r2 = try unpack_face_state(face_bogus)
+    assert r2.is_err()
+}
+
+test "transfer: scan coordinates are validated before conversion to f32" {
+    let data = Vec.filled<f64>(SCAN_FACE_FLOATS + 5, 0.0)
+    let sizes = [SCAN_FACE_JOINTS, SCAN_FACE_HEAD, SCAN_FACE_TEETH, SCAN_FACE_EYE_LEFT, SCAN_FACE_EYE_RIGHT]
+    for i in 0..5 { data[i] = (sizes[i] * 3).to_f64() }
+    data[5] = 9999.999999
+    let packed = write_scan_coordinates(data, ScanFaceOptions {})?
+    assert packed.len() == SCAN_FACE_BYTES && packed[4] == 1
+    assert std.f32.from_bits(std.bytes.load_u32_le(packed, 8)) == 10_000.0
+    data[5] = -10_000.0
+    assert (try { write_scan_coordinates(data, ScanFaceOptions {})? }).is_err()
+    data[5] = 0.0
+    data[2] -= 1.0
+    assert (try { write_scan_coordinates(data, ScanFaceOptions {})? }).is_err()
+    assert (try { write_scan_coordinates([], ScanFaceOptions {})? }).is_err()
+}
+
+test "lookup: source filenames and target descriptors round trip through the shared router" {
+    let first = """
+    {"hashes":[{"file":"Example.body","digest":"abc"}],"id":"abc","kind":"body","preset":"ue:Example"}
+    """
+    assert request("name", first) == .Some("\"Example\"")
+    let target = request("target", first) ?? ""
+    assert std.json.Cursor.new(target).field("key")?.as_str()? == "presets/states/Example.body.gz"
+    assert request("target", first.replace("ue:Example", "ue:Other")) == .Some("null")
+    assert request("name", first.replace("body\"", "other\"").replace("Example.other","Example.body")) == .Some("null")
+    assert request("unknown", first).is_none()
+    assert request("target", "{}").is_none()
+    assert request("name", "{\"hashes\":[]} extra").is_none()
+}

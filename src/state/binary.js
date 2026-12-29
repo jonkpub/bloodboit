@@ -1,158 +1,187 @@
 // Character archives use little-endian numbers.
 // Matrix data is Eigen column-major. File-facing functions accept only
 // the pinned template dimensions, never an allocation requested by a file.
+import {engine,withBytes,receive} from '../blood.js'
 export const bodyMagic=0x8c3b5f5e,faceMagic=0x8c3b5f6e
 export const vertices=54412,bones=342,model='0.5.0',faceModel='xB32EJPg'
 export const lodCounts=[54412,13575,4597,1239]
 export const faceCounts=[[38,1817],[54,1915],[53,1915],[50,1200],[41,1934],[54,2098],[53,2098],[45,3360],[44,3360],[56,2123],[56,2123],[82,2529],[82,2529],[69,4961],[40,879],[40,879],[75,11300],[46,1315],[52,1741],[64,3191],[52,1225],[52,1225]]
-const strings=new TextDecoder('utf-8',{fatal:true}),encoder=new TextEncoder()
-const check=(ok,label='data')=>{if(!ok)throw Error('Unsupported or damaged Creator state · '+label)}
-const view=data=>new Uint8Array(data.buffer??data,data.byteOffset||0,data.byteLength)
+import {response,view,decoder} from './transfer.js'
+const encoder=new TextEncoder()
 const little=new Uint8Array(new Uint16Array([1]).buffer)[0]===1
-export function stateType(input){
-  const a=view(input)
-  if(a.length<8)return null
-  const tag=new DataView(a.buffer,a.byteOffset,a.length).getUint32(0,true)
-  return tag===bodyMagic?'body':tag===faceMagic?'face':null
+
+function stateCall(input,capacity,run,consume){
+  return withBytes(input,(start,n)=>receive(capacity,
+    (out,cap)=>run(start,n,out,cap),
+    bytes=>consume(response(bytes)),
+    ()=>Error('Engine returned an invalid state response.')))
 }
-class Reader{
-  pos=0
-  constructor(bytes){
-    this.a=view(bytes);this.v=new DataView(this.a.buffer,this.a.byteOffset,this.a.length)
-    check(this.a.length<=6e6&&little,'buffer length')
-  }
-  at(n){
-    const p=this.pos
-    check(p+n<=this.a.length,'truncated file')
-    this.pos+=n
-    return p
-  }
-  u(){return this.v.getUint32(this.at(4),true)}
-  byte(){return this.v.getUint8(this.at(1))}
-  flag(){const v=this.byte();check(v<=1,'boolean');return !!v}
-  f(limit=1000){const v=this.v.getFloat32(this.at(4),true);check(Math.abs(v)<=limit,'numeric range');return v}
-  string(){
-    const n=this.u();check(n>0&&n<=256,'string')
-    const p=this.at(n)
-    return strings.decode(this.a.subarray(p,p+n))
-  }
-  vec(n,limit=1000){
-    const p=this.at(4*n)
-    const out=new Float32Array(n)
-    new Uint8Array(out.buffer).set(this.a.subarray(p,p+n*4))
-    check(out.every(x=>Math.abs(x)<=limit),'vector range')
-    return out
-  }
-  matrix(rows,cols,optional=false,limit=1000){
-    const h=this.u(),w=this.u()
-    check(h===rows&&(w===cols||optional&&!w),'matrix '+h+' × '+w)
-    return this.vec(h*w,limit)
-  }
-  array(max,limit){
-    const n=this.u()
-    check(n<=max,'index count')
-    const a=Array.from({length:n},()=>this.u())
-    check(a.every(i=>i<limit),'index range')
-    return a
-  }
-  done(){check(this.pos===this.a.length,'unexpected trailing data')}
-}
-class Writer{
-  data=new Uint8Array(3200000)
+
+class PackWriter{
+  data=new Uint8Array(65536)
   dv=new DataView(this.data.buffer)
   pos=0
-  u(n){this.dv.setUint32(this.pos,n,true);this.pos+=4}
-  byte(n){this.dv.setUint8(this.pos,+n);this.pos++}
-  f(v){this.dv.setFloat32(this.pos,v,true);this.pos+=4}
-  raw(bytes){this.data.set(bytes,this.pos);this.pos+=bytes.length}
-  string(s){const a=encoder.encode(s);this.u(a.length);this.raw(a)}
-  matrix(a,rows){
-    this.u(rows);this.u(a.length/rows)
-    this.floats(a)
+  ensure(n){
+    const need=this.pos+n
+    if(need<=this.data.length)return
+    let cap=this.data.length
+    while(cap<need)cap*=2
+    const next=new Uint8Array(cap)
+    next.set(this.data.subarray(0,this.pos))
+    this.data=next
+    this.dv=new DataView(next.buffer)
   }
-  floats(a){this.raw(view(a instanceof Float32Array?a:Float32Array.from(a)))}
-  array(a){this.u(a.length);for(const k of a)this.u(k)}
+  u(n){this.ensure(4);this.dv.setUint32(this.pos,n,true);this.pos+=4}
+  byte(n){this.ensure(1);this.dv.setUint8(this.pos,n);this.pos+=1}
+  f(v){this.ensure(4);this.dv.setFloat32(this.pos,v,true);this.pos+=4}
+  raw(bytes){this.ensure(bytes.length);this.data.set(bytes,this.pos);this.pos+=bytes.length}
+  fvec(a){
+    const values=a instanceof Float32Array?a:Float32Array.from(a)
+    this.u(values.length)
+    if(little)this.raw(new Uint8Array(values.buffer,values.byteOffset,values.byteLength))
+    else for(let i=0;i<values.length;i++)this.f(values[i])
+  }
+  uvec(a){
+    this.u(a.length)
+    for(const k of a)this.u(k)
+  }
   output(){return this.data.slice(0,this.pos)}
 }
-// The body identity appends the body type after the shape data.
-export function readBodyState(data){
-  const r=new Reader(data)
-  check(r.u()===bodyMagic,'body header')
-  const version=r.u()
-  check(version===14||version===15,'body version')
-  check(r.string()===model,'body model')
-  const gui=r.matrix(580,1,false,499)
-  const count=r.u()
-  check(r.u()===0&&count<=30,'targets')
-  const targets=[],names=new Set()
-  for(let i=0;i<count;i++){
-    const name=r.string(),v=r.f()
-    check(/^[\w /()'-]{1,96}$/.test(name)&&!names.has(name),'measurement name')
-    names.add(name);targets.push([name,v])
+
+class PackReader{
+  constructor(bytes){
+    this.bytes=bytes
+    this.dv=new DataView(bytes.buffer,bytes.byteOffset,bytes.byteLength)
+    this.pos=0
   }
-  const v=r.matrix(3,vertices),j=r.matrix(3,bones),seam=r.matrix(3,vertices,true)
-  const positions=r.matrix(3,vertices),joints=r.matrix(3,bones),axes=r.matrix(3,3*bones,false,3)
-  const delta=r.f(10),floor=r.flag(),locks=r.array(580,580)
-  const faceBlend=r.f(10),faceState=r.flag()?r.matrix(1397,1):null,scale=r.f(10)
-  const evaluatePose=version===15?r.flag():false
-  const type=r.byte()
-  check(delta>=0&&scale>.05&&type<=18,'body attributes')
+  remaining(){return this.bytes.length-this.pos}
+  need(n){
+    if(!Number.isSafeInteger(n)||n<0||n>this.remaining())
+      throw Error('Engine returned an invalid state response.')
+  }
+  u(){this.need(4);const v=this.dv.getUint32(this.pos,true);this.pos+=4;return v}
+  byte(){this.need(1);const v=this.bytes[this.pos];this.pos+=1;return v}
+  f(){this.need(4);const v=this.dv.getFloat32(this.pos,true);this.pos+=4;return v}
+  str(){const n=this.u();this.need(n);const v=decoder.decode(this.bytes.subarray(this.pos,this.pos+n));this.pos+=n;return v}
+  fvec(){
+    const n=this.u()
+    this.need(n*4)
+    const out=new Float32Array(n)
+    if(little)new Uint8Array(out.buffer).set(this.bytes.subarray(this.pos,this.pos+n*4))
+    else for(let i=0;i<n;i++)out[i]=this.dv.getFloat32(this.pos+i*4,true)
+    this.pos+=n*4
+    return out
+  }
+  uvec(){
+    const n=this.u()
+    this.need(n*4)
+    const out=new Array(n)
+    for(let i=0;i<n;i++)out[i]=this.dv.getUint32(this.pos+i*4,true)
+    this.pos+=n*4
+    return out
+  }
+  done(){
+    if(this.pos!==this.bytes.length)throw Error('Engine returned an invalid state response.')
+  }
+}
+
+function unpackBody(payload){
+  const r=new PackReader(payload)
+  const version=r.u()
+  const gui=r.fvec()
+  const count=r.u()
+  if(count>Math.floor(r.remaining()/8))throw Error('Engine returned an invalid state response.')
+  const targets=new Array(count)
+  for(let i=0;i<count;i++){const name=r.str(),value=r.f();targets[i]=[name,value]}
+  const v=r.fvec(),j=r.fvec(),seam=r.fvec(),positions=r.fvec(),joints=r.fvec(),axes=r.fvec()
+  const delta=r.f(),floor=r.byte()===1,locks=r.uvec(),faceBlend=r.f()
+  const faceState=r.byte()?r.fvec():null
+  const scale=r.f(),evaluatePose=r.byte()===1,type=r.byte()
   r.done()
   return {version,gui,targets,v,j,seam,positions,joints,axes,delta,floor,locks,faceBlend,faceState,scale,evaluatePose,type}
 }
-export function writeBodyState(s){
-  const w=new Writer()
-  w.u(bodyMagic);w.u(s.version);w.string(model)
-  w.matrix(s.gui,580)
-  // TargetMeasurements.size() is a 64-bit size_t in the desktop archive.
-  w.u(s.targets.length);w.u(0)
-  for(const [name,value] of s.targets){w.string(name);w.f(value)}
-  for(const a of [s.v,s.j,s.seam,s.positions,s.joints,s.axes])w.matrix(a,3)
-  w.f(s.delta);w.byte(s.floor);w.array(s.locks)
-  w.f(s.faceBlend);w.byte(!!s.faceState)
-  if(s.faceState)w.matrix(s.faceState,1397)
-  w.f(s.scale)
-  if(s.version===15)w.byte(s.evaluatePose)
-  w.byte(s.type)
-  const bytes=w.output()
-  readBodyState(bytes)
-  return bytes
-}
-// The mesh wrapper appends orientation, normals and LOD counts.
-export function readFaceState(data){
-  const r=new Reader(data)
-  check(r.u()===faceMagic,'face header')
+
+function unpackFace(payload){
+  const r=new PackReader(payload)
   const version=r.u()
-  check(version===2||version===3,'face version')
-  check(r.string()===faceModel&&r.u()===faceCounts.length,'face model')
-  const patches=faceCounts.map(([modes,n])=>{
-    const scale=r.f(50),center=r.matrix(3,1),quaternion=r.matrix(4,1,false,2)
-    check(scale>.01&&Math.abs(Math.hypot(...quaternion)-1)<.001,'patch transformation')
-    const weights=r.matrix(modes,1),offsets=r.matrix(3,n,true)
-    return {scale,center,quaternion,weights,offsets}
-  })
-  const points=r.matrix(3,30705),markers=r.array(24049,24049)
-  check(markers.length===new Set(markers).size,'duplicate markers')
-  const factor=r.f(10),symmetry=r.flag(),evaluateBody=version===3?r.flag():true
-  const orientation=r.byte(),count=r.u()
-  check(orientation<2&&(count===73823||count===0),'body normal count')
-  const normals=r.vec(count*3,2),lods=r.array(4,60000)
-  check(!count&&!lods.length||lods.length===4&&lods.every((n,i)=>n===lodCounts[i])&&count>0,'face LODs')
+  const count=r.u()
+  if(count>Math.floor(r.remaining()/20))throw Error('Engine returned an invalid state response.')
+  const patches=new Array(count)
+  for(let i=0;i<count;i++){
+    const scale=r.f(),center=r.fvec(),quaternion=r.fvec(),weights=r.fvec(),offsets=r.fvec()
+    patches[i]={scale,center,quaternion,weights,offsets}
+  }
+  const points=r.fvec(),markers=r.uvec(),factor=r.f(),symmetry=r.byte()===1,evaluateBody=r.byte()===1
+  const orientation=r.byte(),normals=r.fvec(),lods=r.uvec()
   r.done()
   return {version,patches,points,markers,factor,symmetry,evaluateBody,orientation,normals,lods}
 }
-export function writeFaceState(s){
-  const w=new Writer()
-  w.u(faceMagic);w.u(s.version);w.string(faceModel);w.u(s.patches.length)
-  for(const p of s.patches){
-    w.f(p.scale);w.matrix(p.center,3);w.matrix(p.quaternion,4)
-    w.matrix(p.weights,p.weights.length);w.matrix(p.offsets,3)
+
+function packBody(s){
+  const w=new PackWriter()
+  w.u(s.version)
+  w.fvec(s.gui)
+  w.u(s.targets.length)
+  for(const [name,value] of s.targets){
+    const bytes=encoder.encode(name)
+    w.u(bytes.length);w.raw(bytes);w.f(value)
   }
-  w.matrix(s.points,3);w.array(s.markers)
-  w.f(s.factor);w.byte(s.symmetry)
-  if(s.version===3)w.byte(s.evaluateBody)
-  w.byte(s.orientation);w.u(s.normals.length/3);w.floats(s.normals);w.array(s.lods)
-  const bytes=w.output()
-  readFaceState(bytes)
-  return bytes
+  w.fvec(s.v);w.fvec(s.j);w.fvec(s.seam);w.fvec(s.positions);w.fvec(s.joints);w.fvec(s.axes)
+  w.f(s.delta);w.byte(s.floor);w.uvec(s.locks);w.f(s.faceBlend)
+  const hasFace=s.faceState?1:0
+  w.byte(hasFace)
+  if(hasFace)w.fvec(s.faceState)
+  w.f(s.scale);w.byte(s.evaluatePose);w.byte(s.type)
+  return w.output()
+}
+
+function packFace(s){
+  const w=new PackWriter()
+  w.u(s.version)
+  w.u(s.patches.length)
+  for(const p of s.patches){
+    w.f(p.scale)
+    w.fvec(p.center);w.fvec(p.quaternion);w.fvec(p.weights);w.fvec(p.offsets)
+  }
+  w.fvec(s.points);w.uvec(s.markers)
+  w.f(s.factor);w.byte(s.symmetry);w.byte(s.evaluateBody);w.byte(s.orientation)
+  w.fvec(s.normals);w.uvec(s.lods)
+  return w.output()
+}
+
+export function stateType(input){
+  const a=view(input)
+  const head=a.length>8?a.subarray(0,8):a
+  return withBytes(head,(start,n)=>{
+    const kind=engine.humanoit_state_type(start,n)
+    return kind===1?'body':kind===2?'face':null
+  })
+}
+// The body identity appends the body type after the shape data.
+export function readBodyState(data){
+  const a=view(data)
+  if(a.length>6e6||!little)throw Error('Unsupported or damaged Creator state · buffer length')
+  return stateCall(a,Math.max(64,a.length+64),
+    (start,n,out,cap)=>engine.humanoit_state_read_body(start,n,out,cap),
+    unpackBody)
+}
+export function writeBodyState(s){
+  const packed=packBody(s)
+  return stateCall(packed,Math.max(1024,packed.length+1024),
+    (start,n,out,cap)=>engine.humanoit_state_write_body(start,n,out,cap),
+    payload=>new Uint8Array(payload))
+}
+// The mesh wrapper appends orientation, normals and LOD counts.
+export function readFaceState(data){
+  const a=view(data)
+  if(a.length>6e6||!little)throw Error('Unsupported or damaged Creator state · buffer length')
+  return stateCall(a,Math.max(64,a.length+64),
+    (start,n,out,cap)=>engine.humanoit_state_read_face(start,n,out,cap),
+    unpackFace)
+}
+export function writeFaceState(s){
+  const packed=packFace(s)
+  return stateCall(packed,Math.max(1024,packed.length+1024),
+    (start,n,out,cap)=>engine.humanoit_state_write_face(start,n,out,cap),
+    payload=>new Uint8Array(payload))
 }

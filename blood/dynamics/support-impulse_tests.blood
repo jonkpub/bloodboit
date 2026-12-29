@@ -1,0 +1,178 @@
+// Port of tests/dynamics/whole-load.test.mjs support-impulse checks
+namespace humanoit.dynamics
+
+priv fn si_close(a: f64, b: f64, tol: f64) -> bool { (a - b).abs() <= tol }
+
+priv fn si_pace_load(p: NormalSupport) -> Option<f64> {
+    if p.pace is .Some(pc) {
+        pc.load
+    } else {
+        Option.None
+    }
+}
+
+priv fn si_alternating(p: NormalSupport) -> bool {
+    if p.pace is .Some(pc) { pc.alternating } else { false }
+}
+
+priv fn si_body(dt: f64, required: f64) -> SupportBody {
+    SupportBody {
+        dt,
+        mass: 75.0,
+        force: (0.0, required, 0.0),
+        speed: (0.0, 0.0, 1.7),
+    }
+}
+
+test "first sample preserves the raw vertical rate without a pace" {
+    let b = SupportBody {
+        dt: 0.0,
+        mass: 70.0,
+        force: (10.0, 700.0, -5.0),
+        speed: (1.0, 2.0, 3.0),
+    }
+    let s = normal_support(b, [1.0, 0.0], 9.81, .None)
+    assert si_close(s.normal, 700.0, 1e-12)
+    assert si_close(s.slew, 10.0, 1e-12)
+    assert s.deficit == 0.0 && s.discarded == 0.0
+    assert s.pace.is_none()
+    assert s.speed.0 == 1.0 && s.speed.1 == 2.0 && s.speed.2 == 3.0
+    let down = normal_support(SupportBody {
+        dt: 0.0,
+        mass: 70.0,
+        force: (0.0, -50.0, 0.0),
+        speed: (0.0, 0.0, 0.0),
+    }, [1.0, 1.0], 9.81, .Some(s))
+    assert down.normal == 0.0
+    assert down.slew == 0.0
+    assert down.pace.is_none()
+}
+
+test "only a non-ballistic alternating run uses the landing prior and integrates actual ticks" {
+    let fps_values: Vec<u64> = [30, 60, 120]
+    for fps in fps_values {
+        let hz = fps.to_f64()
+        let dt = 1.0 / hz
+        for ballistic in [false, true] {
+            let mut_current = normal_support(si_body(0.0, 750.0), [1.0, 0.0], 10.0, .None)
+            let mut_cycle: u64 = 0
+            while mut_cycle < 7 {
+                let left = mut_cycle % 2 == 0
+                let mut_impulse: f64 = 0.0
+                let mut_tick: u64 = 0
+                let stance_ticks = (hz * 0.3).to_u64()
+                while mut_tick < stance_ticks {
+                    let contact: [f64; 2] = if left { [1.0, 0.0] } else { [0.0, 1.0] }
+                    mut_current = normal_support(
+                        si_body(dt, 750.0),
+                        contact,
+                        10.0,
+                        .Some(mut_current),
+                    )
+                    mut_impulse += mut_current.normal / hz
+                    if ballistic || mut_cycle < 2 {
+                        assert si_pace_load(mut_current).is_none()
+                    }
+                    mut_tick += 1
+                }
+                if mut_cycle > 3 && !ballistic {
+                    assert si_alternating(mut_current)
+                    assert si_close(mut_impulse, 750.0 * 0.4, 1e-6)
+                }
+                let flight_ticks = (hz * 0.1).to_u64()
+                let mut_flight: u64 = 0
+                while mut_flight < flight_ticks {
+                    let req = if ballistic { 0.0 } else { 750.0 }
+                    mut_current = normal_support(
+                        si_body(dt, req),
+                        [0.0, 0.0],
+                        10.0,
+                        .Some(mut_current),
+                    )
+                    assert si_close(mut_current.normal, 0.0, 1e-12)
+                    mut_flight += 1
+                }
+                mut_cycle += 1
+            }
+            let restart = normal_support(
+                SupportBody {
+                    dt: 1.0 / 60.0,
+                    mass: 75.0,
+                    force: (0.0, 750.0, 0.0),
+                    speed: (0.0, 0.0, 0.0),
+                },
+                [0.0, 1.0],
+                10.0,
+                .None,
+            )
+            assert si_close(restart.normal, 750.0, 1e-12)
+            assert restart.pace.is_none()
+            let double = normal_support(
+                SupportBody {
+                    dt: 1.0 / 60.0,
+                    mass: 75.0,
+                    force: (0.0, 750.0, 0.0),
+                    speed: (0.0, 0.0, 0.0),
+                },
+                [1.0, 1.0],
+                10.0,
+                .Some(mut_current),
+            )
+            assert double.pace.is_none()
+        }
+    }
+}
+
+test "vertical impulses close with irregular timesteps, loss of stance and a long flight" {
+    let previous: Option<NormalSupport> = .None
+    let mut_previous = previous
+    let mut_total: f64 = 0.0
+    let mut_ground: f64 = 0.0
+    let mut_i: u64 = 0
+    let mut_last = normal_support(si_body(0.0, 750.0), [0.0, 0.0], 10.0, .None)
+    while mut_i < 160 {
+        let dt: f64 = if mut_i == 0 {
+            0.0
+        } else if mut_i % 4 == 0 {
+            0.012
+        } else if mut_i % 4 == 1 {
+            0.021
+        } else if mut_i % 4 == 2 {
+            0.015
+        } else {
+            0.009
+        }
+        let contact: [f64; 2] = if mut_i < 15 {
+            [0.4, 0.0]
+        } else if mut_i < 50 {
+            [0.0, 0.0]
+        } else {
+            [0.0, 1.0]
+        }
+        let force: f64 = if mut_i < 60 { 750.0 } else { 650.0 }
+        let s = normal_support(
+            SupportBody {
+                dt,
+                mass: 75.0,
+                force: (0.0, force, 0.0),
+                speed: (0.0, 0.0, 0.0),
+            },
+            contact,
+            10.0,
+            mut_previous,
+        )
+        mut_total += dt * force
+        mut_ground += dt * s.normal
+        assert si_close(mut_ground + 75.0 * s.deficit + s.discarded, mut_total, 1e-6)
+        if mut_i == 46 {
+            assert s.deficit == 0.0
+            assert s.discarded > 0.0
+        }
+        mut_previous = .Some(s)
+        mut_last = s
+        mut_i += 1
+    }
+    let _ = mut_last
+    assert mut_previous.is_some()
+    assert mut_total > 0.0 && mut_ground > 0.0
+}

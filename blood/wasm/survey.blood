@@ -1,0 +1,594 @@
+// Typed-array WebAssembly exports for humanoit.survey. Every operation
+// validates dimensions before indexing and performs its loops in Blood.
+
+namespace humanoit.wasm
+
+priv fn survey_valid_faces(triangles: [u32], vertices: u64) -> bool {
+    if triangles.len() % 3 != 0 { return false }
+    for v in triangles {
+        if v.to_u64() >= vertices { return false }
+    }
+    true
+}
+
+priv fn valid_indices(indices: [u32], limit: u64) -> bool {
+    for v in indices {
+        if v.to_u64() >= limit { return false }
+    }
+    true
+}
+
+priv fn decode_names(bytes: [u8], offsets: [u32]) -> Option<Vec<str>> {
+    if offsets.len() == 0 { return .None }
+    let count = offsets.len() - 1
+    let out = Vec.with_capacity<str>(count)
+    for i in 0..count {
+        let a = offsets[i].to_u64()
+        let b = offsets[i + 1].to_u64()
+        if b < a || b > bytes.len() { return .None }
+        let text = std.text.from_utf8_slice(bytes[a..b]) catch { std.Malformed { .. } => return .None }
+        out.push(text)
+    }
+    .Some(out)
+}
+
+priv fn control_index(id: str) -> u32 {
+    let ids: Vec<str> = [
+        "shoulderSlope", "shoulderLine", "scapula", "backArc", "underarm", "shoulderBlend",
+        "bustLift", "bustSpan", "bustDepth", "bustFill", "bustSize", "chestSlope",
+        "bustCurve", "bustRound", "chestBlend", "belly", "seatLift", "seatDepth",
+        "hipRound", "hipBlend", "seatBlend", "softness"
+    ]
+    for i in 0..ids.len() {
+        if ids[i] == id { return (i + 1).to_u32() }
+    }
+    0
+}
+
+priv fn surface_settings(v: [f64]) -> humanoit.survey.SurfaceSettings {
+    humanoit.survey.SurfaceSettings {
+        shoulder_slope: v[0], shoulder_line: v[1], scapula: v[2], back_arc: v[3],
+        underarm: v[4], shoulder_blend: v[5], bust_lift: v[6], bust_span: v[7],
+        bust_depth: v[8], bust_fill: v[9], bust_size: v[10], chest_slope: v[11],
+        bust_curve: v[12], bust_round: v[13], chest_blend: v[14], belly: v[15],
+        seat_lift: v[16], seat_depth: v[17], hip_round: v[18], hip_blend: v[19],
+        seat_blend: v[20], softness: v[21]
+    }
+}
+
+priv fn surface_values(v: [f64]) -> humanoit.survey.SurfaceValues {
+    humanoit.survey.SurfaceValues {
+        shoulder_slope: v[0], shoulder_line: v[1], scapula: v[2], back_arc: v[3],
+        underarm: v[4], shoulder_blend: v[5], bust_lift: v[6], bust_span: v[7],
+        bust_depth: v[8], bust_fill: v[9], bust_size: v[10], chest_slope: v[11],
+        bust_curve: v[12], bust_round: v[13], chest_blend: v[14], belly: v[15],
+        seat_lift: v[16], seat_depth: v[17], hip_round: v[18], hip_blend: v[19],
+        seat_blend: v[20], softness: v[21]
+    }
+}
+
+priv fn contour_weights_at(w: humanoit.survey.ContourWeights, index: u64) -> f64 {
+    match index {
+        0 => w.scapula, 1 => w.drop, 2 => w.fold_lift, 3 => w.line, 4 => w.blade,
+        5 => w.collar, 6 => w.fold, 7 => w.arc, 8 => w.lower, 9 => w.sternum,
+        10 => w.sidewall, 11 => w.underside, 12 => w.ribs, 13 => w.cup,
+        14 => w.cup_breadth, 15 => w.side, 16 => w.high, 17 => w.pelvis,
+        18 => w.round, 19 => w.thigh, 20 => w.flank, _ => w.lumbar
+    }
+}
+
+priv fn contour_weights_from(v: [f64]) -> humanoit.survey.ContourWeights {
+    humanoit.survey.ContourWeights {
+        scapula: v[0], drop: v[1], fold_lift: v[2], line: v[3], blade: v[4],
+        collar: v[5], fold: v[6], arc: v[7], lower: v[8], sternum: v[9],
+        sidewall: v[10], underside: v[11], ribs: v[12], cup: v[13],
+        cup_breadth: v[14], side: v[15], high: v[16], pelvis: v[17],
+        round: v[18], thigh: v[19], flank: v[20], lumbar: v[21]
+    }
+}
+
+@export("humanoit_survey_validate_sections")
+pub fn survey_validate_sections(units: f64, rows: [f64], arm_offset: f64, mut status: [u32]) -> bool {
+    if status.len() != 1 || rows.len() % 4 != 0 { return false }
+    let parsed = Vec.with_capacity<[f64; 4]>(rows.len() / 4)
+    let i: u64 = 0
+    while i < rows.len() {
+        parsed.push([rows[i], rows[i + 1], rows[i + 2], rows[i + 3]])
+        i += 4
+    }
+    let shape = humanoit.survey.SectionShape { units, rows: parsed, arm_offset }
+    let outcome = try humanoit.survey.validate_sections(shape)
+    status[0] = match outcome {
+        .Ok(_) => 0u32,
+        .Err(err) => match err {
+            humanoit.survey.SurveyError.InvalidSectionMeasurements => 1u32,
+            humanoit.survey.SurveyError.InvalidArmDepth => 2u32,
+            _ => 3u32,
+        },
+    }
+    true
+}
+
+@export("humanoit_survey_contour_weights")
+pub fn survey_contour_weights(x: f64, y: f64, z: f64, mut out: [f64]) -> bool {
+    if out.len() != 22 { return false }
+    let w = humanoit.survey.contour_weights(x, y, z)
+    for i in 0..22 { out[i] = contour_weights_at(w, i) }
+    true
+}
+
+@export("humanoit_survey_shape_contours")
+pub fn survey_shape_contours(mut p: [f32], i: u32, back_only: bool, weights: [f64], values: [f64]) -> bool {
+    let index = i.to_u64()
+    if p.len() % 3 != 0 || index + 2 >= p.len() || weights.len() != 22 || values.len() != 22 { return false }
+    let w = contour_weights_from(weights)
+    let pt = humanoit.survey.PatchPoint {
+        i: index, ids: [], back_only, contours: w, weights: [], weight: 1.0,
+        chest: 0.0, seat: 0.0, belly: 0.0, slope: 0.0, outward: 0.0, upper: 0.0, dy: 0.0
+    }
+    humanoit.survey.shape_contours(pt, mut p, surface_values(values))
+    true
+}
+
+@export("humanoit_survey_fair_torso")
+pub fn survey_fair_torso(anchor: [f32], triangles: [u32], mut p: [f32],
+    bust: f64, hip: f64, cap: f64, back_blend: f64) -> bool {
+    if anchor.len() % 3 != 0 || anchor.len() != p.len() { return false }
+    if !survey_valid_faces(triangles, anchor.len() / 3) { return false }
+    let data = humanoit.survey.SurveyData {
+        anchor: anchor.to_vec(), triangles: triangles.to_vec(), vertex_count: anchor.len() / 3
+    }
+    humanoit.survey.fair_torso(data, mut p, bust, hip, cap, back_blend)
+    true
+}
+
+@export("humanoit_survey_refine_surface")
+pub fn survey_refine_surface(anchor: [f32], triangles: [u32], contour2: [u32],
+    mut p: [f32], settings: [f64], mut status: [u32]) -> bool {
+    if status.len() != 1 || settings.len() != 22 { return false }
+    if anchor.len() % 3 != 0 || anchor.len() != p.len() { return false }
+    let vertices = anchor.len() / 3
+    if !survey_valid_faces(triangles, vertices) || !valid_indices(contour2, vertices) { return false }
+    let contours = Vec.new<humanoit.survey.ContourDef>()
+    contours.push(humanoit.survey.ContourDef {})
+    contours.push(humanoit.survey.ContourDef {})
+    contours.push(humanoit.survey.ContourDef { vertices: contour2.to_vec() })
+    let data = humanoit.survey.SurveyData {
+        anchor: anchor.to_vec(), triangles: triangles.to_vec(), vertex_count: vertices, contours
+    }
+    let outcome = try humanoit.survey.refine_surface(data, mut p, surface_settings(settings))
+    status[0] = match outcome {
+        .Ok(_) => 0u32,
+        .Err(err) => match err {
+            humanoit.survey.SurveyError.InvalidSurfaceControl(id) => control_index(id),
+            _ => 99u32,
+        },
+    }
+    true
+}
+
+@export("humanoit_survey_shape_neck")
+pub fn survey_shape_neck(anchor: [f32], mut p: [f32], config: [f64]) -> bool {
+    if config.len() != 11 || anchor.len() % 3 != 0 || anchor.len() != p.len() { return false }
+    let c = humanoit.survey.NeckConfig {
+        throat_top: config[0], throat_base: config[1], neck_chest: config[2],
+        collar_chest: config[3], nape_top: config[4], nape_mid: config[5],
+        nape_base: config[6], neck_back: config[7], nape_slope: config[8],
+        trapezius: config[9], shoulder_blade: config[10]
+    }
+    humanoit.survey.shape_neck(anchor, mut p, c)
+    true
+}
+
+@export("humanoit_survey_check_neck_fit")
+pub fn survey_check_neck_fit(flags: u32, length: f64, width: f64) -> bool {
+    let fit = humanoit.survey.NeckFit {
+        length: if (flags & 1) != 0 { .Some(length) } else { .None },
+        width: if (flags & 2) != 0 { .Some(width) } else { .None }
+    }
+    let outcome = try humanoit.survey.check_neck_fit(.Some(fit))
+    outcome.is_ok()
+}
+
+@export("humanoit_survey_profile_shift")
+pub fn survey_profile_shift(names_bytes: [u8], name_offsets: [u32], joints: [f32],
+    config: [f64], mut out: [f64]) -> bool {
+    if config.len() != 7 || out.len() != 11 || joints.len() % 3 != 0 { return false }
+    let .Some(names) = decode_names(names_bytes, name_offsets) else { return false }
+    let data = humanoit.survey.SurveyData { joint_names: names }
+    let rest = humanoit.survey.RestState { joints: joints.to_vec() }
+    let shift = humanoit.survey.profile_shift(data, rest, config[0], config[1], config[2],
+        config[3], config[4], config[5], config[6])
+    if shift is .Some(s) {
+        out[0] = s.waist
+        out[1] = s.arch
+        out[2] = s.thigh
+        out[3] = s.seat
+        out[4] = s.shoulder
+        out[5] = s.root
+        out[6] = s.nape
+        out[7] = s.hip
+        out[8] = s.leg
+        out[9] = s.trunk
+        out[10] = 1.0
+    } else {
+        out[10] = 0.0
+    }
+    true
+}
+
+@export("humanoit_survey_profile_eval")
+pub fn survey_profile_eval(waist: f64, arch: f64, thigh: f64, seat: f64, shoulder: f64,
+    root: f64, nape: f64, hip: f64, leg: f64, trunk: f64,
+    y: f64, z: f64, arm: f64, ax: f64, ay: f64, joint: bool) -> f64 {
+    let shift = humanoit.survey.ProfileShift { waist, arch, thigh, seat, shoulder, root, nape, hip, leg, trunk }
+    shift.eval(y, z, arm, ax, ay, joint)
+}
+
+priv fn copy_u32(src: [u32], mut dst: [u32], start: u64) {
+    for i in 0..src.len() { dst[start + i] = src[i] }
+}
+
+priv fn copy_f64(src: [f64], mut dst: [f64], start: u64) {
+    for i in 0..src.len() { dst[start + i] = src[i] }
+}
+
+@export("humanoit_survey_sections")
+pub fn survey_sections(anchor: [f32], triangles: [u32], joint_ids: [u32], offsets: [u32],
+    names_bytes: [u8], name_offsets: [u32], mut counts: [u32],
+    mut out_vertices: [u32], mut out_edges: [u32]) -> bool {
+    if counts.len() < 12 || anchor.len() % 3 != 0 { return false }
+    let vertices = anchor.len() / 3
+    if !survey_valid_faces(triangles, vertices) || offsets.len() < vertices { return false }
+    let .Some(names) = decode_names(names_bytes, name_offsets) else { return false }
+    if vertices > 0 {
+        if joint_ids.len() == 0 || names.len() == 0 { return false }
+        for i in 0..vertices {
+            let o = offsets[i].to_u64()
+            if o >= joint_ids.len() { return false }
+            if joint_ids[o].to_u64() >= names.len() { return false }
+        }
+    }
+    let data = humanoit.survey.SurveyData {
+        anchor: anchor.to_vec(), triangles: triangles.to_vec(), joint_ids: joint_ids.to_vec(),
+        offsets: offsets.to_vec(), joint_names: names
+    }
+    let s = humanoit.survey.sections(data)
+    counts[0] = s.torso.vertices.len().to_u32()
+    counts[1] = s.torso.edges.len().to_u32()
+    counts[2] = s.leg.vertices.len().to_u32()
+    counts[3] = s.leg.edges.len().to_u32()
+    counts[4] = s.foot.vertices.len().to_u32()
+    counts[5] = s.foot.edges.len().to_u32()
+    counts[6] = s.arm.vertices.len().to_u32()
+    counts[7] = s.arm.edges.len().to_u32()
+    counts[8] = s.hand.vertices.len().to_u32()
+    counts[9] = s.hand.edges.len().to_u32()
+    counts[10] = s.head.vertices.len().to_u32()
+    counts[11] = s.head.edges.len().to_u32()
+    let total_v = s.torso.vertices.len() + s.leg.vertices.len() + s.foot.vertices.len() +
+        s.arm.vertices.len() + s.hand.vertices.len() + s.head.vertices.len()
+    let total_e = s.torso.edges.len() + s.leg.edges.len() + s.foot.edges.len() +
+        s.arm.edges.len() + s.hand.edges.len() + s.head.edges.len()
+    if out_vertices.len() >= total_v && out_edges.len() >= total_e {
+        let vp: u64 = 0
+        let ep: u64 = 0
+        copy_u32(s.torso.vertices, mut out_vertices, vp)
+        copy_u32(s.torso.edges, mut out_edges, ep)
+        vp += s.torso.vertices.len()
+        ep += s.torso.edges.len()
+        copy_u32(s.leg.vertices, mut out_vertices, vp)
+        copy_u32(s.leg.edges, mut out_edges, ep)
+        vp += s.leg.vertices.len()
+        ep += s.leg.edges.len()
+        copy_u32(s.foot.vertices, mut out_vertices, vp)
+        copy_u32(s.foot.edges, mut out_edges, ep)
+        vp += s.foot.vertices.len()
+        ep += s.foot.edges.len()
+        copy_u32(s.arm.vertices, mut out_vertices, vp)
+        copy_u32(s.arm.edges, mut out_edges, ep)
+        vp += s.arm.vertices.len()
+        ep += s.arm.edges.len()
+        copy_u32(s.hand.vertices, mut out_vertices, vp)
+        copy_u32(s.hand.edges, mut out_edges, ep)
+        vp += s.hand.vertices.len()
+        ep += s.hand.edges.len()
+        copy_u32(s.head.vertices, mut out_vertices, vp)
+        copy_u32(s.head.edges, mut out_edges, ep)
+    }
+    true
+}
+
+@export("humanoit_survey_frame")
+pub fn survey_frame(vertices: [u32], edges: [u32], p: [f32], origin: [f64], normal: [f64],
+    across: [f64], mut out_u: [f64], mut out_v: [f64], mut out_s: [f64],
+    mut out_axes: [f64]) -> bool {
+    if origin.len() != 3 || normal.len() != 3 || across.len() != 3 || out_axes.len() != 9 { return false }
+    if p.len() % 3 != 0 || vertices.len() != out_u.len() || vertices.len() != out_v.len() ||
+        vertices.len() != out_s.len() || edges.len() % 2 != 0 { return false }
+    if !valid_indices(vertices, p.len() / 3) || !valid_indices(edges, vertices.len()) { return false }
+    let group = humanoit.survey.SectionGroup { vertices: vertices.to_vec(), edges: edges.to_vec() }
+    let o = humanoit.survey.Vec3 { x: origin[0], y: origin[1], z: origin[2] }
+    let n = humanoit.survey.Vec3 { x: normal[0], y: normal[1], z: normal[2] }
+    let a = humanoit.survey.Vec3 { x: across[0], y: across[1], z: across[2] }
+    let f = humanoit.survey.frame(group, p, o, n, a)
+    copy_f64(f.u, mut out_u, 0)
+    copy_f64(f.v, mut out_v, 0)
+    copy_f64(f.s, mut out_s, 0)
+    out_axes[0] = f.x.x; out_axes[1] = f.x.y; out_axes[2] = f.x.z
+    out_axes[3] = f.y.x; out_axes[4] = f.y.y; out_axes[5] = f.y.z
+    out_axes[6] = f.normal.x; out_axes[7] = f.normal.y; out_axes[8] = f.normal.z
+    true
+}
+
+@export("humanoit_survey_frame_sweep")
+pub fn survey_frame_sweep(u: [f64], v: [f64], s: [f64], edges: [u32], levels: [f64],
+    mut req: [u32], mut meta: [f64], mut hull_counts: [u32], mut hull: [f64]) -> bool {
+    if req.len() < 2 || u.len() != v.len() || u.len() != s.len() ||
+        edges.len() % 2 != 0 || hull.len() % 2 != 0 { return false }
+    if !valid_indices(edges, u.len()) { return false }
+    let zero = humanoit.survey.Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    let f = humanoit.survey.Frame {
+        u: u.to_vec(), v: v.to_vec(), s: s.to_vec(), x: zero, y: zero, normal: zero,
+        edges: edges.to_vec()
+    }
+    let profiles = humanoit.survey.Frame.sweep(f, levels)
+    let total: u64 = 0
+    for profile in profiles { total += profile.hull.len() }
+    if profiles.len() > 0xffff_ffff || total > 0xffff_ffff { return false }
+    req[0] = profiles.len().to_u32()
+    req[1] = total.to_u32()
+    if meta.len() >= profiles.len() * 8 && hull_counts.len() >= profiles.len() && hull.len() >= total * 2 {
+        let offset: u64 = 0
+        for i in 0..profiles.len() {
+            let p = profiles[i]
+            let m = i * 8
+            meta[m] = p.level
+            meta[m + 1] = p.left
+            meta[m + 2] = p.right
+            meta[m + 3] = p.lo
+            meta[m + 4] = p.hi
+            meta[m + 5] = p.width
+            meta[m + 6] = p.depth
+            meta[m + 7] = p.girth
+            hull_counts[i] = p.hull.len().to_u32()
+            for k in 0..p.hull.len() {
+                let h = (offset + k) * 2
+                hull[h] = p.hull[k].0
+                hull[h + 1] = p.hull[k].1
+            }
+            offset += p.hull.len()
+        }
+    }
+    true
+}
+
+@export("humanoit_survey_extremum_index")
+pub fn survey_extremum_index(values: [f64], sign: f64, mut out: [u32]) -> bool {
+    if out.len() != 1 { return false }
+    let index = humanoit.survey.extremum_index_values(values, sign)
+    out[0] = match index {
+        .Some(i) => i.to_u32(),
+        .None => 0u32,
+    }
+    true
+}
+
+@export("humanoit_survey_measure_foot")
+pub fn survey_measure_foot(vertices: [u32], edges: [u32], positions: [f32],
+    joints: [f64], mut out: [f64]) -> bool {
+    if joints.len() != 12 || out.len() != 10 || positions.len() % 3 != 0 { return false }
+    if vertices.len() == 0 || edges.len() % 2 != 0 { return false }
+    if !valid_indices(vertices, positions.len() / 3) || !valid_indices(edges, vertices.len()) { return false }
+    let group = humanoit.survey.SectionGroup { vertices: vertices.to_vec(), edges: edges.to_vec() }
+    let second = humanoit.survey.Vec3 { x: joints[0], y: joints[1], z: joints[2] }
+    let ankle = humanoit.survey.Vec3 { x: joints[3], y: joints[4], z: joints[5] }
+    let big = humanoit.survey.Vec3 { x: joints[6], y: joints[7], z: joints[8] }
+    let little = humanoit.survey.Vec3 { x: joints[9], y: joints[10], z: joints[11] }
+    let result = try humanoit.survey.measure_foot_points(group, positions, second, ankle, big, little)
+    let m = match result {
+        .Ok(value) => value,
+        .Err(_) => return false,
+    }
+    out[0] = m.ball_angle
+    out[1] = m.width
+    out[2] = m.lateral
+    out[3] = m.ball_width
+    out[4] = m.ball_girth
+    out[5] = m.length
+    out[6] = m.heel_width
+    out[7] = m.medial
+    out[8] = m.medial_angle
+    out[9] = m.lateral_angle
+    true
+}
+
+@export("humanoit_survey_fit_sections")
+pub fn survey_fit_sections(
+    anchor: [f32],
+    triangles: [u32],
+    vertex_count: u32,
+    names_bytes: [u8],
+    name_offsets: [u32],
+    contour_kinds: [u32],
+    vertex_offsets: [u32],
+    contour_vertices: [u32],
+    has_normals: [u32],
+    contour_normals: [f32],
+    has_anchors: [u32],
+    weight_offsets: [u32],
+    contour_weights: [f64],
+    anchor_offsets: [u32],
+    anchor_a: [u32],
+    anchor_b: [u32],
+    anchor_c: [u32],
+    anchor_u: [f64],
+    anchor_v: [f64],
+    anchor_w: [f64],
+    rest_positions: [f32],
+    rest_joints: [f32],
+    rest_raw: [f64],
+    units: f64,
+    rows: [f64],
+    arm_offset: f64,
+    width: f64,
+    depth: f64,
+    has_surface: bool,
+    surface: [f64],
+    mut out_positions: [f32],
+    mut out_joints: [f32],
+    mut out_normals: [f32],
+    mut out_values: [f64],
+    mut out_sample_counts: [u32],
+    mut out_sample_a: [u32],
+    mut out_sample_b: [u32],
+    mut out_sample_c: [u32],
+    mut out_sample_u: [f64],
+    mut out_sample_v: [f64],
+    mut out_sample_w: [f64],
+    mut out_status: [u32]
+) -> bool {
+    if out_status.len() < 2 || rows.len() % 4 != 0 { return false }
+    if anchor.len() % 3 != 0 || vertex_count.to_u64() != anchor.len() / 3 { return false }
+    if rest_positions.len() % 3 != 0 || rest_joints.len() % 3 != 0 { return false }
+    if !survey_valid_faces(triangles, vertex_count.to_u64()) { return false }
+    if out_positions.len() != rest_positions.len() || out_joints.len() != rest_joints.len() ||
+        out_normals.len() != rest_positions.len() { return false }
+    if has_surface && surface.len() != 22 { return false }
+    let count = contour_kinds.len()
+    if has_surface && count < 3 { return false }
+    if vertex_offsets.len() != count + 1 || has_normals.len() != count ||
+        has_anchors.len() != count || weight_offsets.len() != count + 1 ||
+        anchor_offsets.len() != count + 1 || contour_normals.len() < count * 3 ||
+        out_values.len() != count || out_sample_counts.len() != count { return false }
+    if out_sample_a.len() != out_sample_b.len() || out_sample_a.len() != out_sample_c.len() ||
+        out_sample_u.len() != out_sample_v.len() || out_sample_u.len() != out_sample_w.len() ||
+        out_sample_a.len() != out_sample_u.len() { return false }
+    if !valid_indices(contour_vertices, vertex_count.to_u64()) ||
+        anchor_a.len() != anchor_b.len() || anchor_a.len() != anchor_c.len() ||
+        anchor_u.len() != anchor_v.len() || anchor_u.len() != anchor_w.len() ||
+        anchor_a.len() != anchor_u.len() || !valid_indices(anchor_a, vertex_count.to_u64()) ||
+        !valid_indices(anchor_b, vertex_count.to_u64()) || !valid_indices(anchor_c, vertex_count.to_u64()) { return false }
+    let .Some(names) = decode_names(names_bytes, name_offsets) else { return false }
+    let contours = Vec.with_capacity<humanoit.survey.ContourDef>(count)
+    for index in 0..count {
+        let kind_code = contour_kinds[index]
+        let kind = match kind_code {
+            0 => humanoit.survey.ContourKind.Semantic,
+            1 => humanoit.survey.ContourKind.IndexedLine,
+            2 => humanoit.survey.ContourKind.Axis,
+            3 => humanoit.survey.ContourKind.Circumference,
+            4 => humanoit.survey.ContourKind.Other,
+            _ => return false,
+        }
+        let vs = vertex_offsets[index].to_u64()
+        let ve = vertex_offsets[index + 1].to_u64()
+        if ve < vs || ve > contour_vertices.len() { return false }
+        let vertices = contour_vertices[vs..ve].to_vec()
+        let normal: Option<Vec<f32>> = if has_normals[index] != 0 {
+            if count * 3 > contour_normals.len() { return false }
+            let base = index * 3
+            let list = Vec.with_capacity<f32>(3)
+            list.push(contour_normals[base])
+            list.push(contour_normals[base + 1])
+            list.push(contour_normals[base + 2])
+            .Some(list)
+        } else { .None }
+        let anchors: Option<Vec<humanoit.survey.TapeSample>> = if has_anchors[index] != 0 {
+            let as_ = anchor_offsets[index].to_u64()
+            let ae = anchor_offsets[index + 1].to_u64()
+            if ae < as_ || ae > anchor_a.len() { return false }
+            let list = Vec.with_capacity<humanoit.survey.TapeSample>(ae - as_)
+            for k in as_..ae {
+                list.push(humanoit.survey.TapeSample {
+                    a: anchor_a[k], b: anchor_b[k], c: anchor_c[k],
+                    u: anchor_u[k], v: anchor_v[k], w: anchor_w[k]
+                })
+            }
+            .Some(list)
+        } else { .None }
+        let ws = weight_offsets[index].to_u64()
+        let we = weight_offsets[index + 1].to_u64()
+        if we < ws || we > contour_weights.len() { return false }
+        let weights = Vec.new<f64>()
+        if kind_code == 0 {
+            for j in 0..rest_raw.len() {
+                if ws + j < we { weights.push(contour_weights[ws + j]) } else { weights.push(0.0 / 0.0) }
+            }
+        }
+        if kind_code == 2 {
+            let samples = if has_anchors[index] != 0 { anchor_offsets[index + 1].to_u64() - anchor_offsets[index].to_u64() } else { vertices.len() }
+            if samples < 2 { return false }
+        }
+        if kind_code == 3 && vertices.len() == 0 { return false }
+        if kind_code == 4 && vertices.len() < 2 { return false }
+        contours.push(humanoit.survey.ContourDef { kind, vertices, normal, anchors, weights })
+    }
+    let parsed = Vec.with_capacity<[f64; 4]>(rows.len() / 4)
+    let ri: u64 = 0
+    while ri < rows.len() {
+        parsed.push([rows[ri], rows[ri + 1], rows[ri + 2], rows[ri + 3]])
+        ri += 4
+    }
+    let surface_setting: Option<humanoit.survey.SurfaceSettings> =
+        if has_surface { .Some(surface_settings(surface)) } else { .None }
+    let shape = humanoit.survey.SectionShape {
+        units, rows: parsed, arm_offset, surface: surface_setting
+    }
+    let detail = humanoit.survey.SectionDetail {
+        sections: shape, section_width: .Some(width), section_depth: .Some(depth)
+    }
+    let data = humanoit.survey.SurveyData {
+        anchor: anchor.to_vec(), triangles: triangles.to_vec(), vertex_count: vertex_count.to_u64(),
+        joint_names: names, contours
+    }
+    let rest = humanoit.survey.RestState {
+        positions: rest_positions.to_vec(), joints: rest_joints.to_vec(), raw: rest_raw.to_vec()
+    }
+    let outcome = try humanoit.survey.fit_sections(data, rest, detail)
+    let fitted = match outcome {
+        .Ok(value) => value,
+        .Err(err) => {
+            out_status[0] = match err {
+                humanoit.survey.SurveyError.InvalidSectionMeasurements => 1u32,
+                humanoit.survey.SurveyError.InvalidArmDepth => 2u32,
+                humanoit.survey.SurveyError.InvalidSurfaceControl(id) => {
+                    out_status[1] = control_index(id)
+                    3u32
+                },
+                _ => 4u32,
+            }
+            return true
+        },
+    }
+    let total_samples: u64 = 0
+    for i in 0..count {
+        total_samples += fitted.samples[i].len()
+    }
+    if total_samples > out_sample_a.len() { return false }
+    out_status[0] = 0
+    copy_f32(fitted.positions, mut out_positions, 0)
+    copy_f32(fitted.joints, mut out_joints, 0)
+    copy_f32(fitted.normals, mut out_normals, 0)
+    copy_f64(fitted.values, mut out_values, 0)
+    let offset: u64 = 0
+    for i in 0..count {
+        let samples = fitted.samples[i]
+        out_sample_counts[i] = samples.len().to_u32()
+        for k in 0..samples.len() {
+            let sample = samples[k]
+            out_sample_a[offset] = sample.a
+            out_sample_b[offset] = sample.b
+            out_sample_c[offset] = sample.c
+            out_sample_u[offset] = sample.u
+            out_sample_v[offset] = sample.v
+            out_sample_w[offset] = sample.w
+            offset += 1
+        }
+    }
+    true
+}
+
+priv fn copy_f32(src: [f32], mut dst: [f32], start: u64) {
+    for i in 0..src.len() { dst[start + i] = src[i] }
+}

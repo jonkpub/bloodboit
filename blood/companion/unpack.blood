@@ -1,0 +1,332 @@
+// Port of companion/unpack.mjs
+// CLI archives contain regular files only. Reject ambiguous names on both Windows and POSIX
+// before creating anything on disk.
+namespace humanoit.companion
+
+pub const RELEASE_PREFIX: str = "Humanoit Companion/"
+pub const RELEASE_MAX_ENTRIES: u64 = 2048
+pub const RELEASE_MAX_TOTAL: u64 = 80_000_000
+
+pub struct ReleaseItem {
+    pub platform: str
+    pub arch: str
+    pub file: str
+    pub size: u64
+    pub sha256: str
+    pub installer_sha256: str
+}
+
+@derive(Copy, Eq, Show)
+pub enum UnpackError {
+    ChecksumMismatch,
+    UnexpectedEntry,
+    InvalidEntryPoint,
+    UnsupportedArchive,
+    IncompleteArchive,
+    InvalidFile,
+    ChangedInstall,
+}
+
+pub fn unpack_error_message(e: UnpackError) -> str {
+    match e {
+        .ChecksumMismatch => "Companion archive checksum mismatch.",
+        .UnexpectedEntry => "Unexpected Companion archive entry.",
+        .InvalidEntryPoint => "Invalid Companion entry point.",
+        .UnsupportedArchive => "Unsupported Companion archive.",
+        .IncompleteArchive => "Incomplete Companion archive.",
+        .InvalidFile => "Invalid Companion file.",
+        .ChangedInstall => "The installed Companion has changed.",
+    }
+}
+
+pub struct ReleaseFile {
+    pub name: str
+    pub data: Vec<u8>
+    pub hash: str
+}
+
+pub struct ValidatedRelease {
+    pub release_name: str
+    pub files: Vec<ReleaseFile>
+}
+
+struct PinEntry {
+    key: str
+    value: Option<str>
+    truthy: bool,
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if c >= 65 && c <= 90 { out.push_byte(c + 32) } else { out.push_byte(c) }
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+priv fn is_ascii_alnum(c: u8) -> bool {
+    (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+}
+
+priv fn ieq_ascii(s: str, lower: str) -> bool {
+    if s.len() != lower.len() { return false }
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        let lc = if c >= 65 && c <= 90 { c + 32 } else { c }
+        if lc != lower.byte(i) { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn reserved_windows(part: str) -> bool {
+    let base_end: u64 = part.len()
+    let i: u64 = 0
+    while i < part.len() {
+        if part.byte(i) == 46 { base_end = i; break }
+        i += 1
+    }
+    let base = part[0..base_end]
+    if ieq_ascii(base, "con") || ieq_ascii(base, "prn") || ieq_ascii(base, "aux") || ieq_ascii(base, "nul") {
+        return true
+    }
+    if base.len() == 4 && (ieq_ascii(base[0..3], "com") || ieq_ascii(base[0..3], "lpt")) {
+        let c = base.byte(3)
+        if c >= 48 && c <= 57 { return true }
+    }
+    false
+}
+
+pub fn valid_archive_segment(part: str) -> bool {
+    if part.is_empty() { return false }
+    let first = part.byte(0)
+    let first_ok = is_ascii_alnum(first) || first == 95 || first == 45
+    if !first_ok { return false }
+    let i: u64 = 0
+    while i < part.len() {
+        let c = part.byte(i)
+        let ok = is_ascii_alnum(c) || c == 95 || c == 45 || c == 46 || c == 32
+        if !ok { return false }
+        i += 1
+    }
+    let last = part.byte(part.len() - 1)
+    if last == 46 || last == 32 { return false }
+    if reserved_windows(part) { return false }
+    true
+}
+
+/// Validate the archive entry path prefix and every segment before extraction.
+pub fn valid_archive_name(name: str) -> bool {
+    if !name.starts_with(RELEASE_PREFIX) { return false }
+    let rest = name[RELEASE_PREFIX.len()..]
+    if rest.is_empty() { return false }
+    let start: u64 = 0
+    let i: u64 = 0
+    let count: u64 = 0
+    while i <= rest.len() {
+        if i == rest.len() || rest.byte(i) == 47 {
+            if i == start { return false }
+            let part = rest[start..i]
+            let len_ok = valid_archive_segment(part)
+            if !len_ok { return false }
+            let _ = count
+            start = i + 1
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn json_truthy(v: std.json.Value) -> bool {
+    match v {
+        .Null => false,
+        .Bool { value } => value,
+        .Number { value } => {
+            let n = std.num.parse_f64(value.text) ?? 1.0
+            n != 0.0
+        }
+        .Str { value } => !value.is_empty(),
+        .List { .. } => true,
+        .Object { .. } => true,
+    }
+}
+
+priv fn pin_set(mut pins: Vec<PinEntry>, key: str, value: Option<str>, truthy: bool) {
+    let i: u64 = 0
+    while i < pins.len() {
+        if pins[i].key == key {
+            pins[i].value = value.clone()
+            pins[i].truthy = truthy
+            return
+        }
+        i += 1
+    }
+    pins.push(PinEntry { key: key.clone(), value: value.clone(), truthy })
+}
+
+priv fn find_accepted(metas: [ZipMeta], full_name: str) -> Option<ZipMeta> {
+    let i: u64 = 0
+    while i < metas.len() {
+        if metas[i].name == full_name {
+            let m = metas[i]
+            return .Some(ZipMeta {
+                name: m.name.clone(),
+                local_offset: m.local_offset,
+                compressed_size: m.compressed_size,
+                uncompressed_size: m.uncompressed_size,
+                method: m.method,
+                flags: m.flags,
+            })
+        }
+        i += 1
+    }
+    .None
+}
+
+pub fn validate_release<D: Digest>(item: ReleaseItem, archive: [u8], crypto: D) -> ValidatedRelease fails { UnpackError } {
+    if archive.len() != item.size || crypto.sha256_hex(archive) != item.sha256 {
+        fail UnpackError.ChecksumMismatch
+    }
+    let listing = try { zip_list(archive)? } catch { _ => fail UnpackError.UnexpectedEntry }
+    let seen = Map.new<str, bool>()
+    let total: u64 = 0
+    let accepted = Vec.new<ZipMeta>()
+    for meta in listing.entries {
+        if !valid_archive_name(meta.name) { fail UnpackError.UnexpectedEntry }
+        let lower = ascii_lower(meta.name)
+        if seen.contains(lower) || seen.len() >= RELEASE_MAX_ENTRIES { fail UnpackError.UnexpectedEntry }
+        total += meta.uncompressed_size
+        if total > RELEASE_MAX_TOTAL { fail UnpackError.UnexpectedEntry }
+        seen.insert(lower, true)
+        accepted.push(ZipMeta {
+            name: meta.name.clone(),
+            local_offset: meta.local_offset,
+            compressed_size: meta.compressed_size,
+            uncompressed_size: meta.uncompressed_size,
+            method: meta.method,
+            flags: meta.flags,
+        })
+    }
+    let install_meta = match find_accepted(accepted, "Humanoit Companion/install.mjs") {
+        .Some(m) => m,
+        .None => fail UnpackError.InvalidEntryPoint,
+    }
+    let installer = try { zip_read(archive, install_meta)? } catch { _ => fail UnpackError.InvalidEntryPoint }
+    if crypto.sha256_hex(installer) != item.installer_sha256 { fail UnpackError.InvalidEntryPoint }
+    let installer_text = try { std.text.from_utf8_slice(installer)? } catch { _ => fail UnpackError.UnsupportedArchive }
+    let line_end: u64 = installer_text.len()
+    let i: u64 = 0
+    while i < installer_text.len() {
+        if installer_text.byte(i) == 10 { line_end = i; break }
+        i += 1
+    }
+    let first = installer_text[0..line_end]
+    let prefix = "const releaseFiles="
+    if !first.starts_with(prefix) { fail UnpackError.UnsupportedArchive }
+    let json_text = first[prefix.len()..].clone()
+    let pins_value = try { std.json.Value.parse(json_text)? } catch { _ => fail UnpackError.UnsupportedArchive }
+    let pins = Vec.new<PinEntry>()
+    match pins_value {
+        .Object { keys, values } => {
+            let j: u64 = 0
+            while j < keys.len() {
+                let key = keys[j]
+                let value = values[j]
+                match value {
+                    .Str { value: s } => pin_set(mut pins, key, .Some(s.clone()), !s.is_empty()),
+                    _ => {
+                        let truth = json_truthy(value)
+                        pin_set(mut pins, key, .None, truth)
+                    }
+                }
+                j += 1
+            }
+        }
+        _ => {}
+    }
+    let main_truthy = false
+    let has_main = false
+    let idx: u64 = 0
+    while idx < pins.len() {
+        if pins[idx].key == "companion/main.mjs" {
+            has_main = true
+            main_truthy = pins[idx].truthy
+        }
+        idx += 1
+    }
+    if !has_main || !main_truthy || pins.len() + 1 != seen.len() {
+        fail UnpackError.IncompleteArchive
+    }
+    pin_set(mut pins, "install.mjs", .Some(item.installer_sha256.clone()), true)
+    let files = Vec.new<ReleaseFile>()
+    for pin in move pins {
+        let full = RELEASE_PREFIX.clone()
+        full.push(pin.key)
+        let meta = match find_accepted(accepted, full) {
+            .Some(m) => m,
+            .None => {
+                // A non-string or missing pin is an invalid file.
+                fail UnpackError.InvalidFile
+            }
+        }
+        let data = try { zip_read(archive, meta)? } catch { _ => fail UnpackError.InvalidFile }
+        let expected = match move pin.value {
+            .Some(v) => v,
+            .None => fail UnpackError.InvalidFile,
+        }
+        if crypto.sha256_hex(data) != expected { fail UnpackError.InvalidFile }
+        files.push(ReleaseFile { name: pin.key, data, hash: expected })
+    }
+    ValidatedRelease { release_name: item.sha256[0..16].clone(), files }
+}
+
+pub fn make_stage_dir(root: str, prefix: str) -> str needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, std.os.Errno } {
+    let attempts: u64 = 0
+    while attempts < 32 {
+        let name: str = prefix.clone()
+        name.push(random_hex(8)?)
+        let path = std.path.join(root, name)
+        let created = try {
+            std.sys.Fs.create_dir_mode(path, 0o700)?
+            true
+        } catch { e => {
+            if e.kind == std.sys.IoKind.Exists { false } else { fail e }
+        }}
+        if created { return path }
+        attempts += 1
+    }
+    fail std.sys.io(.Exists, root)
+}
+
+pub fn unpack_release<D: Digest>(root: str, item: ReleaseItem, archive: [u8], crypto: D) -> str needs { std.sys.Fs, std.sys.Random } fails { UnpackError, std.sys.IoError, std.os.Errno } {
+    let validated = validate_release(item.clone(), archive, crypto)?
+    let release = std.path.join(root, validated.release_name)
+    let stage = make_stage_dir(root, ".update-")?
+    defer remove_tree_quiet(stage)
+    for file in validated.files {
+        let path = join_rel(stage, file.name)
+        let dir = parent_or(path, stage)
+        make_private_dir(dir, 0o700)?
+        write_new_file(path, file.data, 0o600)?
+    }
+    try {
+        std.sys.Fs.rename(stage, release)?
+    } catch { e => {
+        if e.kind != std.sys.IoKind.Exists && e.kind != std.sys.IoKind.NotEmpty { fail e }
+    }}
+    // An interrupted update or a second process may have installed this version already.
+    for file in validated.files {
+        let path = join_rel(release, file.name)
+        let resolved = std.sys.Fs.resolve(path)?
+        if resolved != path { fail UnpackError.ChangedInstall }
+        let stat = std.sys.Fs.lstat(path)?
+        if stat.kind != std.sys.FileKind.File { fail UnpackError.ChangedInstall }
+        let data = std.sys.Fs.read(path)?
+        if crypto.sha256_hex(data) != file.hash { fail UnpackError.ChangedInstall }
+    }
+    release
+}

@@ -1,0 +1,180 @@
+// Port of src/state/scan-face.js
+namespace humanoit.state
+
+// Store the neutral in rig space. Patch edits and expressions stay in the
+// project and can change independently of this immutable attachment.
+pub const SCAN_FACE_JOINTS: u64 = 870
+pub const SCAN_FACE_HEAD: u64 = 24049
+pub const SCAN_FACE_TEETH: u64 = 4246
+pub const SCAN_FACE_EYE_LEFT: u64 = 770
+pub const SCAN_FACE_EYE_RIGHT: u64 = 770
+pub const SCAN_FACE_FLOATS: u64 = 3 * 30705
+pub const SCAN_FACE_BYTES: u64 = 8 + SCAN_FACE_FLOATS * 4
+pub const SCAN_FACE_HEADER: [u8; 8] = [72, 70, 73, 84, 1, 0, 0, 0]
+
+@derive(Eq, Show)
+pub enum ScanFaceError {
+    MissingDentalTemplate
+    InvalidFitted { part: str }
+    InvalidAttachment
+    InvalidCoordinates
+    DigestMismatch
+}
+
+pub fn ScanFaceError.message(e: ScanFaceError) -> str {
+    match e {
+        .MissingDentalTemplate => "Missing dental template"
+        .InvalidFitted { part } => "Invalid fitted $part"
+        .InvalidAttachment => "Invalid fitted face attachment"
+        .InvalidCoordinates => "Invalid fitted coordinates"
+        .DigestMismatch => "Face file digest mismatch."
+    }
+}
+
+pub struct ScanFaceSnapshot {
+    pub joints: Vec<f32>
+    pub head: Vec<f32>
+    pub teeth: Vec<f32>
+    pub eye_left: Vec<f32>
+    pub eye_right: Vec<f32>
+}
+
+pub struct ScanFaceMetadata {
+    pub id: Option<str> = .None
+    pub name: Option<str> = .None
+}
+
+@derive(Copy)
+pub struct ScanFaceOptions {
+    pub generated: bool = false
+    pub eyes: bool = false
+}
+
+@derive(Copy)
+pub struct ScanFaceCapabilities {
+    pub dental: bool = false
+    pub eye: bool = false
+}
+
+pub struct ScanFaceImport {
+    pub id: str
+    pub digest: str
+    pub version: u8
+    pub snapshot: ScanFaceSnapshot
+    pub name: Option<str>
+}
+
+priv fn scan_face_coordinate_valid(x: f32) -> bool {
+    x.abs() < 10000.0
+}
+
+priv fn scan_face_header(options: ScanFaceOptions) -> std.bytes.Bytes fails { ScanFaceError } {
+    if options.eyes && !options.generated { fail ScanFaceError.MissingDentalTemplate }
+    let version: u8 = if options.eyes { 3 } else if options.generated { 2 } else { 1 }
+    let out = std.bytes.Bytes.with_capacity(SCAN_FACE_BYTES)
+    let i: u64 = 0
+    while i < 8 {
+        let b: u8 = if i == 4 { version } else { SCAN_FACE_HEADER[i] }
+        std.bytes.Bytes.push_byte(mut out, b)
+        i += 1
+    }
+    out
+}
+
+pub fn write_scan_face(snapshot: ScanFaceSnapshot, options: ScanFaceOptions) -> Vec<u8> fails { ScanFaceError } {
+    let out = scan_face_header(options)?
+    scan_face_append_part(mut out, snapshot.joints, SCAN_FACE_JOINTS, "joints")?
+    scan_face_append_part(mut out, snapshot.head, SCAN_FACE_HEAD, "head")?
+    scan_face_append_part(mut out, snapshot.teeth, SCAN_FACE_TEETH, "teeth")?
+    scan_face_append_part(mut out, snapshot.eye_left, SCAN_FACE_EYE_LEFT, "eyeLeft")?
+    scan_face_append_part(mut out, snapshot.eye_right, SCAN_FACE_EYE_RIGHT, "eyeRight")?
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn scan_face_append_part(mut out: std.bytes.Bytes, data: [f32], count: u64, part: str) -> () fails { ScanFaceError } {
+    if data.len() != count * 3 { fail ScanFaceError.InvalidFitted { part: part.clone() } }
+    let i: u64 = 0
+    while i < data.len() {
+        if !scan_face_coordinate_valid(data[i]) {
+            fail ScanFaceError.InvalidFitted { part: part.clone() }
+        }
+        i += 1
+    }
+    i = 0
+    while i < data.len() {
+        std.bytes.Bytes.push_u32_le(mut out, data[i].to_bits())
+        i += 1
+    }
+}
+
+pub fn import_scan_face(bytes: [u8], caps: ScanFaceCapabilities, metadata: ScanFaceMetadata) -> ScanFaceImport fails { ScanFaceError } {
+    if bytes.len() != SCAN_FACE_BYTES { fail ScanFaceError.InvalidAttachment }
+    let i: u64 = 0
+    while i < 8 {
+        if i != 4 && bytes[i] != SCAN_FACE_HEADER[i] {
+            fail ScanFaceError.InvalidAttachment
+        }
+        i += 1
+    }
+    let version = bytes[4]
+    if version != 1 && version != 2 && version != 3 { fail ScanFaceError.InvalidAttachment }
+    if version >= 2 && !caps.dental { fail ScanFaceError.InvalidAttachment }
+    if version >= 3 && !caps.eye { fail ScanFaceError.InvalidAttachment }
+    let data = Vec.filled<f32>(SCAN_FACE_FLOATS, 0.0)
+    i = 0
+    while i < SCAN_FACE_FLOATS {
+        let bits = std.bytes.load_u32_le(bytes, 8 + 4 * i)
+        let x = std.f32.from_bits(bits)
+        if !scan_face_coordinate_valid(x) { fail ScanFaceError.InvalidCoordinates }
+        data[i] = x
+        i += 1
+    }
+    let snapshot = ScanFaceSnapshot {
+        joints: scan_face_slice(data, 0, SCAN_FACE_JOINTS),
+        head: scan_face_slice(data, 3 * SCAN_FACE_JOINTS, SCAN_FACE_HEAD),
+        teeth: scan_face_slice(data, 3 * (SCAN_FACE_JOINTS + SCAN_FACE_HEAD), SCAN_FACE_TEETH),
+        eye_left: scan_face_slice(data, 3 * (SCAN_FACE_JOINTS + SCAN_FACE_HEAD + SCAN_FACE_TEETH), SCAN_FACE_EYE_LEFT),
+        eye_right: scan_face_slice(data, 3 * (SCAN_FACE_JOINTS + SCAN_FACE_HEAD + SCAN_FACE_TEETH + SCAN_FACE_EYE_LEFT), SCAN_FACE_EYE_RIGHT),
+    }
+    let digest = fingerprint(bytes)
+    if metadata.id is .Some(expected) {
+        if expected.len() > 0 && expected != digest { fail ScanFaceError.DigestMismatch }
+    }
+    let id = std.text.concat("dna:", digest)
+    let name = metadata.name.clone()
+    ScanFaceImport { id, digest, version, snapshot, name }
+}
+
+priv fn scan_face_slice(data: [f32], start: u64, count: u64) -> Vec<f32> {
+    data[start..start + 3 * count].to_vec()
+}
+
+/// migrateFaceParts applies these HFIT conversions in version order.
+pub fn needs_dental_migration(version: u8, has_dental: bool) -> bool {
+    version < 2 && has_dental
+}
+
+pub fn needs_eye_migration(version: u8, has_eye: bool) -> bool {
+    version < 3 && has_eye
+}
+
+// Browser coordinates are doubles until the HFIT writer quantizes them.
+// Keep lengths alongside the values so a bad part produces its own error.
+pub fn write_scan_coordinates(values: [f64], options: ScanFaceOptions) -> Vec<u8> fails { ScanFaceError } {
+    let out = scan_face_header(options)?
+    if values.len() != SCAN_FACE_FLOATS + 5 { fail .InvalidAttachment }
+    let sizes = [SCAN_FACE_JOINTS, SCAN_FACE_HEAD, SCAN_FACE_TEETH, SCAN_FACE_EYE_LEFT, SCAN_FACE_EYE_RIGHT]
+    let names = ["joints", "head", "teeth", "eyeLeft", "eyeRight"]
+    let start: u64 = 5
+    for i in 0..5 {
+        let count = 3 * sizes[i]
+        if values[i] != count.to_f64() { fail .InvalidFitted { part: names[i].clone() } }
+        for n in start..start+count {
+            let v = values[n]
+            if !v.is_finite() || v.abs() >= 10_000.0 { fail .InvalidFitted { part: names[i].clone() } }
+            out.push_u32_le(v.to_f32().to_bits())
+        }
+        start += count
+    }
+    std.bytes.Bytes.into_vec(move out)
+}

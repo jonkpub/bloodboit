@@ -1,0 +1,750 @@
+// Port of src/state/binary.js
+namespace humanoit.state
+
+// Character archives use little-endian numbers.
+// Matrix data is Eigen column-major. File-facing functions accept only
+// the pinned template dimensions, never an allocation requested by a file.
+pub const BODY_MAGIC: u32 = 0x8c3b5f5e
+pub const FACE_MAGIC: u32 = 0x8c3b5f6e
+pub const BODY_VERTICES: u64 = 54412
+pub const BODY_BONES: u64 = 342
+pub const BODY_MODEL: str = "0.5.0"
+pub const FACE_MODEL: str = "xB32EJPg"
+pub const LOD_COUNTS: [u64; 4] = [54412, 13575, 4597, 1239]
+pub const FACE_COUNTS: [[u64; 2]; 22] = [
+    [38, 1817],
+    [54, 1915],
+    [53, 1915],
+    [50, 1200],
+    [41, 1934],
+    [54, 2098],
+    [53, 2098],
+    [45, 3360],
+    [44, 3360],
+    [56, 2123],
+    [56, 2123],
+    [82, 2529],
+    [82, 2529],
+    [69, 4961],
+    [40, 879],
+    [40, 879],
+    [75, 11300],
+    [46, 1315],
+    [52, 1741],
+    [64, 3191],
+    [52, 1225],
+    [52, 1225],
+]
+
+const MAX_BUFFER_BYTES: u64 = 6_000_000
+const WRITER_CAPACITY: u64 = 3_200_000
+
+@derive(Eq, Show)
+pub enum StateError {
+    Damaged { label: str }
+    InvalidUtf8
+}
+
+pub fn StateError.message(e: StateError) -> str {
+    match e {
+        .Damaged { label } => "Unsupported or damaged Creator state · $label"
+        .InvalidUtf8 => "The encoded data was not valid for encoding utf-8"
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum StateType {
+    Body
+    Face
+}
+
+pub fn StateType.label(t: StateType) -> str {
+    match t {
+        .Body => "body"
+        .Face => "face"
+    }
+}
+
+pub struct TargetMeasurement {
+    pub name: str
+    pub value: f32
+}
+
+pub struct BodyState {
+    pub version: u32
+    pub gui: Vec<f32>
+    pub targets: Vec<TargetMeasurement>
+    pub v: Vec<f32>
+    pub j: Vec<f32>
+    pub seam: Vec<f32>
+    pub positions: Vec<f32>
+    pub joints: Vec<f32>
+    pub axes: Vec<f32>
+    pub delta: f32
+    pub floor: bool
+    pub locks: Vec<u32>
+    pub face_blend: f32
+    pub face_state: Option<Vec<f32>>
+    pub scale: f32
+    pub evaluate_pose: bool
+    pub state_type: u8
+}
+
+pub struct FacePatch {
+    pub scale: f32
+    pub center: Vec<f32>
+    pub quaternion: Vec<f32>
+    pub weights: Vec<f32>
+    pub offsets: Vec<f32>
+}
+
+pub struct FaceState {
+    pub version: u32
+    pub patches: Vec<FacePatch>
+    pub points: Vec<f32>
+    pub markers: Vec<u32>
+    pub factor: f32
+    pub symmetry: bool
+    pub evaluate_body: bool
+    pub orientation: u8
+    pub normals: Vec<f32>
+    pub lods: Vec<u32>
+}
+
+pub fn state_type(input: [u8]) -> Option<StateType> {
+    if input.len() < 8 { return .None }
+    let tag = std.bytes.load_u32_le(input, 0)
+    if tag == BODY_MAGIC { .Some(.Body) } else if tag == FACE_MAGIC { .Some(.Face) } else { .None }
+}
+
+@derive(Copy)
+struct StateReader {
+    bytes: [u8]
+    pos: u64
+}
+
+priv fn StateReader.new(bytes: [u8]) -> StateReader fails { StateError } {
+    if bytes.len() > MAX_BUFFER_BYTES { fail StateError.Damaged { label: "buffer length" } }
+    StateReader { bytes, pos: 0 }
+}
+
+priv fn StateReader.at(mut r: StateReader, n: u64) -> u64 fails { StateError } {
+    let p = r.pos
+    if p > r.bytes.len() || n > r.bytes.len() - p {
+        fail StateError.Damaged { label: "truncated file" }
+    }
+    r.pos = p + n
+    p
+}
+
+priv fn StateReader.u(mut r: StateReader) -> u32 fails { StateError } {
+    let p = r.at(4)?
+    std.bytes.load_u32_le(r.bytes, p)
+}
+
+priv fn StateReader.byte(mut r: StateReader) -> u8 fails { StateError } {
+    let p = r.at(1)?
+    r.bytes[p]
+}
+
+priv fn StateReader.flag(mut r: StateReader) -> bool fails { StateError } {
+    let v = r.byte()?
+    if v > 1 { fail StateError.Damaged { label: "boolean" } }
+    v == 1
+}
+
+priv fn StateReader.f(mut r: StateReader, limit: f32) -> f32 fails { StateError } {
+    let p = r.at(4)?
+    let v = std.f32.from_bits(std.bytes.load_u32_le(r.bytes, p))
+    if !(v.abs() <= limit) { fail StateError.Damaged { label: "numeric range" } }
+    v
+}
+
+priv fn StateReader.string(mut r: StateReader) -> str fails { StateError } {
+    let n = r.u()?.to_u64()
+    if n == 0 || n > 256 { fail StateError.Damaged { label: "string" } }
+    let p = r.at(n)?
+    std.text.from_utf8_slice(r.bytes[p..p + n]) catch { _ => fail StateError.InvalidUtf8 }
+}
+
+priv fn StateReader.vec(mut r: StateReader, n: u64, limit: f32) -> Vec<f32> fails { StateError } {
+    let p = r.at(4 * n)?
+    let out = Vec.filled<f32>(n, 0.0)
+    let i: u64 = 0
+    while i < n {
+        out[i] = std.f32.from_bits(std.bytes.load_u32_le(r.bytes, p + 4 * i))
+        i += 1
+    }
+    i = 0
+    while i < n {
+        if !(out[i].abs() <= limit) { fail StateError.Damaged { label: "vector range" } }
+        i += 1
+    }
+    out
+}
+
+priv fn StateReader.matrix(mut r: StateReader, rows: u64, cols: u64, optional: bool, limit: f32) -> Vec<f32> fails { StateError } {
+    let h = r.u()?.to_u64()
+    let w = r.u()?.to_u64()
+    if !(h == rows && (w == cols || (optional && w == 0))) {
+        fail StateError.Damaged { label: matrix_label(h, w) }
+    }
+    r.vec(h * w, limit)?
+}
+
+priv fn StateReader.array(mut r: StateReader, max: u64, limit: u64) -> Vec<u32> fails { StateError } {
+    let n = r.u()?.to_u64()
+    if n > max { fail StateError.Damaged { label: "index count" } }
+    let out = Vec.filled<u32>(n, 0)
+    let i: u64 = 0
+    while i < n {
+        out[i] = r.u()?
+        i += 1
+    }
+    i = 0
+    while i < n {
+        if out[i].to_u64() >= limit { fail StateError.Damaged { label: "index range" } }
+        i += 1
+    }
+    out
+}
+
+priv fn StateReader.done(r: StateReader) -> () fails { StateError } {
+    if r.pos != r.bytes.len() { fail StateError.Damaged { label: "unexpected trailing data" } }
+}
+
+priv fn matrix_label(h: u64, w: u64) -> str {
+    "matrix $h × $w"
+}
+
+priv fn measurement_name_valid(name: str) -> bool {
+    let n = name.len()
+    if n < 1 || n > 96 { return false }
+    let i: u64 = 0
+    while i < n {
+        let c = name.byte(i)
+        let alpha = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+        let symbol = c == '_' || c == ' ' || c == '/' || c == '(' || c == ')' || c == '\'' || c == '-'
+        if !(alpha || symbol) { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn measurement_name_taken(targets: [TargetMeasurement], name: str) -> bool {
+    for t in targets {
+        if t.name == name { return true }
+    }
+    false
+}
+
+priv fn quaternion_unit(q: [f32]) -> bool {
+    let sum: f64 = 0.0
+    let i: u64 = 0
+    while i < q.len() {
+        let v = q[i].to_f64()
+        sum += v * v
+        i += 1
+    }
+    (sum.sqrt() - 1.0).abs() < 0.001
+}
+
+priv fn face_lods_valid(count: u32, lods: [u32]) -> bool {
+    if count == 0 && lods.len() == 0 { return true }
+    if lods.len() != 4 || count == 0 { return false }
+    let i: u64 = 0
+    while i < 4 {
+        if lods[i].to_u64() != LOD_COUNTS[i] { return false }
+        i += 1
+    }
+    true
+}
+
+struct StateWriter {
+    data: std.bytes.Bytes
+}
+
+priv fn StateWriter.new() -> StateWriter {
+    StateWriter { data: std.bytes.Bytes.with_capacity(WRITER_CAPACITY) }
+}
+
+priv fn StateWriter.u(mut w: StateWriter, n: u32) {
+    std.bytes.Bytes.push_u32_le(mut w.data, n)
+}
+
+priv fn StateWriter.byte(mut w: StateWriter, n: u8) {
+    std.bytes.Bytes.push_byte(mut w.data, n)
+}
+
+priv fn StateWriter.f(mut w: StateWriter, v: f32) {
+    std.bytes.Bytes.push_u32_le(mut w.data, v.to_bits())
+}
+
+priv fn StateWriter.raw(mut w: StateWriter, bytes: [u8]) {
+    std.bytes.Bytes.push_bytes(mut w.data, bytes)
+}
+
+priv fn StateWriter.string(mut w: StateWriter, s: str) {
+    let bytes = std.bytes.of_str(s)
+    w.u(bytes.len().to_u32())
+    w.raw(bytes)
+}
+
+priv fn StateWriter.matrix(mut w: StateWriter, a: [f32], rows: u64) {
+    w.u(rows.to_u32())
+    let cols: u64 = if rows == 0 { 0 } else { a.len() / rows }
+    w.u(cols.to_u32())
+    w.floats(a)
+}
+
+priv fn StateWriter.floats(mut w: StateWriter, a: [f32]) {
+    let i: u64 = 0
+    while i < a.len() {
+        w.f(a[i])
+        i += 1
+    }
+}
+
+priv fn StateWriter.f32_vec(mut w: StateWriter, a: [f32]) {
+    w.u(a.len().to_u32())
+    w.floats(a)
+}
+
+priv fn StateWriter.array(mut w: StateWriter, a: [u32]) {
+    w.u(a.len().to_u32())
+    for k in a {
+        w.u(k)
+    }
+}
+
+priv fn StateWriter.output(move w: StateWriter) -> Vec<u8> {
+    std.bytes.Bytes.into_vec(move w.data)
+}
+
+// Transfer layout used at the WebAssembly boundary. It preserves every field,
+// including raw flag bytes and arbitrary vector lengths, without JSON.
+@derive(Copy)
+struct PackedReader {
+    bytes: [u8]
+    pos: u64
+}
+
+priv fn PackedReader.new(bytes: [u8]) -> PackedReader {
+    PackedReader { bytes, pos: 0 }
+}
+
+priv fn PackedReader.remaining(r: PackedReader) -> u64 {
+    if r.pos > r.bytes.len() { 0 } else { r.bytes.len() - r.pos }
+}
+
+priv fn PackedReader.at(mut r: PackedReader, n: u64) -> u64 fails { StateError } {
+    if n > r.remaining() { fail StateError.Damaged { label: "state transfer" } }
+    let p = r.pos
+    r.pos = p + n
+    p
+}
+
+priv fn PackedReader.u(mut r: PackedReader) -> u32 fails { StateError } {
+    let p = r.at(4)?
+    std.bytes.load_u32_le(r.bytes, p)
+}
+
+priv fn PackedReader.byte(mut r: PackedReader) -> u8 fails { StateError } {
+    let p = r.at(1)?
+    r.bytes[p]
+}
+
+priv fn PackedReader.f(mut r: PackedReader) -> f32 fails { StateError } {
+    let p = r.at(4)?
+    std.f32.from_bits(std.bytes.load_u32_le(r.bytes, p))
+}
+
+priv fn PackedReader.flag(mut r: PackedReader) -> bool fails { StateError } {
+    let v = r.byte()?
+    if v > 1 { fail StateError.Damaged { label: "boolean" } }
+    v == 1
+}
+
+priv fn PackedReader.f32_vec(mut r: PackedReader) -> Vec<f32> fails { StateError } {
+    let n = r.u()?.to_u64()
+    if n > r.remaining() / 4 { fail StateError.Damaged { label: "state transfer" } }
+    let out = Vec.filled<f32>(n, 0.0)
+    let p = r.at(4 * n)?
+    let i: u64 = 0
+    while i < n {
+        out[i] = std.f32.from_bits(std.bytes.load_u32_le(r.bytes, p + 4 * i))
+        i += 1
+    }
+    out
+}
+
+priv fn PackedReader.u32_vec(mut r: PackedReader) -> Vec<u32> fails { StateError } {
+    let n = r.u()?.to_u64()
+    if n > r.remaining() / 4 { fail StateError.Damaged { label: "state transfer" } }
+    let out = Vec.filled<u32>(n, 0)
+    let p = r.at(4 * n)?
+    let i: u64 = 0
+    while i < n {
+        out[i] = std.bytes.load_u32_le(r.bytes, p + 4 * i)
+        i += 1
+    }
+    out
+}
+
+priv fn PackedReader.string(mut r: PackedReader) -> str fails { StateError } {
+    let n = r.u()?.to_u64()
+    if n > r.remaining() { fail StateError.Damaged { label: "state transfer" } }
+    let p = r.at(n)?
+    std.text.from_utf8_slice(r.bytes[p..p + n]) catch { _ => fail StateError.InvalidUtf8 }
+}
+
+priv fn PackedReader.done(r: PackedReader) -> () fails { StateError } {
+    if r.remaining() != 0 { fail StateError.Damaged { label: "state transfer" } }
+}
+
+pub fn pack_body_state(s: BodyState) -> Vec<u8> {
+    let w = StateWriter.new()
+    w.u(s.version)
+    w.f32_vec(s.gui)
+    w.u(s.targets.len().to_u32())
+    for target in s.targets {
+        let bytes = std.bytes.of_str(target.name)
+        w.u(bytes.len().to_u32())
+        w.raw(bytes)
+        w.f(target.value)
+    }
+    w.f32_vec(s.v)
+    w.f32_vec(s.j)
+    w.f32_vec(s.seam)
+    w.f32_vec(s.positions)
+    w.f32_vec(s.joints)
+    w.f32_vec(s.axes)
+    w.f(s.delta)
+    w.byte(if s.floor { 1 } else { 0 })
+    w.array(s.locks)
+    w.f(s.face_blend)
+    if s.face_state is .Some(state) {
+        w.byte(1)
+        w.f32_vec(state)
+    } else {
+        w.byte(0)
+    }
+    w.f(s.scale)
+    w.byte(if s.evaluate_pose { 1 } else { 0 })
+    w.byte(s.state_type)
+    w.output()
+}
+
+pub fn unpack_body_state(bytes: [u8]) -> BodyState fails { StateError } {
+    let r = PackedReader.new(bytes)
+    let version = r.u()?
+    let gui = r.f32_vec()?
+    let count = r.u()?.to_u64()
+    if count > r.remaining() / 8 { fail StateError.Damaged { label: "state transfer" } }
+    let targets: Vec<TargetMeasurement> = []
+    let i: u64 = 0
+    while i < count {
+        let name = r.string()?
+        let value = r.f()?
+        targets.push(TargetMeasurement { name, value })
+        i += 1
+    }
+    let v = r.f32_vec()?
+    let j = r.f32_vec()?
+    let seam = r.f32_vec()?
+    let positions = r.f32_vec()?
+    let joints = r.f32_vec()?
+    let axes = r.f32_vec()?
+    let delta = r.f()?
+    let floor = r.flag()?
+    let locks = r.u32_vec()?
+    let face_blend = r.f()?
+    let has_face = r.byte()?
+    if has_face > 1 { fail StateError.Damaged { label: "boolean" } }
+    let face_state: Option<Vec<f32>> = if has_face == 1 {
+        .Some(r.f32_vec()?)
+    } else {
+        .None
+    }
+    let scale = r.f()?
+    let raw_evaluate = r.byte()?
+    let evaluate_pose = if version == 15 {
+        if raw_evaluate > 1 { fail StateError.Damaged { label: "boolean" } }
+        raw_evaluate == 1
+    } else {
+        false
+    }
+    let state_type = r.byte()?
+    r.done()?
+    BodyState {
+        version,
+        gui,
+        targets,
+        v,
+        j,
+        seam,
+        positions,
+        joints,
+        axes,
+        delta,
+        floor,
+        locks,
+        face_blend,
+        face_state,
+        scale,
+        evaluate_pose,
+        state_type,
+    }
+}
+
+pub fn pack_face_state(s: FaceState) -> Vec<u8> {
+    let w = StateWriter.new()
+    w.u(s.version)
+    w.u(s.patches.len().to_u32())
+    for patch in s.patches {
+        w.f(patch.scale)
+        w.f32_vec(patch.center)
+        w.f32_vec(patch.quaternion)
+        w.f32_vec(patch.weights)
+        w.f32_vec(patch.offsets)
+    }
+    w.f32_vec(s.points)
+    w.array(s.markers)
+    w.f(s.factor)
+    w.byte(if s.symmetry { 1 } else { 0 })
+    w.byte(if s.evaluate_body { 1 } else { 0 })
+    w.byte(s.orientation)
+    w.f32_vec(s.normals)
+    w.array(s.lods)
+    w.output()
+}
+
+pub fn unpack_face_state(bytes: [u8]) -> FaceState fails { StateError } {
+    let r = PackedReader.new(bytes)
+    let version = r.u()?
+    let count = r.u()?.to_u64()
+    if count > r.remaining() / 20 { fail StateError.Damaged { label: "state transfer" } }
+    let patches: Vec<FacePatch> = []
+    let p: u64 = 0
+    while p < count {
+        let scale = r.f()?
+        let center = r.f32_vec()?
+        let quaternion = r.f32_vec()?
+        let weights = r.f32_vec()?
+        let offsets = r.f32_vec()?
+        patches.push(FacePatch { scale, center, quaternion, weights, offsets })
+        p += 1
+    }
+    let points = r.f32_vec()?
+    let markers = r.u32_vec()?
+    let factor = r.f()?
+    let symmetry = r.flag()?
+    let raw_evaluate = r.byte()?
+    let evaluate_body = if version == 3 {
+        if raw_evaluate > 1 { fail StateError.Damaged { label: "boolean" } }
+        raw_evaluate == 1
+    } else {
+        false
+    }
+    let orientation = r.byte()?
+    let normals = r.f32_vec()?
+    let lods = r.u32_vec()?
+    r.done()?
+    FaceState {
+        version,
+        patches,
+        points,
+        markers,
+        factor,
+        symmetry,
+        evaluate_body,
+        orientation,
+        normals,
+        lods,
+    }
+}
+
+// The body identity appends the body type after the shape data.
+pub fn read_body_state(data: [u8]) -> BodyState fails { StateError } {
+    let r = StateReader.new(data)?
+    if r.u()? != BODY_MAGIC { fail StateError.Damaged { label: "body header" } }
+    let version = r.u()?
+    if version != 14 && version != 15 { fail StateError.Damaged { label: "body version" } }
+    if r.string()? != BODY_MODEL { fail StateError.Damaged { label: "body model" } }
+    let gui = r.matrix(580, 1, false, 499.0)?
+    let count = r.u()?.to_u64()
+    let reserved = r.u()?
+    if reserved != 0 || count > 30 { fail StateError.Damaged { label: "targets" } }
+    let targets: Vec<TargetMeasurement> = []
+    let i: u64 = 0
+    while i < count {
+        let name = r.string()?
+        let value = r.f(1000.0)?
+        if !measurement_name_valid(name) || measurement_name_taken(targets, name) {
+            fail StateError.Damaged { label: "measurement name" }
+        }
+        targets.push(TargetMeasurement { name, value })
+        i += 1
+    }
+    let v = r.matrix(3, BODY_VERTICES, false, 1000.0)?
+    let j = r.matrix(3, BODY_BONES, false, 1000.0)?
+    let seam = r.matrix(3, BODY_VERTICES, true, 1000.0)?
+    let positions = r.matrix(3, BODY_VERTICES, false, 1000.0)?
+    let joints = r.matrix(3, BODY_BONES, false, 1000.0)?
+    let axes = r.matrix(3, 3 * BODY_BONES, false, 3.0)?
+    let delta = r.f(10.0)?
+    let floor = r.flag()?
+    let locks = r.array(580, 580)?
+    let face_blend = r.f(10.0)?
+    let has_face_state = r.flag()?
+    let face_state: Option<Vec<f32>> = if has_face_state {
+        .Some(r.matrix(1397, 1, false, 1000.0)?)
+    } else {
+        .None
+    }
+    let scale = r.f(10.0)?
+    let evaluate_pose = if version == 15 { r.flag()? } else { false }
+    let state_type = r.byte()?
+    if delta < 0.0 || !(scale > 0.05) || state_type > 18 {
+        fail StateError.Damaged { label: "body attributes" }
+    }
+    r.done()?
+    BodyState {
+        version,
+        gui,
+        targets,
+        v,
+        j,
+        seam,
+        positions,
+        joints,
+        axes,
+        delta,
+        floor,
+        locks,
+        face_blend,
+        face_state,
+        scale,
+        evaluate_pose,
+        state_type,
+    }
+}
+
+pub fn write_body_state(s: BodyState) -> Vec<u8> fails { StateError } {
+    let w = StateWriter.new()
+    w.u(BODY_MAGIC)
+    w.u(s.version)
+    w.string(BODY_MODEL)
+    w.matrix(s.gui, 580)
+    // TargetMeasurements.size() is a 64-bit size_t in the desktop archive.
+    w.u(s.targets.len().to_u32())
+    w.u(0)
+    for target in s.targets {
+        w.string(target.name)
+        w.f(target.value)
+    }
+    w.matrix(s.v, 3)
+    w.matrix(s.j, 3)
+    w.matrix(s.seam, 3)
+    w.matrix(s.positions, 3)
+    w.matrix(s.joints, 3)
+    w.matrix(s.axes, 3)
+    w.f(s.delta)
+    w.byte(if s.floor { 1 } else { 0 })
+    w.array(s.locks)
+    w.f(s.face_blend)
+    if s.face_state is .Some(state) {
+        w.byte(1)
+        w.matrix(state, 1397)
+    } else {
+        w.byte(0)
+    }
+    w.f(s.scale)
+    if s.version == 15 { w.byte(if s.evaluate_pose { 1 } else { 0 }) }
+    w.byte(s.state_type)
+    let bytes = w.output()
+    let _ = read_body_state(bytes)?
+    bytes
+}
+
+// The mesh wrapper appends orientation, normals and LOD counts.
+pub fn read_face_state(data: [u8]) -> FaceState fails { StateError } {
+    let r = StateReader.new(data)?
+    if r.u()? != FACE_MAGIC { fail StateError.Damaged { label: "face header" } }
+    let version = r.u()?
+    if version != 2 && version != 3 { fail StateError.Damaged { label: "face version" } }
+    if r.string()? != FACE_MODEL || r.u()? != 22 { fail StateError.Damaged { label: "face model" } }
+    let patches: Vec<FacePatch> = []
+    let p: u64 = 0
+    while p < 22 {
+        let modes = FACE_COUNTS[p][0]
+        let n = FACE_COUNTS[p][1]
+        let scale = r.f(50.0)?
+        let center = r.matrix(3, 1, false, 1000.0)?
+        let quaternion = r.matrix(4, 1, false, 2.0)?
+        if !(scale > 0.01 && quaternion_unit(quaternion)) {
+            fail StateError.Damaged { label: "patch transformation" }
+        }
+        let weights = r.matrix(modes, 1, false, 1000.0)?
+        let offsets = r.matrix(3, n, true, 1000.0)?
+        patches.push(FacePatch { scale, center, quaternion, weights, offsets })
+        p += 1
+    }
+    let points = r.matrix(3, 30705, false, 1000.0)?
+    let markers = r.array(24049, 24049)?
+    let seen: Set<u32> = Set.new()
+    for marker in markers {
+        if !seen.insert(marker) { fail StateError.Damaged { label: "duplicate markers" } }
+    }
+    let factor = r.f(10.0)?
+    let symmetry = r.flag()?
+    let evaluate_body = if version == 3 { r.flag()? } else { true }
+    let orientation = r.byte()?
+    let count = r.u()?
+    if !(orientation < 2 && (count == 73823 || count == 0)) {
+        fail StateError.Damaged { label: "body normal count" }
+    }
+    let normals = r.vec(count.to_u64() * 3, 2.0)?
+    let lods = r.array(4, 60000)?
+    if !face_lods_valid(count, lods) { fail StateError.Damaged { label: "face LODs" } }
+    r.done()?
+    FaceState {
+        version,
+        patches,
+        points,
+        markers,
+        factor,
+        symmetry,
+        evaluate_body,
+        orientation,
+        normals,
+        lods,
+    }
+}
+
+pub fn write_face_state(s: FaceState) -> Vec<u8> fails { StateError } {
+    let w = StateWriter.new()
+    w.u(FACE_MAGIC)
+    w.u(s.version)
+    w.string(FACE_MODEL)
+    w.u(s.patches.len().to_u32())
+    for patch in s.patches {
+        w.f(patch.scale)
+        w.matrix(patch.center, 3)
+        w.matrix(patch.quaternion, 4)
+        w.matrix(patch.weights, patch.weights.len())
+        w.matrix(patch.offsets, 3)
+    }
+    w.matrix(s.points, 3)
+    w.array(s.markers)
+    w.f(s.factor)
+    w.byte(if s.symmetry { 1 } else { 0 })
+    if s.version == 3 { w.byte(if s.evaluate_body { 1 } else { 0 }) }
+    w.byte(s.orientation)
+    w.u((s.normals.len() / 3).to_u32())
+    w.floats(s.normals)
+    w.array(s.lods)
+    let bytes = w.output()
+    let _ = read_face_state(bytes)?
+    bytes
+}

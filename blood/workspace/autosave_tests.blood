@@ -1,0 +1,55 @@
+namespace humanoit.workspace
+
+test "rapid acknowledgements cannot starve a pending save" {
+    let next = schedule(100, .None, .None)
+    assert next.first == 100 && next.due == 3100
+    for second in 1..21 {
+        next = schedule(100 + second * 1000, .Some(next.first), .None)
+        assert next.due <= 20100
+    }
+    assert next.due == 20100
+    let state = State { valid: true, busy: false, same: true, now: 20100, first: 100 }
+    assert decide(state) == .Pack(true)
+    state.packed = true
+    state.current = false
+    assert decide(state) == .Superseded
+    state.sealed = true
+    assert decide(state) == .Commit
+    state.busy = true
+    assert decide(state) == .Retry(20600)
+    state.valid = false
+    assert decide(state) == .Cancel
+    state.valid = true
+    state.busy = false
+    state.same = false
+    assert decide(state) == .Cancel
+}
+
+test "cooldown follows actual completion but never crosses the original deadline" {
+    assert schedule(2000, .None, .Some(1250)).due == 11250
+    assert advance(Schedule { first: 21000, due: 24000 }, 21500).due == 31500
+    assert advance(Schedule { first: 2000, due: 14000 }, 21000).due == 22000
+    assert schedule(std.u64.MAX, .None, .None).due == std.u64.MAX
+    let reply = request("autosave", "{\"valid\":true,\"busy\":false,\"same\":true,\"now\":100,\"first\":1}") ?? ""
+    assert std.json.Cursor.new(reply).field("action")?.as_str()? == "pack"
+    assert request("schedule", "{}").is_none()
+}
+
+test "invalid preferences fall back and rollback respects concurrent edits" {
+    assert preference("units", std.json.Cursor.new("\"mm\"")) == .Some("\"mm\"")
+    assert preference("units", std.json.Cursor.new("\"yards\"")) == .Some("\"cm\"")
+    assert preference("textureSize", std.json.Cursor.new("\"512\"")) == .Some("2048")
+    assert preference("captureSize", std.json.Cursor.new("6144")) == .Some("6144")
+    assert preference("ruler", std.json.Cursor.new("false")) == .Some("false")
+    assert preference("ruler", std.json.Cursor.new("1")) == .Some("true")
+    let settings: Map<str, str> = Map.new()
+    settings.insert("A", "mine")
+    settings.insert("B", "theirs")
+    settings.insert("C", "mine")
+    rollback(mut settings, [
+        Change { name: "A", previous: .Some("old"), written: "mine" },
+        Change { name: "B", previous: .Some("old"), written: "mine" },
+        Change { name: "C", previous: .None, written: "mine" },
+    ])
+    assert settings.get("A")? == "old" && settings.get("B")? == "theirs" && !settings.contains("C")
+}

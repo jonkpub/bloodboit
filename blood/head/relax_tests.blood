@@ -1,0 +1,294 @@
+// Port of tests/head/relax.test.mjs synthetic fixture and edge cases.
+namespace humanoit.head
+
+priv fn relax_f32(v: f64) -> f64 {
+    v.to_f32().to_f64()
+}
+
+priv fn relax_close(a: f64, b: f64, eps: f64) -> bool {
+    (a - b).abs() <= eps
+}
+
+priv struct RelaxFixture {
+    anchor: Vec<f64>
+    positions: Vec<f64>
+    triangles: Vec<u32>
+    head: StrokeHead
+    center: u64
+}
+
+priv fn relax_fixture(size: u64, height: f64) -> RelaxFixture {
+    let n = size * size
+    let center = (n - 1) / 2
+    let anchor = Vec.filled<f64>(3 * n, 0.0)
+    let triangles: Vec<u32> = []
+    let step = 0.002
+    let mid = (size - 1).to_f64() / 2.0
+    for i in 0..n {
+        let x = i % size
+        let y = i / size
+        let k = 3 * i
+        anchor[k] = relax_f32(0.042 + step * (x.to_f64() - mid))
+        anchor[k + 1] = relax_f32(1.56 + step * (y.to_f64() - mid))
+        anchor[k + 2] = relax_f32(0.102 + if i == center { height } else { 0.0 })
+        if x != 0 && y != 0 {
+            triangles.push((i - size - 1).to_u32())
+            triangles.push((i - size).to_u32())
+            triangles.push(i.to_u32())
+            triangles.push((i - size - 1).to_u32())
+            triangles.push(i.to_u32())
+            triangles.push((i - 1).to_u32())
+        }
+    }
+    let positions = Vec.filled<f64>(3 * n, 0.0)
+    for i in 0..positions.len() {
+        positions[i] = anchor[i] * 1000.0
+    }
+    let detail = Vec.filled<u8>(n, 1)
+    let mirror_map = Vec.filled<u32>(n, 0)
+    for i in 0..n {
+        mirror_map[i] = i.to_u32()
+    }
+    let head = StrokeHead { detail, mirror: MirrorSource.Legacy(mirror_map) }
+    RelaxFixture { anchor, positions, triangles, head, center }
+}
+
+priv fn relax_make(
+    fx: RelaxFixture,
+    initial: Map<u64, Vec3>,
+    options: RelaxOptions,
+) -> RelaxStroke fails { Error } {
+    let pins = Set.new<u64>()
+    relax_stroke(
+        fx.positions.view_of(),
+        fx.anchor.view_of(),
+        fx.triangles.view_of(),
+        fx.head,
+        Mat3.identity(),
+        pins,
+        initial,
+        options,
+    )?
+}
+
+priv fn relax_result(move r: Option<RelaxResult>) -> RelaxResult {
+    match r {
+        .Some(v) => v,
+        .None => {
+            assert false
+            RelaxResult { offsets: Map.new<u64, Vec3>(), count: 0, peak_mm: 0.0 }
+        },
+    }
+}
+
+priv fn relax_maps_equal(a: Map<u64, Vec3>, b: Map<u64, Vec3>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let keys = a.keys_view()
+    for key in keys {
+        let av = a.lookup(key) ?? Vec3.new(123.0, 456.0, 789.0)
+        let bv = b.lookup(key) ?? Vec3.new(-123.0, -456.0, -789.0)
+        if av.x != bv.x || av.y != bv.y || av.z != bv.z {
+            return false
+        }
+    }
+    true
+}
+
+priv fn relax_creation_error(
+    fx: RelaxFixture,
+    initial: Map<u64, Vec3>,
+    options: RelaxOptions,
+) -> str {
+    let message = ""
+    let _ = try {
+        let _stroke = relax_make(fx, initial, options)?
+        false
+    } catch {
+        Error { message: m } => {
+            message = m
+            true
+        }
+    }
+    message
+}
+
+test "relax: a dab flattens peaks and valleys and leaves flat skin alone" {
+    let heights: [f64; 3] = [0.0, 0.0008, -0.0008]
+    for height in heights {
+        let fx = relax_fixture(15, height)
+        let before = fx.anchor.clone()
+        let initial = Map.new<u64, Vec3>()
+        let stroke = relax_make(fx, initial, RelaxOptions { radius: 8.0 })?
+        let result = stroke.dab(fx.center, 1)?
+        if height == 0.0 {
+            assert result is .None
+        } else if result is .Some(r) {
+            let center_offset = r.offsets.lookup(fx.center) ?? Vec3.zero()
+            assert center_offset.z.abs() < (height * 1000.0).abs()
+            if height > 0.0 {
+                assert relax_close(center_offset.z, -0.20311, 1e-9)
+                assert r.count == 41
+                assert relax_close(r.peak_mm, 0.20311, 1e-9)
+                let a = r.offsets.lookup(96) ?? Vec3.zero()
+                assert relax_close(a.x, -0.00071, 1e-9)
+                assert relax_close(a.y, -0.00071, 1e-9)
+                assert relax_close(a.z, 0.01067, 1e-9)
+                let b = r.offsets.lookup(65) ?? Vec3.zero()
+                assert relax_close(b.z, 0.00005, 1e-9)
+            }
+            assert r.count == r.offsets.len()
+            let keys = r.offsets.keys_view()
+            for id in keys {
+                let d = r.offsets.lookup(id) ?? Vec3.zero()
+                let distance = hypot3(
+                    before[3 * id] - before[3 * fx.center],
+                    before[3 * id + 1] - before[3 * fx.center + 1],
+                    before[3 * id + 2] - before[3 * fx.center + 2],
+                )
+                assert distance < 0.008
+                assert hypot3(d.x, d.y, d.z) <= r.peak_mm + 1e-9
+            }
+            assert fx.anchor.view_of() == before.view_of()
+        } else {
+            assert false
+        }
+    }
+}
+
+test "relax: holds settle, distinct dabs agree with batched passes, and snapshots do not drift" {
+    let fx = relax_fixture(15, 0.0008)
+    let stroke = relax_make(fx, Map.new<u64, Vec3>(), RelaxOptions {})?
+    let first = relax_result(stroke.dab(fx.center, 1)?)
+    let snapshot = first.offsets.clone()
+    assert first.count == 95
+    assert relax_close(first.peak_mm, 0.21623, 1e-9)
+    let first_center = first.offsets.lookup(fx.center) ?? Vec3.zero()
+    assert relax_close(first_center.z, -0.21623, 1e-9)
+    for _ in 0..6 {
+        let _ = stroke.dab(fx.center, 1)?
+    }
+    let eighth = relax_result(stroke.dab(fx.center, 1)?)
+    let batch_stroke = relax_make(fx, Map.new<u64, Vec3>(), RelaxOptions {})?
+    let batch = relax_result(batch_stroke.dab(fx.center, 8)?)
+    assert relax_maps_equal(eighth.offsets, batch.offsets)
+    assert eighth.count == 71
+    assert relax_close(eighth.peak_mm, 0.00605, 1e-9)
+    let eighth_center = eighth.offsets.lookup(fx.center) ?? Vec3.zero()
+    assert relax_close(eighth_center.z, -0.53149, 1e-9)
+    let last = relax_result(stroke.dab(fx.center, 32)?)
+    assert last.count == 71
+    assert relax_close(last.peak_mm, 0.00908, 1e-9)
+    let last_center = last.offsets.lookup(fx.center) ?? Vec3.zero()
+    assert relax_close(last_center.z, -0.54057, 1e-9)
+    assert stroke.dab(fx.center, 32)? is .None
+    let mirrored_stroke = relax_make(fx, Map.new<u64, Vec3>(), RelaxOptions { mirror: true })?
+    let mirrored = relax_result(mirrored_stroke.dab(fx.center, 32)?)
+    assert relax_maps_equal(mirrored.offsets, last.offsets)
+    assert relax_maps_equal(first.offsets, snapshot)
+    assert last_center.z.abs() > first_center.z.abs()
+}
+
+test "relax: restore mode releases smoothed offsets and empty restores do nothing" {
+    let fx = relax_fixture(15, 0.0008)
+    let stroke = relax_make(fx, Map.new<u64, Vec3>(), RelaxOptions {})?
+    let first = relax_result(stroke.dab(fx.center, 1)?)
+    let restore = relax_make(fx, first.offsets, RelaxOptions { radius: 40.0, strength: 100.0, mode: "Restore" })?
+    let released = relax_result(restore.dab(fx.center, 32)?)
+    assert released.count == 95
+    assert released.offsets.len() == 0
+    let empty = relax_make(fx, Map.new<u64, Vec3>(), RelaxOptions { radius: 40.0, strength: 100.0, mode: "Restore" })?
+    assert empty.dab(fx.center, 1)? is .None
+}
+
+test "relax: pins and detail flags protect vertices from dabs" {
+    let fx = relax_fixture(15, 0.0008)
+    let pins = Set.new<u64>()
+    pins.insert(fx.center)
+    let stroke = relax_stroke(
+        fx.positions.view_of(),
+        fx.anchor.view_of(),
+        fx.triangles.view_of(),
+        fx.head,
+        Mat3.identity(),
+        pins,
+        Map.new<u64, Vec3>(),
+        RelaxOptions {},
+    )?
+    assert !stroke.can_dab(fx.center)
+    assert stroke.dab(fx.center, 1)? is .None
+    let fx2 = relax_fixture(15, 0.0008)
+    fx2.head.detail[fx2.center] = 0
+    let stroke2 = relax_make(fx2, Map.new<u64, Vec3>(), RelaxOptions {})?
+    assert !stroke2.can_dab(fx2.center)
+    assert stroke2.dab(fx2.center, 1)? is .None
+    let fx3 = relax_fixture(15, 0.0008)
+    let pins3 = Set.new<u64>()
+    pins3.insert(fx3.center + 1)
+    let stroke3 = relax_stroke(
+        fx3.positions.view_of(),
+        fx3.anchor.view_of(),
+        fx3.triangles.view_of(),
+        fx3.head,
+        Mat3.identity(),
+        pins3,
+        Map.new<u64, Vec3>(),
+        RelaxOptions { radius: 8.0 },
+    )?
+    let dabbed = relax_result(stroke3.dab(fx3.center, 1)?)
+    assert dabbed.offsets.lookup(fx3.center + 1) is .None
+}
+
+test "relax: invalid brushes, projections and pass counts fail with JS messages" {
+    let fx = relax_fixture(15, 0.0008)
+    assert relax_creation_error(fx, Map.new<u64, Vec3>(), RelaxOptions { radius: 1.0 }) == "Invalid smoothing brush."
+    assert relax_creation_error(fx, Map.new<u64, Vec3>(), RelaxOptions { radius: 41.0 }) == "Invalid smoothing brush."
+    assert relax_creation_error(fx, Map.new<u64, Vec3>(), RelaxOptions { strength: 0.0 }) == "Invalid smoothing brush."
+    assert relax_creation_error(fx, Map.new<u64, Vec3>(), RelaxOptions { strength: std.f64.NAN }) == "Invalid smoothing brush."
+    assert relax_creation_error(fx, Map.new<u64, Vec3>(), RelaxOptions { mode: "Paint" }) == "Invalid smoothing brush."
+    assert relax_creation_error(fx, Map.new(), RelaxOptions { radius: 2.0, strength: 1.0 }) == ""
+    assert relax_creation_error(fx, Map.new(), RelaxOptions { radius: 40.0, strength: 100.0 }) == ""
+    let zero = Mat3 { elements: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0] }
+    let message = ""
+    let pins = Set.new<u64>()
+    let _ = try {
+        let _s = relax_stroke(
+            fx.positions.view_of(),
+            fx.anchor.view_of(),
+            fx.triangles.view_of(),
+            fx.head,
+            zero,
+            pins,
+            Map.new<u64, Vec3>(),
+            RelaxOptions {},
+        )?
+        false
+    } catch {
+        Error { message: m } => {
+            message = m
+            true
+        }
+    }
+    assert message == "Cannot smooth this head projection."
+    let stroke = relax_make(fx, Map.new<u64, Vec3>(), RelaxOptions {})?
+    let bad_message = ""
+    let bad: Option<RelaxResult> = stroke.dab(fx.center, 33) catch {
+        Error { message: m } => {
+            bad_message = m
+            .None
+        }
+    }
+    assert bad_message == "Invalid smoothing pass count."
+    assert bad is .None
+    let stroke2 = relax_make(fx, Map.new<u64, Vec3>(), RelaxOptions {})?
+    let bad_message2 = ""
+    let bad2: Option<RelaxResult> = stroke2.dab(fx.center, 0) catch {
+        Error { message: m } => {
+            bad_message2 = m
+            .None
+        }
+    }
+    assert bad_message2 == "Invalid smoothing pass count."
+    assert bad2 is .None
+}

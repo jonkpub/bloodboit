@@ -1,0 +1,500 @@
+// Port of src/dna/format.js tests
+namespace humanoit.dna
+
+priv fn bytes_of(data: [u8]) -> Vec<u8> {
+    data.to_vec()
+}
+
+priv fn sample_layers() -> Vec<(str, u32, Vec<u8>)> {
+    let entries: Vec<(str, u32, Vec<u8>)> = []
+    entries.push(("desc", 0x10001, bytes_of([0x01, 0x02])))
+    entries.push(("defn", 0x10001, bytes_of([0x03])))
+    entries.push(("bhvr", 0x10001, bytes_of([0x04, 0x05, 0x06])))
+    entries.push(("geom", 0x10001, bytes_of([0x07])))
+    entries
+}
+
+priv fn build_dna(entries: [(str, u32, Vec<u8>)]) -> Vec<u8> fails { DnaError } {
+    let total: u64 = 11 + 16 * entries.len()
+    for entry in entries {
+        total += entry.2.len()
+    }
+    let w = Writer.new(total)
+    w.raw(std.bytes.of_str("DNA"))?
+    w.u16(2)?
+    w.u16(5)?
+    w.u32(entries.len().to_u32())?
+    let offset: u64 = 11 + 16 * entries.len()
+    for entry in entries {
+        w.raw(std.bytes.of_str(entry.0))?
+        w.u32(entry.1)?
+        w.u32(offset.to_u32())?
+        w.u32(entry.2.len().to_u32())?
+        offset += entry.2.len()
+    }
+    for entry in entries {
+        w.raw(entry.2)?
+    }
+    w.result()
+}
+
+priv fn sample_dna() -> Vec<u8> fails { DnaError } {
+    build_dna(sample_layers())?
+}
+
+priv fn sample_descriptor(lods: u16) -> Vec<u8> fails { DnaError } {
+    let w = Writer.new()
+    w.text("Body")?
+    w.raw([1, 2, 3, 4, 5, 6])?
+    w.u32(2)?
+    w.text("k1")?
+    w.text("v1")?
+    w.text("k2")?
+    w.text("v2")?
+    w.u16(0)?
+    w.u16(0)?
+    w.u16(0)?
+    w.u16(2)?
+    w.u16(4)?
+    w.u16(lods)?
+    w.u16(0)?
+    w.text("medium")?
+    w.text("MetaHuman")?
+    w.result()
+}
+
+test "format: file bytes validation and byte equality" {
+    assert FILE_LIMIT == 32 * 1024 * 1024
+    assert equal_bytes(bytes_of([1, 2, 3]), bytes_of([1, 2, 3]))
+    assert !equal_bytes(bytes_of([1, 2]), bytes_of([1, 2, 3]))
+    assert !equal_bytes(bytes_of([1, 2, 3]), bytes_of([1, 2, 4]))
+    let copy = file_bytes(bytes_of([9, 8, 7]))?
+    assert equal_bytes(copy, bytes_of([9, 8, 7]))
+    let empty = try {
+        let _x = file_bytes(bytes_of([]))?
+        "ok"
+    } catch { DnaError { message } => message }
+    assert empty == "Body DNA · Choose a body DNA file under 32 MB."
+    let huge = Vec.filled<u8>(FILE_LIMIT + 1, 0)
+    let too_big = try {
+        let _x = file_bytes(huge)?
+        "ok"
+    } catch { DnaError { message } => message }
+    assert too_big == "Body DNA · Choose a body DNA file under 32 MB."
+    let edge = Vec.filled<u8>(FILE_LIMIT, 0)
+    assert file_bytes(edge)?.len() == FILE_LIMIT
+}
+
+test "format: reader big endian primitives and text" {
+    let w = Writer.new(4)
+    w.u16(0x1234)?
+    w.u32(0x89abcdef)?
+    w.float(0.5)?
+    w.float(-1000.25)?
+    w.text("hé")?
+    let bytes = w.result()
+    assert bytes.len() == 2 + 4 + 4 + 4 + 4 + 3
+    assert bytes[0] == 0x12 && bytes[1] == 0x34
+    let r = Reader.new(bytes)
+    assert r.u16()? == 0x1234
+    assert r.u32()? == 0x89abcdef
+    assert r.float()? == 0.5
+    assert r.float()? == -1000.25
+    assert r.text()? == "hé"
+    r.done()?
+    let bad = Reader.new(bytes)
+    let message = try {
+        let _v = bad.u16()?
+        let _l = bad.u32()?
+        let _f = bad.float(10000.0)?
+        let _g = bad.float(100.0)?
+        let _t = bad.text()?
+        "ok"
+    } catch { DnaError { message } => message }
+    assert message == "Body DNA · Invalid coordinate, weight or rotation."
+}
+
+test "format: reader truncation, text limits and invalid utf8" {
+    let short16 = Reader.new(bytes_of([0x12]))
+    let m16 = try {
+        let _x = short16.u16()?
+        "ok"
+    } catch { DnaError { message } => message }
+    assert m16 == "Body DNA · Missing 16-bit value."
+    let short32 = Reader.new(bytes_of([0, 0, 1]))
+    let m32 = try {
+        let _x = short32.u32()?
+        "ok"
+    } catch { DnaError { message } => message }
+    assert m32 == "Body DNA · Missing 32-bit value."
+    let shortf = Reader.new(bytes_of([0, 0, 1]))
+    let mf = try {
+        let _x = shortf.float()?
+        "ok"
+    } catch { DnaError { message } => message }
+    assert mf == "Body DNA · Missing float."
+    let truncated = Reader.new(bytes_of([0, 0, 0, 5, 1, 2]))
+    let mt = try {
+        let _x = truncated.take(7)?
+        "ok"
+    } catch { DnaError { message } => message }
+    assert mt == "Body DNA · Truncated or damaged file."
+    let w = Writer.new()
+    w.text("0123456789")?
+    let long_text = Reader.new(w.result())
+    let ml = try {
+        let _x = long_text.text(5)?
+        "ok"
+    } catch { DnaError { message } => message }
+    assert ml == "Body DNA · Text entry exceeds the safety limit."
+    let ok = Reader.new(w.result())
+    assert ok.text(10)? == "0123456789"
+    ok.done()?
+    let uw = Writer.new()
+    uw.u32(1)?
+    uw.raw(bytes_of([0xff]))?
+    let invalid = Reader.new(uw.result())
+    let mu = try {
+        let _x = invalid.text()?
+        "ok"
+    } catch { DnaError { message } => message }
+    assert mu == "Body DNA · Invalid UTF-8 text."
+    let nan = Reader.new(bytes_of([0x7f, 0xc0, 0x00, 0x00]))
+    let mn = try {
+        let _x = nan.float()?
+        "ok"
+    } catch { DnaError { message } => message }
+    assert mn == "Body DNA · Invalid coordinate, weight or rotation."
+    let extra = Reader.new(bytes_of([1]))
+    extra.take(1)?
+    let me = try {
+        let r2 = Reader.new(bytes_of([1, 2]))
+        let _x = r2.take(1)?
+        r2.done()?
+        "ok"
+    } catch { DnaError { message } => message }
+    assert me == "Body DNA · Unexpected bytes at end of layer."
+}
+
+test "format: reader xyz layout and expect" {
+    let w = Writer.new()
+    w.xyz([0.0, 1.0, 2.0, 3.0, 4.0, 5.0])?
+    let bytes = w.result()
+    assert bytes.len() == 12 * 2 + 12
+    let r = Reader.new(bytes)
+    let values = r.xyz(2)?
+    assert values.len() == 6
+    assert values[0] == 0.0 && values[1] == 1.0
+    assert values[2] == 2.0 && values[3] == 3.0
+    assert values[4] == 4.0 && values[5] == 5.0
+    r.done()?
+    let bad = Reader.new(bytes)
+    let msg = try {
+        let _x = bad.expect(3, "XYZ coordinate")?
+        "ok"
+    } catch { DnaError { message } => message }
+    assert msg == "Body DNA · Wrong XYZ coordinate count."
+    let bad2 = Reader.new(bytes_of([0, 0, 0, 1]))
+    let msg2 = try {
+        let _x = bad2.expect(2)?
+        "ok"
+    } catch { DnaError { message } => message }
+    assert msg2 == "Body DNA · Wrong vector count."
+}
+
+test "format: writer grows, patches and encodes indexed xyz" {
+    let w = Writer.new(2)
+    w.raw(bytes_of([1, 2, 3, 4, 5]))?
+    assert w.p == 5
+    let bytes = w.result()
+    assert equal_bytes(bytes, bytes_of([1, 2, 3, 4, 5]))
+    let w2 = Writer.new()
+    w2.u32(0x11223344)?
+    w2.u32(0)?
+    w2.put_u32(4, 0xaabbccdd)?
+    w2.put_u16(2, 0x5566)?
+    let patched = w2.result()
+    assert equal_bytes(patched, bytes_of([0x11, 0x22, 0x55, 0x66, 0xaa, 0xbb, 0xcc, 0xdd]))
+    let msg = try {
+        let w3 = Writer.new(4)
+        w3.p = FILE_LIMIT
+        w3.grow(1)?
+        "ok"
+    } catch { DnaError { message } => message }
+    assert msg == "Body DNA · Result too large."
+    let w4 = Writer.new()
+    w4.xyz_ids([10.0, 20.0, 30.0, 40.0, 50.0, 60.0], [1])?
+    let r = Reader.new(w4.result())
+    let out = r.xyz(1)?
+    assert out[0] == 40.0 && out[1] == 50.0 && out[2] == 60.0
+    r.done()?
+    let xtra = try {
+        let w5 = Writer.new(2)
+        w5.put_u32(0, 1)?
+        "ok"
+    } catch { DnaError { message } => message }
+    assert xtra == "Body DNA · Truncated or damaged file."
+}
+
+test "format: directory parses layers and order" {
+    let bytes = sample_dna()?
+    let dir = directory(bytes)?
+    assert dir.version == "2.5"
+    assert dir.layers.len() == 4
+    assert dir.layers[0].key == "desc" && dir.layers[0].revision == 0x10001
+    assert equal_bytes(dir.layers[0].payload, bytes_of([1, 2]))
+    assert equal_bytes(dir.layers[2].payload, bytes_of([4, 5, 6]))
+    let geom_index = match dir.layer_index("geom") { .Some(value) => value, .None => 99 }
+    assert geom_index == 3
+    assert dir.layer_index("nope").is_none()
+}
+
+test "format: directory rejects damaged headers and section spans" {
+    let m_magic = try {
+        let bad = sample_dna()?
+        bad[0] = 'X'
+        let _d = directory(bad)?
+        "ok"
+    } catch { DnaError { message } => message }
+    assert m_magic == "Body DNA · This is not an Epic DNA file."
+    let m_version = try {
+        let bad = sample_dna()?
+        bad[4] = 2
+        bad[6] = 6
+        let _d = directory(bad)?
+        "ok"
+    } catch { DnaError { message } => message }
+    assert m_version == "Body DNA · Expected MetaHuman body DNA 2.5. Received 2.6."
+    let m_short = try {
+        let _d = directory(bytes_of([1, 2]))?
+        "ok"
+    } catch { DnaError { message } => message }
+    assert m_short == "Body DNA · Truncated or damaged file."
+    let m_count = try {
+        let bad = sample_dna()?
+        bad.put_u32_be(7, 3)
+        let _d = directory(bad)?
+        "ok"
+    } catch { DnaError { message } => message }
+    assert m_count == "Body DNA · Invalid section count."
+    let m_key = try {
+        let bad = sample_dna()?
+        bad[11] = 'D'
+        let _d = directory(bad)?
+        "ok"
+    } catch { DnaError { message } => message }
+    assert m_key == "Body DNA · Repeated or invalid section."
+    let m_repeat = try {
+        let layers = sample_layers()
+        layers[1] = ("desc", 0x10001, bytes_of([3]))
+        let _d = directory(build_dna(layers)?)?
+        "ok"
+    } catch { DnaError { message } => message }
+    assert m_repeat == "Body DNA · Repeated or invalid section."
+    let m_offset = try {
+        let bad = sample_dna()?
+        bad.put_u32_be(19, 0)
+        let _d = directory(bad)?
+        "ok"
+    } catch { DnaError { message } => message }
+    assert m_offset == "Body DNA · Invalid section offset."
+    let m_size = try {
+        let bad = sample_dna()?
+        bad.put_u32_be(23, 999)
+        let _d = directory(bad)?
+        "ok"
+    } catch { DnaError { message } => message }
+    assert m_size == "Body DNA · Invalid section offset."
+    let m_overlap = try {
+        let layers: Vec<(str, u32, Vec<u8>)> = []
+        layers.push(("desc", 0x10001, Vec.filled<u8>(10, 1)))
+        layers.push(("defn", 0x10001, Vec.filled<u8>(10, 2)))
+        layers.push(("bhvr", 0x10001, Vec.filled<u8>(10, 3)))
+        layers.push(("geom", 0x10001, Vec.filled<u8>(10, 4)))
+        let bad = build_dna(layers)?
+        bad.put_u32_be(23, 15)
+        let _d = directory(bad)?
+        "ok"
+    } catch { DnaError { message } => message }
+    assert m_overlap == "Body DNA · Overlapping sections."
+    let m_missing = try {
+        let layers: Vec<(str, u32, Vec<u8>)> = []
+        layers.push(("desc", 0x10001, bytes_of([1])))
+        layers.push(("defn", 0x10001, bytes_of([1])))
+        layers.push(("bhvr", 0x10001, bytes_of([1])))
+        layers.push(("mlbh", 0x10001, bytes_of([1])))
+        let _d = directory(build_dna(layers)?)?
+        "ok"
+    } catch { DnaError { message } => message }
+    assert m_missing == "Body DNA · Missing or incompatible geom layer."
+    let m_rev = try {
+        let layers = sample_layers()
+        layers[2] = ("bhvr", 0x10000, bytes_of([4]))
+        let _d = directory(build_dna(layers)?)?
+        "ok"
+    } catch { DnaError { message } => message }
+    assert m_rev == "Body DNA · Missing or incompatible bhvr layer."
+}
+
+test "format: assemble matches directory and preserves order" {
+    let parts: [(str, u32)] = [
+        ("desc", 0x10001),
+        ("defn", 0x10001),
+        ("bhvr", 0x10001),
+        ("geom", 0x10001)
+    ]
+    let values: [(str, Vec<u8>)] = [
+        ("desc", bytes_of([1, 2])),
+        ("defn", bytes_of([3])),
+        ("bhvr", bytes_of([4, 5, 6])),
+        ("geom", bytes_of([7]))
+    ]
+    let bytes = assemble(parts, values)?
+    assert equal_bytes(bytes, sample_dna()?)
+    let dir = directory(bytes)?
+    assert dir.layers.len() == 4
+    assert dir.layers[1].key == "defn"
+    let rev_parts: [(str, u32)] = [("geom", 7), ("geom", 8)]
+    let rev_values: [(str, Vec<u8>)] = [("geom", bytes_of([9]))]
+    let custom = assemble(rev_parts, rev_values)?
+    let r = Reader.new(custom)
+    assert r.take(3)? == bytes_of([68, 78, 65])
+    assert r.u16()? == 2 && r.u16()? == 5
+    assert r.u32()? == 2
+    assert r.take(4)? == bytes_of([103, 101, 111, 109])
+    assert r.u32()? == 7
+    let missing = try {
+        let empty_values: [(str, Vec<u8>)] = []
+        let _x = assemble(parts, empty_values)?
+        "ok"
+    } catch { DnaError { message } => message }
+    assert missing == "Body DNA · Missing assembly part."
+}
+
+test "format: descriptor parses fields and metadata order" {
+    let raw = sample_descriptor(4)?
+    let d = descriptor(raw)?
+    assert d.name == "Body"
+    assert equal_bytes(d.identity, bytes_of([1, 2, 3, 4, 5, 6]))
+    assert d.meta.len() == 2
+    assert d.meta[0].0 == "k1" && d.meta[0].1 == "v1"
+    assert d.meta[1].0 == "k2" && d.meta[1].1 == "v2"
+    match d.meta_get("k1") { .Some(value) => assert value == "v1", .None => assert false }
+    assert d.meta_get("missing").is_none()
+    assert d.units.0 == 0 && d.units.1 == 0
+    assert d.axes.0 == 0 && d.axes.1 == 2 && d.axes.2 == 4
+    assert d.lods == 4 && d.first == 0
+    assert d.complexity == "medium" && d.database == "MetaHuman"
+    assert d.settings.len() > 0
+    let d8 = descriptor(sample_descriptor(8)?, 8)?
+    assert d8.lods == 8
+    let m8 = try {
+        let _d = descriptor(sample_descriptor(8)?)?
+        "ok"
+    } catch { DnaError { message } => message }
+    assert m8 == "Body DNA · This editor needs four body LODs including LOD 0."
+    let m4 = try {
+        let _d = descriptor(sample_descriptor(4)?, 8)?
+        "ok"
+    } catch { DnaError { message } => message }
+    assert m4 == "Body DNA · Expected all eight face LODs."
+}
+
+test "format: descriptor rejects malformed metadata and headers" {
+    let duplicate = try {
+        let w = Writer.new()
+        w.text("N")?
+        w.raw(bytes_of([1, 2, 3, 4, 5, 6]))?
+        w.u32(2)?
+        w.text("a")?
+        w.text("1")?
+        w.text("a")?
+        w.text("2")?
+        w.u16(0)?; w.u16(0)?
+        w.u16(0)?; w.u16(2)?; w.u16(4)?
+        w.u16(4)?; w.u16(0)?
+        w.text("c")?; w.text("d")?
+        let _d = descriptor(w.result())?
+        "ok"
+    } catch { DnaError { message } => message }
+    assert duplicate == "Body DNA · Repeated metadata field."
+    let units = try {
+        let w = Writer.new()
+        w.text("N")?
+        w.raw(bytes_of([1, 2, 3, 4, 5, 6]))?
+        w.u32(0)?
+        w.u16(1)?; w.u16(0)?
+        w.u16(0)?; w.u16(2)?; w.u16(4)?
+        w.u16(4)?; w.u16(0)?
+        w.text("c")?; w.text("d")?
+        let _d = descriptor(w.result())?
+        "ok"
+    } catch { DnaError { message } => message }
+    assert units == "Body DNA · Expected centimetres, degrees and Y-up coordinates."
+    let first = try {
+        let w = Writer.new()
+        w.text("N")?
+        w.raw(bytes_of([1, 2, 3, 4, 5, 6]))?
+        w.u32(0)?
+        w.u16(0)?; w.u16(0)?
+        w.u16(0)?; w.u16(2)?; w.u16(4)?
+        w.u16(4)?; w.u16(1)?
+        w.text("c")?; w.text("d")?
+        let _d = descriptor(w.result())?
+        "ok"
+    } catch { DnaError { message } => message }
+    assert first == "Body DNA · This editor needs four body LODs including LOD 0."
+    let many = try {
+        let w = Writer.new()
+        w.text("N")?
+        w.raw(bytes_of([1, 2, 3, 4, 5, 6]))?
+        w.u32(257)?
+        let _d = descriptor(w.result())?
+        "ok"
+    } catch { DnaError { message } => message }
+    assert many == "Body DNA · Too many descriptor fields."
+    let name_limit = try {
+        let long = ""
+        for _ in 0..4097 {
+            long.push("a")
+        }
+        let w = Writer.new()
+        w.text(long)?
+        let _d = descriptor(w.result())?
+        "ok"
+    } catch { DnaError { message } => message }
+    assert name_limit == "Body DNA · Text entry exceeds the safety limit."
+    let clipped = try {
+        let w = Writer.new()
+        w.text("N")?
+        w.raw(bytes_of([1, 2, 3, 4, 5, 6]))?
+        w.u32(0)?; w.u16(0)?; w.u16(0)?; w.u16(0)?; w.u16(2)?; w.u16(4)?; w.u16(4)?; w.u16(0)?; w.text("c")?; w.text("d")?
+        let _d = descriptor(w.result())?
+        "ok"
+    } catch { DnaError { message } => message }
+    assert clipped == "ok"
+}
+
+test "format: write descriptor replaces name and metadata and preserves settings" {
+    let source = sample_descriptor(8)?
+    let before = descriptor(source, 8)?
+    let metadata: [(str, str)] = [("z", "last"), ("a", "first"), ("z2", "x")]
+    let updated = write_descriptor(source, "New Name", metadata, 8)?
+    let after = descriptor(updated, 8)?
+    assert after.name == "New Name"
+    assert equal_bytes(after.identity, before.identity)
+    assert after.meta.len() == 3
+    assert after.meta[0].0 == "z" && after.meta[0].1 == "last"
+    assert after.meta[1].0 == "a" && after.meta[1].1 == "first"
+    assert after.meta[2].0 == "z2" && after.meta[2].1 == "x"
+    assert equal_bytes(after.settings, before.settings)
+    assert after.complexity == before.complexity && after.database == before.database
+    let empty_meta: [(str, str)] = []
+    let bare = descriptor(write_descriptor(source, "Bare", empty_meta, 8)?, 8)?
+    assert bare.meta.len() == 0
+    let bad_expected = try {
+        let _x = write_descriptor(sample_descriptor(4)?, "X", empty_meta, 8)?
+        "ok"
+    } catch { DnaError { message } => message }
+    assert bad_expected == "Body DNA · Expected all eight face LODs."
+}

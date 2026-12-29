@@ -1,0 +1,169 @@
+// Port of src/dynamics/support-plane.js
+namespace humanoit.dynamics
+
+@derive(Copy, Eq)
+pub enum SupportMode {
+    Floor,
+    Level,
+    Wall,
+    Tangent,
+}
+
+pub struct SupportTool {
+    pub point: (f64, f64, f64)
+    pub inward: (f64, f64, f64)
+    pub mode: SupportMode
+    pub offset: f64
+    pub radius: f64
+}
+
+
+@derive(Copy)
+pub struct SupportDisc {
+    pub center: (f64, f64, f64)
+    pub axis: (f64, f64, f64)
+    pub radius: f64
+}
+
+pub struct SupportField {
+    pub points: Vec<u32>
+    pub refine: bool
+    pub limit: f64
+    compliance: Vec<f64>,
+    center: (f64, f64, f64),
+    axis: (f64, f64, f64),
+    radius: f64,
+}
+
+priv fn smooth_unit(x: f64) -> f64 {
+    let c = if x < 0.0 { 0.0 } else if x > 1.0 { 1.0 } else { x }
+    c * c * (3.0 - 2.0 * c)
+}
+
+priv fn sign(v: f64) -> f64 {
+    if v > 0.0 { 1.0 } else if v < 0.0 { -1.0 } else { 0.0 }
+}
+
+/// The pick is a point in posed model space, not a vertex to follow.
+/// Reuse exactly the same disc for the guide and for offline samples.
+pub fn support_disc(tool: SupportTool) -> SupportDisc {
+    let center = tool.point
+    let (ix, iy, iz) = tool.inward
+    let len2 = ix * ix + iy * iy + iz * iz
+    let len = if len2 > 0.0 { len2.sqrt() } else { 1.0 }
+    let axis = (ix / len, iy / len, iz / len)
+    if tool.mode is .Floor | .Level {
+        axis = (0.0, 1.0, 0.0)
+    }
+    if tool.mode is .Wall {
+        if axis.0.abs() > axis.2.abs() {
+            axis = (sign(axis.0), 0.0, 0.0)
+        } else {
+            axis = (0.0, 0.0, if axis.2 > 0.0 { 1.0 } else { -1.0 })
+        }
+    }
+    if tool.mode is .Floor {
+        center = (center.0, 0.0, center.2)
+    } else {
+        let scale = tool.offset * 0.001
+        center = (
+            center.0 + axis.0 * scale,
+            center.1 + axis.1 * scale,
+            center.2 + axis.2 * scale,
+        )
+    }
+    SupportDisc { center, axis, radius: tool.radius * 0.001 }
+}
+
+/// A broad, one-sided load, evaluated after the smaller pressure tools.
+/// Do not move joints or turn a deep crossing into a flattened limb.
+pub fn support_field(
+    positions: [f64],
+    compliance: [f64],
+    tool: SupportTool
+) -> Option<SupportField> {
+    let disc = support_disc(tool)
+    let (cx, cy, cz) = disc.center
+    let (ax, ay, az) = disc.axis
+    let limit: f64 = 0.008
+    let reach0 = disc.radius + 0.032
+    let reach = reach0 * reach0
+    let points: Vec<u32> = Vec.new()
+    let i: u64 = 0
+    let k: u64 = 0
+    while k < positions.len() {
+        let dx = positions[k] - cx
+        let dy = positions[k + 1] - cy
+        let dz = positions[k + 2] - cz
+        let dist2 = dx * dx + dy * dy + dz * dz
+        if dist2 <= reach && i < compliance.len() && compliance[i] > 0.0 {
+            points.push(i.to_u32())
+        }
+        i += 1
+        k += 3
+    }
+    if points.len() == 0 {
+        return .None
+    }
+    let stored: Vec<f64> = Vec.new()
+    let n = compliance.len()
+    let q: u64 = 0
+    while q < n {
+        stored.push(compliance[q])
+        q += 1
+    }
+    .Some(SupportField {
+        points,
+        refine: false,
+        limit,
+        compliance: stored,
+        center: disc.center,
+        axis: disc.axis,
+        radius: disc.radius,
+    })
+}
+
+pub fn SupportField.coordinate(f: SupportField, i: u64) -> f64 {
+    if i < f.compliance.len() { f.compliance[i] } else { 0.0 }
+}
+
+pub fn SupportField.apply(
+    f: SupportField,
+    mut p: [f64],
+    k: u64,
+    compliance: f64,
+    _weight: f64,
+    normals: [f64]
+) -> f64 {
+    let (cx, cy, cz) = f.center
+    let (ax, ay, az) = f.axis
+    let dx = p[k] - cx
+    let dy = p[k + 1] - cy
+    let dz = p[k + 2] - cz
+    let depth = -(dx * ax + dy * ay + dz * az)
+    if depth <= 0.0 || depth >= 0.032 {
+        return 0.0
+    }
+    let rx = dx + ax * depth
+    let ry = dy + ay * depth
+    let rz = dz + az * depth
+    let r = (rx * rx + ry * ry + rz * rz).sqrt() / f.radius
+    if r >= 1.0 {
+        return 0.0
+    }
+    let facing = -(normals[k] * ax + normals[k + 1] * ay + normals[k + 2] * az)
+    let w = smooth_unit(facing * 2.0)
+        * smooth_unit((1.0 - r) * 4.0)
+        * smooth_unit((0.032 - depth) / 0.020)
+    let product = f.limit * compliance
+    let cap = if depth < product { depth } else { product }
+    let amount = if cap < f.limit { cap } else { f.limit }
+    let d = w * amount
+    if d == 0.0 || d != d {
+        return 0.0
+    }
+    p[k] += ax * d
+    p[k + 1] += ay * d
+    p[k + 2] += az * d
+    d / f.limit
+}

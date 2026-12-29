@@ -1,0 +1,222 @@
+// Tests for mcp/discovery.mjs validation, routing and timeout state.
+namespace humanoit.mcp
+
+priv fn sample_tool(name: str, schema_text: str, description: str) -> CatalogTool {
+    let schema = json_value_parse(schema_text) ?? std.json.Value.Null
+    CatalogTool {
+        name: name.clone(),
+        description: description.clone(),
+        input_schema: schema.clone(),
+        output_schema: schema,
+        read_only: false,
+        destructive: false,
+        open_world: false,
+    }
+}
+
+priv fn sample_catalog(tools: Vec<CatalogTool>, guides: Vec<(str, str)>, hair: str) -> std.json.Value {
+    let list = std.buf.new<std.json.Value>()
+    for i in 0..tools.len() {
+        list.push(catalog_tool_to_json(tools[i].clone()))
+    }
+    let guide_entries = Vec.new<(str, std.json.Value)>()
+    for (name, text) in guides {
+        guide_entries.push((name.clone(), std.json.Value.Str(text.clone())))
+    }
+    let out = Vec.new<(str, std.json.Value)>()
+    out.push(("version", std.json.Value.from_u64(1)))
+    out.push(("tools", std.json.Value.List(list)))
+    out.push(("guides", json_object_from(guide_entries)))
+    out.push(("hairBrief", std.json.Value.Str(hair.clone())))
+    json_object_from(out)
+}
+
+priv fn default_fallback() -> Vec<CatalogTool> {
+    let fallback = Vec.new<CatalogTool>()
+    fallback.push(sample_tool("humanoit_inspect", r#"{"type":"object"}"#, "Inspect editor"))
+    fallback
+}
+
+test "catalog validation rejects untrusted shapes and reserved names" {
+    let fallback = default_fallback()
+    let tools = Vec.new<CatalogTool>()
+    tools.push(sample_tool("humanoit_inspect", r#"{"type":"object"}"#, "Inspect editor"))
+    let valid = sample_catalog(tools, [("wizard", "Current editor instructions")], "Current prompt")
+    assert catalog_parse(valid) is .Some(_)
+
+    for bad_name in ["humanoit_pair", "humanoit_editor_catalog", "constructor", "../file", "humanoit_", "Humanoit_bad"] {
+        let bad_tools = Vec.new<CatalogTool>()
+        bad_tools.push(sample_tool(bad_name, r#"{"type":"object"}"#, "x"))
+        assert catalog_parse(sample_catalog(bad_tools, Vec.new<(str, str)>(), "hair")) is .None
+    }
+    let not_object = Vec.new<CatalogTool>()
+    not_object.push(sample_tool("humanoit_x", r#"{"type":"array"}"#, "x"))
+    assert catalog_parse(sample_catalog(not_object, Vec.new<(str, str)>(), "hair")) is .None
+    let missing_type = Vec.new<CatalogTool>()
+    missing_type.push(sample_tool("humanoit_x", r#"{"properties":{}}"#, "x"))
+    assert catalog_parse(sample_catalog(missing_type, Vec.new<(str, str)>(), "hair")) is .None
+
+    assert catalog_parse(sample_catalog(Vec.new<CatalogTool>(), Vec.new<(str, str)>(), "hair")) is .None
+    let many = Vec.new<CatalogTool>()
+    for i in 0..513 {
+        many.push(sample_tool("humanoit_t$i", r#"{"type":"object"}"#, "x"))
+    }
+    assert catalog_parse(sample_catalog(many, Vec.new<(str, str)>(), "hair")) is .None
+
+    let guides_bad_key = sample_catalog(tools, [("Bad", "text")], "hair")
+    assert catalog_parse(guides_bad_key) is .None
+    let guides_empty_text = sample_catalog(tools, [("guide", "")], "hair")
+    assert catalog_parse(guides_empty_text) is .None
+    let huge = "a"
+    huge.push("x".repeat(512 * 1024))
+    let guides_huge = sample_catalog(tools, [("guide", huge)], "hair")
+    assert catalog_parse(guides_huge) is .None
+    let hair_empty = sample_catalog(tools, [("guide", "ok")], "")
+    assert catalog_parse(hair_empty) is .None
+    let long_desc = "d"
+    long_desc.push("x".repeat(16001))
+    let desc_tools = Vec.new<CatalogTool>()
+    desc_tools.push(sample_tool("humanoit_inspect", r#"{"type":"object"}"#, long_desc))
+    assert catalog_parse(sample_catalog(desc_tools, Vec.new<(str, str)>(), "hair")) is .None
+
+    let extra_fields = json_value_parse(r##"{"version":1,"extra":"ignored","tools":[{"name":"humanoit_inspect","description":"d","inputSchema":{"properties":{"x":{"type":"string"}},"type":"object"},"outputSchema":{"type":"object"},"annotations":{"readOnlyHint":false,"destructiveHint":false,"openWorldHint":false,"extra":true}}],"guides":{},"hairBrief":"h"}"##) ?? std.json.Value.Null
+    match catalog_parse(extra_fields) {
+        .Some(data) => {
+            assert data.tools.len() == 1
+            assert data.tools[0].name == "humanoit_inspect"
+            assert data.guides.len() == 0
+            assert data.hair_brief == "h"
+            assert json_field(data.tools[0].input_schema.clone(), "properties") is .Some(_)
+        }
+        .None => assert false,
+    }
+    let bad_annotations = json_value_parse(r#"{"version":1,"tools":[{"name":"humanoit_inspect","description":"d","inputSchema":{"type":"object"},"outputSchema":{"type":"object"},"annotations":{"readOnlyHint":false,"destructiveHint":false}}],"guides":{},"hairBrief":"h"}"#) ?? std.json.Value.Null
+    assert catalog_parse(bad_annotations) is .None
+    let _ = fallback
+}
+
+test "accept rejects duplicates and invalid shapes without replacing live catalog or notifying" {
+    let table = default_tool_table()
+    let fallback = default_fallback()
+    let mut_state = discovery_new(fallback)
+    let tools = Vec.new<CatalogTool>()
+    tools.push(sample_tool("humanoit_inspect", r#"{"type":"object"}"#, "Inspect editor"))
+    let payload = sample_catalog(tools, [("wizard", "Current editor instructions")], "Current prompt")
+    let first = discovery_accept(mut mut_state, payload, table)
+    assert first.accepted && first.notified && !first.finished
+    assert discovery_live(mut_state)
+    assert discovery_guides(mut_state) == .Some([("wizard", "Current editor instructions")])
+    assert discovery_hair_brief(mut_state) == .Some("Current prompt")
+
+    let fallback_tools = discovery_tools(mut_state)
+    for bad_name in ["humanoit_pair", "humanoit_editor_catalog", "constructor", "../file"] {
+        let bad_tools = Vec.new<CatalogTool>()
+        bad_tools.push(sample_tool(bad_name, r#"{"type":"object"}"#, "x"))
+        let bad = sample_catalog(bad_tools, [("wizard", "bad")], "bad")
+        assert !discovery_accept(mut mut_state, bad, table).accepted
+    }
+    let duplicate_tools = Vec.new<CatalogTool>()
+    duplicate_tools.push(tools[0].clone())
+    duplicate_tools.push(tools[0].clone())
+    let duplicate = sample_catalog(duplicate_tools, [("wizard", "changed")], "changed")
+    let rejected = discovery_accept(mut mut_state, duplicate, table)
+    assert !rejected.accepted && !rejected.notified && rejected.tools is .None
+    assert discovery_guides(mut_state) == .Some([("wizard", "Current editor instructions")])
+    assert discovery_tools(mut_state).len() == fallback_tools.len()
+
+    let matched = discovery_accept(mut mut_state, payload, table)
+    assert matched.accepted
+    if matched.tools is .Some(resolved) {
+        assert resolved.len() == 1
+        assert resolved[0].0 == "humanoit_inspect"
+        assert resolved[0].1.name == "humanoit_inspect"
+        assert resolved[0].1.input_rule == .Inspect
+        assert !resolved[0].1.handler
+    } else { assert false }
+
+    let changed_tools = Vec.new<CatalogTool>()
+    changed_tools.push(sample_tool("humanoit_inspect", r#"{"type":"object","additionalProperties":false}"#, "Inspect editor"))
+    let changed = sample_catalog(changed_tools, [("guide", "new guide")], "new hair")
+    let forwarded = discovery_accept(mut mut_state, changed, table)
+    assert forwarded.accepted && forwarded.notified
+    if forwarded.tools is .Some(resolved) {
+        assert resolved[0].1.name == ""
+        assert resolved[0].1.handler
+        assert resolved[0].1.input_rule == .ForwardedRecord
+        assert resolved[0].1.output_rule == .ForwardedOutput
+    } else { assert false }
+    assert discovery_guides(mut_state) == .Some([("guide", "new guide")])
+    assert discovery_hair_brief(mut_state) == .Some("new hair")
+    assert discovery_tools(mut_state).len() == 1
+    assert discovery_tools(mut_state)[0].name == "humanoit_inspect"
+}
+
+test "schema deep equality ignores key order and descriptions do not affect tool matching" {
+    let table = default_tool_table()
+    let fallback = Vec.new<CatalogTool>()
+    fallback.push(sample_tool("humanoit_inspect", r#"{"type":"object","properties":{"a":{"type":"string"}},"required":["a"]}"#, "one"))
+    let mut_state = discovery_new(fallback)
+    let tools = Vec.new<CatalogTool>()
+    tools.push(sample_tool("humanoit_inspect", r#"{"required":["a"],"properties":{"a":{"type":"string"}},"type":"object"}"#, "different description"))
+    let payload = sample_catalog(tools, Vec.new<(str, str)>(), "hair")
+    let accepted = discovery_accept(mut mut_state, payload, table)
+    assert accepted.accepted
+    if accepted.tools is .Some(resolved) {
+        assert resolved[0].1.name == "humanoit_inspect"
+        assert resolved[0].1.input_rule == .Inspect
+    } else { assert false }
+}
+
+test "discovery begin, ready expiry, reset and invalid accept finish waiting" {
+    let table = default_tool_table()
+    let fallback = default_fallback()
+    let state = discovery_new(fallback)
+    assert !discovery_ready(state)
+    assert !discovery_begin(mut state, 1000)
+    assert discovery_ready(state)
+    assert !discovery_tick(mut state, 3999)
+    assert discovery_ready(state)
+    assert discovery_tick(mut state, 4000)
+    assert !discovery_ready(state)
+    assert !discovery_tick(mut state, 4001)
+
+    assert !discovery_begin(mut state, 5000)
+    assert discovery_begin(mut state, 6000)
+    assert discovery_ready(state)
+    let invalid = json_value_parse(r#"{"version":2}"#) ?? std.json.Value.Null
+    let rejected = discovery_accept(mut state, invalid, table)
+    assert !rejected.accepted && rejected.finished && !rejected.notified && rejected.tools is .None
+    assert !discovery_ready(state)
+
+    let tools = Vec.new<CatalogTool>()
+    tools.push(sample_tool("humanoit_inspect", r#"{"type":"object"}"#, "Inspect editor"))
+    let payload = sample_catalog(tools, [("wizard", "guide")], "hair")
+    assert discovery_accept(mut state, payload, table).accepted
+    let reset = discovery_reset(mut state)
+    assert reset.notified && !reset.finished
+    assert !discovery_live(state)
+    assert discovery_guides(state) is .None
+    assert discovery_hair_brief(state) is .None
+
+    assert !discovery_begin(mut state, 7000)
+    let reset_waiting = discovery_reset(mut state)
+    assert reset_waiting.finished && !reset_waiting.notified
+    assert !discovery_ready(state)
+
+    let tools2 = Vec.new<CatalogTool>()
+    tools2.push(sample_tool("humanoit_inspect", r#"{"type":"object"}"#, "Inspect editor"))
+    let payload2 = sample_catalog(tools2, [("wizard", "guide")], "hair")
+    assert discovery_accept(mut state, payload2, default_tool_table()).accepted
+    assert discovery_reset(mut state).notified
+    assert !discovery_live(state)
+    assert discovery_tools(state).len() == 1
+    assert discovery_tools(state)[0].name == "humanoit_inspect"
+}
+
+test "catalog tool JSON keeps insertion order and annotations" {
+    let tool = sample_tool("humanoit_inspect", r#"{"properties":{"a":{"type":"string"}},"type":"object"}"#, "desc")
+    let value = catalog_tool_to_json(tool)
+    let encoded = std.json.Value.encode(value)
+    assert encoded.starts_with(r#"{"name":"humanoit_inspect","description":"desc","inputSchema":{"properties":{"a":{"type":"string"}},"type":"object"},"outputSchema":{"properties":{"a":{"type":"string"}},"type":"object"},"annotations":{"readOnlyHint":false,"destructiveHint":false,"openWorldHint":false}}"#)
+    assert encoded.ends_with(r#""annotations":{"readOnlyHint":false,"destructiveHint":false,"openWorldHint":false}}"#)
+}

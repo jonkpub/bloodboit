@@ -1,0 +1,113 @@
+// Shape-dependent LOD 0 weights. Accumulate the regressor in binary64,
+// rounding on each store to match the compact float32 influence table.
+namespace humanoit.character
+
+pub fn predict_skin(
+    starts: [u32], joints: [u16], coefficients: [f32], predicted: [f64], globals: [f64],
+    fallback_starts: [u32], fallback_joints: [u16], mesh: [f32], pivots: [f32],
+    mut offsets: [u32], mut ids: [u16], mut weights: [f32],
+) -> bool {
+    if starts.is_empty() || starts[0] != 0 || globals.len() != 15 ||
+       offsets.len() != starts.len() || ids.len() != weights.len() ||
+       starts[starts.len() - 1].to_u64() != joints.len() { return false }
+    let learned = !predicted.is_empty()
+    if (learned && predicted.len() != joints.len()) ||
+       (!learned && coefficients.len() != 16 * joints.len()) { return false }
+    let balanced = !mesh.is_empty()
+    if balanced && (mesh.len() != (starts.len() - 1) * 3 || pivots.len() % 3 != 0) { return false }
+    let end: u64 = 0
+    offsets[0] = 0
+    for i in 0..starts.len() - 1 {
+        let first = end
+        let a = starts[i].to_u64()
+        let b = starts[i + 1].to_u64()
+        if b < a || b > joints.len() { return false }
+        for j in a..b {
+            let q = j * 16
+            let w = if learned { predicted[j] } else { coefficients[q].to_f64() }
+            if !learned {
+                for k in 0..15 { w += coefficients[q + 1 + k].to_f64() * globals[k] }
+            }
+            if !w.is_finite() { return false }
+            if w < 0.005 || (end - first == 12 && w <= weights[end - 1].to_f64()) { continue }
+            if end - first < 12 {
+                if end >= ids.len() { return false }
+                end += 1
+            }
+            let at = end - 1
+            while at > first && weights[at - 1].to_f64() < w {
+                ids[at] = ids[at - 1]
+                weights[at] = weights[at - 1]
+                at -= 1
+            }
+            ids[at] = joints[j]
+            weights[at] = w.to_f32()
+        }
+        if end == first {
+            if end >= ids.len() || i >= fallback_starts.len() { return false }
+            let k = fallback_starts[i].to_u64()
+            if k >= fallback_joints.len() { return false }
+            ids[end] = fallback_joints[k]
+            weights[end] = 1.0
+            end += 1
+        }
+        let sum: f64 = 0.0
+        for k in first..end {
+            if balanced && ids[k].to_u64() >= pivots.len() / 3 { return false }
+            sum += weights[k].to_f64()
+        }
+        if !sum.is_finite() || sum <= 0.0 { return false }
+        for k in first..end { weights[k] = (weights[k].to_f64() / sum).to_f32() }
+        if balanced {
+            let _ = balance_skin_row(mesh, pivots, i, ids, mut weights, first, end)
+        }
+        offsets[i + 1] = end.to_u32()
+    }
+    true
+}
+
+priv fn weight_order(a: f32, b: f32) -> i32 {
+    if a == b { 0 } else if a > b { 1 } else { -1 }
+}
+
+// Error order is shared with the offline bind installer. No host buffer is
+// committed if any span, normalization or calibrated order is invalid.
+pub fn balance_bind(
+    mesh: [f32], pivots: [f32], starts: [u32], ids: [u16],
+    weights: [f32], mut fitted: [f32], mut summary: [f64],
+) -> i32 {
+    let n = mesh.len() / 3
+    if n == 0 || mesh.len() != n * 3 || pivots.len() % 3 != 0 || starts.len() != n + 1 ||
+       starts[0] != 0 || starts[n].to_u64() != ids.len() || weights.len() != ids.len() ||
+       fitted.len() != ids.len() || summary.len() != 3 { return 1 }
+    for x in mesh { if !x.is_finite() { return 1 } }
+    for x in pivots { if !x.is_finite() { return 1 } }
+    for k in 0..3 { summary[k] = 0.0 }
+    for v in 0..n {
+        let a = starts[v].to_u64()
+        let b = starts[v + 1].to_u64()
+        if b <= a || b > ids.len() || b - a > 12 { return 2 }
+        let sum: f64 = 0.0
+        for j in a..b {
+            if ids[j].to_u64() >= pivots.len() / 3 || !(weights[j] > 0.0 && weights[j] <= 1.0) ||
+               (j > a && weights[j] > weights[j - 1]) { return 3 }
+            sum += weights[j].to_f64()
+            fitted[j] = weights[j]
+        }
+        if (sum - 1.0).abs() > 1e-6 { return 4 }
+        if b == a + 1 { summary[0] += 1.0
+            continue }
+        let change = balance_skin_row(mesh, pivots, v, ids, mut fitted, a, b)
+        if change > 0.0 {
+            summary[1] += 1.0
+            summary[2] = std.num.max(summary[2], change)
+        }
+        let total: f64 = 0.0
+        for j in a..b {
+            if j > a && weight_order(weights[j - 1], weights[j]) != weight_order(fitted[j - 1], fitted[j]) { return 5 }
+            total += fitted[j].to_f64()
+        }
+        if total != sum { return 6 }
+    }
+    0
+}

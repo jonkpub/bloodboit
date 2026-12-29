@@ -1,0 +1,478 @@
+// Port of src/skin/tone.js
+//
+// Display sRGB tone chart, pigment-aware fitting and picker interactions.
+// three.js Color's linear working space and sRGB transfer match the reference.
+// The DOM widget is split into a typed state machine and pure view outputs.
+namespace humanoit.skin
+
+pub struct ToneError {
+    pub message: str
+}
+
+@derive(Copy)
+pub struct Rgb {
+    pub r: f64
+    pub g: f64
+    pub b: f64
+}
+
+pub struct ToneEstimate {
+    pub warmth: f64
+    pub depth: f64
+    pub swatch: str
+    pub error: f64
+}
+
+pub struct ToneMatch {
+    pub warmth: f64
+    pub depth: f64
+    pub base: str
+    pub swatch: str
+    pub error: f64
+}
+
+pub struct TonePickerEdit {
+    pub skin: Option<str>
+    pub phase: Option<str>
+}
+
+@derive(Copy)
+pub struct PickerRect {
+    pub left: f64
+    pub top: f64
+    pub width: f64
+    pub height: f64
+}
+
+@derive(Copy)
+pub struct PickerPointer {
+    pub pointer_id: i64
+    pub button: i64
+    pub client_x: f64
+    pub client_y: f64
+}
+
+pub struct PickerPointerResult {
+    pub captured: Option<i64>
+    pub edit: Option<TonePickerEdit>
+}
+
+pub struct PickerKeyResult {
+    pub handled: bool
+    pub prevent_default: bool
+    pub stop_propagation: bool
+    pub edit: Option<TonePickerEdit>
+}
+
+pub struct TonePickerState {
+    pub pointer: Option<i64>
+    pub target: Option<str>
+    pub point: Option<ToneEstimate>
+    pub settings: Option<SkinOptical>
+    pub match_value: str
+    pub output_value: str
+    pub marker_left: f64
+    pub marker_top: f64
+    pub marker_background: str
+    pub label: str
+}
+
+pub fn TonePickerState.new() -> TonePickerState {
+    TonePickerState {
+        pointer: .None
+        target: .None
+        point: .None
+        settings: .None
+        match_value: ""
+        output_value: ""
+        marker_left: 0.0
+        marker_top: 0.0
+        marker_background: ""
+        label: ""
+    }
+}
+
+priv fn bound(x: f64) -> f64 {
+    if x.is_nan() { x } else if x < 0.0 { 0.0 } else if x > 1.0 { 1.0 } else { x }
+}
+
+priv fn mix(a: f64, b: f64, t: f64) -> f64 {
+    a + t * (b - a)
+}
+
+// Hand-picked endpoints in display RGB. Horizontal motion goes from rose
+// to gold. Depth runs from light to dark, on the same base color used by the
+// whole character. The optical profile and local edits remain independent.
+priv fn band(index: u64) -> (Rgb, Rgb) {
+    if index == 0 {
+        (Rgb { r: 250.0, g: 215.0, b: 213.0 }, Rgb { r: 253.0, g: 228.0, b: 189.0 })
+    } else if index == 1 {
+        (Rgb { r: 225.0, g: 162.0, b: 156.0 }, Rgb { r: 233.0, g: 185.0, b: 125.0 })
+    } else if index == 2 {
+        (Rgb { r: 175.0, g: 109.0, b: 100.0 }, Rgb { r: 187.0, g: 132.0, b: 72.0 })
+    } else if index == 3 {
+        (Rgb { r: 103.0, g: 59.0, b: 59.0 }, Rgb { r: 121.0, g: 77.0, b: 38.0 })
+    } else {
+        (Rgb { r: 36.0, g: 23.0, b: 29.0 }, Rgb { r: 48.0, g: 31.0, b: 17.0 })
+    }
+}
+
+priv fn row(depth: f64) -> (Rgb, Rgb) {
+    let offset = bound(depth) * 4.0
+    let floored = offset.floor()
+    let index = if floored > 3.0 { 3u64 } else { floored.to_u64() }
+    let t = offset - index.to_f64()
+    let (a0, b0) = band(index)
+    let (a1, b1) = band(index + 1)
+    (
+        Rgb { r: mix(a0.r, a1.r, t), g: mix(a0.g, a1.g, t), b: mix(a0.b, a1.b, t) },
+        Rgb { r: mix(b0.r, b1.r, t), g: mix(b0.g, b1.g, t), b: mix(b0.b, b1.b, t) }
+    )
+}
+
+pub fn tone_picker_markup() -> str {
+    "<div><span>Rose</span><span>Gold</span></div>\n    <div class=\"sk-palette\">\n      <canvas width=\"320\" height=\"112\" tabindex=\"0\" aria-label=\"Base tone. Use left and right for warmth, up and down for depth.\"></canvas>\n      <i></i>\n    </div>\n    <div><span class=\"sk-position\"></span></div>\n    <div class=\"sk-tone sk-match\" title=\"Estimate the closest base tone with the current pigment settings, before local edits and lighting.\">\n      <label>Match color <input type=\"color\" aria-label=\"Target complexion\"></label><output></output>\n    </div>"
+}
+
+pub fn tone_picker_palette(width: u64, height: u64) -> Vec<u8> fails { ToneError } {
+    // The reference row() cannot select a band when height is one (0 / 0).
+    if height == 1 { fail ToneError { message: "Invalid tone coordinates" } }
+    let pixels = Vec.with_capacity<u8>(width * height * 4)
+    let dy = if height > 1 { (height - 1).to_f64() } else { 0.0 }
+    let dx = if width > 1 { (width - 1).to_f64() } else { 0.0 }
+    for y in 0..height {
+        let depth = y.to_f64() / dy
+        let (a, b) = row(depth)
+        for x in 0..width {
+            let t = if width == 1 { std.f64.NAN } else { x.to_f64() / dx }
+            pixels.push(clamped_byte(mix(a.r, b.r, t)))
+            pixels.push(clamped_byte(mix(a.g, b.g, t)))
+            pixels.push(clamped_byte(mix(a.b, b.b, t)))
+            pixels.push(255)
+        }
+    }
+    pixels
+}
+
+priv fn clamped_byte(value: f64) -> u8 {
+    if value.is_nan() || value <= 0.0 { return 0 }
+    if value >= 255.0 { return 255 }
+    let rounded = value.round_ties_even()
+    if rounded <= 0.0 { 0 } else if rounded >= 255.0 { 255 } else { rounded.to_u8() }
+}
+
+priv fn hex_digit(value: u64) -> str {
+    let alphabet = "0123456789abcdef"
+    let at = value
+    alphabet[at..at + 1].clone()
+}
+
+priv fn byte_hex(value: f64) -> str {
+    let rounded = (value + 0.5).floor()
+    let byte = if rounded < 0.0 { 0u64 } else if rounded > 255.0 { 255u64 } else { rounded.to_u64() }
+    let hi = byte / 16
+    let lo = byte % 16
+    let a = std.text.concat(hex_digit(hi), hex_digit(lo))
+    a
+}
+
+priv fn rgb_hex(color: Rgb) -> str {
+    let out = std.text.concat("#", byte_hex(color.r))
+    let out = std.text.concat(out, byte_hex(color.g))
+    std.text.concat(out, byte_hex(color.b))
+}
+
+pub fn tone_swatch(warmth: f64, depth: f64) -> str fails { ToneError } {
+    if !warmth.is_finite() || !depth.is_finite() {
+        fail ToneError { message: "Invalid tone coordinates" }
+    }
+    let (a, b) = row(depth)
+    let t = bound(warmth)
+    rgb_hex(Rgb { r: mix(a.r, b.r, t), g: mix(a.g, b.g, t), b: mix(a.b, b.b, t) })
+}
+
+priv fn hex_value(c: u8) -> i32 {
+    if c >= 48 && c <= 57 { (c - 48).to_i32() }
+    else if c >= 97 && c <= 102 { (c - 97 + 10).to_i32() }
+    else if c >= 65 && c <= 70 { (c - 65 + 10).to_i32() }
+    else { -1 }
+}
+
+priv fn parse_target(target: str) -> (f64, f64, f64) fails { ToneError } {
+    let valid = target.len() == 7 && target.byte(0) == '#'
+    if valid {
+        for i in 1..7 {
+            if hex_value(target.byte(i)) < 0 { valid = false }
+        }
+    }
+    if !valid { fail ToneError { message: "Invalid target swatch" } }
+    let r = (hex_value(target.byte(1)) * 16 + hex_value(target.byte(2))).to_f64()
+    let g = (hex_value(target.byte(3)) * 16 + hex_value(target.byte(4))).to_f64()
+    let b = (hex_value(target.byte(5)) * 16 + hex_value(target.byte(6))).to_f64()
+    (r, g, b)
+}
+
+// Project a custom swatch onto each horizontal segment. Half a depth step
+// spans less than one display level. Out-of-gamut targets land on the edge.
+pub fn estimate_tone(target: str) -> ToneEstimate fails { ToneError } {
+    let (r, g, b) = parse_target(target)?
+    let depth: f64 = 0.0
+    let warmth: f64 = 0.0
+    let best: f64 = std.f64.INFINITY
+    for i in 0..513 {
+        let (a, z) = row(i.to_f64() / 512.0)
+        let dr = z.r - a.r
+        let dg = z.g - a.g
+        let db = z.b - a.b
+        let dot = (r - a.r) * dr + (g - a.g) * dg + (b - a.b) * db
+        let denom = dr * dr + dg * dg + db * db
+        let t = bound(dot / denom)
+        let er = a.r + t * dr - r
+        let eg = a.g + t * dg - g
+        let eb = a.b + t * db - b
+        let error = er * er + eg * eg + eb * eb
+        if error < best {
+            depth = i.to_f64() / 512.0
+            warmth = t
+            best = error
+        }
+    }
+    let swatch = tone_swatch(warmth, depth)?
+    ToneEstimate { warmth, depth, swatch, error: best.sqrt() }
+}
+
+priv fn srgb_to_linear(c: f64) -> f64 {
+    if c < 0.04045 { c * 0.0773993808 } else { (c * 0.9478672986 + 0.0521327014).pow(2.4) }
+}
+
+priv fn linear_to_srgb(c: f64) -> f64 {
+    if c < 0.0031308 { c * 12.92 } else { 1.055 * c.pow(0.41666) - 0.055 }
+}
+
+priv fn parse_color_linear(base: str) -> Rgb {
+    if base.len() == 7 && base.byte(0) == '#' {
+        let ok = true
+        for i in 1..7 { if hex_value(base.byte(i)) < 0 { ok = false } }
+        if ok {
+            let r = ((hex_value(base.byte(1)) * 16 + hex_value(base.byte(2))).to_f64()) / 255.0
+            let g = ((hex_value(base.byte(3)) * 16 + hex_value(base.byte(4))).to_f64()) / 255.0
+            let b = ((hex_value(base.byte(5)) * 16 + hex_value(base.byte(6))).to_f64()) / 255.0
+            return Rgb { r: srgb_to_linear(r), g: srgb_to_linear(g), b: srgb_to_linear(b) }
+        }
+    }
+    if base.len() == 4 && base.byte(0) == '#' {
+        let r0 = hex_value(base.byte(1))
+        let g0 = hex_value(base.byte(2))
+        let b0 = hex_value(base.byte(3))
+        if r0 >= 0 && g0 >= 0 && b0 >= 0 {
+            let r = r0.to_f64() / 15.0
+            let g = g0.to_f64() / 15.0
+            let b = b0.to_f64() / 15.0
+            return Rgb { r: srgb_to_linear(r), g: srgb_to_linear(g), b: srgb_to_linear(b) }
+        }
+    }
+    // three.js Color keeps its default white when a style cannot be parsed.
+    Rgb { r: 1.0, g: 1.0, b: 1.0 }
+}
+
+// Mirror the shader's broad absorption and saturation before lighting,
+// anatomical masks and painted layers. This is an estimate of clean skin.
+pub fn rest_swatch(base: str, s: SkinOptical) -> str {
+    let rgb = parse_color_linear(base)
+    let (gr, gg, gb) = spectral_gain(s, rgb.r)
+    let r = rgb.r * gr
+    let g = rgb.g * gg
+    let b = rgb.b * gb
+    let y = 0.2126 * r + 0.7152 * g + 0.0722 * b
+    let k = s.skin_saturation * 0.01
+    let lr = mix(y, r, k)
+    let lg = mix(y, g, k)
+    let lb = mix(y, b, k)
+    let sr = linear_to_srgb(lr)
+    let sg = linear_to_srgb(lg)
+    let sb = linear_to_srgb(lb)
+    let out = std.text.concat("#", byte_hex(sr * 255.0))
+    let out = std.text.concat(out, byte_hex(sg * 255.0))
+    std.text.concat(out, byte_hex(sb * 255.0))
+}
+
+priv fn hypot3(a: f64, b: f64, c: f64) -> f64 {
+    let aa = a.abs()
+    let ab = b.abs()
+    let ac = c.abs()
+    let m = aa
+    if ab > m { m = ab }
+    if ac > m { m = ac }
+    if m == 0.0 { return 0.0 }
+    let x = a / m
+    let y = b / m
+    let z = c / m
+    m * (x * x + y * y + z * z).sqrt()
+}
+
+priv fn swatch_error(swatch: str, tr: f64, tg: f64, tb: f64) -> f64 {
+    let dr = (hex_value(swatch.byte(1)) * 16 + hex_value(swatch.byte(2))).to_f64() - tr
+    let dg = (hex_value(swatch.byte(3)) * 16 + hex_value(swatch.byte(4))).to_f64() - tg
+    let db = (hex_value(swatch.byte(5)) * 16 + hex_value(swatch.byte(6))).to_f64() - tb
+    hypot3(dr, dg, db)
+}
+
+priv fn tone_match_at(x: f64, y: f64, s: SkinOptical, tr: f64, tg: f64, tb: f64)
+    -> ToneMatch fails { ToneError } {
+    let warmth = bound(x)
+    let depth = bound(y)
+    let base = tone_swatch(warmth, depth)?
+    let swatch = rest_swatch(base, s)
+    let error = swatch_error(swatch, tr, tg, tb)
+    ToneMatch { warmth, depth, base, swatch, error }
+}
+
+priv fn improve_tone(mut best: ToneMatch, x: f64, y: f64, s: SkinOptical, tr: f64, tg: f64, tb: f64)
+    -> () fails { ToneError } {
+    let candidate = tone_match_at(x, y, s, tr, tg, tb)?
+    if candidate.error < best.error {
+        best.warmth = candidate.warmth
+        best.depth = candidate.depth
+        best.base = candidate.base
+        best.swatch = candidate.swatch
+        best.error = candidate.error
+    }
+}
+
+pub fn match_tone(target: str, s: SkinOptical) -> ToneMatch fails { ToneError } {
+    let start = estimate_tone(target)?
+    let (tr, tg, tb) = parse_target(target)?
+    let best = tone_match_at(start.warmth, start.depth, s, tr, tg, tb)?
+    // Pigment absorption is nonlinear in the base red channel. Refine a
+    // bounded grid only on explicit color matches, never on every slider tick.
+    let gy: u64 = 0
+    while gy <= 24 {
+        let gx: u64 = 0
+        while gx <= 8 {
+            improve_tone(mut best, gx.to_f64() / 8.0, gy.to_f64() / 24.0, s, tr, tg, tb)?
+            gx += 1
+        }
+        gy += 1
+    }
+    let step: f64 = 0.5
+    while step > 0.006 {
+        let warmth = best.warmth
+        let depth = best.depth
+        let iy: i64 = -1
+        while iy <= 1 {
+            let ix: i64 = -1
+            while ix <= 1 {
+                let x = warmth + ix.to_f64() * step / 8.0
+                let y = depth + iy.to_f64() * step / 24.0
+                improve_tone(mut best, x, y, s, tr, tg, tb)?
+                ix += 1
+            }
+            iy += 1
+        }
+        step *= 0.5
+    }
+    best
+}
+
+priv fn ascii_upper(value: str) -> str {
+    let bytes = std.bytes.of_str(value)
+    for i in 0..bytes.len() {
+        let c = bytes[i]
+        if c >= 97 && c <= 122 { bytes[i] = c - 32 }
+    }
+    std.text.from_utf8(bytes) catch { std.Malformed { .. } => value.clone() }
+}
+
+pub fn TonePickerState.refresh(mut p: TonePickerState, color: str, s: SkinOptical)
+    -> () fails { ToneError } {
+    p.settings = .Some(s)
+    let tone = rest_swatch(color, s)
+    let wanted = std.text.concat("≈ ", ascii_upper(tone))
+    if p.output_value != wanted {
+        p.match_value = tone
+        p.output_value = wanted
+    }
+    if p.target is .Some(current) && current == color { return }
+    p.target = .Some(color.clone())
+    let point = estimate_tone(color)?
+    p.marker_left = 100.0 * point.warmth
+    p.marker_top = 100.0 * point.depth
+    p.marker_background = point.swatch.clone()
+    let wp = (point.warmth * 100.0 + 0.5).floor().to_u64()
+    let dp = (point.depth * 100.0 + 0.5).floor().to_u64()
+    let text = "Warmth $wp% · Depth $dp%"
+    if point.error >= 1.0 { text = std.text.concat(text, " · Nearest") }
+    p.label = text
+    p.point = .Some(point)
+}
+
+pub fn TonePickerState.change_match(mut p: TonePickerState, requested: str)
+    -> TonePickerEdit fails { ToneError } {
+    let Some(s) = p.settings else {
+        // The widget always refreshes before enabling its color input.
+        fail ToneError { message: "Invalid target swatch" }
+    }
+    let fitted = match_tone(requested, s)?
+    p.match_value = requested.clone()
+    TonePickerEdit { skin: .Some(fitted.base), phase: .None }
+}
+
+priv fn point_edit(x: f64, y: f64, phase: str) -> TonePickerEdit fails { ToneError } {
+    let color = tone_swatch(x, y)?
+    TonePickerEdit { skin: .Some(color), phase: .Some(phase.clone()) }
+}
+
+pub fn TonePickerState.pointer_move(mut p: TonePickerState, event: PickerPointer, rect: PickerRect)
+    -> Option<TonePickerEdit> fails { ToneError } {
+    let Some(active) = p.pointer else { return .None }
+    if event.pointer_id != active { return .None }
+    let x = (event.client_x - rect.left) / rect.width
+    let y = (event.client_y - rect.top) / rect.height
+    .Some(point_edit(x, y, "drag")?)
+}
+
+pub fn TonePickerState.pointer_down(mut p: TonePickerState, event: PickerPointer, rect: PickerRect)
+    -> PickerPointerResult fails { ToneError } {
+    if event.button != 0 || p.pointer.is_some() {
+        return PickerPointerResult { captured: .None, edit: .None }
+    }
+    p.pointer = .Some(event.pointer_id)
+    let capture = event.pointer_id
+    let edit = p.pointer_move(event, rect)?
+    PickerPointerResult { captured: .Some(capture), edit }
+}
+
+pub fn TonePickerState.lost_pointer_capture(mut p: TonePickerState, pointer_id: i64)
+    -> Option<TonePickerEdit> {
+    let Some(active) = p.pointer else { return .None }
+    if pointer_id != active { return .None }
+    p.pointer = .None
+    let color = p.target.clone()
+    .Some(TonePickerEdit { skin: color, phase: .Some("end") })
+}
+
+pub fn TonePickerState.key_down(mut p: TonePickerState, key: str, shift: bool)
+    -> PickerKeyResult fails { ToneError } {
+    let step = if shift { 0.1 } else { 0.025 }
+    let dx: f64 = 0.0
+    let dy: f64 = 0.0
+    let handled = true
+    if key == "ArrowUp" { dy = -step }
+    else if key == "ArrowDown" { dy = step }
+    else if key == "ArrowLeft" { dx = -step }
+    else if key == "ArrowRight" { dx = step }
+    else { handled = false }
+    if !handled {
+        return PickerKeyResult { handled: false, prevent_default: false, stop_propagation: false, edit: .None }
+    }
+    let Some(point) = p.point else {
+        fail ToneError { message: "Invalid tone coordinates" }
+    }
+    let color = tone_swatch(point.warmth + dx, point.depth + dy)?
+    PickerKeyResult {
+        handled: true
+        prevent_default: true
+        stop_propagation: true
+        edit: .Some(TonePickerEdit { skin: .Some(color), phase: .Some("commit") })
+    }
+}

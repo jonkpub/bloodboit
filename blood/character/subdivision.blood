@@ -1,0 +1,334 @@
+// Port of src/character/subdivision.js (with private ports of audit-mesh.js and geometry.mjs chooseDiagonals)
+namespace humanoit.character
+
+@derive(std.Json)
+pub struct Parent {
+    pub center: u32
+    pub corners: Vec<u32>
+    pub mids: Vec<u32>
+}
+
+@derive(Copy, std.Json)
+pub struct MeshCounts {
+    pub vertices: u64
+    pub edges: u64
+    pub faces: u64
+    pub euler: i64
+}
+
+@derive(std.Json)
+pub struct Assembly {
+    pub quads: Vec<u32>
+    pub diagonal: Vec<u8>
+    pub counts: MeshCounts
+}
+
+@derive(std.Json)
+pub struct SurfaceInput {
+    pub base: Vec<f32>
+    pub base_index: Vec<u32>
+}
+
+priv fn sub_next(c: u64) -> u64 {
+    if c % 4 == 3 { c - 3 } else { c + 1 }
+}
+
+priv fn sub_prev(c: u64) -> u64 {
+    if c % 4 == 0 { c + 3 } else { c - 1 }
+}
+
+pub fn subdivide(parents: [Parent], starts: Option<Vec<u32>>) -> Vec<u32> fails { Error } {
+    let has_order = starts.is_some()
+    let order = match starts {
+        .Some(s) => s,
+        .None => Vec.new<u32>(),
+    }
+    if has_order && order.len() != parents.len() {
+        fail Error { message: "Invalid corner order length" }
+    }
+    let total = Vec.new<u64>()
+    for p in parents {
+        total.push(p.corners.len())
+    }
+    let total_corners = 0
+    for n in total.view_of() {
+        total_corners += n
+    }
+    let quads = Vec.filled<u32>(4 * total_corners, 0)
+    let offset = 0
+    let id: u64 = 0
+    while id < parents.len() {
+        let n = parents[id].corners.len()
+        let first: u64 = if has_order { order[id].to_u64() } else { 0 }
+        if first >= n {
+            fail Error { message: "Invalid starting corner at $id" }
+        }
+        let center = parents[id].center
+        let corners = parents[id].corners.view_of()
+        let mids = parents[id].mids.view_of()
+        let k: u64 = 0
+        while k < n {
+            let i = (first + k) % n
+            let prev_index = (i + n - 1) % n
+            let c_i = if i < corners.len() { corners[i] } else { 0 }
+            let m_i = if i < mids.len() { mids[i] } else { 0 }
+            let m_prev = if prev_index < mids.len() { mids[prev_index] } else { 0 }
+            let face: [u32; 4] = [c_i, m_i, center, m_prev]
+            let shift: u64 = if n == 4 { k } else { 0 }
+            for j in 0..4 {
+                quads[offset] = face[((j + 4 - shift) % 4)]
+                offset += 1
+            }
+            k += 1
+        }
+        id += 1
+    }
+    quads
+}
+
+priv fn sub_audit_mesh(n: f64, quads: [u32]) -> MeshCounts fails { Error } {
+    let n_ok = n.is_finite() && n == n.trunc() && n >= 1.0 && n <= 94906265.0
+    if !n_ok { fail Error { message: "auditMesh: bad vertex count $n" } }
+    let corners = quads.len()
+    if corners == 0 || corners % 4 != 0 {
+        fail Error { message: "auditMesh: quad array length $corners is not a positive multiple of 4" }
+    }
+    let n_u = n.to_u64()
+    let faces = corners / 4
+    let half_edge = Map.new<u64, u64>()
+    let seen_faces = Set.new<str>()
+    let degree = Vec.filled<u32>(n_u, 0)
+    let corner_at = Vec.filled<u32>(n_u, 0)
+    let twin = Vec.filled<u32>(corners, 0)
+
+    let f: u64 = 0
+    while f < faces {
+        let c = 4 * f
+        let q0 = quads[c]
+        let q1 = quads[c + 1]
+        let q2 = quads[c + 2]
+        let q3 = quads[c + 3]
+        let q: [u32; 4] = [q0, q1, q2, q3]
+        for v in q {
+            if v.to_u64() >= n_u {
+                fail Error { message: "auditMesh: face $f has invalid index $v" }
+            }
+        }
+        if q0 == q1 || q0 == q2 || q0 == q3 || q1 == q2 || q1 == q3 || q2 == q3 {
+            fail Error { message: "auditMesh: face $f repeats a corner: [$q0,$q1,$q2,$q3]" }
+        }
+        let a = q0
+        let b = q1
+        let cc = q2
+        let d = q3
+        if a > b { let t = a; a = b; b = t }
+        if cc > d { let t = cc; cc = d; d = t }
+        if a > cc { let t = a; a = cc; cc = t }
+        if b > d { let t = b; b = d; d = t }
+        if b > cc { let t = b; b = cc; cc = t }
+        let key = "$a,$b,$cc,$d"
+        if seen_faces.contains(key) {
+            fail Error { message: "auditMesh: face $f duplicates an earlier face: [$q0,$q1,$q2,$q3]" }
+        }
+        seen_faces.insert(key)
+        for k in 0..4 {
+            let u = q[k]
+            let v = q[(k + 1) % 4]
+            let e = u.to_u64() * n_u + v.to_u64()
+            match half_edge.lookup(e) {
+                .Some(existing) => {
+                    let g = existing >> 2
+                    fail Error { message: "auditMesh: edge $u->$v used twice in the same direction (faces $g and $f): non-manifold or flipped" }
+                }
+                .None => {}
+            }
+            half_edge.insert(e, c + k)
+            let ui = u.to_u64()
+            degree[ui] = degree[ui].wrapping_add(1)
+            corner_at[ui] = (c + k).to_u32()
+        }
+        f += 1
+    }
+
+    let c2: u64 = 0
+    while c2 < corners {
+        let u = quads[c2]
+        let v = quads[sub_next(c2)]
+        let key = v.to_u64() * n_u + u.to_u64()
+        match half_edge.lookup(key) {
+            .Some(t) => twin[c2] = t.to_u32(),
+            .None => fail Error { message: "auditMesh: boundary edge $u-$v (face ${c2 >> 2})" },
+        }
+        c2 += 1
+    }
+
+    let v2: u64 = 0
+    while v2 < n_u {
+        if degree[v2] == 0 {
+            fail Error { message: "auditMesh: vertex $v2 is unused" }
+        }
+        let start_c = corner_at[v2].to_u64()
+        let c3 = start_c
+        let fan: u64 = 0
+        loop {
+            c3 = twin[sub_prev(c3)].to_u64()
+            fan += 1
+            if c3 == start_c { break }
+        }
+        if fan != degree[v2].to_u64() {
+            fail Error { message: "auditMesh: bowtie at vertex $v2: one fan has $fan of its ${degree[v2]} faces" }
+        }
+        v2 += 1
+    }
+
+    let visited = Vec.filled<u8>(faces, 0)
+    let stack = Vec.new<u64>()
+    visited[0] = 1
+    stack.push(0)
+    while !stack.is_empty() {
+        let current = stack.pop() ?? 0
+        let c4 = 4 * current
+        for k in 0..4 {
+            let g = twin[c4 + k].to_u64() >> 2
+            if visited[g] == 0 {
+                visited[g] = 1
+                stack.push(g)
+            }
+        }
+    }
+    let lost: Option<u64> = .None
+    let i: u64 = 0
+    while i < faces {
+        if visited[i] == 0 {
+            lost = .Some(i)
+            break
+        }
+        i += 1
+    }
+    match lost {
+        .Some(l) => fail Error { message: "auditMesh: disconnected: face $l (vertex ${quads[4 * l]}) is unreachable from face 0" },
+        .None => {}
+    }
+    let edges = corners / 2
+    let euler = n_u.to_i64() - edges.to_i64() + faces.to_i64()
+    if euler != 2 {
+        fail Error { message: "auditMesh: Euler number is $euler, expected 2 (V=$n_u, E=$edges, F=$faces)" }
+    }
+    MeshCounts { vertices: n_u, edges: edges, faces: faces, euler: euler }
+}
+
+priv fn sub_add(a: f32, b: f32) -> f32 {
+    (a.to_f64() + b.to_f64()).to_f32()
+}
+
+priv fn sub_sub(a: f32, b: f32) -> f32 {
+    (a.to_f64() - b.to_f64()).to_f32()
+}
+
+priv fn sub_mul(a: f32, b: f32) -> f32 {
+    (a.to_f64() * b.to_f64()).to_f32()
+}
+
+priv fn sub_div(a: f32, b: f32) -> f32 {
+    (a.to_f64() / b.to_f64()).to_f32()
+}
+
+priv fn sub_norm(x: f32, y: f32, z: f32) -> f32 {
+    let xx = sub_mul(x, x)
+    let yy = sub_mul(y, y)
+    let zz = sub_mul(z, z)
+    let sum = sub_add(sub_add(xx, yy), zz)
+    sum.to_f64().sqrt().to_f32()
+}
+
+@derive(Copy)
+priv struct SubTriangle {
+    nx: f32
+    ny: f32
+    nz: f32
+    ratio: f64
+}
+
+@derive(Copy)
+priv struct SubDiagonal {
+    reversed: bool
+    cost: f64
+}
+
+priv fn sub_min3(a: f32, b: f32, c: f32) -> f32 {
+    if a.to_f64().is_nan() || b.to_f64().is_nan() || c.to_f64().is_nan() { return 0.0 / 0.0 }
+    let m = if a < b { a } else { b }
+    if c < m { c } else { m }
+}
+
+priv fn sub_max64(a: f64, b: f64) -> f64 {
+    if a.is_nan() || b.is_nan() { return 0.0 / 0.0 }
+    if a > b { a } else { b }
+}
+
+priv fn sub_triangle(p: [f32], a: u64, b: u64, c: u64) -> SubTriangle {
+    let ax = sub_sub(p[b], p[a])
+    let ay = sub_sub(p[b + 1], p[a + 1])
+    let az = sub_sub(p[b + 2], p[a + 2])
+    let bx = sub_sub(p[c], p[b])
+    let by = sub_sub(p[c + 1], p[b + 1])
+    let bz = sub_sub(p[c + 2], p[b + 2])
+    let nx = sub_sub(sub_mul(ay, bz), sub_mul(az, by))
+    let ny = sub_sub(sub_mul(az, bx), sub_mul(ax, bz))
+    let nz = sub_sub(sub_mul(ax, by), sub_mul(ay, bx))
+    let ab = sub_norm(ax, ay, az)
+    let bc = sub_norm(bx, by, bz)
+    let ca = sub_norm(sub_sub(p[a], p[c]), sub_sub(p[a + 1], p[c + 1]),
+                      sub_sub(p[a + 2], p[c + 2]))
+    let area = sub_norm(nx, ny, nz)
+    let ratio: f64 = if area != 0.0 {
+        let t1 = sub_mul(ab, bc)
+        let t2 = sub_mul(t1, ca)
+        let t3 = sub_div(t2, area)
+        let mn = sub_min3(ab, bc, ca)
+        sub_div(t3, mn).to_f64()
+    } else {
+        1.0 / 0.0
+    }
+    SubTriangle { nx: nx, ny: ny, nz: nz, ratio: ratio }
+}
+
+priv fn sub_diagonal(p: [f32], a: u64, b: u64, c: u64, d: u64) -> SubDiagonal {
+    let u = sub_triangle(p, a, b, c)
+    let v = sub_triangle(p, a, c, d)
+    let dot = sub_add(sub_add(sub_mul(u.nx, v.nx), sub_mul(u.ny, v.ny)),
+                      sub_mul(u.nz, v.nz))
+    SubDiagonal { reversed: dot < 0.0, cost: sub_max64(u.ratio, v.ratio) }
+}
+
+priv fn sub_choose_diagonals(base: [f32], faces: [u32]) -> Vec<u8> {
+    let flip = Vec.filled<u8>(faces.len() / 4, 0)
+    let i: u64 = 0
+    while i < faces.len() {
+        let a = 3 * faces[i].to_u64()
+        let b = 3 * faces[i + 1].to_u64()
+        let c = 3 * faces[i + 2].to_u64()
+        let d = 3 * faces[i + 3].to_u64()
+        let ac = sub_diagonal(base, a, b, c, d)
+        let bd = sub_diagonal(base, b, c, d, a)
+        let choose = if ac.reversed != bd.reversed { ac.reversed } else { ac.cost > bd.cost }
+        flip[i / 4] = if choose { 1 } else { 0 }
+        i += 4
+    }
+    flip
+}
+
+pub fn assemble(surface: SurfaceInput, parents: [Parent], starts: Option<Vec<u32>>)
+    -> Assembly fails { Error } {
+    let quads = subdivide(parents, starts)?
+    let mapped = Vec.filled<u32>(quads.len(), 0)
+    let i: u64 = 0
+    while i < quads.len() {
+        mapped[i] = surface.base_index.get_cloned(quads[i].to_u64()) ?? 0
+        i += 1
+    }
+    let n = surface.base.len().to_f64() / 3.0
+    let counts = sub_audit_mesh(n, mapped.view_of())?
+    let diagonal = sub_choose_diagonals(surface.base.view_of(), mapped.view_of())
+    Assembly { quads: quads, diagonal: diagonal, counts: counts }
+}

@@ -1,0 +1,370 @@
+// Port of blending helpers from src/motion/preview-decode.js
+namespace humanoit.motion
+
+pub struct Section {
+    pub start: i64 = 0
+    pub samples: Vec<PreviewSample> = []
+}
+
+pub struct JoinedSections {
+    pub samples: Vec<PreviewSample>
+    pub layouts: Vec<PreviewLayout>
+}
+
+priv fn js_round(x: f64) -> f64 { (x + 0.5).floor() }
+
+priv fn mix_fan(out: Vec<u8>, a: Vec<u8>, b: Vec<u8>, t: f64) -> Vec<u8> {
+    let res = out.clone()
+    if t == 0.0 || t.is_nan() {
+        for j in 0..a.len() { if j < res.len() { res[j] = a[j] } }
+        return res
+    }
+    for j in 0..a.len() {
+        if j < res.len() && j < b.len() {
+            let v = a[j].to_f64() + t * (b[j].to_f64() - a[j].to_f64())
+            let r = js_round(v)
+            if r < 0.0 { res[j] = 0 } else if r > 255.0 { res[j] = 255 } else { res[j] = r.to_u8() }
+        }
+    }
+    res
+}
+
+priv fn mix_slice_f32(a: Vec<f32>, a_val: [f32], b_val: [f32], t: f64) -> Vec<f32> {
+    let out = a.clone()
+    if t == 0.0 || t.is_nan() {
+        for j in 0..a_val.len() { if j < out.len() { out[j] = a_val[j] } }
+        return out
+    }
+    for j in 0..a_val.len() {
+        if j < out.len() && j < b_val.len() {
+            let x = a_val[j].to_f64()
+            out[j] = (x + t * (b_val[j].to_f64() - x)).to_f32()
+        }
+    }
+    out
+}
+
+priv fn blend_contacts(mut out: Vec<u8>, a: Vec<u32>, b: Vec<u32>, t: f64) {
+    for i in 0..out.len() { out[i] = 128 }
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < a.len() || j < b.len() {
+        let ai = if i < a.len() { a[i].to_f64() } else { std.f64.INFINITY }
+        let bj = if j < b.len() { b[j].to_f64() } else { std.f64.INFINITY }
+        let idx = if ai < bj { ai } else { bj }
+        let x: u32 = 0
+        let y: u32 = 0
+        if i < a.len() && a[i].to_f64() == idx {
+            x = if i + 1 < a.len() { a[i + 1] } else { 0 }
+            i += 2
+        }
+        if j < b.len() && b[j].to_f64() == idx {
+            y = if j + 1 < b.len() { b[j + 1] } else { 0 }
+            j += 2
+        }
+        let base = idx.to_u64() * 4
+        for d in 0..3 {
+            let shift = d * 8
+            let xb = ((x.to_u64() >> shift) & 255).to_f64()
+            let yb = ((y.to_u64() >> shift) & 255).to_f64()
+            let xs = if xb >= 128.0 { xb - 256.0 } else { xb }
+            let ys = if yb >= 128.0 { yb - 256.0 } else { yb }
+            let v = 128.0 + js_round(xs * (1.0 - t) + ys * t)
+            if base + d < out.len() {
+                if v < 0.0 { out[base + d] = 0 } else if v > 255.0 { out[base + d] = 255 } else { out[base + d] = v.to_u8() }
+            }
+        }
+    }
+}
+
+priv fn slerp4(x0i: f32, y0i: f32, z0i: f32, w0i: f32,
+               x1i: f32, y1i: f32, z1i: f32, w1i: f32, t: f64) -> (f32, f32, f32, f32) {
+    let x0 = x0i.to_f64()
+    let y0 = y0i.to_f64()
+    let z0 = z0i.to_f64()
+    let w0 = w0i.to_f64()
+    let x1 = x1i.to_f64()
+    let y1 = y1i.to_f64()
+    let z1 = z1i.to_f64()
+    let w1 = w1i.to_f64()
+    if t <= 0.0 { return (x0.to_f32(), y0.to_f32(), z0.to_f32(), w0.to_f32()) }
+    if t >= 1.0 { return (x1.to_f32(), y1.to_f32(), z1.to_f32(), w1.to_f32()) }
+    if w0 != w1 || x0 != x1 || y0 != y1 || z0 != z1 {
+        let dot = x0 * x1 + y0 * y1 + z0 * z1 + w0 * w1
+        if dot < 0.0 {
+            x1 = -x1
+            y1 = -y1
+            z1 = -z1
+            w1 = -w1
+            dot = -dot
+        }
+        let s = 1.0 - t
+        let tt = t
+        if dot < 0.9995 {
+            let theta = dot.acos()
+            let sn = theta.sin()
+            s = (s * theta).sin() / sn
+            tt = (tt * theta).sin() / sn
+            x0 = x0 * s + x1 * tt
+            y0 = y0 * s + y1 * tt
+            z0 = z0 * s + z1 * tt
+            w0 = w0 * s + w1 * tt
+        } else {
+            x0 = x0 * s + x1 * tt
+            y0 = y0 * s + y1 * tt
+            z0 = z0 * s + z1 * tt
+            w0 = w0 * s + w1 * tt
+            let q = x0 * x0 + y0 * y0 + z0 * z0 + w0 * w0
+            let f = 1.0 / q.sqrt()
+            x0 *= f
+            y0 *= f
+            z0 *= f
+            w0 *= f
+        }
+    }
+    (x0.to_f32(), y0.to_f32(), z0.to_f32(), w0.to_f32())
+}
+
+priv fn blend_sample_in_place(mut out: PreviewSample, b: PreviewSample, t: f64) {
+    let zero_t = t == 0.0 || t.is_nan()
+    for j in 0..out.positions.len() {
+        let n = out.positions[j].len()
+        for i in 0..n {
+            let a = out.positions[j][i].to_f64()
+            let bv = if j < b.positions.len() && i < b.positions[j].len() { b.positions[j][i].to_f64() } else { a }
+            out.positions[j][i] = (if zero_t { a } else { a + t * (bv - a) }).to_f32()
+        }
+    }
+    for j in 0..out.strain.len() {
+        match out.strain[j].clone() {
+            .Some(v0) => {
+                let v = v0
+                if !zero_t && j < b.strain.len() {
+                    match b.strain[j] {
+                        .Some(bv) => {
+                            for i in 0..v.len() {
+                                if i < bv.len() {
+                                    let a = v[i].to_f64()
+                                    v[i] = (a + t * (bv[i].to_f64() - a)).to_f32()
+                                }
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+                out.strain[j] = .Some(v)
+            }
+            .None => {}
+        }
+    }
+    if out.knit is .Some(_) {
+        match out.knit.clone() {
+            .Some(v0) => {
+                let v = v0
+                if !zero_t {
+                    match b.knit {
+                        .Some(bv) => {
+                            for i in 0..v.len() {
+                                if i < bv.len() {
+                                    let a = v[i].to_f64()
+                                    v[i] = (a + t * (bv[i].to_f64() - a)).to_f32()
+                                }
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+                out.knit = .Some(v)
+            }
+            .None => {}
+        }
+    }
+    if out.motion is .Some(_) {
+        match out.motion.clone() {
+            .Some(v0) => {
+                let v = v0
+                if !zero_t {
+                    match b.motion {
+                        .Some(bv) => {
+                            for i in 0..v.len() {
+                                if i < bv.len() {
+                                    let a = v[i].to_f64()
+                                    v[i] = (a + t * (bv[i].to_f64() - a)).to_f32()
+                                }
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+                out.motion = .Some(v)
+            }
+            .None => {}
+        }
+    }
+    blend_f32_vec(mut out.joints, b.joints.clone(), t)
+    blend_f32_vec(mut out.raw, b.raw.clone(), t)
+    let i: u64 = 0
+    while i + 3 < out.rotations.len() && i + 3 < b.rotations.len() {
+        let (qx, qy, qz, qw) = slerp4(out.rotations[i], out.rotations[i + 1], out.rotations[i + 2], out.rotations[i + 3],
+            b.rotations[i], b.rotations[i + 1], b.rotations[i + 2], b.rotations[i + 3], t)
+        out.rotations[i] = qx
+        out.rotations[i + 1] = qy
+        out.rotations[i + 2] = qz
+        out.rotations[i + 3] = qw
+        i += 4
+    }
+    let loads = Vec.new<f64>()
+    for i in 0..out.loads.len() {
+        let x = out.loads[i]
+        let y = if i < b.loads.len() { b.loads[i] } else { x }
+        loads.push(if zero_t { x } else { x + (y - x) * t })
+    }
+    out.loads = loads
+    if out.calf_motion is .Some(_) {
+        if !zero_t {
+            match out.calf_motion.clone() {
+                .Some(starts) => {
+                    match b.calf_motion {
+                        .Some(ends) => {
+                            let result = Vec.new<CalfChannel>()
+                            for i in 0..starts.len() {
+                                let start = starts[i].clone()
+                                if i >= ends.len() { result.push(start); continue }
+                                let end = ends[i].clone()
+                                let drive = Vec.new<NamedNumber>()
+                                for di in 0..start.drive.len() {
+                                    let dd = start.drive[di].clone()
+                                    let ev = std.f64.NAN
+                                    for ei in 0..end.drive.len() {
+                                        if end.drive[ei].key == dd.key { ev = end.drive[ei].value }
+                                    }
+                                    drive.push(NamedNumber { key: dd.key.clone(), value: dd.value + t * (ev - dd.value) })
+                                }
+                                result.push(CalfChannel {
+                                    drive: drive
+                                    glide: (1.0 - t) * start.glide + t * end.glide
+                                    fullness: start.fullness + t * (end.fullness - start.fullness)
+                                })
+                            }
+                            out.calf_motion = .Some(result)
+                        }
+                        .None => {}
+                    }
+                }
+                .None => {}
+            }
+        }
+    }
+    let ap = out.pupil.unwrap_or(0.0)
+    let bp = b.pupil.unwrap_or(0.0)
+    out.pupil = .Some(ap + (bp - ap) * t)
+}
+
+priv fn blend_f32_vec(mut out: Vec<f32>, other: Vec<f32>, t: f64) {
+    if t == 0.0 || t.is_nan() {
+        return
+    }
+    for i in 0..out.len() {
+        if i < other.len() {
+            let a = out[i].to_f64()
+            out[i] = (a + t * (other[i].to_f64() - a)).to_f32()
+        }
+    }
+}
+
+pub fn join_sections(sections: Vec<Section>, overlap: u64) -> JoinedSections {
+    let layouts = Vec.new<PreviewLayout>()
+    let all_samples = Vec.new<PreviewSample>()
+    let prefixes = Vec.new<Vec<PreviewSample>>()
+    let starts = Vec.new<i64>()
+    for si in 0..sections.len() {
+        let section = sections[si].clone()
+        starts.push(section.start)
+        let prefix = Vec.new<PreviewSample>()
+        for k in 0..section.samples.len() {
+            let sample = section.samples[k].clone()
+            let layout = match sample.layout.clone() {
+                .Some(l) => l
+                .None => PreviewLayout { mask: .None, weights: .None, meshes: .Some(Vec.new<MeshLayout>()) }
+            }
+            let found: Option<u64> = .None
+            for li in 0..layouts.len() {
+                if same_preview_layout(layout, layouts[li]) {
+                    found = .Some(li)
+                    break
+                }
+            }
+            let id = match found {
+                .Some(v) => v
+                .None => {
+                    layouts.push(layout.clone())
+                    layouts.len() - 1
+                }
+            }
+            sample.id = .Some(id)
+            sample.layout = .None
+            if k < overlap {
+                prefix.push(sample)
+            } else {
+                all_samples.push(sample)
+            }
+        }
+        prefixes.push(prefix)
+    }
+    if overlap > 0 && all_samples.len() > 0 {
+        let n = all_samples.len().to_i64()
+        for s in 0..sections.len() {
+            let start = starts[s]
+            let prefix = prefixes[s].clone()
+            let count = if prefix.len() < overlap { prefix.len() } else { overlap }
+            for i in 0..count {
+                let raw = start - overlap.to_i64() + i.to_i64() + n
+                let rem = raw % n
+                let k = if rem < 0 { (rem + n).to_u64() } else { rem.to_u64() }
+                let b = prefix[i].clone()
+                let a_id = all_samples[k].id
+                if a_id == b.id {
+                    let t = (i + 1).to_f64() / (overlap + 1).to_f64()
+                    let w = t * t * (3.0 - 2.0 * t)
+                    let fan_a = all_samples[k].fan.clone()
+                    let fan_b = b.fan.clone()
+                    blend_sample_in_place(mut all_samples[k], b, w)
+                    if fan_a is .Some(_) {
+                        match (fan_a, fan_b) {
+                            (.Some(fa), .Some(fb)) => {
+                                all_samples[k].fan = .Some(mix_fan(fa, fa, fb, w))
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+    }
+    JoinedSections { samples: all_samples, layouts: layouts }
+}
+
+priv fn restore_face_key(mut positions: Vec<Vec<f32>>, mut raw: Vec<f32>, delta: [i16], new_raw: [f32]) {
+    let cursor: u64 = 0
+    for j in 0..6 {
+        if j >= positions.len() { break }
+        let n = if j == 0 { 3 * 24049 } else { positions[j].len() }
+        let i: u64 = 0
+        while i < n {
+            let idx = cursor + i
+            if i < positions[j].len() && idx < delta.len() {
+                positions[j][i] = (positions[j][i].to_f64() + delta[idx].to_f64() * 0.00001).to_f32()
+            }
+            i += 1
+        }
+        cursor += n
+    }
+    let nraw = if raw.len() < new_raw.len() { raw.len() } else { new_raw.len() }
+    for i in 0..nraw { raw[i] = new_raw[i] }
+}
+
+priv fn mix_value_f32(a: f32, b: f32, t: f64) -> f32 {
+    if t == 0.0 || t.is_nan() { return a }
+    let x = a.to_f64()
+    (x + t * (b.to_f64() - x)).to_f32()
+}

@@ -1,31 +1,55 @@
 import * as T from 'three'
-import {MeshoptSimplifier} from 'meshoptimizer/meshopt_simplifier.module.js'
+import {engine,input,output,invoke} from '../blood.js'
 
-function remapAttribute(attr,remap,unique){
-  const itemSize=attr.itemSize
+function remappedAttribute(attr,values,itemSize){
   const src=attr.array
-  const dst=new src.constructor(unique*itemSize)
-  for(let old=0;old<remap.length;old++){
-    const next=remap[old]
-    if(next>=unique)continue
-    const from=old*itemSize,to=next*itemSize
-    for(let k=0;k<itemSize;k++)dst[to+k]=src[from+k]
-  }
+  const dst=new src.constructor(values.length)
+  if(dst.set)dst.set(values)
+  else for(let i=0;i<values.length;i++)dst[i]=values[i]
   const result=new T.BufferAttribute(dst,itemSize,attr.normalized)
   result.name=attr.name
   return result
 }
 
-// The neutral shape alone cannot tell meshoptimizer which vertices move
-// during a blink. Uniform translations survive any vertex selection.
-function expressionLocks(targets,count){
-  let locks
-  for(const {array,itemSize} of targets){
-    if(array.every((value,i)=>value===array[i%itemSize]))continue
-    locks??=new Uint8Array(count)
-    for(let i=0;i<array.length;i++)if(array[i])locks[Math.floor(i/itemSize)]=1
+function packGeometry(geometry,position){
+  const attrEntries=Object.entries(geometry.attributes)
+  const morphEntries=Object.entries(geometry.morphAttributes)
+  const morphTargets=morphEntries.flatMap(([,targets])=>targets)
+  const vertices=position.count
+  const offsets=[],lengths=[],itemSizes=[],interleaved=[]
+  const sources=[]
+  let total=0,totalItems=0
+  const add=(attr,isMorph)=>{
+    const itemSize=attr.itemSize,src=attr.array
+    if(!Number.isInteger(itemSize)||itemSize<=0||!src||typeof src.length!=='number')
+      throw RangeError('Invalid mesh dimensions or indices.')
+    const expected=vertices*itemSize
+    if(src.length!==expected||(!isMorph&&attr.count!==vertices))
+      throw RangeError('Invalid mesh dimensions or indices.')
+    if(!Number.isSafeInteger(total+src.length))throw RangeError('Invalid mesh dimensions or indices.')
+    offsets.push(total)
+    lengths.push(src.length)
+    itemSizes.push(itemSize)
+    interleaved.push(Number(Boolean(attr.isInterleavedBufferAttribute)))
+    sources.push(src)
+    total+=src.length
+    totalItems+=itemSize
   }
-  return locks
+  for(const [,attr] of attrEntries)add(attr,false)
+  for(const target of morphTargets)add(target,true)
+  const values=new Float32Array(total)
+  for(let i=0;i<sources.length;i++)values.set(sources[i],offsets[i])
+  return {attrEntries,morphEntries,morphTargets,values,offsets,lengths,itemSizes,interleaved,
+    totalItems,vertices,positionIndex:attrEntries.findIndex(([name])=>name==='position')}
+}
+
+function groupRanges(groups){
+  const ranges=new Uint32Array(groups.length*2)
+  for(let i=0;i<groups.length;i++){
+    ranges[i*2]=groups[i].start
+    ranges[i*2+1]=groups[i].count
+  }
+  return ranges
 }
 
 // Simplify an indexed mesh for real-time game budgets while preserving
@@ -44,33 +68,54 @@ export async function simplifyGeometry(geometry,{ratio=0.5,error=0.01,lockBorder
     return {simplified:false,trianglesBefore:triangles,trianglesAfter:triangles,
       verticesBefore:position?.count||0,verticesAfter:position?.count||0,error:0}
   }
-  await MeshoptSimplifier.ready
-  const trianglesBefore=index.count/3,verticesBefore=position.count
-  const target=Math.max(3,Math.floor((index.count*ratio)/3)*3)
-  const indices=index.array instanceof Uint32Array?index.array:new Uint32Array(index.array)
-  const positions=position.array instanceof Float32Array?position.array:new Float32Array(position.array)
-  const flags=lockBorder?['LockBorder']:[]
-  const locks=expressionLocks(targets,verticesBefore)
-  const [simplified,resultError]=locks?
-    MeshoptSimplifier.simplifyWithAttributes(indices,positions,3,new Float32Array(0),0,[],locks,target,error,flags):
-    MeshoptSimplifier.simplify(indices,positions,3,target,error,flags)
-  if(simplified.length<3||simplified.length>=index.count){
-    return {simplified:false,trianglesBefore,trianglesAfter:trianglesBefore,
-      verticesBefore,verticesAfter:verticesBefore,error:resultError}
+  const indexArray=index.array instanceof Uint32Array?index.array:new Uint32Array(index.array)
+  if(!indexArray.length||indexArray.length%3!==0)
+    throw RangeError('Invalid mesh dimensions or indices.')
+  const packed=packGeometry(geometry,position)
+  const outItems=packed.vertices*packed.totalItems
+  if(!Number.isSafeInteger(outItems))throw RangeError('Invalid mesh dimensions or indices.')
+  const outIndex=new Uint32Array(indexArray.length)
+  const outValues=new Float32Array(outItems)
+  const meta=new Float64Array(8)
+  const groupCount=geometry.groups.length
+  const flags=1|(Number(Boolean(geometry.morphTargetsRelative))<<1)|(Number(Boolean(lockBorder))<<2)
+  invoke(engine.humanoit_rig_simplify_geometry,
+    input(Uint32Array,indexArray),flags,
+    input(Float32Array,packed.values),
+    input(Uint32Array,Uint32Array.from(packed.offsets)),
+    input(Uint32Array,Uint32Array.from(packed.lengths)),
+    input(Uint32Array,Uint32Array.from(packed.itemSizes)),
+    input(Uint8Array,Uint8Array.from(packed.interleaved)),
+    packed.attrEntries.length,packed.positionIndex,
+    input(Uint32Array,Uint32Array.from(packed.morphEntries.map(([,ts])=>ts.length))),
+    groupCount,input(Uint32Array,groupRanges(geometry.groups)),
+    ratio,error,
+    output(Uint32Array,outIndex),output(Float32Array,outValues),output(Float64Array,meta))
+  if(!meta[0])return {simplified:false,trianglesBefore:meta[1],trianglesAfter:meta[2],
+    verticesBefore:meta[3],verticesAfter:meta[4],error:meta[5]}
+  const unique=meta[4],newLength=meta[2]*3
+  const compactIndex=unique<=65535?new Uint16Array(newLength):new Uint32Array(newLength)
+  compactIndex.set(outIndex.subarray(0,newLength))
+  let at=0
+  for(const [name,attr] of packed.attrEntries){
+    const count=unique*attr.itemSize
+    geometry.setAttribute(name,remappedAttribute(attr,outValues.subarray(at,at+count),attr.itemSize))
+    at+=count
   }
-  const [remap,unique]=MeshoptSimplifier.compactMesh(simplified)
-  const compactIndex=unique<=65535?new Uint16Array(simplified):simplified
-  for(const [name,attr] of Object.entries(geometry.attributes))
-    geometry.setAttribute(name,remapAttribute(attr,remap,unique))
-  for(const [name,targets] of Object.entries(geometry.morphAttributes)){
-    geometry.morphAttributes[name]=targets.map(attr=>remapAttribute(attr,remap,unique))
+  for(const [name,targets] of packed.morphEntries){
+    geometry.morphAttributes[name]=targets.map(attr=>{
+      const count=unique*attr.itemSize
+      const next=remappedAttribute(attr,outValues.subarray(at,at+count),attr.itemSize)
+      at+=count
+      return next
+    })
   }
   geometry.setIndex(new T.BufferAttribute(compactIndex,1))
   if(geometry.groups.length===1)geometry.groups[0].count=compactIndex.length
   geometry.computeBoundingBox()
   geometry.computeBoundingSphere()
-  return {simplified:true,trianglesBefore,trianglesAfter:compactIndex.length/3,
-    verticesBefore,verticesAfter:unique,error:resultError}
+  return {simplified:true,trianglesBefore:meta[1],trianglesAfter:meta[2],
+    verticesBefore:meta[3],verticesAfter:unique,error:meta[5]}
 }
 
 export async function optimizeGameScene(out,options={}){

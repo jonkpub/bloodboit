@@ -1,0 +1,979 @@
+// WebAssembly host bindings for the DNA codec, geometry and compatibility
+// library. Whole binary payloads cross the boundary; no per-element FFI.
+namespace humanoit.wasm
+
+@derive(std.Json)
+pub struct EntryJson {
+    pub key: str
+    pub revision: u32
+    pub offset: u64
+    pub size: u64
+}
+
+@derive(std.Json)
+pub struct DirectoryJson {
+    pub version: str
+    pub layers: Vec<EntryJson>
+}
+
+@derive(std.Json)
+pub struct MetaJson {
+    pub key: str
+    pub value: str
+}
+
+@derive(std.Json)
+pub struct DescriptorJson {
+    pub name: str
+    pub identityOffset: u64
+    pub identityLength: u64
+    pub meta: Vec<MetaJson>
+    pub unit0: u32
+    pub unit1: u32
+    pub axis0: u32
+    pub axis1: u32
+    pub axis2: u32
+    pub lods: u32
+    pub first: u32
+    pub complexity: str
+    pub database: str
+    pub settingsOffset: u64
+}
+
+@derive(std.Json)
+pub struct PartJson {
+    pub key: str
+    pub value: u32
+}
+
+@derive(Copy, std.Json)
+pub struct RuleTargetJson {
+    pub joint: u32
+    pub ratio: f64
+}
+
+@derive(std.Json)
+pub struct ArrayMetaJson {
+    pub name: str
+    pub kind: str
+    pub start: u64
+    pub length: u64
+}
+
+@derive(std.Json)
+pub struct DataSliceJson {
+    pub name: str
+    pub kind: str
+    pub offset: u64
+    pub length: u64
+}
+
+@derive(Copy, std.Json)
+pub struct SliceJson {
+    pub offset: u32
+    pub length: u32
+}
+
+@derive(std.Json)
+pub struct UnpackedJson {
+    pub version: u64
+    pub counts: Vec<u64>
+    pub limits: Vec<u64>
+    pub parts: Vec<PartJson>
+    pub jointRules: Vec<Vec<Vec<RuleTargetJson>>>
+    pub arrays: Vec<ArrayMetaJson>
+    pub data: Vec<DataSliceJson>
+    pub faces: Vec<SliceJson>
+}
+
+@derive(Copy, std.Json)
+pub struct SkinSlicesJson {
+    pub offsets: SliceJson
+    pub weights: SliceJson
+    pub jointIds: SliceJson
+}
+
+@derive(Copy, std.Json)
+pub struct MeshJson {
+    pub positions: SliceJson
+    pub normals: SliceJson
+    pub skin: SkinSlicesJson
+}
+
+@derive(std.Json)
+pub struct MeshesJson {
+    pub meshes: Vec<MeshJson>
+}
+
+@derive(std.Json)
+pub struct FixedIdentityJson {
+    pub result: Option<str>
+}
+
+priv fn write_le32(mut out: [u8], at: u64, value: u32) {
+    out[at] = (value & 0xff).to_u8()
+    out[at + 1] = ((value >> 8) & 0xff).to_u8()
+    out[at + 2] = ((value >> 16) & 0xff).to_u8()
+    out[at + 3] = (value >> 24).to_u8()
+}
+
+priv fn emit_error(mut out: [u8], message: str) -> i32 {
+    let bytes = std.bytes.of_str(message)
+    let total = 1 + bytes.len()
+    if total > 0x7fff_ffff { return -1 }
+    if out.len() >= total {
+        out[0] = 1
+        for i in 0..bytes.len() {
+            out[1 + i] = bytes[i]
+        }
+    }
+    total.to_i32()
+}
+
+priv fn emit_result(mut out: [u8], meta: str, binary: [u8]) -> i32 {
+    let mb = std.bytes.of_str(meta)
+    let total = 5 + mb.len() + binary.len()
+    if total > 0x7fff_ffff { return -1 }
+    if out.len() >= total {
+        out[0] = 0
+        write_le32(mut out, 1, mb.len().to_u32())
+        for i in 0..mb.len() {
+            out[5 + i] = mb[i]
+        }
+        for i in 0..binary.len() {
+            out[5 + mb.len() + i] = binary[i]
+        }
+    }
+    total.to_i32()
+}
+
+priv fn emit_meta(mut out: [u8], meta: str) -> i32 {
+    let empty: Vec<u8> = []
+    emit_result(mut out, meta, empty.view_of())
+}
+
+priv fn emit_raw(mut out: [u8], binary: [u8]) -> i32 {
+    emit_result(mut out, "{}", binary)
+}
+
+priv fn bad_file() -> humanoit.dna.DnaError {
+    humanoit.dna.DnaError { message: "Body DNA · Truncated or damaged file." }
+}
+
+priv fn decode_segment(bytes: [u8], start: u64, end: u64) -> str fails { humanoit.dna.DnaError } {
+    if start > end || end > bytes.len() {
+        fail bad_file()
+    }
+    let text = try { std.text.from_utf8_slice(bytes[start..end])? } catch {
+        _ => { fail humanoit.dna.DnaError { message: "Body DNA · Invalid UTF-8 text." } }
+    }
+    text
+}
+
+priv fn string_segments(bytes: [u8], offsets: [u32]) -> Vec<str> fails { humanoit.dna.DnaError } {
+    if offsets.len() < 1 || offsets[0] != 0 { fail bad_file() }
+    let out: Vec<str> = []
+    let count = offsets.len() - 1
+    let i: u64 = 0
+    while i < count {
+        out.push(decode_segment(bytes, offsets[i].to_u64(), offsets[i + 1].to_u64())?)
+        i += 1
+    }
+    out
+}
+
+priv fn split_u8(bytes: [u8], offsets: [u32]) -> Vec<Vec<u8>> fails { humanoit.dna.DnaError } {
+    if offsets.len() < 1 || offsets[0] != 0 { fail bad_file() }
+    let out: Vec<Vec<u8>> = []
+    let count = offsets.len() - 1
+    let i: u64 = 0
+    while i < count {
+        let a = offsets[i].to_u64()
+        let b = offsets[i + 1].to_u64()
+        if a > b || b > bytes.len() { fail bad_file() }
+        out.push(bytes[a..b].to_vec())
+        i += 1
+    }
+    out
+}
+
+priv fn split_u32(values: [u32], offsets: [u32]) -> Vec<Vec<u32>> fails { humanoit.dna.DnaError } {
+    if offsets.len() < 1 || offsets[0] != 0 { fail bad_file() }
+    let out: Vec<Vec<u32>> = []
+    let count = offsets.len() - 1
+    let i: u64 = 0
+    while i < count {
+        let a = offsets[i].to_u64()
+        let b = offsets[i + 1].to_u64()
+        if a > b || b > values.len() { fail bad_file() }
+        out.push(values[a..b].to_vec())
+        i += 1
+    }
+    out
+}
+
+priv fn split_i32(values: [i32], offsets: [u32]) -> Vec<Vec<i32>> fails { humanoit.dna.DnaError } {
+    if offsets.len() < 1 || offsets[0] != 0 { fail bad_file() }
+    let out: Vec<Vec<i32>> = []
+    let count = offsets.len() - 1
+    let i: u64 = 0
+    while i < count {
+        let a = offsets[i].to_u64()
+        let b = offsets[i + 1].to_u64()
+        if a > b || b > values.len() { fail bad_file() }
+        out.push(values[a..b].to_vec())
+        i += 1
+    }
+    out
+}
+
+priv fn split_f32(values: [f32], offsets: [u32]) -> Vec<Vec<f32>> fails { humanoit.dna.DnaError } {
+    if offsets.len() < 1 || offsets[0] != 0 { fail bad_file() }
+    let out: Vec<Vec<f32>> = []
+    let count = offsets.len() - 1
+    let i: u64 = 0
+    while i < count {
+        let a = offsets[i].to_u64()
+        let b = offsets[i + 1].to_u64()
+        if a > b || b > values.len() { fail bad_file() }
+        out.push(values[a..b].to_vec())
+        i += 1
+    }
+    out
+}
+
+priv fn decode_rule_lods(
+    lod_offsets: [u32],
+    joint_offsets: [u32],
+    targets: [u32],
+    ratios: [f64]
+) -> Vec<Vec<Vec<(u32, f64)>>> fails { humanoit.dna.DnaError } {
+    if lod_offsets.len() < 1 || joint_offsets.len() < 1 ||
+        lod_offsets[0] != 0 || joint_offsets[0] != 0 { fail bad_file() }
+    let joints_total = joint_offsets.len() - 1
+    let j: u64 = 0
+    while j < joints_total {
+        if joint_offsets[j] > joint_offsets[j + 1] || joint_offsets[j + 1].to_u64() > targets.len() ||
+            joint_offsets[j + 1].to_u64() > ratios.len() {
+            fail bad_file()
+        }
+        j += 1
+    }
+    let out: Vec<Vec<Vec<(u32, f64)>>> = []
+    let lods = lod_offsets.len() - 1
+    let li: u64 = 0
+    while li < lods {
+        let js = lod_offsets[li].to_u64()
+        let je = lod_offsets[li + 1].to_u64()
+        if js > je || je > joints_total { fail bad_file() }
+        let lod_rules: Vec<Vec<(u32, f64)>> = []
+        let ji = js
+        while ji < je {
+            let ts = joint_offsets[ji].to_u64()
+            let te = joint_offsets[ji + 1].to_u64()
+            if ts > te || te > targets.len() || te > ratios.len() { fail bad_file() }
+            let rules: Vec<(u32, f64)> = []
+            let k = ts
+            while k < te {
+                rules.push((targets[k], ratios[k]))
+                k += 1
+            }
+            lod_rules.push(rules)
+            ji += 1
+        }
+        out.push(lod_rules)
+        li += 1
+    }
+    out
+}
+
+priv fn put_f32s(mut b: std.bytes.Bytes, values: [f32]) -> (u64, u64) {
+    let offset = b.len()
+    for value in values {
+        b.push_u32_le(std.f32.to_bits(value))
+    }
+    (offset, values.len())
+}
+
+priv fn put_u32s(mut b: std.bytes.Bytes, values: [u32]) -> (u64, u64) {
+    let offset = b.len()
+    for value in values {
+        b.push_u32_le(value)
+    }
+    (offset, values.len())
+}
+
+priv fn put_u16s(mut b: std.bytes.Bytes, values: [u16]) -> (u64, u64) {
+    let offset = b.len()
+    for value in values {
+        b.push_u16_le(value)
+    }
+    (offset, values.len())
+}
+
+priv fn put_u16s_from_u32(mut b: std.bytes.Bytes, values: [u32]) -> (u64, u64) {
+    let offset = b.len()
+    for value in values {
+        b.push_u16_le(value.to_u16())
+    }
+    (offset, values.len())
+}
+
+priv fn put_i32s(mut b: std.bytes.Bytes, values: [i32]) -> (u64, u64) {
+    let offset = b.len()
+    for value in values {
+        b.push_u32_le(value.to_u32())
+    }
+    (offset, values.len())
+}
+
+priv fn put_f64s(mut b: std.bytes.Bytes, values: [f64]) -> (u64, u64) {
+    let offset = b.len()
+    for value in values {
+        b.push_u64_le(std.f64.to_bits(value))
+    }
+    (offset, values.len())
+}
+
+priv fn put_u8_data(mut b: std.bytes.Bytes, name: str, values: [u8], mut items: Vec<DataSliceJson>) -> () {
+    let offset = b.len()
+    b.push_bytes(values)
+    items.push(DataSliceJson { name: name.clone(), kind: "u1", offset, length: values.len() })
+}
+
+priv fn put_u16_data_u32(mut b: std.bytes.Bytes, name: str, values: [u32], mut items: Vec<DataSliceJson>) -> () {
+    let (offset, length) = put_u16s_from_u32(mut b, values)
+    items.push(DataSliceJson { name: name.clone(), kind: "u2", offset, length })
+}
+
+priv fn put_f32_data(mut b: std.bytes.Bytes, name: str, values: [f32], mut items: Vec<DataSliceJson>) -> () {
+    let (offset, length) = put_f32s(mut b, values)
+    items.push(DataSliceJson { name: name.clone(), kind: "f4", offset, length })
+}
+
+priv fn parse_array_metadata_inner(header: [u8]) -> Vec<ArrayMetaJson> fails { std.json.Bad, std.Malformed } {
+    let out: Vec<ArrayMetaJson> = []
+    let root = std.json.Cursor.new(header)
+    let arrays = root.field("arrays")?
+    loop {
+        let next = arrays.next_field()?
+        if next is .Some(field) {
+            let name = std.text.from_utf8_slice(field.key_raw)?
+            let spec = field.value
+            let kind = spec.index(0)?.as_str()?
+            let start = spec.index(1)?.as_u64()?
+            let length = spec.index(2)?.as_u64()?
+            out.push(ArrayMetaJson { name, kind, start, length })
+        } else {
+            break
+        }
+    }
+    out
+}
+
+priv fn parse_array_metadata(header: [u8]) -> Vec<ArrayMetaJson> fails { humanoit.dna.DnaError } {
+    parse_array_metadata_inner(header) catch {
+        std.json.Bad { .. } => { fail humanoit.dna.DnaError { message: "Body DNA · Invalid assembly archive." } }
+        std.Malformed { .. } => { fail humanoit.dna.DnaError { message: "Body DNA · Invalid assembly archive." } }
+    }
+}
+
+priv fn skin_slices(mut b: std.bytes.Bytes, skin: humanoit.dna.Skin) -> SkinSlicesJson {
+    let (oo, ol) = put_u32s(mut b, skin.offsets.view_of())
+    let (wo, wl) = put_f32s(mut b, skin.weights.view_of())
+    let (jo, jl) = put_u16s(mut b, skin.joint_ids.view_of())
+    SkinSlicesJson {
+        offsets: SliceJson { offset: oo.to_u32(), length: ol.to_u32() },
+        weights: SliceJson { offset: wo.to_u32(), length: wl.to_u32() },
+        jointIds: SliceJson { offset: jo.to_u32(), length: jl.to_u32() },
+    }
+}
+
+priv fn emit_skin(mut out: [u8], skin: humanoit.dna.Skin) -> i32 {
+    let b = std.bytes.Bytes.new()
+    let slices = skin_slices(mut b, skin)
+    let binary = std.bytes.Bytes.into_vec(move b)
+    emit_result(mut out, std.json.encode(slices), binary.view_of())
+}
+
+priv fn make_skin(offsets: [u32], joint_ids: [u16], weights: [f32]) -> humanoit.dna.Skin {
+    humanoit.dna.Skin {
+        offsets: offsets.to_vec(),
+        joint_ids: joint_ids.to_vec(),
+        weights: weights.to_vec(),
+    }
+}
+
+@export("humanoit_dna_equal_bytes")
+pub fn dna_equal_bytes(a: [u8], b: [u8]) -> bool {
+    humanoit.dna.equal_bytes(a, b)
+}
+
+@export("humanoit_dna_directory")
+pub fn dna_directory(data: [u8], mut out: [u8]) -> i32 {
+    let layout = humanoit.dna.directory_layout(data) catch {
+        humanoit.dna.DnaError { message } => return emit_error(mut out, message)
+    }
+    let layers: Vec<EntryJson> = []
+    for entry in layout.entries {
+        layers.push(EntryJson {
+            key: entry.key.clone(),
+            revision: entry.revision,
+            offset: entry.offset,
+            size: entry.size,
+        })
+    }
+    let meta = DirectoryJson { version: layout.version, layers }
+    emit_meta(mut out, std.json.encode(meta))
+}
+
+@export("humanoit_dna_descriptor")
+pub fn dna_descriptor(data: [u8], expected_lods: u32, mut out: [u8]) -> i32 {
+    let layout = humanoit.dna.descriptor_layout(data, expected_lods.to_u64()) catch {
+        humanoit.dna.DnaError { message } => return emit_error(mut out, message)
+    }
+    let d = layout.descriptor
+    let meta: Vec<MetaJson> = []
+    for entry in d.meta {
+        meta.push(MetaJson { key: entry.0.clone(), value: entry.1.clone() })
+    }
+    let result = DescriptorJson {
+        name: d.name,
+        identityOffset: layout.identity_offset,
+        identityLength: 6,
+        meta,
+        unit0: d.units.0.to_u32(),
+        unit1: d.units.1.to_u32(),
+        axis0: d.axes.0.to_u32(),
+        axis1: d.axes.1.to_u32(),
+        axis2: d.axes.2.to_u32(),
+        lods: d.lods.to_u32(),
+        first: d.first.to_u32(),
+        complexity: d.complexity,
+        database: d.database,
+        settingsOffset: layout.settings_offset,
+    }
+    emit_meta(mut out, std.json.encode(result))
+}
+
+@export("humanoit_dna_assemble")
+pub fn dna_assemble(
+    keys: [u8],
+    key_offsets: [u32],
+    revisions: [u32],
+    values: [u8],
+    value_offsets: [u32],
+    mut out: [u8]
+) -> i32 {
+    if key_offsets.len() != revisions.len() + 1 || value_offsets.len() != revisions.len() + 1 {
+        return emit_error(mut out, "Body DNA · Truncated or damaged file.")
+    }
+    let names = string_segments(keys, key_offsets) catch {
+        humanoit.dna.DnaError { message } => return emit_error(mut out, message)
+    }
+    let payloads = split_u8(values, value_offsets) catch {
+        humanoit.dna.DnaError { message } => return emit_error(mut out, message)
+    }
+    let parts: Vec<(str, u32)> = []
+    let vals: Vec<(str, Vec<u8>)> = []
+    let i: u64 = 0
+    while i < revisions.len() {
+        parts.push((names[i].clone(), revisions[i]))
+        vals.push((names[i].clone(), payloads[i].clone()))
+        i += 1
+    }
+    let data = humanoit.dna.assemble(parts, vals) catch {
+        humanoit.dna.DnaError { message } => return emit_error(mut out, message)
+    }
+    emit_raw(mut out, data.view_of())
+}
+
+@export("humanoit_dna_write_descriptor")
+pub fn dna_write_descriptor(
+    source: [u8],
+    name: [u8],
+    keys: [u8],
+    key_offsets: [u32],
+    values: [u8],
+    value_offsets: [u32],
+    expected_lods: u32,
+    mut out: [u8]
+) -> i32 {
+    if key_offsets.len() != value_offsets.len() || key_offsets.len() < 1 {
+        return emit_error(mut out, "Body DNA · Truncated or damaged file.")
+    }
+    let name_text = decode_segment(name, 0, name.len()) catch {
+        humanoit.dna.DnaError { message } => return emit_error(mut out, message)
+    }
+    let meta_keys = string_segments(keys, key_offsets) catch {
+        humanoit.dna.DnaError { message } => return emit_error(mut out, message)
+    }
+    let meta_values = string_segments(values, value_offsets) catch {
+        humanoit.dna.DnaError { message } => return emit_error(mut out, message)
+    }
+    if meta_keys.len() != meta_values.len() {
+        return emit_error(mut out, "Body DNA · Truncated or damaged file.")
+    }
+    let metadata: Vec<(str, str)> = []
+    let i: u64 = 0
+    while i < meta_keys.len() {
+        metadata.push((meta_keys[i].clone(), meta_values[i].clone()))
+        i += 1
+    }
+    let data = humanoit.dna.write_descriptor(source, name_text, metadata, expected_lods.to_u64()) catch {
+        humanoit.dna.DnaError { message } => return emit_error(mut out, message)
+    }
+    emit_raw(mut out, data.view_of())
+}
+
+@export("humanoit_dna_unpack_assembly")
+pub fn dna_unpack_assembly(input: [u8], mut out: [u8]) -> i32 {
+    let unpacked = humanoit.dna.unpack_assembly_full(input) catch {
+        humanoit.dna.DnaError { message } => return emit_error(mut out, message)
+    }
+    let archive = unpacked.archive
+    let arrays = parse_array_metadata(unpacked.header.view_of()) catch {
+        humanoit.dna.DnaError { message } => return emit_error(mut out, message)
+    }
+    let b = std.bytes.Bytes.new()
+    let data: Vec<DataSliceJson> = []
+    put_u8_data(mut b, "desc", archive.desc.view_of(), mut data)
+    put_u8_data(mut b, "bhvr", archive.bhvr.view_of(), mut data)
+    put_u8_data(mut b, "mlbh", archive.mlbh.view_of(), mut data)
+    put_u8_data(mut b, "rbfb", archive.rbfb.view_of(), mut data)
+    put_u8_data(mut b, "rbfe", archive.rbfe.view_of(), mut data)
+    put_u8_data(mut b, "jbmd", archive.jbmd.view_of(), mut data)
+    put_u8_data(mut b, "twsw", archive.twsw.view_of(), mut data)
+    put_u8_data(mut b, "combinedDef", archive.combined_def.view_of(), mut data)
+    put_u8_data(mut b, "bodyDef", archive.body_def.view_of(), mut data)
+    for lod in 0..4 {
+        put_u8_data(mut b, "combined${lod}UV", archive.combined_uv[lod].view_of(), mut data)
+        put_u8_data(mut b, "body${lod}UV", archive.body_uv[lod].view_of(), mut data)
+        put_u8_data(mut b, "combined${lod}Topology", archive.combined_topology[lod].view_of(), mut data)
+        put_u8_data(mut b, "body${lod}Topology", archive.body_topology[lod].view_of(), mut data)
+        put_u16_data_u32(mut b, "bodyIndex${lod}", archive.body_index[lod].view_of(), mut data)
+        put_u16_data_u32(mut b, "ids${lod}", archive.ids[lod].view_of(), mut data)
+        put_f32_data(mut b, "w${lod}", archive.w[lod].view_of(), mut data)
+        put_f32_data(mut b, "delta${lod}", archive.delta[lod].view_of(), mut data)
+        put_u16_data_u32(mut b, "seam${lod}", archive.seams[lod].view_of(), mut data)
+    }
+    for entry in archive.extra {
+        match entry.1 {
+            .U1(values) => put_u8_data(mut b, entry.0, values.view_of(), mut data),
+            .U2(values) => {
+                let (offset, length) = put_u16s(mut b, values.view_of())
+                data.push(DataSliceJson { name: entry.0.clone(), kind: "u2", offset, length })
+            },
+            .F4(values) => put_f32_data(mut b, entry.0, values.view_of(), mut data),
+        }
+    }
+    let faces: Vec<SliceJson> = []
+    for lod in 0..4 {
+        let (offset, length) = put_i32s(mut b, archive.faces[lod].view_of())
+        faces.push(SliceJson { offset: offset.to_u32(), length: length.to_u32() })
+    }
+    let parts: Vec<PartJson> = []
+    for part in archive.parts {
+        parts.push(PartJson { key: part.0.clone(), value: part.1 })
+    }
+    let rules: Vec<Vec<Vec<RuleTargetJson>>> = []
+    for lod in archive.joint_rules {
+        let joints_json: Vec<Vec<RuleTargetJson>> = []
+        for joint in lod {
+            let targets_json: Vec<RuleTargetJson> = []
+            for target in joint {
+                targets_json.push(RuleTargetJson { joint: target.0, ratio: target.1 })
+            }
+            joints_json.push(targets_json)
+        }
+        rules.push(joints_json)
+    }
+    let meta = UnpackedJson {
+        version: archive.version,
+        counts: archive.counts.clone(),
+        limits: archive.limits.clone(),
+        parts,
+        jointRules: rules,
+        arrays,
+        data,
+        faces,
+    }
+    let json = std.json.encode(meta)
+    let binary = std.bytes.Bytes.into_vec(move b)
+    emit_result(mut out, json, binary.view_of())
+}
+
+@export("humanoit_dna_transfer_frames")
+pub fn dna_transfer_frames(
+    ids: [u32],
+    w: [f64],
+    offset: [f64],
+    p: [f64],
+    mut out: [u8]
+) -> i32 {
+    let result = humanoit.dna.transfer_frames_f64(ids, w, offset, p) catch {
+        humanoit.dna.DnaError { message } => return emit_error(mut out, message)
+    }
+    let b = std.bytes.Bytes.new()
+    let _ = put_f64s(mut b, result.view_of())
+    let binary = std.bytes.Bytes.into_vec(move b)
+    emit_raw(mut out, binary.view_of())
+}
+
+@export("humanoit_dna_polygon_normals")
+pub fn dna_polygon_normals(p: [f64], faces: [i32], mut out: [u8]) -> i32 {
+    let result = humanoit.dna.polygon_normals_f64(p, faces) catch {
+        humanoit.dna.DnaError { message } => return emit_error(mut out, message)
+    }
+    let b = std.bytes.Bytes.new()
+    let _ = put_f32s(mut b, result.view_of())
+    let binary = std.bytes.Bytes.into_vec(move b)
+    emit_raw(mut out, binary.view_of())
+}
+
+@export("humanoit_dna_check_skin")
+pub fn dna_check_skin(
+    offsets: [u32],
+    joint_ids: [u16],
+    weights: [f64],
+    count: u32,
+    mut out: [u8]
+) -> i32 {
+    humanoit.dna.check_skin_f64(offsets, joint_ids, weights, count.to_u64()) catch {
+        humanoit.dna.DnaError { message } => return emit_error(mut out, message)
+    }
+    emit_meta(mut out, "{}")
+}
+
+@export("humanoit_dna_reduce_skin")
+pub fn dna_reduce_skin(
+    ids: [u32],
+    w: [f32],
+    seam: [u32],
+    limit: u32,
+    rule_offsets: [u32],
+    rule_joints: [u32],
+    rule_ratios: [f64],
+    skin_offsets: [u32],
+    skin_joints: [u16],
+    skin_weights: [f32],
+    parents_in: [i32],
+    mut out: [u8]
+) -> i32 {
+    if rule_offsets.len() < 1 || rule_offsets[0] != 0 || limit > 64 {
+        return emit_error(mut out, "Body DNA · Truncated or damaged file.")
+    }
+    let rules: Vec<Vec<(u32, f64)>> = []
+    let i: u64 = 0
+    while i + 1 < rule_offsets.len() {
+        let a = rule_offsets[i].to_u64()
+        let b = rule_offsets[i + 1].to_u64()
+        if a > b || b > rule_joints.len() || b > rule_ratios.len() {
+            return emit_error(mut out, "Body DNA · Truncated or damaged file.")
+        }
+        let targets: Vec<(u32, f64)> = []
+        let k = a
+        while k < b {
+            targets.push((rule_joints[k], rule_ratios[k]))
+            k += 1
+        }
+        rules.push(targets)
+        i += 1
+    }
+    let parents = Vec.filled<i64>(parents_in.len(), 0)
+    for j in 0..parents_in.len() {
+        parents[j] = parents_in[j].to_i64()
+    }
+    let skin = make_skin(skin_offsets, skin_joints, skin_weights)
+    let result = humanoit.dna.reduce_skin_parts(ids, w, rules, limit.to_u64(), seam, skin, parents) catch {
+        humanoit.dna.DnaError { message } => return emit_error(mut out, message)
+    }
+    emit_skin(mut out, result)
+}
+
+@export("humanoit_dna_modern_skin")
+pub fn dna_modern_skin(
+    offsets: [u32],
+    joint_ids: [u16],
+    weights: [f32],
+    count: u32,
+    mut out: [u8]
+) -> i32 {
+    let source = make_skin(offsets, joint_ids, weights)
+    let result = humanoit.dna.modern_skin(source, count.to_u64()) catch {
+        humanoit.dna.DnaError { message } => return emit_error(mut out, message)
+    }
+    emit_skin(mut out, result)
+}
+
+@export("humanoit_dna_fixed_identity")
+pub fn dna_fixed_identity(
+    layer_keys: [u8],
+    layer_key_offsets: [u32],
+    layer_revisions: [u32],
+    layer_payloads: [u8],
+    layer_payload_offsets: [u32],
+    part_keys: [u8],
+    part_key_offsets: [u32],
+    part_revisions: [u32],
+    mut out: [u8]
+) -> i32 {
+    if layer_key_offsets.len() != layer_revisions.len() + 1 ||
+        layer_payload_offsets.len() != layer_revisions.len() + 1 ||
+        part_key_offsets.len() != part_revisions.len() + 1 {
+        return emit_error(mut out, "Body DNA · Truncated or damaged file.")
+    }
+    let layer_names = string_segments(layer_keys, layer_key_offsets) catch {
+        humanoit.dna.DnaError { message } => return emit_error(mut out, message)
+    }
+    let payloads = split_u8(layer_payloads, layer_payload_offsets) catch {
+        humanoit.dna.DnaError { message } => return emit_error(mut out, message)
+    }
+    let part_names = string_segments(part_keys, part_key_offsets) catch {
+        humanoit.dna.DnaError { message } => return emit_error(mut out, message)
+    }
+    let layers: Vec<humanoit.dna.Layer> = []
+    let i: u64 = 0
+    while i < layer_revisions.len() {
+        layers.push(humanoit.dna.Layer {
+            key: layer_names[i].clone(),
+            revision: layer_revisions[i],
+            payload: payloads[i].clone(),
+        })
+        i += 1
+    }
+    let parts: Vec<(str, u32)> = []
+    let j: u64 = 0
+    while j < part_revisions.len() {
+        parts.push((part_names[j].clone(), part_revisions[j]))
+        j += 1
+    }
+    let result = humanoit.dna.fixed_identity(layers, parts)
+    let meta = FixedIdentityJson { result }
+    emit_meta(mut out, std.json.encode(meta))
+}
+
+@export("humanoit_dna_write_geometry")
+pub fn dna_write_geometry(
+    parents_in: [i32],
+    rest_positions: [f64],
+    skin_offsets: [u32],
+    skin_joints: [u16],
+    skin_weights: [f32],
+    counts_in: [u32],
+    limits_in: [u32],
+    faces_values: [i32],
+    faces_offsets: [u32],
+    combined_uv_bytes: [u8],
+    combined_uv_offsets: [u32],
+    body_uv_bytes: [u8],
+    body_uv_offsets: [u32],
+    combined_topology_bytes: [u8],
+    combined_topology_offsets: [u32],
+    body_topology_bytes: [u8],
+    body_topology_offsets: [u32],
+    body_index_values: [u32],
+    body_index_offsets: [u32],
+    ids_values: [u32],
+    ids_offsets: [u32],
+    w_values: [f32],
+    w_offsets: [u32],
+    delta_values: [f32],
+    delta_offsets: [u32],
+    seam_values: [u32],
+    seam_offsets: [u32],
+    rule_lod_offsets: [u32],
+    rule_joint_offsets: [u32],
+    rule_joints: [u32],
+    rule_ratios: [f64],
+    is_body: bool,
+    mut out: [u8]
+) -> i32 {
+    if counts_in.len() != 4 || limits_in.len() != 4 {
+        return emit_error(mut out, "Body DNA · Truncated or damaged file.")
+    }
+    let counts = Vec.filled<u64>(4, 0)
+    let limits = Vec.filled<u64>(4, 0)
+    for i in 0..4 {
+        if limits_in[i] > 64 {
+            return emit_error(mut out, "Body DNA · Truncated or damaged file.")
+        }
+        counts[i] = counts_in[i].to_u64()
+        limits[i] = limits_in[i].to_u64()
+    }
+    let faces = split_i32(faces_values, faces_offsets) catch {
+        humanoit.dna.DnaError { message } => return emit_error(mut out, message)
+    }
+    if faces.len() != 4 { return emit_error(mut out, "Body DNA · Truncated or damaged file.") }
+    let combined_uv = split_u8(combined_uv_bytes, combined_uv_offsets) catch {
+        humanoit.dna.DnaError { message } => return emit_error(mut out, message)
+    }
+    let body_uv = split_u8(body_uv_bytes, body_uv_offsets) catch {
+        humanoit.dna.DnaError { message } => return emit_error(mut out, message)
+    }
+    let combined_topology = split_u8(combined_topology_bytes, combined_topology_offsets) catch {
+        humanoit.dna.DnaError { message } => return emit_error(mut out, message)
+    }
+    let body_topology = split_u8(body_topology_bytes, body_topology_offsets) catch {
+        humanoit.dna.DnaError { message } => return emit_error(mut out, message)
+    }
+    if combined_uv.len() != 4 || body_uv.len() != 4 || combined_topology.len() != 4 || body_topology.len() != 4 {
+        return emit_error(mut out, "Body DNA · Truncated or damaged file.")
+    }
+    let body_index = split_u32(body_index_values, body_index_offsets) catch {
+        humanoit.dna.DnaError { message } => return emit_error(mut out, message)
+    }
+    let ids = split_u32(ids_values, ids_offsets) catch {
+        humanoit.dna.DnaError { message } => return emit_error(mut out, message)
+    }
+    let w = split_f32(w_values, w_offsets) catch {
+        humanoit.dna.DnaError { message } => return emit_error(mut out, message)
+    }
+    let delta = split_f32(delta_values, delta_offsets) catch {
+        humanoit.dna.DnaError { message } => return emit_error(mut out, message)
+    }
+    let seams = split_u32(seam_values, seam_offsets) catch {
+        humanoit.dna.DnaError { message } => return emit_error(mut out, message)
+    }
+    if body_index.len() != 4 || ids.len() != 4 || w.len() != 4 || delta.len() != 4 || seams.len() != 4 {
+        return emit_error(mut out, "Body DNA · Truncated or damaged file.")
+    }
+    let rules = decode_rule_lods(rule_lod_offsets, rule_joint_offsets, rule_joints, rule_ratios) catch {
+        humanoit.dna.DnaError { message } => return emit_error(mut out, message)
+    }
+    let parents = Vec.filled<i64>(parents_in.len(), 0)
+    for i in 0..parents_in.len() {
+        parents[i] = parents_in[i].to_i64()
+    }
+    let skin = make_skin(skin_offsets, skin_joints, skin_weights)
+    let archive = humanoit.dna.Archive {
+        version: 1,
+        parts: Vec.new(),
+        counts,
+        limits,
+        joint_rules: rules,
+        faces,
+        desc: Vec.new(),
+        bhvr: Vec.new(),
+        mlbh: Vec.new(),
+        rbfb: Vec.new(),
+        rbfe: Vec.new(),
+        jbmd: Vec.new(),
+        twsw: Vec.new(),
+        combined_def: Vec.new(),
+        body_def: Vec.new(),
+        combined_uv,
+        body_uv,
+        combined_topology,
+        body_topology,
+        body_index,
+        ids,
+        w,
+        delta,
+        seams,
+        extra: Vec.new(),
+    }
+    let rig = humanoit.dna.BodyRig { parents, segment_drivers: .None }
+    let variant = if is_body { "body" } else { "combined" }
+    let data = humanoit.dna.write_geometry_f64(rig, rest_positions, skin, archive, variant) catch {
+        humanoit.dna.DnaError { message } => return emit_error(mut out, message)
+    }
+    emit_raw(mut out, data.view_of())
+}
+
+@export("humanoit_dna_read_geometry")
+pub fn dna_read_geometry(
+    data: [u8],
+    flags: u32,
+    counts_in: [u32],
+    body_counts: [u32],
+    limits_in: [u32],
+    combined_uv_bytes: [u8],
+    combined_uv_offsets: [u32],
+    body_uv_bytes: [u8],
+    body_uv_offsets: [u32],
+    combined_topology_bytes: [u8],
+    combined_topology_offsets: [u32],
+    body_topology_bytes: [u8],
+    body_topology_offsets: [u32],
+    mut out: [u8]
+) -> i32 {
+    if counts_in.len() != 4 || body_counts.len() != 4 || limits_in.len() != 4 {
+        return emit_error(mut out, "Body DNA · Truncated or damaged file.")
+    }
+    let counts = Vec.filled<u64>(4, 0)
+    let limits = Vec.filled<u64>(4, 0)
+    let body_index: Vec<Vec<u32>> = []
+    for i in 0..4 {
+        if counts_in[i] > 54412 || limits_in[i] > 64 || body_counts[i] > 54412 {
+            return emit_error(mut out, "Body DNA · Truncated or damaged file.")
+        }
+        counts[i] = counts_in[i].to_u64()
+        limits[i] = limits_in[i].to_u64()
+        body_index.push(Vec.filled<u32>(body_counts[i].to_u64(), 0))
+    }
+    let combined_uv = split_u8(combined_uv_bytes, combined_uv_offsets) catch {
+        humanoit.dna.DnaError { message } => return emit_error(mut out, message)
+    }
+    let body_uv = split_u8(body_uv_bytes, body_uv_offsets) catch {
+        humanoit.dna.DnaError { message } => return emit_error(mut out, message)
+    }
+    let combined_topology = split_u8(combined_topology_bytes, combined_topology_offsets) catch {
+        humanoit.dna.DnaError { message } => return emit_error(mut out, message)
+    }
+    let body_topology = split_u8(body_topology_bytes, body_topology_offsets) catch {
+        humanoit.dna.DnaError { message } => return emit_error(mut out, message)
+    }
+    if combined_uv.len() != 4 || body_uv.len() != 4 || combined_topology.len() != 4 || body_topology.len() != 4 {
+        return emit_error(mut out, "Body DNA · Truncated or damaged file.")
+    }
+    let archive = humanoit.dna.Archive {
+        version: 1,
+        parts: Vec.new(),
+        counts,
+        limits,
+        joint_rules: Vec.new(),
+        faces: Vec.new(),
+        desc: Vec.new(),
+        bhvr: Vec.new(),
+        mlbh: Vec.new(),
+        rbfb: Vec.new(),
+        rbfe: Vec.new(),
+        jbmd: Vec.new(),
+        twsw: Vec.new(),
+        combined_def: Vec.new(),
+        body_def: Vec.new(),
+        combined_uv,
+        body_uv,
+        combined_topology,
+        body_topology,
+        body_index,
+        ids: Vec.new(),
+        w: Vec.new(),
+        delta: Vec.new(),
+        seams: Vec.new(),
+        extra: Vec.new(),
+    }
+    let is_body = (flags & 1) != 0
+    let fixed = (flags & 2) != 0
+    let variant = if is_body { "body" } else { "combined" }
+    let meshes = humanoit.dna.read_geometry(data, archive, variant, fixed) catch {
+        humanoit.dna.DnaError { message } => return emit_error(mut out, message)
+    }
+    let b = std.bytes.Bytes.new()
+    let meshes_json: Vec<MeshJson> = []
+    for mesh in meshes {
+        let (po, pl) = put_f32s(mut b, mesh.positions.view_of())
+        let (no, nl) = put_f32s(mut b, mesh.normals.view_of())
+        let skin = skin_slices(mut b, mesh.skin)
+        meshes_json.push(MeshJson {
+            positions: SliceJson { offset: po.to_u32(), length: pl.to_u32() },
+            normals: SliceJson { offset: no.to_u32(), length: nl.to_u32() },
+            skin,
+        })
+    }
+    let meta = MeshesJson { meshes: meshes_json }
+    let json = std.json.encode(meta)
+    let binary = std.bytes.Bytes.into_vec(move b)
+    emit_result(mut out, json, binary.view_of())
+}

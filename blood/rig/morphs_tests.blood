@@ -1,0 +1,175 @@
+// Port of tests for src/rig/morphs.js (expression shape archive and refit rules)
+namespace humanoit.rig
+
+priv fn synthetic_pose(raw: [f32]) -> Vec<f32> {
+    let out = Vec.filled<f32>(SHAPE_STRIDE, 0.0)
+    let amount = raw[0].to_f64()
+    out[0] = (amount * 0.1).to_f32()
+    out[1] = (amount * -0.02).to_f32()
+    out[SHAPE_STRIDE - 1] = (amount * 0.001).to_f32()
+    out
+}
+
+priv fn huge_pose(raw: [f32]) -> Vec<f32> {
+    let out = Vec.filled<f32>(SHAPE_STRIDE, 0.0)
+    out[0] = raw[0]
+    out
+}
+
+priv fn no_progress(_i: u64, _n: u64) {}
+
+priv fn jaw_entry(name: str, amount: f64) -> PoseEntry {
+    PoseEntry {
+        name: name.clone(),
+        channels: [Channel { name: "jawOpen", amount }],
+    }
+}
+
+test "morphs: fit_buffer writes the big-endian tag and little-endian header" {
+    let raw_controls: [str] = ["jawOpen"]
+    let entries: [PoseEntry] = [jaw_entry("jaw", 0.5), jaw_entry("blink", 0.02)]
+    let buffer = fit_buffer(entries, raw_controls, synthetic_pose, no_progress)?
+    assert buffer.len() == shape_file_bytes(2)
+    assert buffer[0] == 0x41 && buffer[1] == 0x52 && buffer[2] == 0x4b && buffer[3] == 0x31
+    assert word_le(buffer, 4) == SHAPE_VERSION
+    assert word_le(buffer, 8) == 2
+    assert word_le(buffer, 12) == SHAPE_STRIDE
+    let first = std.f32.from_bits(word_le(buffer, 16).to_u32()).to_f64()
+    assert (first - 0.05).abs() < 1e-6
+    let second = std.f32.from_bits(word_le(buffer, 16 + 4 * SHAPE_STRIDE).to_u32()).to_f64()
+    assert (second - 0.002).abs() < 1e-6
+    let tail = std.f32.from_bits(word_le(buffer, 16 + 4 * (SHAPE_STRIDE - 1)).to_u32()).to_f64()
+    assert (tail - 0.0005).abs() < 1e-7
+}
+
+test "morphs: pose_raw clamps channels and rejects missing controls" {
+    let controls: [str] = ["b", "a"]
+    let raw = pose_raw(controls, [Channel { name: "a", amount: 2.0 }, Channel { name: "b", amount: -1.0 }], 0.75)?
+    assert raw[1] == 1.0 && raw[0] == 0.0
+    let missing = try {
+        let _ = pose_raw(controls, [Channel { name: "nope", amount: 1.0 }], 1.0)?
+        false
+    } catch {
+        RigError { message } => message == "Missing mapped control nope"
+    }
+    assert missing
+}
+
+test "morphs: unstable poses fail with the pose name" {
+    let raw_controls: [str] = ["jawOpen"]
+    let entries: [PoseEntry] = [jaw_entry("jaw", 0.000001)]
+    let ok = try {
+        let _ = fit_buffer(entries, raw_controls, synthetic_pose, no_progress)?
+        false
+    } catch {
+        RigError { message } => message == "Unstable pose jaw"
+    }
+    assert ok
+    let too_big = jaw_entry("huge", 1.0)
+    let result = try {
+        let _ = fit_buffer([too_big], raw_controls, huge_pose, no_progress)?
+        false
+    } catch {
+        RigError { message } => message == "Unstable pose huge"
+    }
+    assert result
+}
+
+test "morphs: gzip round-trip decodes identical deltas and rejects bad archives" {
+    let raw_controls: [str] = ["jawOpen"]
+    let entries: [PoseEntry] = [jaw_entry("jaw", 0.5), jaw_entry("blink", 0.02)]
+    let compressed = fitted_shapes(entries, raw_controls, synthetic_pose, no_progress)?
+    let names: [str] = ["jaw", "blink"]
+    let shapes = decode_shapes(compressed, names)?
+    assert shapes.len() == 2
+    assert shapes[0].name == "jaw" && shapes[1].name == "blink"
+    assert (shapes[0].delta[0].to_f64() - 0.05).abs() < 1e-6
+    assert (shapes[1].delta[0].to_f64() - 0.002).abs() < 1e-6
+    assert (shapes[0].delta[SHAPE_STRIDE - 1].to_f64() - 0.0005).abs() < 1e-7
+    let transient = transient_shapes(entries, raw_controls, synthetic_pose, no_progress)?
+    assert transient[0].delta[0] == shapes[0].delta[0]
+    let bad = Vec.filled<u8>(88, 0)
+    let rejected = try {
+        let _ = decode_shapes(bad, names)?
+        false
+    } catch {
+        RigError { message } => message == "Incompatible expression shape data. Rebuild the local rig."
+    }
+    assert rejected
+}
+
+test "morphs: mapped_poses uses calibration only in profile-only mode" {
+    let defaults: Vec<PoseEntry> = [jaw_entry("default", 0.5)]
+    let calibrated: Vec<PoseEntry> = [jaw_entry("mapped", 0.5)]
+    let a = mapped_poses(defaults, false, .Some(calibrated.clone()))?
+    assert a[0].name == "default"
+    let b = mapped_poses(defaults, true, .Some(calibrated.clone()))?
+    assert b[0].name == "mapped"
+    let missing = try {
+        let _ = mapped_poses(defaults, true, .None)?
+        false
+    } catch {
+        RigError { message } => message == "Missing expression calibration. Update the browser character files."
+    }
+    assert missing
+}
+
+test "morphs: requires_refit compares strict true fidelity flags" {
+    let none = RigShapeProject { rig_shapes: .None, look_face_fidelity: .None }
+    assert !requires_refit(none)
+    let legacy_false = RigShapeProject {
+        rig_shapes: .Some(RigShapeAttachment { id: "a", face_fidelity: .None }),
+        look_face_fidelity: .Some(false),
+    }
+    assert !requires_refit(legacy_false)
+    let legacy_true = RigShapeProject {
+        rig_shapes: .Some(RigShapeAttachment { id: "a", face_fidelity: .None }),
+        look_face_fidelity: .Some(true),
+    }
+    assert requires_refit(legacy_true)
+    let calibrated_true = RigShapeProject {
+        rig_shapes: .Some(RigShapeAttachment { id: "a", face_fidelity: .Some(true) }),
+        look_face_fidelity: .Some(true),
+    }
+    assert !requires_refit(calibrated_true)
+    let calibrated_false = RigShapeProject {
+        rig_shapes: .Some(RigShapeAttachment { id: "a", face_fidelity: .Some(true) }),
+        look_face_fidelity: .Some(false),
+    }
+    assert requires_refit(calibrated_false)
+}
+
+test "morphs: load_rig_shapes reads saved data, skips refit when matching, and refits when changed" {
+    let raw_controls: [str] = ["jawOpen"]
+    let entries: [PoseEntry] = [jaw_entry("jaw", 0.5)]
+    let data = fitted_shapes(entries, raw_controls, synthetic_pose, no_progress)?
+    let names: [str] = ["jaw"]
+    let no_source = RigShapeProject { rig_shapes: .None, look_face_fidelity: .Some(true) }
+    let r0 = load_rig_shapes(no_source, names, { _id => Vec.filled<u8>(1, 0) }, { => [] })?
+    assert r0 is .None
+    let matching = RigShapeProject {
+        rig_shapes: .Some(RigShapeAttachment { id: "fixture", face_fidelity: .Some(false) }),
+        look_face_fidelity: .Some(false),
+    }
+    let saved = load_rig_shapes(matching, names, { _id => data.clone() }, { => [] })?
+    assert saved is .Some(_)
+    let v0 = saved ?? []
+    assert (v0[0].delta[0].to_f64() - 0.05).abs() < 1e-6
+    let changed = RigShapeProject {
+        rig_shapes: .Some(RigShapeAttachment { id: "fixture", face_fidelity: .Some(false) }),
+        look_face_fidelity: .Some(true),
+    }
+    let refitted = load_rig_shapes(changed, names, { _id => data.clone() }, {
+        => [ShapeView { name: "refit", delta: [1.0] }]
+    })?
+    assert refitted is .Some(_)
+    let v1 = refitted ?? []
+    assert v1[0].name == "refit" && v1[0].delta[0] == 1.0
+    let missing = try {
+        let _ = load_rig_shapes(changed, names, { _id => Vec.filled<u8>(1, 0) }, { => [] })?
+        false
+    } catch {
+        RigError { message } => message == "Incompatible expression shape data. Rebuild the local rig."
+    }
+    assert missing
+}

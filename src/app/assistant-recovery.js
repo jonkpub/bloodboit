@@ -1,3 +1,4 @@
+import {request} from '../blood.js'
 import {savedEngine} from './studio-presets.js'
 
 // A tab reopens its own edits independently of the wizard graph. Only an
@@ -19,9 +20,9 @@ async function access(mode,run){
 }
 
 function identity(origin,state){
-  const source=origin?.file?['file',origin.folderId,origin.file]:
-    origin?.id?['browser',origin.id]:['draft',state.engine,state.preset]
-  return JSON.stringify([location.pathname,...source])
+  const {file,folderId,id}=origin??{}
+  return JSON.stringify(request('workspace.identity',{path:location.pathname,file,folderId,id,
+    browser:!!id,engine:state.engine,preset:state.preset}))
 }
 const revision=origin=>origin?.file?origin.version:origin?.id?origin.updated:undefined
 
@@ -44,9 +45,10 @@ export function assistantRecovery(ctx,workspace,dirty,fingerprint,same=Object.is
     let record=records.get(origin)
     // Follow corrections and Undo on a protected document even if the
     // assistant disconnects. Never snapshot a slider drag or preview.
-    if(!force&&!record&&!(assistant?.linked&&assistant.control))return
+    const input={force,tracking:!!record,linked:!!assistant?.linked,control:!!assistant?.control}
+    if(request('workspace.recovery_action',input)==='ignore')return
     signature??=fingerprint?.(ctx.s)
-    if(!force&&!dirty(signature))return discard(origin)
+    if(!force&&request('workspace.recovery_action',{...input,dirty:!!dirty(signature)})==='discard')return discard(origin)
     if(!record){
       record={}
       records.set(origin,record)
@@ -71,7 +73,7 @@ export function assistantRecovery(ctx,workspace,dirty,fingerprint,same=Object.is
         if(sweep){
           // Closing a browser tab can leave an unreachable record behind.
           sweep=false
-          const old=store.index('updated').openKeyCursor(IDBKeyRange.upperBound(Date.now()-14*86400000))
+          const old=store.index('updated').openKeyCursor(IDBKeyRange.upperBound(Date.now()-request('workspace.retention')))
           old.onsuccess=()=>{
             const cursor=old.result
             if(!cursor)return
@@ -112,8 +114,10 @@ export function assistantRecovery(ctx,workspace,dirty,fingerprint,same=Object.is
       record=records.get(origin)
     }
     const {ready}=record
-    if(!await ready||records.get(origin)!==record||record.ready!==ready||
-      ctx.origin!==origin||record.revision!==revision(origin)||history.state?.assistantRecovery!==record.key){
+    const readyNow=await ready
+    if(!request('workspace.verified',{ready:!!readyNow,sameRecord:records.get(origin)===record,
+      sameWrite:record.ready===ready,sameOrigin:ctx.origin===origin,sameRevision:record.revision===revision(origin),
+      sameKey:history.state?.assistantRecovery===record.key})){
       if(record.ready===ready)record.ready=null
       throw Error('Could not verify browser recovery.')
     }

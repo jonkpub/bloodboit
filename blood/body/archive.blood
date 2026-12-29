@@ -1,0 +1,706 @@
+// Port of src/body/archive.js
+namespace humanoit.body
+
+pub const TOPOLOGY_BASE: u64 = 220917
+pub const TOPOLOGY_WEIGHTS: u64 = 589112
+pub const TOPOLOGY_INDICES: u64 = 441822
+pub const TOPOLOGY_POSE_SCALES: u64 = 3000
+pub const TOPOLOGY_SHAPES_SCALES: u64 = 117
+pub const TOPOLOGY_PARENTS: u64 = 127
+pub const MAX_HEADER: u64 = 1000000
+pub const MAX_ARCHIVE: u64 = 512_000_000
+
+/// A validated, interpreted Humanoit model archive. The reference returns one
+/// dynamically typed object; these are its named arrays with their pack types.
+pub struct Model {
+    pub source: str
+    pub joint_names: Vec<str>
+    pub parameter_names: Vec<str>
+    pub parents: Vec<i16>
+    pub offset: Vec<f32>
+    pub pre_rot: Vec<f32>
+    pub inverse: Vec<f32>
+    pub nn_row: Vec<u16>
+    pub nn_col: Vec<u16>
+    pub nn_data: Vec<f32>
+    pub param_row: Vec<u16>
+    pub param_col: Vec<u16>
+    pub param_data: Vec<f32>
+    pub limits: Vec<f32>
+    pub uv: Vec<f32>
+    pub base_index: Vec<u32>
+    pub indices: Vec<u32>
+    pub base: Vec<f32>
+    pub weights: Vec<f32>
+    pub joint_ids: Vec<u8>
+    pub shapes_scales: Vec<f32>
+    pub shapes_offsets: Vec<u32>
+    pub shapes_ranges: Vec<u32>
+    pub shapes_data: Vec<i16>
+    pub pose_scales: Vec<f32>
+    pub pose_offsets: Vec<u32>
+    pub pose_ranges: Vec<u32>
+    pub pose_data: Vec<i16>
+}
+
+@derive(Eq, Show, Copy)
+pub enum ArchiveError {
+    Truncated
+    InvalidHeader
+    InvalidJson
+    InvalidTable
+    UnsupportedVersion
+    MalformedTable
+    OutOfBounds
+    UnexpectedTopology
+    Decompression
+}
+
+pub fn archive_message(e: ArchiveError) -> str {
+    match e {
+        .Truncated => "Truncated model archive",
+        .InvalidHeader => "Invalid Humanoit model header",
+        .InvalidJson => "Invalid model header JSON",
+        .InvalidTable => "Invalid model table",
+        .UnsupportedVersion => "Unsupported Humanoit model version",
+        .MalformedTable => "Malformed model table",
+        .OutOfBounds => "Malformed model table",
+        .UnexpectedTopology => "Unexpected MHR topology",
+        .Decompression => "Invalid gzip model archive",
+    }
+}
+
+priv enum RawArray {
+    U8(Vec<u8>)
+    I16(Vec<i16>)
+    U16(Vec<u16>)
+    U32(Vec<u32>)
+    F32(Vec<f32>)
+}
+
+pub fn archive_error_code(e: ArchiveError) -> i32 {
+    match e {
+        .Truncated => 1,
+        .InvalidHeader => 2,
+        .InvalidJson => 3,
+        .InvalidTable => 4,
+        .UnsupportedVersion => 5,
+        .MalformedTable => 6,
+        .OutOfBounds => 7,
+        .UnexpectedTopology => 8,
+        .Decompression => 9,
+    }
+}
+
+priv fn known_index(name: str) -> Option<u64> {
+    if name == "parents" {
+        .Some(0)
+    } else if name == "offset" {
+        .Some(1)
+    } else if name == "preRot" {
+        .Some(2)
+    } else if name == "inverse" {
+        .Some(3)
+    } else if name == "nnRow" {
+        .Some(4)
+    } else if name == "nnCol" {
+        .Some(5)
+    } else if name == "nnData" {
+        .Some(6)
+    } else if name == "paramRow" {
+        .Some(7)
+    } else if name == "paramCol" {
+        .Some(8)
+    } else if name == "paramData" {
+        .Some(9)
+    } else if name == "limits" {
+        .Some(10)
+    } else if name == "uv" {
+        .Some(11)
+    } else if name == "baseIndex" {
+        .Some(12)
+    } else if name == "indices" {
+        .Some(13)
+    } else if name == "base" {
+        .Some(14)
+    } else if name == "weights" {
+        .Some(15)
+    } else if name == "jointIds" {
+        .Some(16)
+    } else if name == "shapesScales" {
+        .Some(17)
+    } else if name == "shapesOffsets" {
+        .Some(18)
+    } else if name == "shapesRanges" {
+        .Some(19)
+    } else if name == "shapesData" {
+        .Some(20)
+    } else if name == "poseScales" {
+        .Some(21)
+    } else if name == "poseOffsets" {
+        .Some(22)
+    } else if name == "poseRanges" {
+        .Some(23)
+    } else if name == "poseData" {
+        .Some(24)
+    } else {
+        .None
+    }
+}
+
+priv fn safe_integer(v: f64) -> Option<u64> {
+    if !v.is_finite() {
+        return .None
+    }
+    if v < 0.0 || v > 9007199254740991.0 {
+        return .None
+    }
+    if v.floor() != v {
+        return .None
+    }
+    .Some(v.to_u64())
+}
+
+priv fn read_raw(payload: [u8], base: u64, kind: str, count: u64) -> RawArray {
+    if kind == "u8" {
+        let out = Vec.filled<u8>(count, 0)
+        let i: u64 = 0
+        while i < count {
+            out[i] = payload[base + i]
+            i += 1
+        }
+        RawArray.U8(out)
+    } else if kind == "i16" {
+        let out = Vec.filled<i16>(count, 0)
+        let i: u64 = 0
+        while i < count {
+            out[i] = std.bytes.load_i16_le(payload, base + 2 * i)
+            i += 1
+        }
+        RawArray.I16(out)
+    } else if kind == "u16" {
+        let out = Vec.filled<u16>(count, 0)
+        let i: u64 = 0
+        while i < count {
+            out[i] = std.bytes.load_u16_le(payload, base + 2 * i)
+            i += 1
+        }
+        RawArray.U16(out)
+    } else if kind == "u32" {
+        let out = Vec.filled<u32>(count, 0)
+        let i: u64 = 0
+        while i < count {
+            out[i] = std.bytes.load_u32_le(payload, base + 4 * i)
+            i += 1
+        }
+        RawArray.U32(out)
+    } else {
+        let out = Vec.filled<f32>(count, 0.0)
+        let i: u64 = 0
+        while i < count {
+            out[i] = std.f32.from_bits(std.bytes.load_u32_le(payload, base + 4 * i))
+            i += 1
+        }
+        RawArray.F32(out)
+    }
+}
+
+priv fn raw_f32(move raw: RawArray) -> Vec<f32> {
+    match move raw {
+        .F32(v) => v,
+        .U8(v) => {
+            let out = Vec.filled<f32>(v.len(), 0.0)
+            let i: u64 = 0
+            while i < v.len() {
+                out[i] = v[i].to_f32()
+                i += 1
+            }
+            out
+        }
+        .I16(v) => {
+            let out = Vec.filled<f32>(v.len(), 0.0)
+            let i: u64 = 0
+            while i < v.len() {
+                out[i] = v[i].to_f64().to_f32()
+                i += 1
+            }
+            out
+        }
+        .U16(v) => {
+            let out = Vec.filled<f32>(v.len(), 0.0)
+            let i: u64 = 0
+            while i < v.len() {
+                out[i] = v[i].to_f64().to_f32()
+                i += 1
+            }
+            out
+        }
+        .U32(v) => {
+            let out = Vec.filled<f32>(v.len(), 0.0)
+            let i: u64 = 0
+            while i < v.len() {
+                out[i] = v[i].to_f64().to_f32()
+                i += 1
+            }
+            out
+        }
+    }
+}
+
+priv fn raw_u32(move raw: RawArray) -> Vec<u32> {
+    match move raw {
+        .U32(v) => v,
+        .U8(v) => {
+            let out = Vec.filled<u32>(v.len(), 0)
+            let i: u64 = 0
+            while i < v.len() {
+                out[i] = v[i].to_u32()
+                i += 1
+            }
+            out
+        }
+        .I16(v) => {
+            let out = Vec.filled<u32>(v.len(), 0)
+            let i: u64 = 0
+            while i < v.len() {
+                out[i] = v[i].to_i64().to_u32()
+                i += 1
+            }
+            out
+        }
+        .U16(v) => {
+            let out = Vec.filled<u32>(v.len(), 0)
+            let i: u64 = 0
+            while i < v.len() {
+                out[i] = v[i].to_u32()
+                i += 1
+            }
+            out
+        }
+        .F32(v) => {
+            let out = Vec.filled<u32>(v.len(), 0)
+            let i: u64 = 0
+            while i < v.len() {
+                out[i] = v[i].to_u32()
+                i += 1
+            }
+            out
+        }
+    }
+}
+
+priv fn raw_u16(move raw: RawArray) -> Vec<u16> {
+    match move raw {
+        .U16(v) => v,
+        .U8(v) => {
+            let out = Vec.filled<u16>(v.len(), 0)
+            let i: u64 = 0
+            while i < v.len() {
+                out[i] = v[i].to_u16()
+                i += 1
+            }
+            out
+        }
+        .I16(v) => {
+            let out = Vec.filled<u16>(v.len(), 0)
+            let i: u64 = 0
+            while i < v.len() {
+                out[i] = v[i].to_i64().to_u16()
+                i += 1
+            }
+            out
+        }
+        .U32(v) => {
+            let out = Vec.filled<u16>(v.len(), 0)
+            let i: u64 = 0
+            while i < v.len() {
+                out[i] = v[i].to_u16()
+                i += 1
+            }
+            out
+        }
+        .F32(v) => {
+            let out = Vec.filled<u16>(v.len(), 0)
+            let i: u64 = 0
+            while i < v.len() {
+                out[i] = v[i].to_u16()
+                i += 1
+            }
+            out
+        }
+    }
+}
+
+priv fn raw_i16(move raw: RawArray) -> Vec<i16> {
+    match move raw {
+        .I16(v) => v,
+        .U8(v) => {
+            let out = Vec.filled<i16>(v.len(), 0)
+            let i: u64 = 0
+            while i < v.len() {
+                out[i] = v[i].to_i16()
+                i += 1
+            }
+            out
+        }
+        .U16(v) => {
+            let out = Vec.filled<i16>(v.len(), 0)
+            let i: u64 = 0
+            while i < v.len() {
+                out[i] = v[i].to_i16()
+                i += 1
+            }
+            out
+        }
+        .U32(v) => {
+            let out = Vec.filled<i16>(v.len(), 0)
+            let i: u64 = 0
+            while i < v.len() {
+                out[i] = v[i].to_i16()
+                i += 1
+            }
+            out
+        }
+        .F32(v) => {
+            let out = Vec.filled<i16>(v.len(), 0)
+            let i: u64 = 0
+            while i < v.len() {
+                out[i] = v[i].to_i16()
+                i += 1
+            }
+            out
+        }
+    }
+}
+
+priv fn raw_u8(move raw: RawArray) -> Vec<u8> {
+    match move raw {
+        .U8(v) => v,
+        .I16(v) => {
+            let out = Vec.filled<u8>(v.len(), 0)
+            let i: u64 = 0
+            while i < v.len() {
+                out[i] = v[i].to_i64().to_u8()
+                i += 1
+            }
+            out
+        }
+        .U16(v) => {
+            let out = Vec.filled<u8>(v.len(), 0)
+            let i: u64 = 0
+            while i < v.len() {
+                out[i] = v[i].to_u8()
+                i += 1
+            }
+            out
+        }
+        .U32(v) => {
+            let out = Vec.filled<u8>(v.len(), 0)
+            let i: u64 = 0
+            while i < v.len() {
+                out[i] = v[i].to_u8()
+                i += 1
+            }
+            out
+        }
+        .F32(v) => {
+            let out = Vec.filled<u8>(v.len(), 0)
+            let i: u64 = 0
+            while i < v.len() {
+                out[i] = v[i].to_u8()
+                i += 1
+            }
+            out
+        }
+    }
+}
+
+priv fn assign_raw(mut model: Model, idx: u64, move raw: RawArray) {
+    if idx == 0 {
+        model.parents = raw_i16(move raw)
+    } else if idx == 1 {
+        model.offset = raw_f32(move raw)
+    } else if idx == 2 {
+        model.pre_rot = raw_f32(move raw)
+    } else if idx == 3 {
+        model.inverse = raw_f32(move raw)
+    } else if idx == 4 {
+        model.nn_row = raw_u16(move raw)
+    } else if idx == 5 {
+        model.nn_col = raw_u16(move raw)
+    } else if idx == 6 {
+        model.nn_data = raw_f32(move raw)
+    } else if idx == 7 {
+        model.param_row = raw_u16(move raw)
+    } else if idx == 8 {
+        model.param_col = raw_u16(move raw)
+    } else if idx == 9 {
+        model.param_data = raw_f32(move raw)
+    } else if idx == 10 {
+        model.limits = raw_f32(move raw)
+    } else if idx == 11 {
+        model.uv = raw_f32(move raw)
+    } else if idx == 12 {
+        model.base_index = raw_u32(move raw)
+    } else if idx == 13 {
+        model.indices = raw_u32(move raw)
+    } else if idx == 14 {
+        model.base = raw_f32(move raw)
+    } else if idx == 15 {
+        model.weights = raw_f32(move raw)
+    } else if idx == 16 {
+        model.joint_ids = raw_u8(move raw)
+    } else if idx == 17 {
+        model.shapes_scales = raw_f32(move raw)
+    } else if idx == 18 {
+        model.shapes_offsets = raw_u32(move raw)
+    } else if idx == 19 {
+        model.shapes_ranges = raw_u32(move raw)
+    } else if idx == 20 {
+        model.shapes_data = raw_i16(move raw)
+    } else if idx == 21 {
+        model.pose_scales = raw_f32(move raw)
+    } else if idx == 22 {
+        model.pose_offsets = raw_u32(move raw)
+    } else if idx == 23 {
+        model.pose_ranges = raw_u32(move raw)
+    } else if idx == 24 {
+        model.pose_data = raw_i16(move raw)
+    }
+}
+
+priv fn parse_string_list(cur: Option<std.json.Cursor>) -> Vec<str> fails { ArchiveError } {
+    let out: Vec<str> = []
+    if cur is .Some(c) {
+        let kind = c.kind() catch { std.json.Bad { .. } => fail .InvalidJson }
+        if kind != .Array {
+            fail .MalformedTable
+        }
+        let body = c
+        while true {
+            let item = match body.next_elem() catch { std.json.Bad { .. } => fail .InvalidJson } {
+                .Some(item) => item,
+                .None => break,
+            }
+            let text = item.as_str() catch { std.json.Bad { .. } => fail .MalformedTable }
+            out.push(text)
+        }
+    }
+    out
+}
+
+priv fn empty_model() -> Model {
+    Model {
+        source: "",
+        joint_names: Vec.new(),
+        parameter_names: Vec.new(),
+        parents: Vec.new(),
+        offset: Vec.new(),
+        pre_rot: Vec.new(),
+        inverse: Vec.new(),
+        nn_row: Vec.new(),
+        nn_col: Vec.new(),
+        nn_data: Vec.new(),
+        param_row: Vec.new(),
+        param_col: Vec.new(),
+        param_data: Vec.new(),
+        limits: Vec.new(),
+        uv: Vec.new(),
+        base_index: Vec.new(),
+        indices: Vec.new(),
+        base: Vec.new(),
+        weights: Vec.new(),
+        joint_ids: Vec.new(),
+        shapes_scales: Vec.new(),
+        shapes_offsets: Vec.new(),
+        shapes_ranges: Vec.new(),
+        shapes_data: Vec.new(),
+        pose_scales: Vec.new(),
+        pose_offsets: Vec.new(),
+        pose_ranges: Vec.new(),
+        pose_data: Vec.new(),
+    }
+}
+
+/// Interpret one already-decompressed FMR1 payload. Checks run in the same
+/// order as the reference: header, JSON, version, every array entry, topology.
+priv struct ArraySpan {
+    index: u64
+    start: u64
+    count: u64
+    kind: str
+}
+
+// Validate the table against the length of the original backing store. A
+// browser can pass just the prefix, then keep every typed view (including
+// extension arrays) over the same decompressed buffer. The native decoder
+// uses these exact spans to materialize its typed model.
+priv fn read_table(payload: [u8], total: u64, mut model: Model, mut spans: Vec<ArraySpan>)
+        -> u64 fails { ArchiveError } {
+    if payload.len() < 8 || total < 8 {
+        fail .Truncated
+    }
+    if std.bytes.load_u32_be(payload, 0) != 0x464d5231 {
+        fail .InvalidHeader
+    }
+    let header_size = std.bytes.load_u32_le(payload, 4).to_u64()
+    if header_size > MAX_HEADER || header_size % 4 != 0 || header_size + 8 >= total || header_size + 8 > payload.len() {
+        fail .InvalidTable
+    }
+    let header = payload[8..8 + header_size]
+    let _ = std.json.decode_value_bytes(header, std.json.MAX_VALUE_DEPTH) catch {
+        std.json.Bad { .. } => fail .InvalidJson,
+    }
+    let root = std.json.Cursor.new(header)
+    let root_kind = root.kind() catch { std.json.Bad { .. } => fail .InvalidJson }
+
+    let source_cur: Option<std.json.Cursor> = .None
+    let format_cur: Option<std.json.Cursor> = .None
+    let joints_cur: Option<std.json.Cursor> = .None
+    let params_cur: Option<std.json.Cursor> = .None
+    let arrays_cur: Option<std.json.Cursor> = .None
+
+    let top = root
+    if root_kind == .Object {
+        while true {
+            let field = match top.next_field() catch { std.json.Bad { .. } => fail .InvalidJson } {
+                .Some(field) => field,
+                .None => break,
+            }
+            let key = field.key_str() catch { std.json.Bad { .. } => fail .InvalidJson }
+            if key == "source" {
+                source_cur = .Some(field.value)
+            } else if key == "format" {
+                format_cur = .Some(field.value)
+            } else if key == "jointNames" {
+                joints_cur = .Some(field.value)
+            } else if key == "parameterNames" {
+                params_cur = .Some(field.value)
+            } else if key == "arrays" {
+                arrays_cur = .Some(field.value)
+            }
+        }
+    }
+
+    // json.format !== 1 (missing format or a non-numeric value is also unequal)
+    let format_ok = false
+    if format_cur is .Some(fc) {
+        let fnum = fc.as_f64() catch { std.json.Bad { .. } => 0.0 }
+        if fnum == 1.0 {
+            format_ok = true
+        }
+    }
+    if !format_ok {
+        fail .UnsupportedVersion
+    }
+
+    if source_cur is .Some(sc) {
+        let source = sc.as_str() catch { std.json.Bad { .. } => fail .MalformedTable }
+        model.source = source
+    }
+    model.joint_names = parse_string_list(joints_cur)?
+    model.parameter_names = parse_string_list(params_cur)?
+
+    if arrays_cur is .None {
+        fail .MalformedTable
+    }
+    let .Some(arrays) = arrays_cur else {
+        fail .MalformedTable
+    }
+    let arrays_kind = arrays.kind() catch { std.json.Bad { .. } => fail .InvalidJson }
+    if arrays_kind != .Object {
+        fail .MalformedTable
+    }
+    let counts = Vec.filled<u64>(25, std.u64.MAX)
+    let payload_len = total
+    let header_end = 8 + header_size
+    let entries = arrays
+    while true {
+        let entry = match entries.next_field() catch { std.json.Bad { .. } => fail .InvalidJson } {
+            .Some(field) => field,
+            .None => break,
+        }
+        let name = entry.key_str() catch { std.json.Bad { .. } => fail .MalformedTable }
+        let elems = entry.value
+        let kind_cur = match elems.next_elem() catch { std.json.Bad { .. } => fail .InvalidJson } {
+            .Some(item) => item,
+            .None => fail .MalformedTable,
+        }
+        let offset_cur = match elems.next_elem() catch { std.json.Bad { .. } => fail .InvalidJson } {
+            .Some(item) => item,
+            .None => fail .MalformedTable,
+        }
+        let count_cur = match elems.next_elem() catch { std.json.Bad { .. } => fail .InvalidJson } {
+            .Some(item) => item,
+            .None => fail .MalformedTable,
+        }
+        let kind = kind_cur.as_str() catch { std.json.Bad { .. } => fail .MalformedTable }
+        let offset_num = offset_cur.as_f64() catch { std.json.Bad { .. } => fail .MalformedTable }
+        let count_num = count_cur.as_f64() catch { std.json.Bad { .. } => fail .MalformedTable }
+        let .Some(offset) = safe_integer(offset_num) else {
+            fail .MalformedTable
+        }
+        let .Some(count) = safe_integer(count_num) else {
+            fail .MalformedTable
+        }
+        let bpe: u64 = if kind == "u8" {
+            1
+        } else if kind == "i16" || kind == "u16" {
+            2
+        } else if kind == "u32" || kind == "f32" {
+            4
+        } else {
+            fail .MalformedTable
+        }
+        let byte_at = header_end + offset
+        if byte_at > payload_len || byte_at % bpe != 0 {
+            fail .OutOfBounds
+        }
+        let need = count * bpe
+        if need > payload_len - byte_at {
+            fail .OutOfBounds
+        }
+        if known_index(name) is .Some(idx) {
+            spans.push(ArraySpan { index: idx, start: byte_at, count, kind })
+            counts[idx] = count
+        }
+    }
+    if counts[14] != TOPOLOGY_BASE || counts[15] != TOPOLOGY_WEIGHTS ||
+        counts[13] != TOPOLOGY_INDICES || counts[21] != TOPOLOGY_POSE_SCALES ||
+        counts[17] != TOPOLOGY_SHAPES_SCALES || counts[0] != TOPOLOGY_PARENTS ||
+        counts[11] == std.u64.MAX || counts[12] == std.u64.MAX || counts[11] != counts[12] * 2 {
+        fail .UnexpectedTopology
+    }
+    header_size
+}
+
+pub fn archive_table(prefix: [u8], total: u64) -> u64 fails { ArchiveError } {
+    let model = empty_model()
+    let spans: Vec<ArraySpan> = []
+    read_table(prefix, total, mut model, mut spans)?
+}
+
+pub fn unpack(payload: [u8]) -> Model fails { ArchiveError } {
+    let model = empty_model()
+    let spans: Vec<ArraySpan> = []
+    let _ = read_table(payload, payload.len(), mut model, mut spans)?
+    // Canonical model files store each array once. Bound allocations even
+    // when a malformed table aliases the same bytes under several names.
+    let remaining = MAX_ARCHIVE
+    for span in spans {
+        if span.count > remaining / 4 { fail .OutOfBounds }
+        remaining -= span.count * 4
+        let raw = read_raw(payload, span.start, span.kind, span.count)
+        assign_raw(mut model, span.index, move raw)
+    }
+    model
+}
+
+/// Decompress and unpack the gzip-compressed archive bytes. Network fetch and
+/// progress reporting stay at the host boundary; this is the pure byte path.
+pub fn read_archive(bytes: [u8]) -> Model fails { ArchiveError } {
+    let payload = std.compress.gzip.decompress(bytes, MAX_ARCHIVE) catch {
+        _ => fail .Decompression,
+    }
+    unpack(payload)?
+}

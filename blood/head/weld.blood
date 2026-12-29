@@ -1,0 +1,214 @@
+// Port of src/head/weld.js
+namespace humanoit.head
+
+pub struct WeldDb {
+    pub fit: [f64; 12]
+    pub native: Vec<f64>
+}
+
+pub struct Weld {
+    inverse: Mat4
+    anchor: Vec<f64>
+    native: Vec<f64>
+}
+
+pub struct WeldJoined {
+    pub vertices: Vec<f64>
+    pub body_scale: f64
+}
+
+pub struct WeldHead {
+    pub anchor: Vec<f64>
+    pub teeth: Vec<f64>
+    pub eye_left: Vec<f64>
+    pub eye_right: Vec<f64>
+}
+
+pub struct PreviewRest {
+    pub attachment_transform: [f64; 16]
+    pub head_projection: [f64; 16]
+    pub teeth: Vec<f64>
+    pub eye_left: Vec<f64>
+    pub eye_right: Vec<f64>
+}
+
+pub struct WeldOutput {
+    pub positions: Vec<f64>
+    pub head: WeldHead
+    pub head_projection: [f64; 16]
+    pub attachment_transform: [f64; 16]
+    pub body_scale: f64
+}
+
+priv fn weld_fround(v: f64) -> f64 {
+    v.to_f32().to_f64()
+}
+
+priv fn weld_basis(points: [f64]) -> Mat4 {
+    let frame = head_frame(points)
+    let first_id = frame_vertices[0].to_u64()
+    let second_id = frame_vertices[1].to_u64()
+    let a = Vec3.from_slice(points, 3 * first_id)
+    let b = Vec3.from_slice(points, 3 * second_id)
+    let pivot = a.lerp(b, 0.5)
+    frame.set_position(pivot.x, pivot.y, pivot.z)
+}
+
+priv fn preview_part(
+    mut out: [f64],
+    src: [f64],
+    offset: u64,
+    seat: [f64; 16],
+    projection: [f64; 16],
+    first: [f64],
+    vertices: [f64],
+) {
+    let i: u64 = 0
+    while i + 2 < out.len() && i + 2 < src.len() {
+        let j = 3 * offset + i
+        if j + 2 < vertices.len() && j + 2 < first.len() {
+            let x = vertices[j] - first[j]
+            let y = vertices[j + 1] - first[j + 1]
+            let z = vertices[j + 2] - first[j + 2]
+            for c in 0..3 {
+                out[i + c] = seat[c] * src[i] + seat[c + 4] * src[i + 1] + seat[c + 8] * src[i + 2]
+                    + seat[c + 12] + projection[c] * x + projection[c + 4] * y + projection[c + 8] * z
+            }
+        }
+        i += 3
+    }
+}
+
+/// rest carries the attachment and head projection arrays and the rest parts.
+/// head is the detached frame being written; positions is the unposed body.
+pub fn preview_attachments(
+    rest: PreviewRest,
+    mut head: WeldHead,
+    positions: [f64],
+    first: [f64],
+    vertices: [f64],
+) {
+    let back = weld_basis(head.anchor.view_of()).multiply(weld_basis(positions).invert())
+    let seat = back.multiply(Mat4.from_elements(rest.attachment_transform)).elements
+    let projection = back.multiply(Mat4.from_elements(rest.head_projection)).elements
+    preview_part(mut head.teeth, rest.teeth.view_of(), head_vertices, seat, projection, first, vertices)
+    preview_part(mut head.eye_left, rest.eye_left.view_of(), left_offset, seat, projection, first, vertices)
+    preview_part(mut head.eye_right, rest.eye_right.view_of(), right_offset, seat, projection, first, vertices)
+}
+
+pub fn create_weld(db: WeldDb, anchor: [f64]) -> Weld {
+    let inverse = Mat4.from_fit(db.fit).invert()
+    let native = Vec.filled<f64>(db.native.len(), 0.0)
+    for i in 0..native.len() {
+        native[i] = weld_fround(db.native[i])
+    }
+    Weld { inverse, anchor: anchor.to_vec(), native }
+}
+
+/// Rebuild the source array the JS closure passes to toAnchor.
+pub fn Weld.source(w: Weld, projected: [f64]) -> Vec<f64> {
+    let source = w.native.clone()
+    let limit = 3 * lids_offset
+    let i: u64 = 0
+    while i < limit && i < source.len() {
+        source[i] = weld_fround(source[i] + projected[joint_origin + i])
+        i += 1
+    }
+    source
+}
+
+priv fn weld_project(
+    mut out: [f64],
+    k: u64,
+    index: u64,
+    delta: [f64],
+    reference: [f64],
+    vertices: [f64],
+    body_scale: f64,
+    base: Mat4,
+    narrow: bool,
+) {
+    let x = delta[k] - reference[index]
+    let y = delta[k + 1] - reference[index + 1]
+    let z = delta[k + 2] - reference[index + 2]
+    let e = base.elements
+    for c in 0..3 {
+        if k + c < out.len() {
+            let value = vertices[index + c] + body_scale * (e[c] * x + e[c + 4] * y + e[c + 8] * z)
+            out[k + c] = if narrow { weld_fround(value) } else { value }
+        }
+    }
+}
+
+priv fn weld_part(
+    start: u64,
+    src: [f64],
+    w: Weld,
+    joined: WeldJoined,
+    reference: [f64],
+    back: Mat4,
+) -> Vec<f64> {
+    let dst = Vec.filled<f64>(src.len(), 0.0)
+    let offset = 3 * start
+    let k = joined.body_scale
+    let i: u64 = 0
+    while i + 2 < dst.len() {
+        weld_project(mut dst, i, i + offset, src, reference, joined.vertices.view_of(), k, w.inverse, true)
+        let p = Vec3.from_slice(dst, i).apply_matrix4(back)
+        dst[i] = weld_fround(p.x)
+        dst[i + 1] = weld_fround(p.y)
+        dst[i + 2] = weld_fround(p.z)
+        i += 3
+    }
+    dst
+}
+
+/// Pure weld body with the coupler result and toAnchor reference supplied by
+/// the caller. It matches the JS closure after geometry has been evaluated.
+pub fn Weld.weld(
+    w: Weld,
+    rest_positions: [f64],
+    head: WeldHead,
+    joined: WeldJoined,
+    reference: [f64],
+) -> WeldOutput {
+    let positions = rest_positions.to_vec()
+    let k = joined.body_scale
+    let i: u64 = 0
+    let head_limit = 3 * head_vertices
+    while i + 2 < head_limit {
+        weld_project(
+            mut positions,
+            i,
+            i,
+            head.anchor.view_of(),
+            reference,
+            joined.vertices.view_of(),
+            k,
+            w.inverse,
+            false,
+        )
+        i += 3
+    }
+    let world = weld_basis(positions.view_of()).multiply(weld_basis(head.anchor.view_of()).invert())
+    let back = world.invert()
+    let teeth = weld_part(head_vertices, head.teeth.view_of(), w, joined, reference, back)
+    let eye_left = weld_part(left_offset, head.eye_left.view_of(), w, joined, reference, back)
+    let eye_right = weld_part(right_offset, head.eye_right.view_of(), w, joined, reference, back)
+    let head_projection = Mat4.from_elements(w.inverse.elements)
+        .set_position(0.0, 0.0, 0.0)
+        .scale(Vec3.new(k, k, k))
+        .elements
+    WeldOutput {
+        positions,
+        head: WeldHead {
+            anchor: head.anchor.clone(),
+            teeth,
+            eye_left,
+            eye_right,
+        },
+        head_projection,
+        attachment_transform: world.elements,
+        body_scale: k,
+    }
+}

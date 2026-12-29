@@ -1,0 +1,483 @@
+// Port of src/dna/format.js
+namespace humanoit.dna
+
+pub const FILE_LIMIT: u64 = 33_554_432
+
+pub struct DnaError {
+    pub message: str
+}
+
+pub fn require_dna(ok: bool, message: str) fails { DnaError } {
+    if !ok { fail DnaError { message: "Body DNA · ${message}" } }
+}
+
+pub fn equal_bytes(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    let i: u64 = 0
+    while i < a.len() {
+        if a[i] != b[i] { return false }
+        i += 1
+    }
+    true
+}
+
+pub fn file_bytes(bytes: [u8]) -> Vec<u8> fails { DnaError } {
+    require_dna(bytes.len() > 0 && bytes.len() <= FILE_LIMIT, "Choose a body DNA file under 32 MB.")?
+    bytes.to_vec()
+}
+
+priv fn decode_utf8(bytes: [u8]) -> str fails { DnaError } {
+    let text = try { std.text.from_utf8_slice(bytes)? } catch {
+        _ => { fail DnaError { message: "Body DNA · Invalid UTF-8 text." } }
+    }
+    text
+}
+
+pub struct Reader {
+    pub bytes: Vec<u8>,
+    pub p: u64
+}
+
+pub fn Reader.new(bytes: [u8]) -> Reader {
+    Reader { bytes: bytes.to_vec(), p: 0 }
+}
+
+pub fn Reader.from_vec(move bytes: Vec<u8>) -> Reader {
+    Reader { bytes, p: 0 }
+}
+
+pub fn Reader.take(mut r: Reader, size: u64) -> Vec<u8> fails { DnaError } {
+    let end = r.p + size
+    if end > r.bytes.len() {
+        fail DnaError { message: "Body DNA · Truncated or damaged file." }
+    }
+    let begin = r.p
+    r.p = end
+    r.bytes.view_of()[begin..end].to_vec()
+}
+
+pub fn Reader.u16(mut r: Reader) -> u16 fails { DnaError } {
+    let p = r.p
+    r.p += 2
+    if r.p > r.bytes.len() {
+        fail DnaError { message: "Body DNA · Missing 16-bit value." }
+    }
+    let hi = r.bytes[p].to_u64()
+    let lo = r.bytes[p + 1].to_u64()
+    (hi * 256 + lo).to_u16()
+}
+
+pub fn Reader.u32(mut r: Reader) -> u32 fails { DnaError } {
+    let p = r.p
+    r.p += 4
+    if r.p > r.bytes.len() {
+        fail DnaError { message: "Body DNA · Missing 32-bit value." }
+    }
+    let a = r.bytes[p].to_u32()
+    let b = r.bytes[p + 1].to_u32()
+    let c = r.bytes[p + 2].to_u32()
+    let d = r.bytes[p + 3].to_u32()
+    (a << 24) | (b << 16) | (c << 8) | d
+}
+
+pub fn Reader.float(mut r: Reader, limit: f64 = 10000.0) -> f64 fails { DnaError } {
+    let p = r.p
+    r.p += 4
+    if r.p > r.bytes.len() {
+        fail DnaError { message: "Body DNA · Missing float." }
+    }
+    let a = r.bytes[p].to_u32()
+    let b = r.bytes[p + 1].to_u32()
+    let c = r.bytes[p + 2].to_u32()
+    let d = r.bytes[p + 3].to_u32()
+    let bits = (a << 24) | (b << 16) | (c << 8) | d
+    let value = std.f32.from_bits(bits).to_f64()
+    require_dna(value.abs() <= limit, "Invalid coordinate, weight or rotation.")?
+    value
+}
+
+pub fn Reader.text(mut r: Reader, max: u64 = 1024) -> str fails { DnaError } {
+    let size = r.u32()?.to_u64()
+    require_dna(size <= max, "Text entry exceeds the safety limit.")?
+    let bytes = r.take(size)?
+    decode_utf8(bytes)?
+}
+
+pub fn Reader.expect(mut r: Reader, n: u64, what: str = "vector") -> () fails { DnaError } {
+    let size = r.u32()?.to_u64()
+    if size != n {
+        fail DnaError { message: "Body DNA · Wrong ${what} count." }
+    }
+}
+
+pub fn Reader.xyz(mut r: Reader, n: u64, limit: f64 = 10000.0) -> Vec<f32> fails { DnaError } {
+    let total = n * 3
+    let data = Vec.filled<f32>(total, 0.0)
+    for j in 0..3 {
+        r.expect(n, "XYZ coordinate")?
+        let i: u64 = j
+        while i < total {
+            data[i] = r.float(limit)?.to_f32()
+            i += 3
+        }
+    }
+    data
+}
+
+pub fn Reader.done(r: Reader) -> () fails { DnaError } {
+    if r.p != r.bytes.len() {
+        fail DnaError { message: "Body DNA · Unexpected bytes at end of layer." }
+    }
+}
+
+pub struct Writer {
+    pub bytes: Vec<u8>,
+    pub p: u64
+}
+
+pub fn Writer.new(size: u64 = 1024) -> Writer {
+    Writer { bytes: Vec.filled<u8>(size, 0), p: 0 }
+}
+
+pub fn Writer.grow(mut w: Writer, n: u64) fails { DnaError } {
+    let need = n + w.p
+    if need <= w.bytes.len() { return }
+    require_dna(need <= FILE_LIMIT, "Result too large.")?
+    let doubled = w.bytes.len() * 2
+    let next = if doubled > need { doubled } else { need }
+    w.bytes.resize_u8(next, 0)
+}
+
+pub fn Writer.raw(mut w: Writer, b: [u8]) fails { DnaError } {
+    w.grow(b.len())?
+    w.bytes.copy_from_slice(w.p, b, 0, b.len())
+    w.p += b.len()
+}
+
+pub fn Writer.u16(mut w: Writer, n: u16) fails { DnaError } {
+    w.grow(2)?
+    w.bytes[w.p] = (n >> 8).to_u8()
+    w.bytes[w.p + 1] = n.to_u8()
+    w.p += 2
+}
+
+pub fn Writer.u32(mut w: Writer, n: u32) fails { DnaError } {
+    w.grow(4)?
+    w.bytes[w.p] = (n >> 24).to_u8()
+    w.bytes[w.p + 1] = (n >> 16).to_u8()
+    w.bytes[w.p + 2] = (n >> 8).to_u8()
+    w.bytes[w.p + 3] = n.to_u8()
+    w.p += 4
+}
+
+pub fn Writer.put_u32(mut w: Writer, at: u64, n: u32) fails { DnaError } {
+    if at + 4 > w.bytes.len() {
+        fail DnaError { message: "Body DNA · Truncated or damaged file." }
+    }
+    w.bytes[at] = (n >> 24).to_u8()
+    w.bytes[at + 1] = (n >> 16).to_u8()
+    w.bytes[at + 2] = (n >> 8).to_u8()
+    w.bytes[at + 3] = n.to_u8()
+}
+
+pub fn Writer.put_u16(mut w: Writer, at: u64, n: u16) fails { DnaError } {
+    if at + 2 > w.bytes.len() {
+        fail DnaError { message: "Body DNA · Truncated or damaged file." }
+    }
+    w.bytes[at] = (n >> 8).to_u8()
+    w.bytes[at + 1] = n.to_u8()
+}
+
+pub fn Writer.float(mut w: Writer, v: f64) fails { DnaError } {
+    let bits = std.f32.to_bits(v.to_f32())
+    w.u32(bits)?
+}
+
+pub fn Writer.text(mut w: Writer, t: str) fails { DnaError } {
+    let bytes = std.bytes.of_str(t)
+    w.u32(bytes.len().to_u32())?
+    w.raw(bytes)?
+}
+
+priv fn write_xyz(mut w: Writer, v: [f32], ids: [u32], use_ids: bool, n: u64) fails { DnaError } {
+    w.grow(12 * n + 12)?
+    for c in 0..3 {
+        w.u32(n.to_u32())?
+        let i: u64 = 0
+        while i < n {
+            let index = if use_ids { ids[i].to_u64() } else { i }
+            let base = index * 3
+            let value = if base + 3 <= v.len() {
+                v[base + c].to_f64()
+            } else {
+                std.f64.NAN
+            }
+            w.float(value)?
+            i += 1
+        }
+    }
+}
+
+pub fn Writer.xyz(mut w: Writer, v: [f32]) fails { DnaError } {
+    write_xyz(mut w, v, [], false, v.len() / 3)?
+}
+
+pub fn Writer.xyz_ids(mut w: Writer, v: [f32], ids: [u32]) fails { DnaError } {
+    write_xyz(mut w, v, ids, true, ids.len())?
+}
+
+pub fn Writer.result(w: Writer) -> Vec<u8> {
+    w.bytes.view_of()[0..w.p].to_vec()
+}
+
+pub struct Layer {
+    pub key: str,
+    pub revision: u32,
+    pub payload: Vec<u8>
+}
+
+pub struct Directory {
+    pub version: str,
+    pub layers: Vec<Layer>
+}
+
+priv fn find_layer_index(layers: [Layer], key: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < layers.len() {
+        if layers[i].key == key { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+pub fn Directory.layer_index(d: Directory, key: str) -> Option<u64> {
+    find_layer_index(d.layers, key)
+}
+
+priv fn is_section_key(bytes: [u8]) -> bool {
+    if bytes.len() != 4 { return false }
+    for i in 0..4 {
+        let b = bytes[i]
+        let lower = b >= 'a' && b <= 'z'
+        let digit = b >= '0' && b <= '9'
+        if !lower && !digit { return false }
+    }
+    true
+}
+
+priv fn check_required_layer(layers: [Layer], key: str) fails { DnaError } {
+    let found = false
+    for layer in layers {
+        if layer.key == key && layer.revision == 0x10001 { found = true }
+    }
+    require_dna(found, "Missing or incompatible ${key} layer.")?
+}
+
+pub struct DirectoryEntryLayout {
+    pub key: str,
+    pub revision: u32,
+    pub offset: u64,
+    pub size: u64
+}
+
+pub struct DirectoryLayout {
+    pub version: str,
+    pub entries: Vec<DirectoryEntryLayout>
+}
+
+pub fn directory_layout(bytes: [u8]) -> DirectoryLayout fails { DnaError } {
+    let r = Reader.new(bytes)
+    let magic = decode_utf8(r.take(3)?)?
+    require_dna(magic == "DNA", "This is not an Epic DNA file.")?
+    let major = r.u16()?
+    let minor = r.u16()?
+    let version = "${major}.${minor}"
+    require_dna(version == "2.5", "Expected MetaHuman body DNA 2.5. Received ${version}.")?
+    let count = r.u32()?.to_u64()
+    require_dna(count >= 4 && count <= 32, "Invalid section count.")?
+    let entries: Vec<DirectoryEntryLayout> = []
+    let keys: Vec<Layer> = []
+    let spans: Vec<(u64, u64)> = []
+    let i: u64 = 0
+    while i < count {
+        let raw_key = r.take(4)?
+        require_dna(is_section_key(raw_key), "Repeated or invalid section.")?
+        let key = decode_utf8(raw_key)?
+        let revision = r.u32()?
+        let offset = r.u32()?.to_u64()
+        let size = r.u32()?.to_u64()
+        require_dna(find_layer_index(keys, key).is_none(), "Repeated or invalid section.")?
+        require_dna(offset >= 11 + 16 * count && offset + size <= bytes.len(), "Invalid section offset.")?
+        spans.push((offset, offset + size))
+        keys.push(Layer { key: key.clone(), revision, payload: Vec.new() })
+        entries.push(DirectoryEntryLayout { key, revision, offset, size })
+        i += 1
+    }
+    spans.sort_by { a, b => a.0.cmp(b.0) }
+    let s: u64 = 1
+    while s < spans.len() {
+        require_dna(spans[s - 1].1 <= spans[s].0, "Overlapping sections.")?
+        s += 1
+    }
+    check_required_layer(keys, "desc")?
+    check_required_layer(keys, "defn")?
+    check_required_layer(keys, "bhvr")?
+    check_required_layer(keys, "geom")?
+    DirectoryLayout { version, entries }
+}
+
+pub fn directory(bytes: [u8]) -> Directory fails { DnaError } {
+    let layout = directory_layout(bytes)?
+    let version = layout.version
+    let layers: Vec<Layer> = []
+    for entry in layout.entries {
+        let payload = bytes[entry.offset..entry.offset + entry.size].to_vec()
+        layers.push(Layer { key: entry.key.clone(), revision: entry.revision, payload })
+    }
+    Directory { version, layers }
+}
+
+priv fn find_value_index(values: [(str, Vec<u8>)], key: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < values.len() {
+        if values[i].0 == key { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+priv fn value_index(values: [(str, Vec<u8>)], key: str) -> u64 fails { DnaError } {
+    if find_value_index(values, key) is .Some(index) { return index }
+    fail DnaError { message: "Body DNA · Missing assembly part." }
+}
+
+pub fn assemble(parts: [(str, u32)], values: [(str, Vec<u8>)]) -> Vec<u8> fails { DnaError } {
+    let header: u64 = 11 + 16 * parts.len()
+    let total: u64 = header
+    for part in parts {
+        let index = value_index(values, part.0)?
+        total += values[index].1.len()
+    }
+    let w = Writer.new(header + 0)
+    w.grow(total)?
+    w.raw(std.bytes.of_str("DNA"))?
+    w.u16(2)?
+    w.u16(5)?
+    w.u32(parts.len().to_u32())?
+    let offset: u64 = 11 + 16 * parts.len()
+    for part in parts {
+        let index = value_index(values, part.0)?
+        let data = values[index].1
+        w.raw(std.bytes.of_str(part.0))?
+        w.u32(part.1)?
+        w.u32(offset.to_u32())?
+        w.u32(data.len().to_u32())?
+        offset += data.len()
+    }
+    for part in parts {
+        let index = value_index(values, part.0)?
+        let data = values[index].1
+        w.raw(data)?
+    }
+    w.result()
+}
+
+pub struct Descriptor {
+    pub name: str,
+    pub identity: Vec<u8>,
+    pub meta: Vec<(str, str)>,
+    pub units: (u16, u16),
+    pub axes: (u16, u16, u16),
+    pub lods: u16,
+    pub first: u16,
+    pub complexity: str,
+    pub database: str,
+    pub settings: Vec<u8>
+}
+
+pub fn Descriptor.meta_get(d: Descriptor, key: str) -> Option<str> {
+    for entry in d.meta {
+        if entry.0 == key { return .Some(entry.1.clone()) }
+    }
+    .None
+}
+
+priv fn has_meta(meta: [(str, str)], key: str) -> bool {
+    let i: u64 = 0
+    while i < meta.len() {
+        if meta[i].0 == key { return true }
+        i += 1
+    }
+    false
+}
+
+pub struct DescriptorLayout {
+    pub descriptor: Descriptor,
+    pub identity_offset: u64,
+    pub settings_offset: u64
+}
+
+pub fn descriptor_layout(data: [u8], expected_lods: u64 = 4) -> DescriptorLayout fails { DnaError } {
+    let r = Reader.new(data)
+    let name = r.text(4096)?
+    let identity_offset = r.p
+    let identity = r.take(6)?
+    let n = r.u32()?.to_u64()
+    let meta: Vec<(str, str)> = []
+    require_dna(n <= 256, "Too many descriptor fields.")?
+    let i: u64 = 0
+    while i < n {
+        let key = r.text()?
+        let value = r.text(1024 * 1024)?
+        require_dna(!has_meta(meta, key), "Repeated metadata field.")?
+        meta.push((key, value))
+        i += 1
+    }
+    let start = r.p
+    let units = (r.u16()?, r.u16()?)
+    let axes = (r.u16()?, r.u16()?, r.u16()?)
+    let lods = r.u16()?
+    let first = r.u16()?
+    let complexity = r.text()?
+    let database = r.text()?
+    require_dna(
+        units.0 == 0 && units.1 == 0 && axes.0 == 0 && axes.1 == 2 && axes.2 == 4,
+        "Expected centimetres, degrees and Y-up coordinates."
+    )?
+    let lod_message = if expected_lods == 8 {
+        "Expected all eight face LODs."
+    } else {
+        "This editor needs four body LODs including LOD 0."
+    }
+    require_dna(lods.to_u64() == expected_lods && first == 0, lod_message)?
+    r.done()?
+    let settings = data[start..data.len()].to_vec()
+    DescriptorLayout {
+        descriptor: Descriptor { name, identity, meta, units, axes, lods, first, complexity, database, settings },
+        identity_offset,
+        settings_offset: start
+    }
+}
+
+pub fn descriptor(data: [u8], expected_lods: u64 = 4) -> Descriptor fails { DnaError } {
+    descriptor_layout(data, expected_lods)?.descriptor
+}
+
+pub fn write_descriptor(
+    source: [u8],
+    name: str,
+    metadata: [(str, str)],
+    expected_lods: u64 = 4
+) -> Vec<u8> fails { DnaError } {
+    let d = descriptor(source, expected_lods)?
+    let w = Writer.new()
+    w.text(name)?
+    w.raw(d.identity)?
+    w.u32(metadata.len().to_u32())?
+    for entry in metadata {
+        w.text(entry.0)?
+        w.text(entry.1)?
+    }
+    w.raw(d.settings)?
+    w.result()
+}

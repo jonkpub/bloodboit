@@ -1,0 +1,382 @@
+// Port of src/head/handle-math.js
+namespace humanoit.head
+
+@derive(Copy)
+pub struct Ray {
+    pub origin: Vec3
+    pub direction: Vec3
+}
+
+@derive(Copy)
+pub struct HandleInfo {
+    pub origin: Vec3
+    pub translation: Vec3
+    pub min: Vec3
+    pub max: Vec3
+    pub rotation: Vec3
+    pub min_rotation: Vec3
+    pub max_rotation: Vec3
+    pub scale: f64
+    pub min_scale: f64
+    pub max_scale: f64
+}
+
+@derive(Copy)
+pub struct HandleOptions {
+    pub speed: f64
+    pub limited: bool
+    pub press: Ray
+    pub right: Vec3
+    pub up: Vec3
+    pub normal: Vec3
+    pub radius: f64
+    pub min_axis: f64
+    pub max_axis: f64
+}
+
+@derive(Copy)
+pub enum HandleDelta {
+    Scale(f64)
+    Rotation(Vec3)
+    Translation(Vec3)
+}
+
+@derive(Copy)
+priv struct RingState {
+    u: Vec3
+    v: Vec3
+    initial: f64
+    offset: f64
+}
+
+@derive(Copy)
+priv struct AxisState {
+    grab: Vec3
+}
+
+pub struct PreparedHandle {
+    mode: u8
+    i: u64
+    info: HandleInfo
+    speed: f64
+    limited: bool
+    has_start: bool
+    start: Vec3
+    normal: Vec3
+    direction: Vec3
+    low: f64
+    high: f64
+    axis: Vec3
+    ring: Option<RingState>
+    axis_drag: Option<AxisState>
+    base: Vec3
+    gain: f64
+    min_axis: f64
+    max_axis: f64
+}
+
+pub fn enable_handle_math() {}
+
+priv fn hmax(a: f64, b: f64) -> f64 {
+    if a.is_nan() || b.is_nan() {
+        std.f64.NAN
+    } else if a > b {
+        a
+    } else {
+        b
+    }
+}
+
+priv fn hmin(a: f64, b: f64) -> f64 {
+    if a.is_nan() || b.is_nan() {
+        std.f64.NAN
+    } else if a < b {
+        a
+    } else {
+        b
+    }
+}
+
+pub fn Ray.at(ray: Ray, t: f64) -> Vec3 {
+    ray.origin.add_scaled(ray.direction, t)
+}
+
+pub fn project_ray(ray: Ray, normal: Vec3, offset: f64) -> Option<Vec3> {
+    let d = ray.direction.dot(normal)
+    if d.abs() < 1e-10 {
+        return .None
+    }
+    let t = (offset - ray.origin.dot(normal)) / d
+    if t >= 0.0 {
+        .Some(ray.at(t))
+    } else {
+        .None
+    }
+}
+
+pub fn soft_value(value: f64, min: f64, max: f64) -> f64 {
+    let edge = clamp_number(value, min, max)
+    edge + (0.2 * (value - edge)).tanh()
+}
+
+priv fn ray_distance_sq_to_segment(ray: Ray, v0: Vec3, v1: Vec3) -> (f64, Vec3) {
+    let seg_center = v0.add(v1).scale(0.5)
+    let seg_dir = v1.sub(v0).normalize()
+    let diff = ray.origin.sub(seg_center)
+    let seg_extent = v0.sub(v1).length() * 0.5
+    let a01 = -ray.direction.dot(seg_dir)
+    let b0 = diff.dot(ray.direction)
+    let b1 = -diff.dot(seg_dir)
+    let c = diff.length_sq()
+    let det = (1.0 - a01 * a01).abs()
+    let s0: f64 = 0.0
+    let s1: f64 = 0.0
+    let sqr_dist: f64 = 0.0
+    if det > 0.0 {
+        s0 = a01 * b1 - b0
+        s1 = a01 * b0 - b1
+        let ext_det = seg_extent * det
+        if s0 >= 0.0 {
+            if s1 >= -ext_det {
+                if s1 <= ext_det {
+                    let inv_det = 1.0 / det
+                    s0 *= inv_det
+                    s1 *= inv_det
+                    sqr_dist = s0 * (s0 + a01 * s1 + 2.0 * b0) + s1 * (a01 * s0 + s1 + 2.0 * b1) + c
+                } else {
+                    s1 = seg_extent
+                    s0 = hmax(0.0, -(a01 * s1 + b0))
+                    sqr_dist = -s0 * s0 + s1 * (s1 + 2.0 * b1) + c
+                }
+            } else {
+                s1 = -seg_extent
+                s0 = hmax(0.0, -(a01 * s1 + b0))
+                sqr_dist = -s0 * s0 + s1 * (s1 + 2.0 * b1) + c
+            }
+        } else {
+            if s1 <= -ext_det {
+                s0 = hmax(0.0, -(-a01 * seg_extent + b0))
+                s1 = if s0 > 0.0 { -seg_extent } else { hmin(hmax(-seg_extent, -b1), seg_extent) }
+                sqr_dist = -s0 * s0 + s1 * (s1 + 2.0 * b1) + c
+            } else if s1 <= ext_det {
+                s0 = 0.0
+                s1 = hmin(hmax(-seg_extent, -b1), seg_extent)
+                sqr_dist = s1 * (s1 + 2.0 * b1) + c
+            } else {
+                s0 = hmax(0.0, -(a01 * seg_extent + b0))
+                s1 = if s0 > 0.0 { seg_extent } else { hmin(hmax(-seg_extent, -b1), seg_extent) }
+                sqr_dist = -s0 * s0 + s1 * (s1 + 2.0 * b1) + c
+            }
+        }
+    } else {
+        s1 = if a01 > 0.0 { -seg_extent } else { seg_extent }
+        s0 = hmax(0.0, -(a01 * s1 + b0))
+        sqr_dist = -s0 * s0 + s1 * (s1 + 2.0 * b1) + c
+    }
+    let grab = ray.origin.add_scaled(ray.direction, s0)
+    (sqr_dist, grab)
+}
+
+priv fn closest_point_to_point(ray: Ray, point: Vec3) -> Vec3 {
+    let target = point.sub(ray.origin)
+    let direction_distance = target.dot(ray.direction)
+    if direction_distance < 0.0 {
+        ray.origin
+    } else {
+        ray.origin.add_scaled(ray.direction, direction_distance)
+    }
+}
+
+priv fn axis_drag_eval(axis: Vec3, state: AxisState, ray: Ray) -> Vec3 {
+    let delta = ray.origin.sub(state.grab)
+    let direction = ray.direction.add_scaled(axis, -axis.dot(ray.direction))
+    let length = direction.length_sq()
+    let t = if length > 1e-12 {
+        hmax(0.0, -delta.dot(direction) / length)
+    } else {
+        0.0
+    }
+    let moved = delta.add_scaled(ray.direction, t)
+    axis.scale(moved.dot(axis))
+}
+
+priv fn ring_drag_eval(axis: Vec3, state: RingState, ray: Ray, speed: f64) -> Option<f64> {
+    let point = project_ray(ray, axis, state.offset)?
+    let angle = (-point.dot(state.u)).atan2(point.dot(state.v))
+    let turn = (angle - state.initial) * speed
+    .Some(turn.sin().atan2(turn.cos()) * 180.0 / std.f64.PI)
+}
+
+priv fn axis_at(i: u64) -> Vec3 {
+    if i == 0 {
+        Vec3.new(1.0, 0.0, 0.0)
+    } else if i == 1 {
+        Vec3.new(0.0, 1.0, 0.0)
+    } else if i == 2 {
+        Vec3.new(0.0, 0.0, 1.0)
+    } else {
+        Vec3.zero()
+    }
+}
+
+priv fn fround(v: f64) -> f64 {
+    v.to_f32().to_f64()
+}
+
+priv fn cm_component(origin: Vec3, j: u64, value: f64) -> f64 {
+    fround(origin.component(j) + value * 0.1)
+}
+
+pub fn prepare_handle(key: str, info: HandleInfo, options: HandleOptions) -> PreparedHandle {
+    let kind: u8 = if key.len() > 0 { key.byte(0) } else { 0 }
+    let digit = if key.len() > 1 { key.byte(1) } else { 0 }
+    let i: u64 = if digit >= '0' && digit <= '9' { (digit - '0').to_u64() } else { 99 }
+    let axis = axis_at(i)
+    let h = PreparedHandle {
+        mode: 0,
+        i,
+        info,
+        speed: options.speed,
+        limited: options.limited,
+        has_start: false,
+        start: Vec3.zero(),
+        normal: options.normal,
+        direction: Vec3.zero(),
+        low: 0.0,
+        high: 0.0,
+        axis,
+        ring: .None,
+        axis_drag: .None,
+        base: Vec3.zero(),
+        gain: 0.0,
+        min_axis: options.min_axis,
+        max_axis: options.max_axis,
+    }
+    if kind == 's' {
+        h.mode = 0
+        if project_ray(options.press, options.normal, 0.0) is .Some(s) {
+            h.has_start = true
+            h.start = s
+        }
+        h.direction = options.right.add(options.up)
+        h.low = if options.limited { info.min_scale } else { 0.05 }
+        h.high = if options.limited { info.max_scale } else { 5.0 }
+        return h
+    }
+    if kind == 'r' {
+        h.mode = 1
+        let u = axis_at((i + 1) % 3)
+        let v = axis_at((i + 2) % 3)
+        if i < 3 {
+            if project_ray(options.press, axis, 0.0) is .Some(start) {
+                let scaled = start.set_length(options.radius)
+                let grab = closest_point_to_point(options.press, scaled)
+                let initial = (-grab.dot(u)).atan2(grab.dot(v))
+                h.ring = .Some(RingState { u, v, initial, offset: axis.dot(grab) })
+            }
+        }
+        return h
+    }
+    let along = kind == 'a'
+    if along {
+        h.mode = 2
+        let v0 = axis.scale(options.min_axis)
+        let v1 = axis.scale(options.max_axis)
+        let (_, grab) = ray_distance_sq_to_segment(options.press, v0, v1)
+        h.axis_drag = .Some(AxisState { grab })
+    } else {
+        h.mode = 3
+        if project_ray(options.press, axis, 0.0) is .Some(s) {
+            h.has_start = true
+            h.start = s
+        }
+    }
+    h.base = Vec3.new(
+        cm_component(info.origin, 0, info.translation.x),
+        cm_component(info.origin, 1, info.translation.y),
+        cm_component(info.origin, 2, info.translation.z),
+    )
+    h.gain = fround(options.speed)
+    h
+}
+
+priv fn translation_component(h: PreparedHandle, delta: Vec3, j: u64) -> f64 {
+    let active = if h.mode == 2 { h.i == j } else { h.i != j }
+    let position: f64 = h.base.component(j)
+    if active {
+        let movement = fround(100.0 * delta.component(j))
+        let product = fround(movement * h.gain)
+        position = fround(position + product)
+        if h.limited {
+            let lo = cm_component(h.info.origin, j, h.info.min.component(j))
+            let hi = cm_component(h.info.origin, j, h.info.max.component(j))
+            position = fround(soft_value(position, lo, hi))
+        }
+    }
+    (position - h.info.origin.component(j)) * 10.0
+}
+
+pub fn PreparedHandle.drag(h: PreparedHandle, ray: Ray) -> Option<HandleDelta> {
+    if h.mode == 0 {
+        if !h.has_start {
+            return .None
+        }
+        let point = match project_ray(ray, h.normal, 0.0) {
+            .Some(v) => v,
+            .None => return .None,
+        }
+        let value = clamp_number(h.info.scale + 2.0 * point.sub(h.start).dot(h.direction), h.low, h.high)
+        .Some(HandleDelta.Scale(value))
+    } else if h.mode == 1 {
+        let ring = match h.ring {
+            .Some(r) => r,
+            .None => return .None,
+        }
+        let angle = match ring_drag_eval(h.axis, ring, ray, h.speed) {
+            .Some(v) => v,
+            .None => return .None,
+        }
+        if !angle.is_finite() {
+            return .None
+        }
+        let value = h.info.rotation
+        let current = value.component(h.i)
+        let turn: f64 = if h.limited {
+            soft_value(
+                current + angle,
+                h.info.min_rotation.component(h.i),
+                h.info.max_rotation.component(h.i),
+            ) - current
+        } else {
+            angle
+        }
+        let limited: f64 = if h.i == 2 {
+            (turn * std.f64.PI / 180.0).sin().asin() * 180.0 / std.f64.PI
+        } else {
+            turn
+        }
+        .Some(HandleDelta.Rotation(value.set_component(h.i, current + limited)))
+    } else {
+        let delta: Vec3 = if h.mode == 2 {
+            match h.axis_drag {
+                .Some(state) => axis_drag_eval(h.axis, state, ray),
+                .None => return .None,
+            }
+        } else {
+            if !h.has_start {
+                return .None
+            }
+            let point = match project_ray(ray, h.axis, 0.0) {
+                .Some(v) => v,
+                .None => return .None,
+            }
+            point.sub(h.start)
+        }
+        let value = Vec3.new(
+            translation_component(h, delta, 0),
+            translation_component(h, delta, 1),
+            translation_component(h, delta, 2),
+        )
+        .Some(HandleDelta.Translation(value))
+    }
+}

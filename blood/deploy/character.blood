@@ -1,0 +1,242 @@
+// Port of deploy/character.mjs
+
+namespace humanoit.deploy
+
+@derive(Copy)
+pub enum CharacterError {
+    IncompleteRelease,
+    InvalidFile
+}
+
+pub fn character_error_message(e: CharacterError) -> str {
+    match e {
+        CharacterError.IncompleteRelease => "Incomplete character release.",
+        CharacterError.InvalidFile => "Invalid character release file."
+    }
+}
+
+pub struct CharacterPin {
+    pub bytes: u64
+    pub sha256: str
+}
+
+pub struct CharacterHost {
+    index: str
+    routes: Map<str, CharacterPin>
+}
+
+pub struct CharacterFetch {
+    pub status: u16
+    pub content_length: Option<str>
+    pub body: Vec<u8>
+}
+
+pub struct CharacterResponse {
+    pub status: u16
+    pub headers: Vec<HttpHeader>
+    pub body: Vec<u8>
+    pub cancel_upstream: bool
+}
+
+pub enum CharacterAction {
+    Next,
+    Response(CharacterResponse)
+}
+
+priv fn character_is_alias(name: str) -> bool {
+    name == "model.json" || name == "calibration.bin" || name == "pose.student"
+}
+
+priv fn character_is_required(name: str) -> bool {
+    character_is_alias(name) ||
+        name == "body.student" || name == "face.student" ||
+        name == "skinning.student" || name == "detail.student" ||
+        name == "layout.bin" || name == "lining.bin" ||
+        name == "studio/epic.ao" || name == "studio/epic.skin" ||
+        name == "foot.gz"
+}
+
+priv fn character_is_makeup(name: str) -> bool {
+    if !name.starts_with("makeup-") || !name.ends_with(".gz") { return false }
+    let start: u64 = 7
+    let end = name.len() - 3
+    if end <= start { return false }
+    let i = start
+    while i < end {
+        let b = name.byte(i)
+        if !((b >= 65 && b <= 90) || (b >= 97 && b <= 122)) { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn character_is_sha256(s: str) -> bool {
+    if s.len() != 64 { return false }
+    let i: u64 = 0
+    while i < 64 {
+        let b = s.byte(i)
+        if !((b >= 48 && b <= 57) || (b >= 97 && b <= 102)) { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn character_sha256_hex(data: [u8]) -> str {
+    std.enc.hex_32(std.crypto.sha256(data))
+}
+
+pub fn character_host(manifest_json: str) -> CharacterHost fails { CharacterError } {
+    let doc = try { std.json.Doc.parse(manifest_json)? } catch { _ => fail .IncompleteRelease }
+    let root = doc.root()
+    if !root.is_object() { fail .IncompleteRelease }
+    let version_node = root.get("version")
+    let revision_node = root.get("revision")
+    let files_node = root.get("files")
+    if version_node is .None || revision_node is .None || files_node is .None {
+        fail .IncompleteRelease
+    }
+    let version = (version_node.unwrap_or(root)).as_u64()
+    if version != .Some(1) { fail .IncompleteRelease }
+    let revision = (revision_node.unwrap_or(root)).as_str()
+    if revision is .None { fail .IncompleteRelease }
+    let rev = revision.unwrap_or("")
+    if !files_node.unwrap_or(root).is_object() { fail .IncompleteRelease }
+    let files = files_node.unwrap_or(root)
+    let files_json = files.encode()
+    let files_bytes = std.bytes.of_str(files_json)
+    if character_sha256_hex(files_bytes.view_of()) != rev { fail .IncompleteRelease }
+    if files.get("model.json").is_none() || files.get("calibration.bin").is_none() ||
+       files.get("pose.student").is_none() || files.get("body.student").is_none() ||
+       files.get("face.student").is_none() || files.get("skinning.student").is_none() ||
+       files.get("detail.student").is_none() || files.get("layout.bin").is_none() ||
+       files.get("lining.bin").is_none() || files.get("studio/epic.ao").is_none() ||
+       files.get("studio/epic.skin").is_none() || files.get("foot.gz").is_none() {
+        fail .IncompleteRelease
+    }
+    let routes: Map<str, CharacterPin> = Map.new()
+    let it = files.fields()
+    while it.next(files) is .Some(field) {
+        let name = field.key_str()
+        let pin_node = field.value
+        if !character_is_required(name) && !character_is_makeup(name) {
+            fail .InvalidFile
+        }
+        if !pin_node.is_object() { fail .InvalidFile }
+        let pin_fields: Map<str, std.json.DocNode> = Map.new()
+        let pit = pin_node.fields()
+        while pit.next(pin_node) is .Some(pf) {
+            pin_fields.insert(pf.key_str(), pf.value)
+        }
+        if pin_fields.len() != 2 { fail .InvalidFile }
+        let bytes_node = pin_fields.get_cloned("bytes")
+        let sha_node = pin_fields.get_cloned("sha256")
+        if bytes_node is .None || sha_node is .None { fail .InvalidFile }
+        let bytes_opt = bytes_node.unwrap_or(pin_node).as_u64()
+        if bytes_opt is .None { fail .InvalidFile }
+        let bytes = bytes_opt.unwrap_or(0)
+        if bytes < 1 || bytes > 64000000 { fail .InvalidFile }
+        let sha_opt = sha_node.unwrap_or(pin_node).as_str()
+        if sha_opt is .None { fail .InvalidFile }
+        let sha = sha_opt.unwrap_or("")
+        if !character_is_sha256(sha) { fail .InvalidFile }
+        let pin = CharacterPin { bytes, sha256: sha.clone() }
+        let hash_path = "/character/"
+        hash_path.push(sha)
+        routes.insert(hash_path, pin)
+        if character_is_alias(name) {
+            let alias_path = "/character/"
+            alias_path.push(name)
+            routes.insert(alias_path, CharacterPin { bytes, sha256: sha })
+        }
+    }
+    let index = "{\"version\":1,\"revision\":\""
+    index.push(rev)
+    index.push("\",\"files\":")
+    index.push(files_json)
+    index.push("}")
+    CharacterHost { index, routes }
+}
+
+pub fn CharacterHost.manifest_index(host: CharacterHost) -> str {
+    host.index.clone()
+}
+
+pub fn CharacterHost.pin(host: CharacterHost, path: str) -> Option<CharacterPin> {
+    host.routes.get_cloned(path)
+}
+
+priv fn character_number_matches(text: Option<str>, bytes: u64) -> bool {
+    if text is .None { return bytes == 0 }
+    let trimmed = (text.clone().unwrap_or("")).trim()
+    if trimmed.len() == 0 { return bytes == 0 }
+    let value = try { std.num.parse_f64(trimmed)? } catch { std.Malformed { .. } => return false }
+    value == bytes.to_f64()
+}
+
+priv fn character_response_headers() -> Vec<HttpHeader> {
+    let headers: Vec<HttpHeader> = Vec.new()
+    headers.push(HttpHeader { name: "Cache-Control", value: "no-store" })
+    headers.push(HttpHeader { name: "Cross-Origin-Resource-Policy", value: "same-origin" })
+    headers.push(HttpHeader { name: "X-Content-Type-Options", value: "nosniff" })
+    headers
+}
+
+priv fn character_fail_response() -> CharacterResponse {
+    CharacterResponse {
+        status: 502,
+        headers: character_response_headers(),
+        body: Vec.new(),
+        cancel_upstream: false
+    }
+}
+
+pub fn character_serve(host: CharacterHost, method: str, url: str, fetched: Option<CharacterFetch>) -> CharacterAction {
+    let path = url.split("?")[0]
+    let json = path == "/character/manifest.json"
+    let pin_opt = host.routes.get_cloned(path)
+    if !json && pin_opt.is_none() { return .Next }
+    if json {
+        let headers = character_response_headers()
+        headers.push(HttpHeader { name: "Content-Type", value: "application/json" })
+        headers.push(HttpHeader { name: "Content-Length", value: character_u64(host.index.len()) })
+        let body: Vec<u8> = if method == "HEAD" { Vec.new() } else { std.bytes.of_str(host.index) }
+        return .Response(CharacterResponse { status: 200, headers, body, cancel_upstream: false })
+    }
+    let pin = pin_opt.unwrap_or(CharacterPin { bytes: 0, sha256: "" })
+    if fetched is .None {
+        return .Response(character_fail_response())
+    }
+    let source = fetched.clone().unwrap_or(CharacterFetch { status: 0, content_length: Option.None, body: Vec.new() })
+    if source.status != 200 || !character_number_matches(source.content_length, pin.bytes) {
+        let res = character_fail_response()
+        res.cancel_upstream = true
+        return .Response(res)
+    }
+    let response_body: Vec<u8> = Vec.new()
+    if method == "GET" {
+        if source.body.len() != pin.bytes {
+            return .Response(character_fail_response())
+        }
+        if character_sha256_hex(source.body.view_of()) != pin.sha256 {
+            return .Response(character_fail_response())
+        }
+        response_body = source.body.clone()
+    } else if method != "HEAD" {
+        response_body = std.bytes.of_str(host.index)
+    }
+    let headers = character_response_headers()
+    headers.push(HttpHeader { name: "Content-Type", value: "application/octet-stream" })
+    headers.push(HttpHeader { name: "Content-Length", value: character_u64(pin.bytes) })
+    .Response(CharacterResponse {
+        status: 200,
+        headers,
+        body: response_body,
+        cancel_upstream: false
+    })
+}
+
+priv fn character_u64(n: u64) -> str {
+    let s = ""
+    std.text.push_u64(mut s, n)
+    s
+}

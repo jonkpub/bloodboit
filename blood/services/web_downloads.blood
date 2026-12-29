@@ -1,0 +1,357 @@
+// Port of services/web-downloads.mjs
+namespace humanoit.services
+
+pub struct CompanionAsset {
+    pub file_name: str
+    pub source: Vec<u8>
+}
+
+pub struct CompanionDownload {
+    pub platform: str
+    pub arch: str
+    pub file: str
+    pub label: str
+    pub size: u64
+    pub sha256: str
+    pub installer_sha256: Option<str>
+}
+
+struct RawDownload {
+    platform: Option<str>
+    arch: Option<str>
+    file: Option<str>
+    label: Option<str>
+    size: Option<f64>
+    sha256: Option<str>
+    installer_present: bool
+    installer_sha256: Option<str>
+}
+
+priv fn is_hash64(value: str) -> bool {
+    if value.len() != 64 { return false }
+    let i: u64 = 0
+    while i < 64 {
+        let c = value.byte(i)
+        let digit = c >= 48u8 && c <= 57u8
+        let lower = c >= 97u8 && c <= 102u8
+        if !digit && !lower { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn field_str(item: std.json.Value, key: str) -> Option<str> {
+    let value = item.get(key) ?? std.json.Value.Null
+    if value.is_str() { value.as_str() } else { .None }
+}
+
+priv fn field_number(item: std.json.Value, key: str) -> Option<f64> {
+    let value = item.get(key) ?? std.json.Value.Null
+    if value.is_number() { value.as_f64() } else { .None }
+}
+
+priv fn parse_download(item: std.json.Value) -> RawDownload {
+    let installer_value = item.get("installerSha256") ?? std.json.Value.Null
+    RawDownload {
+        platform: field_str(item, "platform"),
+        arch: field_str(item, "arch"),
+        file: field_str(item, "file"),
+        label: field_str(item, "label"),
+        size: field_number(item, "size"),
+        sha256: field_str(item, "sha256"),
+        installer_present: item.get_view("installerSha256").is_some(),
+        installer_sha256: if installer_value.is_str() { installer_value.as_str() } else { .None },
+    }
+}
+
+priv fn parse_manifest(manifest_text: str) -> Vec<RawDownload> fails { ServiceError } {
+    let parsed: Option<std.json.Value> = try {
+        .Some(std.json.Value.parse(manifest_text)?)
+    } catch {
+        e => fail .Message { text: "Invalid companion manifest." }
+    }
+    let manifest = match parsed {
+        .Some(value) => value,
+        .None => fail .Message { text: "Invalid companion manifest." },
+    }
+    if !manifest.is_object() { fail .Message { text: "Invalid companion manifest." } }
+    let protocol = manifest.get("protocol") ?? std.json.Value.Null
+    let valid_protocol = protocol.is_number() && (protocol.as_f64() ?? 0.0) == 1.0
+    if !valid_protocol { fail .Message { text: "Invalid companion manifest." } }
+    let downloads = manifest.get("downloads") ?? std.json.Value.Null
+    if !downloads.is_array() { fail .Message { text: "Invalid companion manifest." } }
+    let out = Vec.new<RawDownload>()
+    for i in 0..downloads.len() {
+        let item = downloads.at(i) ?? std.json.Value.Null
+        if !item.is_object() { fail .Message { text: "Unexpected companion download." } }
+        out.push(parse_download(item))
+    }
+    out
+}
+
+priv fn read_u16(bytes: [u8], at: u64) -> u16 {
+    (bytes[at].to_u16()) | (bytes[at + 1].to_u16() << 8)
+}
+
+priv fn read_u32(bytes: [u8], at: u64) -> u32 {
+    bytes[at].to_u32() |
+        (bytes[at + 1].to_u32() << 8) |
+        (bytes[at + 2].to_u32() << 16) |
+        (bytes[at + 3].to_u32() << 24)
+}
+
+/// Extract one named entry from a standard ZIP archive, honouring the same
+/// <= max_size uncompressed filter as fflate's unzipSync(filter).
+pub fn zip_entry(bytes: [u8], name: str, max_size: u64) -> Option<Vec<u8>> fails { ServiceError } {
+    if bytes.len() < 22 { fail .Message { text: "Invalid zip archive." } }
+    let min_pos: u64 = if bytes.len() > 65557 { bytes.len() - 65557 } else { 0 }
+    let eocd: Option<u64> = .None
+    let cursor = bytes.len() - 22
+    loop {
+        if read_u32(bytes, cursor) == 0x06054b50u32 {
+            let comment_len = read_u16(bytes, cursor + 20).to_u64()
+            if cursor + 22 + comment_len == bytes.len() {
+                eocd = .Some(cursor)
+                break
+            }
+        }
+        if cursor <= min_pos { break }
+        cursor -= 1
+    }
+    let eocd_pos = match eocd {
+        .Some(value) => value,
+        .None => fail .Message { text: "Invalid zip archive." },
+    }
+    let total = read_u16(bytes, eocd_pos + 10).to_u64()
+    let cd_size = read_u32(bytes, eocd_pos + 12).to_u64()
+    let cd_offset = read_u32(bytes, eocd_pos + 16).to_u64()
+    if cd_offset + cd_size > bytes.len() { fail .Message { text: "Invalid zip archive." } }
+    let pos = cd_offset
+    let found_local: Option<u64> = .None
+    let found_method: u16 = 0u16
+    let found_comp: u64 = 0
+    let found_uncomp: u64 = 0
+    let index: u64 = 0
+    while index < total {
+        if pos + 46 > bytes.len() || read_u32(bytes, pos) != 0x02014b50u32 {
+            fail .Message { text: "Invalid zip archive." }
+        }
+        let method = read_u16(bytes, pos + 10)
+        let comp_size = read_u32(bytes, pos + 20).to_u64()
+        let uncomp_size = read_u32(bytes, pos + 24).to_u64()
+        let name_len = read_u16(bytes, pos + 28).to_u64()
+        let extra_len = read_u16(bytes, pos + 30).to_u64()
+        let comment_len = read_u16(bytes, pos + 32).to_u64()
+        let local_offset = read_u32(bytes, pos + 42).to_u64()
+        if pos + 46 + name_len > bytes.len() { fail .Message { text: "Invalid zip archive." } }
+        let entry_name = std.text.from_utf8_lossy(bytes[pos + 46..pos + 46 + name_len])
+        if entry_name == name && uncomp_size <= max_size {
+            found_local = .Some(local_offset)
+            found_method = method
+            found_comp = comp_size
+            found_uncomp = uncomp_size
+        }
+        pos += 46 + name_len + extra_len + comment_len
+        index += 1
+    }
+    let local = match found_local {
+        .Some(value) => value,
+        .None => return .None,
+    }
+    if local + 30 > bytes.len() || read_u32(bytes, local) != 0x04034b50u32 {
+        fail .Message { text: "Invalid zip archive." }
+    }
+    let local_name = read_u16(bytes, local + 26).to_u64()
+    let local_extra = read_u16(bytes, local + 28).to_u64()
+    let data_start = local + 30 + local_name + local_extra
+    if data_start + found_comp > bytes.len() { fail .Message { text: "Invalid zip archive." } }
+    let compressed = bytes[data_start..data_start + found_comp]
+    let data = if found_method == 0u16 {
+        compressed.to_vec()
+    } else if found_method == 8u16 {
+        let inflated: Option<Vec<u8>> = try {
+            .Some(std.compress.deflate.inflate_raw(compressed, max_size)?)
+        } catch { e => fail .Message { text: "Invalid zip archive." } }
+        match inflated {
+            .Some(value) => value,
+            .None => fail .Message { text: "Invalid zip archive." },
+        }
+    } else {
+        fail .Message { text: "Invalid zip archive." }
+    }
+    if data.len() != found_uncomp { fail .Message { text: "Invalid zip archive." } }
+    .Some(data)
+}
+
+priv fn resolve_download_path(root: str, file: str) -> str {
+    humanoit.locations.resolve_lexical(std.path.host_flavor(), root, file)
+}
+
+priv fn download_json(record: CompanionDownload) -> str {
+    let out = "{\"platform\":"
+    out.push(json_quote(record.platform))
+    out.push(",\"arch\":")
+    out.push(json_quote(record.arch))
+    out.push(",\"file\":")
+    out.push(json_quote(record.file))
+    out.push(",\"label\":")
+    out.push(json_quote(record.label))
+    out.push(",\"size\":")
+    out.push_u64(record.size)
+    out.push(",\"sha256\":")
+    out.push(json_quote(record.sha256))
+    if record.installer_sha256 is .Some(installer) {
+        out.push(",\"installerSha256\":")
+        out.push(json_quote(installer))
+    }
+    out.push("}")
+    out
+}
+
+/// Validate manifests with generate-path and hash checks, and return emitted
+/// companion assets in emit order (archives then manifest.json).
+pub fn companion_downloads(
+    root: str,
+    manifest_text: Option<str>,
+    realpath: str -> Option<str>,
+    read: str -> Option<Vec<u8>>,
+) -> Vec<CompanionAsset> fails { ServiceError } {
+    let downloads = Vec.new<CompanionDownload>()
+    let emitted = Vec.new<CompanionAsset>()
+    let manifest_opt = manifest_text
+    if manifest_opt is .Some(manifest) {
+        let entries = parse_manifest(manifest)?
+        for entry in entries {
+            let target: Option<str> = match (entry.platform.clone(), entry.arch.clone()) {
+                (.Some(platform), .Some(arch)) => Option.Some("$platform-$arch"),
+                _ => Option.None,
+            }
+            let expected: Option<str> = match target.clone() {
+                .Some(name) if name == "cli-any" => match entry.sha256.clone() {
+                    .Some(digest) if is_hash64(digest) => .Some("humanoit-companion-cli-${digest[0..16]}.zip"),
+                    _ => .None,
+                },
+                .Some(name) if name == "macos-arm64" || name == "macos-x64" || name == "windows-x64" => {
+                    .Some("humanoit-companion-$name.zip")
+                }
+                _ => .None,
+            }
+            let expected_name = match expected {
+                .Some(value) => value,
+                .None => fail .Message { text: "Unexpected companion download." },
+            }
+            let file_name = match entry.file.clone() {
+                .Some(value) => value,
+                .None => fail .Message { text: "Unexpected companion download." },
+            }
+            let label = match entry.label.clone() {
+                .Some(value) => value,
+                .None => fail .Message { text: "Unexpected companion download." },
+            }
+            let duplicate = false
+            for existing in downloads {
+                if existing.file == file_name { duplicate = true }
+            }
+            if expected_name != file_name || duplicate {
+                fail .Message { text: "Unexpected companion download." }
+            }
+            let path = resolve_download_path(root, file_name)
+            let actual = match realpath(path) {
+                .Some(value) => value,
+                .None => fail .Message { text: "Unexpected companion path." },
+            }
+            if actual != path { fail .Message { text: "Unexpected companion path." } }
+            let bytes = match read(path) {
+                .Some(value) => value,
+                .None => fail .Message { text: "Invalid companion archive $file_name" },
+            }
+            let size_matches = match entry.size {
+                .Some(size) => size == bytes.len().to_f64(),
+                .None => false,
+            }
+            if !size_matches { fail .Message { text: "Invalid companion archive $file_name" } }
+            let digest = std.enc.hex_str(std.crypto.sha256(bytes))
+            let hash_matches = match entry.sha256.clone() {
+                .Some(sha) => sha == digest,
+                .None => false,
+            }
+            if !hash_matches { fail .Message { text: "Invalid companion archive $file_name" } }
+            if entry.installer_present {
+                let installer = match entry.installer_sha256.clone() {
+                    .Some(value) => value,
+                    .None => fail .Message { text: "Invalid restart checksum." },
+                }
+                let is_cli = match target {
+                    .Some(value) => value == "cli-any",
+                    .None => false,
+                }
+                if !is_cli || !is_hash64(installer) {
+                    fail .Message { text: "Invalid restart checksum." }
+                }
+                let extracted = zip_entry(bytes, "Humanoit Companion/install.mjs", 16777216)?
+                let installer_bytes = match extracted {
+                    .Some(value) => value,
+                    .None => fail .Message { text: "Invalid Companion restart entry point." },
+                }
+                let installer_digest = std.enc.hex_str(std.crypto.sha256(installer_bytes))
+                if installer_digest != installer {
+                    fail .Message { text: "Invalid Companion restart entry point." }
+                }
+            }
+            let platform = entry.platform.clone() ?? ""
+            let arch = entry.arch.clone() ?? ""
+            downloads.push(CompanionDownload {
+                platform,
+                arch,
+                file: file_name.clone(),
+                label,
+                size: bytes.len(),
+                sha256: match entry.sha256.clone() { .Some(v) => v, .None => "" },
+                installer_sha256: if entry.installer_present { entry.installer_sha256.clone() } else { .None },
+            })
+            emitted.push(CompanionAsset { file_name: "companion/$file_name", source: bytes })
+        }
+    }
+    let manifest_json = "{\"protocol\":1,\"downloads\":["
+    let first = true
+    for record in downloads {
+        if !first { manifest_json.push(",") }
+        first = false
+        manifest_json.push(download_json(record))
+    }
+    manifest_json.push("]}")
+    emitted.push(CompanionAsset {
+        file_name: "companion/manifest.json",
+        source: std.bytes.of_str(manifest_json),
+    })
+    emitted
+}
+
+priv fn host_optional_realpath(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        .Some(std.sys.Fs.resolve(path)?)
+    } catch { std.sys.IoError { .. } => .None }
+}
+
+priv fn host_optional_read(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    try {
+        .Some(std.sys.Fs.read(path)?)
+    } catch { std.sys.IoError { .. } => .None }
+}
+
+pub fn companion_downloads_host(root: str) -> Vec<CompanionAsset> needs { std.sys.Fs } fails { ServiceError } {
+    let manifest_path = std.path.join(root, "manifest.json")
+    let manifest: Option<str> = try {
+        .Some(std.sys.Fs.read_text(manifest_path)?)
+    } catch {
+        std.sys.IoError { kind, path } => {
+            if kind == .NotFound {
+                .None
+            } else {
+                fail .Message { text: "Cannot read $path" }
+            }
+        },
+        std.Malformed { .. } => fail .Message { text: "Invalid companion manifest." },
+    }
+    companion_downloads(root, manifest, { path => host_optional_realpath(path) }, { path => host_optional_read(path) })?
+}

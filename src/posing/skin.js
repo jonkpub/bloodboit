@@ -1,5 +1,5 @@
 import {predict} from '../character/student.js'
-import {balanceSkinRow} from '../character/skin-balance.js'
+import {engine,input,invoke,output} from '../blood.js'
 import {direct,readComponent} from '../character/direct.js'
 import {readRuntime} from '../epic/package-reader.js'
 // Shape-dependent skinning weights for the full 54,412-vertex body. Load the
@@ -41,47 +41,30 @@ export function skinForShape(data){
     let changed=previous!==table
     for(let k=0;k<15&&!changed;k++)changed=cache[k]!==globals[k]
     if(!changed)return result
-    previous=table
-    cache.set(globals)
     const {offsets:starts,jointIds,coefficients,predictor}=table
     if(predictor){
-      prediction??=new Float64Array(jointIds.length)
+      if(prediction?.length!==jointIds.length)prediction=new Float64Array(jointIds.length)
       controls??=new Float64Array(16)
       controls[0]=1
       controls.set(globals,1)
       predict(predictor,controls,prediction)
     }
-    offsets??=new Uint32Array(starts.length)
-    ids??=new Uint16Array(jointIds.length)
-    weights??=new Float32Array(jointIds.length)
-    let end=0
-    for(let i=0;i<starts.length-1;i++){
-      const first=end
-      // LOD 0 uses at most 12 influences. Keep the strongest in descending
-      // order so exporters can cheaply retain and normalize the first four.
-      for(let j=starts[i];j<starts[i+1];j++){
-        const q=j*16
-        let w=predictor?prediction[j]:coefficients[q]
-        if(!predictor)for(let k=0;k<15;k++)w+=coefficients[q+1+k]*globals[k]
-        if(w<.005)continue
-        if(end-first===12&&w<=weights[end-1])continue
-        if(end-first<12)end++
-        let h=end-1
-        while(h>first&&weights[h-1]<w){
-          ids[h]=ids[h-1];weights[h]=weights[h-1];h--
-        }
-        ids[h]=jointIds[j];weights[h]=w
-      }
-      if(end===first){
-        const k=data.offsets[i]
-        ids[end]=data.jointIds[k];weights[end++]=1
-      }
-      let sum=0
-      for(let k=first;k<end;k++)sum+=weights[k]
-      for(let k=first;k<end;k++)weights[k]/=sum
-      if(data.skinBalance)balanceSkinRow(data.originMesh,data.originJoints,i,ids,weights,first,end)
-      offsets[i+1]=end
+    // Compact the strongest influences, normalize and calibrate a whole
+    // surface in one call. Commit the cache key only after a successful fit.
+    const size=Math.max(starts.length-1,jointIds.length)
+    if(offsets?.length!==starts.length)offsets=new Uint32Array(starts.length)
+    if(ids?.length!==size){
+      ids=new Uint16Array(size)
+      weights=new Float32Array(size)
     }
+    invoke(engine.humanoit_character_skin,input(Uint32Array,starts),input(Uint16Array,jointIds),
+      input(Float32Array,predictor?[]:coefficients),input(Float64Array,predictor?prediction:[]),
+      input(Float64Array,globals),input(Uint32Array,data.offsets??[]),input(Uint16Array,data.jointIds??[]),
+      input(Float32Array,data.skinBalance?data.originMesh:[]),input(Float32Array,data.skinBalance?data.originJoints:[]),
+      output(Uint32Array,offsets),output(Uint16Array,ids),output(Float32Array,weights))
+    previous=table
+    cache.set(globals)
+    const end=offsets.at(-1)
     result={offsets,jointIds:ids.subarray(0,end),weights:weights.subarray(0,end)}
     return result
   }

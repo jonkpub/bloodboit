@@ -1,0 +1,255 @@
+// Port of tests/companion/railway.test.mjs and tests/platform/content.test.mjs bucket cases
+
+namespace humanoit.deploy
+
+const bucket_test_ms: i64 = 1798459200000
+const bucket_test_file: str = "humanoit-companion-cli-0123456789abcdef.zip"
+
+priv fn bucket_test_config() -> BucketConfig {
+    BucketConfig {
+        endpoint: "https://t3.storageapi.dev",
+        bucket_name: "test-bucket",
+        region_name: "auto",
+        url_style: "virtual-host",
+        access_key_id: "id-for-testing",
+        secret_access_key: "synthetic-only"
+    }
+}
+
+priv fn bucket_test_env(config: BucketConfig, with_style: bool) -> BucketEnv {
+    let style: str = if with_style { config.url_style.clone() } else { "" }
+    BucketEnv {
+        aws_endpoint_url: config.endpoint.clone(),
+        aws_s3_bucket_name: config.bucket_name.clone(),
+        aws_default_region: config.region_name.clone(),
+        aws_s3_url_style: style,
+        aws_access_key_id: config.access_key_id.clone(),
+        aws_secret_access_key: config.secret_access_key.clone(),
+        humanoit_character_manifest: Option.None
+    }
+}
+
+priv fn bucket_test_sha(data: str) -> str {
+    let b = std.bytes.of_str(data)
+    std.enc.hex_32(std.crypto.sha256(b.view_of()))
+}
+
+priv fn bucket_test_header(req: BucketRequest, name: str) -> Option<str> {
+    for h in req.headers {
+        if h.name == name { return .Some(h.value.clone()) }
+    }
+    .None
+}
+
+priv fn bucket_test_manifest(file: str, sha: str) -> CliManifest {
+    CliManifest {
+        protocol: 1,
+        downloads: [CliRelease {
+            platform: "cli",
+            arch: "any",
+            size: 14,
+            sha256: sha.clone(),
+            file: file.clone()
+        }]
+    }
+}
+
+test "companion objects sign only known release paths and validate configuration" {
+    let config = bucket_test_config()
+    let object = companion_object(config, bucket_test_file)?
+    let expect_url = "https://test-bucket.t3.storageapi.dev/companion/"
+    expect_url.push(bucket_test_file)
+    assert object.url() == expect_url
+    let get_url = object.location("GET", bucket_test_ms)?
+    assert get_url == "https://test-bucket.t3.storageapi.dev/companion/humanoit-companion-cli-0123456789abcdef.zip?X-Amz-Expires=300&X-Amz-Date=20261228T120000Z&X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=id-for-testing%2F20261228%2Fauto%2Fs3%2Faws4_request&X-Amz-SignedHeaders=host&X-Amz-Signature=285529ae0fc42d61525749d69b179d9066e89757136520ae7096bc94988a610e"
+    let head_url = object.location("HEAD", bucket_test_ms)?
+    assert head_url == "https://test-bucket.t3.storageapi.dev/companion/humanoit-companion-cli-0123456789abcdef.zip?X-Amz-Expires=300&X-Amz-Date=20261228T120000Z&X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=id-for-testing%2F20261228%2Fauto%2Fs3%2Faws4_request&X-Amz-SignedHeaders=host&X-Amz-Signature=e268c75df7488edd9ac8e0396503b35e4d1e957d16d53d9aa5adfa43b38c69dc"
+    let bad_method = try { object.location("PUT", bucket_test_ms)? }
+    assert bad_method.is_err()
+    let path_config = BucketConfig { url_style: "path", ..config.clone() }
+    let path_object = companion_object(path_config, bucket_test_file)?
+    let path_url = path_object.location("GET", bucket_test_ms)?
+    assert path_url.starts_with("https://t3.storageapi.dev/test-bucket/companion/humanoit-companion-cli-0123456789abcdef.zip?X-Amz-Expires=300")
+    let request = object.request("GET", bucket_test_ms)
+    assert request.url == "https://test-bucket.t3.storageapi.dev/companion/humanoit-companion-cli-0123456789abcdef.zip"
+    assert request.method == "GET" && request.redirect == "error"
+    assert request.timeout_ms == 60000 && request.retries == 2
+    assert bucket_test_header(request, "authorization") == .Some("AWS4-HMAC-SHA256 Credential=id-for-testing/20261228/auto/s3/aws4_request, SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature=868e2f8e7de6ee4dd20774470436f40998331fb2515b0a59446a5290a6140371")
+    assert bucket_test_header(request, "x-amz-content-sha256") == .Some("UNSIGNED-PAYLOAD")
+    assert bucket_test_header(request, "x-amz-date") == .Some("20261228T120000Z")
+    for patch in ["endpoint", "bucket", "style"] {
+        let bad = config.clone()
+        if patch == "endpoint" { bad.endpoint = "https://unrelated.test" }
+        else if patch == "bucket" { bad.bucket_name = "../../x" }
+        else { bad.url_style = "none" }
+        let result = try { companion_object(bad, bucket_test_file)? }
+        assert result.is_err()
+    }
+    let bad_http = config.clone()
+    bad_http.endpoint = "http://t3.storageapi.dev"
+    assert (try { companion_object(bad_http, bucket_test_file)? }).is_err()
+    for name in ["../other", "humanoit-companion-cli-0123456789abcdeg.zip", "humanoit-companion-cli-0123456789ABCDEF.zip"] {
+        let result = try { companion_object(config, name)? }
+        assert result.is_err()
+    }
+}
+
+priv fn bucket_test_character_manifest() -> str {
+    let sha = bucket_test_sha("x")
+    let names = ["model.json", "calibration.bin", "pose.student", "body.student",
+        "face.student", "skinning.student", "detail.student", "layout.bin",
+        "lining.bin", "studio/epic.ao", "studio/epic.skin", "foot.gz"]
+    let files = "{"
+    let i: u64 = 0
+    while i < names.len() {
+        if i > 0 { files.push(",") }
+        files.push("\"")
+        files.push(names[i])
+        files.push("\":{\"bytes\":1,\"sha256\":\"")
+        files.push(sha)
+        files.push("\"}")
+        i += 1
+    }
+    files.push("}")
+    let rev = bucket_test_sha(files)
+    let out = "{\"version\":1,\"revision\":\""
+    out.push(rev)
+    out.push("\",\"files\":")
+    out.push(files)
+    out.push("}")
+    out
+}
+
+priv fn bucket_test_download_error(env: BucketEnv, manifest: CliManifest, catalog: WebObjectCatalog) -> str {
+    let _ = try {
+        hosted_download(env, manifest, catalog)?
+    } catch {
+        BucketError.ExpectedSingleCliRelease => return "expected",
+        BucketError.InvalidCliRelease => return "invalid",
+        BucketError.InvalidBucketConfig => return "config",
+        BucketError.InvalidCompanionFilename => return "filename",
+        BucketError.UnknownLibraryObject => return "unknown",
+        BucketError.InvalidDownloadMethod => return "method",
+        CharacterError.IncompleteRelease => return "character",
+        CharacterError.InvalidFile => return "character-file"
+    }
+    "ok"
+}
+
+priv fn bucket_test_manifest_raw(
+    protocol: u64,
+    platform: str,
+    arch: str,
+    sha: str,
+    file: str
+) -> CliManifest {
+    CliManifest {
+        protocol,
+        downloads: [CliRelease {
+            platform: platform.clone(),
+            arch: arch.clone(),
+            size: 14,
+            sha256: sha.clone(),
+            file: file.clone()
+        }]
+    }
+}
+
+priv fn bucket_test_empty_env() -> BucketEnv {
+    BucketEnv {
+        aws_endpoint_url: "",
+        aws_s3_bucket_name: "",
+        aws_default_region: "",
+        aws_s3_url_style: "",
+        aws_access_key_id: "",
+        aws_secret_access_key: "",
+        humanoit_character_manifest: Option.None
+    }
+}
+
+test "hosted downloads validate manifests, catalogs and optional character releases" {
+    let config = bucket_test_config()
+    let env = bucket_test_env(config, false)
+    let sha = bucket_test_sha("test package")
+    let file = "humanoit-companion-cli-"
+    file.push(sha[0..16].clone())
+    file.push(".zip")
+    let manifest = bucket_test_manifest(file, sha)
+    let catalog = web_object_catalog()
+    let lib_sha = bucket_test_sha("synthetic content")
+    let lib_key = "library/"
+    lib_key.push(lib_sha)
+    catalog.insert(lib_key, 14)
+    let download = hosted_download(env, manifest, catalog)?
+    assert download.character.is_none()
+    let expect_key = "companion/"
+    expect_key.push(file)
+    assert download.key() == expect_key
+    let loc = download.location("GET", bucket_test_ms)?
+    assert loc.starts_with("https://test-bucket.t3.storageapi.dev/companion/")
+    assert !loc.contains("synthetic-only") && loc.contains("X-Amz-Expires=300&X-Amz-Date=")
+    let item = download.library(lib_key, "GET", bucket_test_ms)
+    if item is .Some(entry) {
+        assert entry.bytes == 14
+        let expect_lib_url = "https://test-bucket.t3.storageapi.dev/"
+        expect_lib_url.push(lib_key)
+        assert entry.request.url == expect_lib_url
+        assert bucket_test_header(entry.request, "authorization").is_some()
+    } else { assert false }
+    assert download.library("library/unknown", "GET", bucket_test_ms).is_none()
+    let objects = hosted_objects(config, file)?
+    assert objects.key == expect_key
+    assert objects.location("GET", bucket_test_ms)? == loc
+    let objects_item = objects.library(lib_key, "GET", catalog, bucket_test_ms)
+    if objects_item is .Some(entry) {
+        assert entry.bytes == 14
+    } else { assert false }
+    let lib_obj = library_object(config, lib_key, catalog)?
+    assert lib_obj.key == lib_key
+    assert (try { library_object(config, "library/missing", catalog)? }).is_err()
+    let bad_config = config.clone()
+    bad_config.endpoint = "https://unrelated.test"
+    assert (try { library_object(bad_config, lib_key, catalog)? }).is_err()
+    assert (try { library_object(bad_config, "library/missing", catalog)? }).is_err()
+    assert bucket_test_download_error(bucket_test_empty_env(), manifest, catalog) == "config"
+    assert bucket_test_download_error(env, bucket_test_manifest_raw(2, "cli", "any", sha, file), catalog) == "expected"
+    assert bucket_test_download_error(env, CliManifest { protocol: 1, downloads: [] }, catalog) == "expected"
+    assert bucket_test_download_error(env, bucket_test_manifest_raw(1, "teapot", "any", sha, file), catalog) == "invalid"
+    assert bucket_test_download_error(env, bucket_test_manifest_raw(1, "cli", "arm64", sha, file), catalog) == "invalid"
+    assert bucket_test_download_error(env, bucket_test_manifest_raw(1, "cli", "any", "bad", file), catalog) == "invalid"
+    assert bucket_test_download_error(env, bucket_test_manifest_raw(1, "cli", "any", sha, "../other"), catalog) == "invalid"
+    assert bucket_test_download_error(env, bucket_test_manifest_raw(1, "cli", "any", sha, bucket_test_file.clone()), catalog) == "invalid"
+    let env_bad_char = env.clone()
+    env_bad_char.humanoit_character_manifest = .Some("{}")
+    assert bucket_test_download_error(env_bad_char, manifest, catalog) == "character"
+    let env_char = env.clone()
+    env_char.humanoit_character_manifest = .Some(bucket_test_character_manifest())
+    let with_char = hosted_download(env_char, manifest, catalog)?
+    assert with_char.character.is_some()
+    let env_empty_char = env.clone()
+    env_empty_char.humanoit_character_manifest = .Some("")
+    let without_char = hosted_download(env_empty_char, manifest, catalog)?
+    assert without_char.character.is_none()
+    assert bucket_error_message(.InvalidDownloadMethod) == "Invalid download method."
+}
+
+test "bucket requests sign custom headers and payload hashes" {
+    let config = bucket_test_config()
+    let object = companion_object(config, bucket_test_file)?
+    let head_headers: Vec<HttpHeader> = Vec.new()
+    head_headers.push(HttpHeader { name: "If-None-Match", value: "*" })
+    let head_request = object.request_with("HEAD", BucketRequestOptions { headers: head_headers.clone(), body: Vec.new() }, bucket_test_ms)
+    assert bucket_test_header(head_request, "authorization") == .Some("AWS4-HMAC-SHA256 Credential=id-for-testing/20261228/auto/s3/aws4_request, SignedHeaders=host;if-none-match;x-amz-content-sha256;x-amz-date, Signature=bb1752eb2d5141dae2fef67339793396bde2126e9ba8cbc572faadebb85e1a69")
+    assert bucket_test_header(head_request, "if-none-match") == .Some("*")
+    assert bucket_test_header(head_request, "x-amz-content-sha256") == .Some("UNSIGNED-PAYLOAD")
+    let payload_sha = bucket_test_sha("test package")
+    let put_headers: Vec<HttpHeader> = Vec.new()
+    put_headers.push(HttpHeader { name: "If-None-Match", value: "*" })
+    put_headers.push(HttpHeader { name: "x-amz-content-sha256", value: payload_sha.clone() })
+    let put_request = object.request_with("PUT", BucketRequestOptions { headers: put_headers, body: std.bytes.of_str("test package") }, bucket_test_ms)
+    assert bucket_test_header(put_request, "authorization") == .Some("AWS4-HMAC-SHA256 Credential=id-for-testing/20261228/auto/s3/aws4_request, SignedHeaders=host;if-none-match;x-amz-content-sha256;x-amz-date, Signature=dafcf3250ef8a8f603fa4619baf48a9aeb85ca20d3a07c6b74570e9d530e0c5e")
+    assert bucket_test_header(put_request, "x-amz-content-sha256") == .Some(payload_sha)
+    assert put_request.body.len() == 12
+    let post_request = object.request_with("POST", BucketRequestOptions { headers: Vec.new(), body: std.bytes.of_str("payload") }, bucket_test_ms)
+    assert post_request.method == "POST"
+}

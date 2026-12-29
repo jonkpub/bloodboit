@@ -1,0 +1,263 @@
+// Port of src/hair-studio/strand-preview-order.js tests
+namespace humanoit.hair
+
+priv fn po_test_out(count: u64) -> Vec<f32> {
+    let out = Vec.filled<f32>(count * knots * 3, 0.0)
+    for i in 0..count {
+        for j in 0..knots {
+            let p = (i * knots + j) * 3
+            let a = i.to_f64() * 0.7 + j.to_f64() * 0.33
+            let b = j.to_f64() * 0.5 + i.to_f64() * 0.2
+            out[p] = (0.02 * std.f64.sin(a)).to_f32()
+            out[p + 1] = (1.72 - 0.0085 * j.to_f64() + 0.002 * i.to_f64()).to_f32()
+            out[p + 2] = (0.03 * std.f64.cos(b)).to_f32()
+        }
+    }
+    out
+}
+
+priv fn po_test_fibers(count: u64, with_times: bool) -> PreviewFibers {
+    let ids = Vec.filled<u16>(count, 0)
+    let inner = Vec.filled<u8>(count, 0)
+    let times = Vec.filled<f32>(count * knots, 0.0)
+    for i in 0..count {
+        ids[i] = i.to_u16()
+        inner[i] = (i % 2).to_u8()
+    }
+    for p in 0..times.len() {
+        times[p] = ((p % knots).to_f64() * 0.5).to_f32()
+    }
+    if with_times {
+        PreviewFibers { ids, inner: .Some(inner), times: .Some(times) }
+    } else {
+        PreviewFibers { ids, inner: .Some(inner), times: .None }
+    }
+}
+
+priv fn po_make_plan(total: u64, offset: u64, token: u64) -> SpanPlan {
+    let ranges = Vec.filled<u32>(groups + 1, 0)
+    for i in 0..total {
+        let idx = (offset + i % 97) % groups
+        ranges[1 + idx] += 1
+    }
+    for j in 1..=groups {
+        ranges[j] += ranges[j - 1]
+    }
+    SpanPlan { token, words: Vec.new(), centers: Vec.new(), ranges }
+}
+
+test "initial spans pack every other knot and match reference words and centers" {
+    let out = po_test_out(2)
+    let ids: [u16] = [0, 1]
+    let plan = initial_spans(out, ids)
+    assert plan.words.len() == 48
+    assert plan.centers.len() == 72
+    assert plan.ranges.len() == 257
+    assert plan.ranges[0] == 0 && plan.ranges[1] == 12 && plan.ranges[2] == 12
+    assert plan.ranges[161] == 12 && plan.ranges[162] == 24 && plan.ranges[256] == 24
+    let expected_words: [u32] = [1073741836, 0, 1073742872, 155189692, 1073744920, 245367466,
+        1073746968, 231735809, 1073749016, 121635329, 1073751064, 1033896169, 1073753112, 889192959,
+        1073755160, 822084095, 1073757208, 860881801, 1073759256, 988807681, 1073761304, 78643713,
+        1073763352, 209715204]
+    for i in 0..24 {
+        assert plan.words[i] == expected_words[i]
+    }
+    let expected_centers: [f64] = [0.0032404, 0.10575, 0.0181637, 0.0116007, 0.093, 0.0042248,
+        0.0183289, 0.076, -0.0209561, 0.0173587, 0.059, -0.036064, 0.0090976, 0.042, -0.0272088,
+        -0.0029847, 0.025, -0.0025319, -0.0138133, 0.008, 0.0152789, -0.0188402, -0.009, 0.0098483]
+    for i in 0..24 {
+        assert (plan.centers[i].to_f64() - expected_centers[i]).abs() < 2e-6
+    }
+}
+
+test "initial spans cover every fiber from root to tip in group order" {
+    let count: u64 = 37
+    let out = po_test_out(count)
+    let ids = Vec.filled<u16>(count, 0)
+    let plan = initial_spans(out, ids)
+    assert plan.words.len() == count * 12 * 2
+    assert plan.ranges[256].to_u64() == count * 12
+    let lengths = Vec.filled<u16>(count, 0)
+    for g in 0..groups {
+        let start = plan.ranges[g].to_u64()
+        let end = plan.ranges[g + 1].to_u64()
+        let j = start
+        while j < end {
+            let code = plan.words[j * 2]
+            let p = ((code & (spatial_bend - 1)) >> 10).to_u64()
+            let fiber = p / knots
+            assert (code & spatial_bend) == spatial_bend
+            assert fiber % groups == first_fiber(g)
+            assert (p % knots) * fractions == lengths[fiber].to_u64()
+            lengths[fiber] += (code & 63).to_u16()
+            j += 1
+        }
+    }
+    for f in 0..count {
+        assert lengths[f].to_u64() == (knots - 1) * fractions
+    }
+}
+
+test "preview sort matches reference direct, motion and indexed orders" {
+    let out = po_test_out(2)
+    let plan = SpanPlan.with_token(initial_spans(out, [0u16, 1]), 1)
+    let fibers = po_test_fibers(2, true)
+    let order = preview_order(move fibers, 2 * knots)
+    order.transition.advance(plan, 0.0, 0.0)
+    assert !order.transition.pending()
+    let direction = [0.13f64, -0.22, 0.966]
+    let size = order.sort(direction, .None, .None, .None)?
+    assert size == 24
+    assert order.texture_version == 1
+    let expected_direct: [u32] = [1073771544, 112198145, 1073746968, 231735809, 1073769496,
+        227541533, 1073744920, 245367466, 1073749016, 121635329, 1073773592, 1023410797, 1073783832,
+        88080897, 1073759256, 988807681, 1073767448, 247464234, 1073761304, 78643713, 1073742872,
+        155189692, 1073781784, 998245098, 1073785880, 214958593, 1073757208, 860881801, 1073751064,
+        1033896169, 1073766412, 0, 1073775640, 881852801, 1073741836, 0, 1073779736, 866124275,
+        1073755160, 822084095, 1073763352, 209715204, 1073777688, 821035519, 1073753112, 889192959,
+        1073787928, 251658407]
+    for i in 0..48 {
+        assert order.words[i] == expected_direct[i]
+    }
+    let motion = Vec.filled<f32>(2 * knots * 4, 0.0)
+    for i in 0..motion.len() {
+        motion[i] = (0.01 * std.f64.cos(i.to_f64() * 1.7)).to_f32()
+    }
+    let size2 = order.sort(direction, .Some(motion), .None, .None)?
+    assert size2 == 24
+    assert order.texture_version == 2
+    let expected_motion: [u32] = [1073771544, 112198145, 1073746968, 231735809, 1073769496,
+        227541533, 1073744920, 245367466, 1073759256, 988807681, 1073783832, 88080897, 1073749016,
+        121635329, 1073773592, 1023410797, 1073767448, 247464234, 1073761304, 78643713, 1073785880,
+        214958593, 1073742872, 155189692, 1073766412, 0, 1073781784, 998245098, 1073741836, 0,
+        1073757208, 860881801, 1073751064, 1033896169, 1073763352, 209715204, 1073775640, 881852801,
+        1073787928, 251658407, 1073779736, 866124275, 1073755160, 822084095, 1073753112, 889192959,
+        1073777688, 821035519]
+    for i in 0..48 {
+        assert order.words[i] == expected_motion[i]
+    }
+}
+
+test "preview view order streams indices and preserves plan texture" {
+    let out = po_test_out(2)
+    let plan = SpanPlan.with_token(initial_spans(out, [0u16, 1]), 1)
+    let fibers = po_test_fibers(2, true)
+    let order = preview_order(move fibers, 2 * knots)
+    order.transition.advance(plan, 0.0, 0.0)
+    let direction = [0.13f64, -0.22, 0.966]
+    let size = order.sort_view(direction)?
+    assert size == 24
+    assert order.texture_version == 1
+    let expected_view: [u32] = [1073741836, 0, 1073742872, 155189692, 1073744920, 245367466,
+        1073746968, 231735809, 1073749016, 121635329, 1073751064, 1033896169, 1073753112, 889192959,
+        1073755160, 822084095, 1073757208, 860881801, 1073759256, 988807681, 1073761304, 78643713,
+        1073763352, 209715204, 1073766412, 0, 1073767448, 247464234, 1073769496, 227541533,
+        1073771544, 112198145, 1073773592, 1023410797, 1073775640, 881852801, 1073777688, 821035519,
+        1073779736, 866124275, 1073781784, 998245098, 1073783832, 88080897, 1073785880, 214958593,
+        1073787928, 251658407]
+    for i in 0..48 {
+        assert order.words[i] == expected_view[i]
+    }
+    let expected_indices: [u32] = [15, 3, 14, 2, 4, 16, 21, 9, 13, 10, 1, 20, 22, 8, 5, 12, 17, 0,
+        19, 7, 11, 18, 6, 23]
+    let indices = order.indices_view() ?? Vec.new<u32>()
+    assert indices.len() >= 24
+    for i in 0..24 {
+        assert indices[i] == expected_indices[i]
+    }
+    let version = order.texture_version
+    let again = order.sort_view(direction)?
+    assert again == 24
+    assert order.texture_version == version
+    let direct_size = order.sort(direction, .None, .None, .None)?
+    assert direct_size == 24
+    assert order.texture_version == version + 1
+    assert order.indices_view().is_none()
+    order.direct()
+    assert order.indices_view().is_none()
+}
+
+test "transition keeps complete groups and never exceeds the larger endpoint" {
+    let a = SpanPlan.with_token(po_make_plan(portrait_budget, 220, 1), 1)
+    let b = SpanPlan.with_token(po_make_plan(moving_budget, 8, 2), 2)
+    let c = SpanPlan.with_token(po_make_plan(moving_budget, 126, 3), 3)
+    let state = strand_transition()
+    let t: u64 = 0
+    let changed = state.advance(a, 0.0, 0.0)
+    assert changed
+    assert state.total_spans() == portrait_budget
+    while t < 440 {
+        t += 1
+        let dest = if t <= 73 { b } else if t <= 138 { a } else if t <= 184 { b } else { c }
+        state.advance(dest, t.to_f64(), 255.0)
+        assert state.total_spans() <= moving_budget
+        for g in 0..groups {
+            let token = state.active[g]
+            assert token == 1 || token == 2 || token == 3
+        }
+    }
+    assert !state.pending()
+    assert state.total_spans() == moving_budget
+    for g in 0..groups {
+        assert state.active[g] == 3
+    }
+}
+
+test "cross knot sorting uses fractional guide times and dense or compact offsets" {
+    let times = Vec.filled<f32>(2 * knots, 0.0)
+    for p in 0..times.len() {
+        times[p] = ((p % knots).to_f64() * 0.5).to_f32()
+    }
+    let fibers = PreviewFibers { ids: [0u16, 1].to_vec(), inner: .None, times: .Some(times) }
+    let order = preview_order(move fibers, 2 * knots)
+    let a: u32 = 18
+    let b: u32 = spatial_bend | (knots.to_u32() << 10) | 18
+    let plan = SpanPlan {
+        token: 1,
+        words: [a, 101, b, 202].to_vec(),
+        centers: [0.0f32, 0.0, 0.0, 0.0, 0.0, 0.001].to_vec(),
+        ranges: {
+            let r = Vec.filled<u32>(groups + 1, 2)
+            r[0] = 0
+            r
+        }
+    }
+    order.transition.advance(plan, 0.0, 0.0)
+    let direction = [0.0f64, 0.0, 1.0]
+    let dir2 = [0.0f64, 0.0, 1.0]
+    assert order.sort(direction, .None, .None, .None)? == 2
+    assert order.words[0] == a && order.words[1] == 101 && order.words[2] == b && order.words[3] == 202
+    let delta = Vec.filled<f32>(8 * knots, 0.0)
+    delta[4 + 2] = 0.01
+    assert order.sort(direction, .Some(delta), .None, .None)? == 2
+    assert order.words[0] == 1073766418 && order.words[1] == 202
+    assert order.words[2] == 18 && order.words[3] == 101
+    let dense = Vec.filled<u8>(8 * knots, 128)
+    dense[4 * 2 + 2] = 148
+    assert order.sort(direction, .None, .Some(dense), .None)? == 2
+    assert order.words[0] == 1073766418 && order.words[1] == 202
+    let compact = Vec.filled<u8>(4, 128)
+    compact[2] = 148
+    let slots = Vec.filled<u32>(2 * knots, 0)
+    slots[2] = 1
+    assert order.sort(dir2, .None, .Some(compact), .Some(slots))? == 2
+    assert order.words[0] == 1073766418 && order.words[1] == 202
+    assert order.sort(direction, .None, .None, .None)? == 2
+    assert order.words[0] == 18 && order.words[1] == 101 && order.words[2] == b && order.words[3] == 202
+}
+
+test "preview order errors reject pending plans and malformed inputs" {
+    let order = preview_order(po_test_fibers(2, false), 2 * knots)
+    let missing = try order.sort([0.0f64, 0.0, 1.0], .None, .None, .None)
+    assert missing.is_err()
+    let out = po_test_out(2)
+    let plan = SpanPlan.with_token(initial_spans(out, [0u16, 1]), 1)
+    order.transition.advance(plan, 0.0, 0.0)
+    let bad_delta = try order.sort([0.0f64, 0.0, 1.0], .Some(Vec.new<f32>()), .None, .None)
+    assert bad_delta.is_err()
+    order.transition.advance(SpanPlan.with_token(initial_spans(po_test_out(2), [0u16, 1]), 2), 0.0, 125.0)
+    order.transition.advance(SpanPlan.with_token(initial_spans(po_test_out(2), [0u16, 1]), 2), 10.0, 125.0)
+    assert order.transition.pending()
+    let pending = try order.sort_view([0.0f64, 0.0, 1.0])
+    assert pending.is_err()
+}

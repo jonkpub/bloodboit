@@ -1,27 +1,25 @@
+import {request as ask} from '../blood.js'
 import {web} from '../platform/host.js'
 import {validHairstyle,hairstyleBytes} from '../platform/hairstyles.js'
 import {communityCharacters} from './community.js'
 import {presetPreview} from '../epic/package-reader.js'
 import {bodyPreset,names,presetsFor,engines} from './studio-presets.js'
-import {listProjects} from './project-library.js'
+import {listProjects,projectKey,ordered} from './project-library.js'
 
-const base='/api/humanoit/projects'
-const hairstyles=base+'/hairstyles'
-const url=(file,path=base)=>path+(file?'?file='+encodeURIComponent(file):'')
+const endpoint=input=>ask('workspace.endpoint',input)
 const unavailable='Open Humanoit on its local server to use the Projects folder.'
 
-async function request({file,bytes,version,path=base,preview=false,mesh=false}={}){
+async function request({file,bytes,version,styles=false,preview=false,mesh=false}={}){
   const headers={'X-Humanoit':'projects'}
   if(bytes)headers['Content-Type']='application/octet-stream'
   if(version)headers['X-Project-Version']=version
-  const target=url(file,path)+(preview?'&thumbnail=1':mesh?'&mesh=1':'')
-  const res=await fetch(target,{method:bytes?'POST':'GET',cache:'no-store',mode:'same-origin',redirect:'error',headers,body:bytes})
+  const {url,method,content}=endpoint({file,styles,preview,mesh,write:!!bytes})
+  const res=await fetch(url,{method,cache:'no-store',mode:'same-origin',redirect:'error',headers,body:bytes})
   if(!res.ok){
     const message=(await res.json().catch(()=>null))?.error
     throw Object.assign(Error(message||unavailable),{status:res.status})
   }
-  const type=preview?'image/jpeg':file&&!bytes?'application/octet-stream':'application/json'
-  if(!res.headers.get('content-type')?.includes(type))throw Error(unavailable)
+  if(!res.headers.get('content-type')?.includes(content))throw Error(unavailable)
   return res
 }
 
@@ -30,7 +28,7 @@ export let projectStore=web?null:{
   folder:'~/Humanoit/Projects/',
   async list(){
     const {projects}=await (await request()).json()
-    return projects.map(row=>({...row,thumb:row.hasThumbnail?url(row.file)+'&thumbnail=1':null}))
+    return projects.map(row=>({...row,thumb:row.hasThumbnail?endpoint({file:row.file,preview:true}).url:null}))
   },
   async read(file){
     const response=await request({file})
@@ -45,12 +43,12 @@ export let projectStore=web?null:{
   },
   async saveGlb(file,bytes){return (await request({file,bytes})).json()},
   async listHairstyles(){
-    try{return (await (await request({path:hairstyles})).json()).hairstyles}
+    try{return (await (await request({styles:true})).json()).hairstyles}
     catch(e){if(e.status===404)return [];throw e}
   },
   async readHairstyle({file,version},thumbnail=false){
     if(!validHairstyle(file)||!version)throw Error('Choose a hairstyle from the Projects folder.')
-    const response=await request({file,version,path:hairstyles,preview:thumbnail})
+    const response=await request({file,version,styles:true,preview:thumbnail})
     return hairstyleBytes(new Uint8Array(await response.arrayBuffer()),thumbnail)
   },
   async save(file,bytes,version){return (await request({file,bytes,version})).json()}
@@ -64,14 +62,10 @@ const recentKey='humanoit.recent'
 function visits(){
   try{return JSON.parse(localStorage.getItem(recentKey))||{}}catch{return {}}
 }
-const keyOf=({file,id,folderId})=>file?'file:'+(folderId?folderId+':':'')+file:id?'browser:'+id:null
 export function recordVisit(origin){
-  const key=keyOf(origin)
-  if(!key)return
   try{
-    const recent={...visits(),[key]:Date.now()}
-    const ordered=Object.entries(recent).sort((a,b)=>b[1]-a[1])
-    localStorage.setItem(recentKey,JSON.stringify(Object.fromEntries(ordered.slice(0,100))))
+    const recent=ask('workspace.record_visit',{origin:projectKey(origin),recent:visits(),now:Date.now()})
+    if(recent)localStorage.setItem(recentKey,JSON.stringify(recent))
   }catch{}
 }
 
@@ -92,9 +86,7 @@ export async function catalog(source='recent'){
   const {id:folderId,folder}=projectStore
   const rows=(await projectStore.list()).map(row=>({...row,folderId,path:folder+row.file}))
   rows.push(...await browser().catch(()=>[]))
-  const recent=visits()
-  const last=row=>Math.max(recent[keyOf(row)]||0,row.updated)
-  return rows.sort((a,b)=>last(b)-last(a))
+  return ordered(rows,visits())
 }
 
 // A user-selected folder is read-only. Keep File references in memory only.
@@ -104,7 +96,7 @@ export async function chooseFolder(){
   if(window.showDirectoryPicker){
     const dir=await window.showDirectoryPicker({id:'humanoit-import',mode:'read'})
     for await(const handle of dir.values()){
-      if(handle.kind==='file'&&/\.(humanoit|ultrahuman|forma)$/i.test(handle.name))
+      if(handle.kind==='file'&&ask('workspace.project_extension',handle.name))
         files.push({path:dir.name+'/'+handle.name,external:await handle.getFile()})
     }
   }else{
@@ -117,9 +109,8 @@ export async function chooseFolder(){
     })
     if(!picked)return null
     for(const external of picked){
-      if(/\.(humanoit|ultrahuman|forma)$/i.test(external.name))files.push({external,path:external.webkitRelativePath})
+      if(ask('workspace.project_extension',external.name))files.push({external,path:external.webkitRelativePath})
     }
   }
-  return files.map(({external,path})=>({external,path,name:external.name.replace(/\.[^.]+$/,''),updated:external.lastModified}))
-    .sort((a,b)=>b.updated-a.updated)
+  return ordered(files.map(({external,path})=>({external,path,name:external.name.replace(/\.[^.]+$/,''),updated:external.lastModified})))
 }

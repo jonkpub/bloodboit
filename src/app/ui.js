@@ -1,3 +1,4 @@
+import {engine} from '../blood.js'
 import {stepper} from './nixie/stepper.js'
 import {createElement,BriefcaseBusiness,History,Menu,Coffee,Heart,Lock,LoaderCircle,ExternalLink,Clock,Scissors,Square,UserRound,PersonStanding,ScanFace,Move3D,Hand,Footprints,Shirt,Orbit,Undo2,Redo2,FilePlus2,FolderOpen,Save,Download,ChevronDown,ChevronUp,ChevronLeft,ChevronRight,SlidersHorizontal,Check,Pin,PinOff,Search,Plus,Minus,Maximize,Scan,Rotate3D,RotateCcw,Box,Sun,Grid3X3,Camera,Bone,CircleHelp,Eye,EyeOff,Trash2,X,Upload,FileText,Ellipsis,Layers,ScanLine,Library,Folder,Palette,VenetianMask,Ruler,Move,Axis3D,Combine,Blend,MousePointer2,Keyboard,TriangleAlert,ArrowUpRight,Sparkles,Copy,Columns2,PanelLeft,PanelRight,LockKeyhole,LockKeyholeOpen,Globe,ZoomIn,ZoomOut,Focus,Frame,Activity,FlipHorizontal2,Link2,Unlink,MoveHorizontal,Monitor,Split,Play,Pause,Notebook,Brush,Smile,Info,Waypoints,CircleDot,FileDown,FileUp,Component,Moon,SwatchBook,Settings,Image,ArrowRightLeft,SwitchCamera,RefreshCw,Archive,FileBox,FileJson2,FileSpreadsheet,BookOpen,Expand,Minimize2,Maximize2} from 'lucide'
 const icons={BriefcaseBusiness,History,Menu,Coffee,Heart,Lock,LoaderCircle,ExternalLink,Clock,Scissors,Square,UserRound,PersonStanding,ScanFace,Move3D,Hand,Footprints,Shirt,Orbit,Undo2,Redo2,FilePlus2,FolderOpen,Save,Download,ChevronDown,ChevronUp,ChevronLeft,ChevronRight,SlidersHorizontal,Check,Pin,PinOff,Search,Plus,Minus,Maximize,Scan,Rotate3D,RotateCcw,Box,Sun,Grid3X3,Camera,Bone,CircleHelp,Eye,EyeOff,Trash2,X,Upload,FileText,Ellipsis,Layers,ScanLine,Library,Folder,Palette,VenetianMask,Ruler,Move,Axis3D,Combine,Blend,MousePointer2,Keyboard,TriangleAlert,ArrowUpRight,Sparkles,Copy,Columns2,PanelLeft,PanelRight,LockKeyhole,LockKeyholeOpen,Globe,ZoomIn,ZoomOut,Focus,Frame,Activity,FlipHorizontal2,Link2,Unlink,MoveHorizontal,Monitor,Split,Play,Pause,Notebook,Brush,Smile,Info,Waypoints,CircleDot,FileDown,FileUp,Component,Moon,SwatchBook,Settings,Image,ArrowRightLeft,SwitchCamera,RefreshCw,Archive,FileBox,FileJson2,FileSpreadsheet,BookOpen,Expand,Minimize2,Maximize2}
@@ -112,7 +113,7 @@ export function slider(ctx,c,read,write,extra={}){
     const suffix=extra.unit?.()??unit
     track.min=min;track.max=max
     track.value=Number.isFinite(v)?v:0
-    box.style.setProperty('--amount',(100*clamp((v-min)/(max-min||1),0,1))+'%')
+    box.style.setProperty('--amount',(100*engine.humanoit_fraction(v,min,max))+'%')
     if(!typing)value.value=fmt(v*scale,decimals)
     if(!extra.readonly){value.min=min*scale;value.max=max*scale}
     unitText.textContent=suffix
@@ -145,12 +146,7 @@ export function slider(ctx,c,read,write,extra={}){
   }
   function send(v,phase){
     if(!Number.isFinite(v))return refresh()
-    const x=clamp(v,min,max)
-    // Chrome serializes range.value with fewer significant digits than
-    // range.min/max. Keep the exact engine endpoint when the thumb hits it.
-    const e=Number.EPSILON*64*Math.max(Math.abs(min),Math.abs(max),1)
-    const z=x-min<=e?min:max-x<=e?max:extra.continuous?x:clamp(round(step*Math.round(x/step),6),min,max)
-    write(z,phase)
+    write(engine.humanoit_slider(v,min,max,step,!!extra.continuous),phase)
     refresh()
   }
   if(!extra.readonly){

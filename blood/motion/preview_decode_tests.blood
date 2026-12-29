@@ -1,0 +1,161 @@
+// Port of tests for src/motion/preview-decode.js
+namespace humanoit.motion
+
+priv fn dtest_attr_f32(name: str, item_size: u64, values: Vec<f32>) -> InputAttribute {
+    InputAttribute { name: name.clone(), item_size: item_size, array: .F32(values.clone()) }
+}
+
+priv fn dtest_vec_x(x: f32) -> Vec<f32> { [x, 0.0, 0.0] }
+priv fn dtest_tri_x(x: f32) -> Vec<f32> { [x, 0.0, 0.0, x, 1.0, 0.0, x, 0.0, 1.0] }
+
+priv fn dtest_knit_mesh(x: f32) -> MeshInput {
+    let attrs = Vec.new<InputAttribute>()
+    attrs.push(dtest_attr_f32("position", 3, dtest_tri_x(x)))
+    attrs.push(dtest_attr_f32("strain", 1, dtest_vec_x(x)))
+    attrs.push(dtest_attr_f32("ankleRest", 3, dtest_tri_x(0.0)))
+    attrs.push(dtest_attr_f32("knitMagnitude", 1, [x, x, x]))
+    attrs.push(dtest_attr_f32("waleStrain", 1, [-x, 0.0, x]))
+    MeshInput {
+        id: "0"
+        geometry_id: 1
+        index_id: 1
+        attributes: attrs
+        index: .U32([0, 1, 2])
+        wale_indices: .Some([0, 2])
+    }
+}
+
+priv fn dtest_knit_frame(x: f32) -> FrameInput {
+    FrameInput {
+        head: HeadInput { anchor: dtest_vec_x(x), teeth: dtest_vec_x(x), eye_left: dtest_vec_x(x), eye_right: dtest_vec_x(x),
+            lashes: dtest_vec_x(x), raw: dtest_vec_x(x) }
+        positions: dtest_tri_x(x)
+        joints: dtest_vec_x(x)
+        rotations: [0.0, 0.0, 0.0, 1.0]
+        loads: [0.0, 0.0]
+    }
+}
+
+priv fn dtest_knit_sample(x: f32) -> PreviewSample {
+    let enc = encode_preview()
+    enc.encode(dtest_knit_frame(x), [dtest_knit_mesh(x)], Option<Vec<f32>>.None) ?? PreviewSample {}
+}
+
+priv fn dtest_knit_body() -> DecodeBody {
+    DecodeBody { anchor: dtest_tri_x(0.0), triangles: [0, 1, 2] }
+}
+
+test "decode: knit blends across overlapping sections, subframes, loops and boundaries" {
+    let s1 = Section { start: 0, samples: [dtest_knit_sample(6.0), dtest_knit_sample(0.0)] }
+    let s2 = Section { start: 1, samples: [dtest_knit_sample(4.0), dtest_knit_sample(6.0)] }
+    let joined = join_sections([s1, s2], 1)
+    assert joined.layouts.len() == 1
+    assert joined.samples.len() == 2
+    assert joined.samples[0].knit.clone().unwrap_or(Vec.new<f32>()) == [2.0, 2.0, 2.0, -2.0, 2.0]
+    let dec = preview_decoder_simple(dtest_knit_body(), joined.samples, joined.layouts, 2.0)
+    let frame = dec.decode(DecodeOptions { index: 0.5 })?
+    assert frame.knit.clone().unwrap_or(Vec.new<f32>()) == [3.0, 3.0, 3.0, -3.0, 3.0]
+    assert frame.buffer.len() == 59 * 4
+    let wrap = dec.decode(DecodeOptions { index: 3.0, buffer: .Some(frame.buffer.clone()) })?
+    assert wrap.buffer_reused
+    assert wrap.knit.clone().unwrap_or(Vec.new<f32>()) == [4.0, 4.0, 4.0, -4.0, 4.0]
+    let boundary_join = join_sections([Section { samples: [dtest_knit_sample(10.0)] }], 0)
+    let boundary = boundary_join.samples[0].clone()
+    let joined_frame = dec.decode(DecodeOptions { index: 1.0, boundary: .Some(boundary.clone()) })?
+    assert joined_frame.knit.clone().unwrap_or(Vec.new<f32>()) == [6.0, 6.0, 6.0, -6.0, 6.0]
+    assert joined_frame.strain[0].clone().unwrap_or(Vec.new<f32>())[0] == 6.0
+    let mut_bad = boundary.clone()
+    mut_bad.knit = .None
+    let r = try dec.decode(DecodeOptions { index: 1.0, boundary: .Some(mut_bad) })
+    assert match r { .Err(.MismatchedKnitSamples) => true, _ => false }
+}
+
+test "decode: layout changes split sections but keep knit packing" {
+    let a = dtest_knit_sample(1.0)
+    let b = dtest_knit_sample(7.0)
+    let lay = b.layout.clone().unwrap_or(PreviewLayout { mask: .None, weights: .None, meshes: .Some([]) })
+    let ms = lay.meshes.clone().unwrap_or(Vec.new<MeshLayout>())
+    let mm = ms[0].clone()
+    mm.id = "second"
+    ms[0] = mm
+    b.layout = .Some(PreviewLayout { mask: lay.mask, weights: lay.weights, meshes: .Some(ms) })
+    let extra = a.clone()
+    let s = join_sections([Section { start: 0, samples: [a.clone(), a] },
+        Section { start: 1, samples: [extra, b] }], 1)
+    assert s.layouts.len() == 2
+    assert s.samples[0].knit.clone().unwrap_or(Vec.new<f32>())[0] == 1.0
+}
+
+priv fn dtest_support_sample(i: f32) -> PreviewSample {
+    PreviewSample {
+        id: .Some(0)
+        positions: [Vec.filled<f32>(9, 0.0)]
+        strain: []
+        loads: []
+        joints: Vec.filled<f32>(3, 0.0)
+        raw: [i]
+        rotations: [0.0, 0.0, 0.0, 1.0]
+        support: .Some(Vec.filled<u8>(8, i.to_u8()))
+        motion: .Some(Vec.filled<f32>(96, i / 10.0))
+    }
+}
+
+test "decode: compact support and motion loop and page seams" {
+    let a = dtest_support_sample(1.0)
+    let b = dtest_support_sample(2.0)
+    let layout = PreviewLayout { mask: .None, weights: .None, meshes: .Some([]) }
+    let body = DecodeBody { anchor: dtest_tri_x(0.0), triangles: [0, 1, 2] }
+    let dec = preview_decoder(body, [a.clone(), b.clone()], [layout], 3.0,
+        Option<DecodeTrack>.None, 0.0, Vec.new<LightItem>())
+    let last = dec.decode(DecodeOptions { index: 5.0 })?
+    assert last.support_a.clone().unwrap_or([]) == b.support.clone().unwrap_or([])
+    assert last.support_b.clone().unwrap_or([]) == a.support.clone().unwrap_or([])
+    assert last.support_mix == 2.0 / 3.0
+    let boundary = dtest_support_sample(3.0)
+    let first = dec.decode(DecodeOptions { index: 1.0, boundary: .Some(boundary.clone()),
+        buffer: .Some(last.buffer.clone()) })?
+    assert first.buffer_reused
+    assert first.support_a.clone().unwrap_or([]) == a.support.clone().unwrap_or([])
+    assert first.support_b.clone().unwrap_or([]) == boundary.support.clone().unwrap_or([])
+    assert first.support_mix == 1.0 / 3.0
+}
+
+test "decode: envelope f32 binary order and normals" {
+    let s = dtest_knit_sample(2.0)
+    let layout = s.layout.clone().unwrap_or(PreviewLayout { mask: .None, weights: .None, meshes: .Some([]) })
+    let dec = preview_decoder_simple(dtest_knit_body(), [s.clone()], [layout], 1.0)
+    let f = dec.decode(DecodeOptions { index: 0.0 })?
+    assert f.positions.len() == 7
+    assert f.positions[0] == dtest_tri_x(2.0)
+    // The transfer buffer begins with the first position array in little-endian.
+    assert f.buffer[0] == 0 && f.buffer[1] == 0 && f.buffer[2] == 0 && f.buffer[3] == 64
+    let mut_hash: u64 = 2166136261
+    for b in f.buffer.clone() {
+        mut_hash = ((mut_hash ^ b.to_u64()) * 16777619) & 4294967295
+    }
+    assert mut_hash == 2480245285
+    assert f.normal.len() == 9
+    assert f.normal[0] == 1.0 && f.normal[1] == 0.0 && f.normal[2] == 0.0
+    assert f.bounds.len() == 1
+}
+
+test "decode: refinement subdivision matches refine.js topology and normals" {
+    let body = DecodeBody { anchor: dtest_tri_x(0.0), triangles: [0, 1, 2] }
+    let patch = create_patch(body, [1, 1, 1], 2)?
+    assert patch.base == 3
+    assert patch.count == 15
+    assert patch.triangles == [0, 6, 8, 6, 3, 7, 8, 7, 5, 6, 7, 8, 3, 9, 11,
+        9, 1, 10, 11, 10, 4, 9, 10, 11, 5, 12, 14, 12, 4, 13, 14, 13, 2, 12, 13, 14,
+        3, 11, 7, 11, 4, 12, 7, 12, 5, 11, 12, 7]
+    assert patch.parents == [0, 1, 1, 2, 2, 0, 0, 3, 3, 5, 5, 0, 3, 1, 1, 4, 4, 3, 5, 4, 4, 2, 2, 5]
+    patch.weights = Vec.filled<f32>(patch.count, 0.5)
+    patch.positions = Vec.filled<f32>(patch.count * 3, 0.0)
+    for i in 0..patch.positions.len() { patch.positions[i] = (i.to_f64() / 100.0).to_f32() }
+    patch.normals = Vec.filled<f32>(patch.count * 3, 0.0)
+    let coarse = CoarseFrame { positions: Vec.filled<f32>(9, 0.0), normals: Vec.filled<f32>(9, 0.0) }
+    let shades = finish_patch(mut patch, mut coarse)
+    assert (shades[0].to_f64() - (-0.8006037473678589)).abs() < 1e-6
+    assert (shades[1].to_f64() - 0.2614665627479553).abs() < 1e-6
+    assert (shades[2].to_f64() - 0.5391371846199036).abs() < 1e-6
+    assert (coarse.normals[0].to_f64() - (-0.8006037473678589)).abs() < 1e-6
+}

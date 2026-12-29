@@ -1,0 +1,171 @@
+// State archive, HFIT and source FFI. Responses are an 8-byte header
+// (status u32, payload length u32) followed by UTF-8 bytes or a typed binary
+// payload. A short output buffer returns the required total length.
+namespace humanoit.wasm
+
+priv fn state_respond(status: u32, payload: [u8], mut out: [u8]) -> i32 {
+    let total: u64 = 8 + payload.len()
+    if total > 0x7fff_ffff { return -1 }
+    if out.len() >= total {
+        out[0] = (status & 255).to_u8()
+        out[1] = ((status >> 8) & 255).to_u8()
+        out[2] = ((status >> 16) & 255).to_u8()
+        out[3] = ((status >> 24) & 255).to_u8()
+        let n = payload.len().to_u32()
+        out[4] = (n & 255).to_u8()
+        out[5] = ((n >> 8) & 255).to_u8()
+        out[6] = ((n >> 16) & 255).to_u8()
+        out[7] = ((n >> 24) & 255).to_u8()
+        let i: u64 = 0
+        while i < payload.len() {
+            out[8 + i] = payload[i]
+            i += 1
+        }
+    }
+    total.to_i32()
+}
+
+priv fn state_respond_error(message: str, mut out: [u8]) -> i32 {
+    let bytes = std.bytes.of_str(message)
+    state_respond(1, bytes, mut out)
+}
+
+priv fn state_respond_state_error(err: humanoit.state.StateError, mut out: [u8]) -> i32 {
+    let message = humanoit.state.StateError.message(err)
+    let bytes = std.bytes.of_str(message)
+    match err {
+        .InvalidUtf8 => state_respond(2, bytes, mut out),
+        _ => state_respond(1, bytes, mut out),
+    }
+}
+
+priv fn state_respond_scan_error(err: humanoit.state.ScanFaceError, mut out: [u8]) -> i32 {
+    let bytes = std.bytes.of_str(humanoit.state.ScanFaceError.message(err))
+    state_respond(1, bytes, mut out)
+}
+
+priv fn state_text(bytes: [u8]) -> Option<str> {
+    let text = std.text.from_utf8_slice(bytes) catch { std.Malformed { .. } => return .None }
+    .Some(text)
+}
+
+@export("humanoit_state_type")
+pub fn state_type(data: [u8]) -> i32 {
+    match humanoit.state.state_type(data) {
+        .None => 0,
+        .Some(kind) => match kind {
+            .Body => 1,
+            .Face => 2,
+        },
+    }
+}
+
+@export("humanoit_state_read_body")
+pub fn state_read_body(data: [u8], mut out: [u8]) -> i32 {
+    let state = humanoit.state.read_body_state(data) catch {
+        err => return state_respond_state_error(err, mut out),
+    }
+    state_respond(0, humanoit.state.pack_body_state(state), mut out)
+}
+
+@export("humanoit_state_write_body")
+pub fn state_write_body(packed: [u8], mut out: [u8]) -> i32 {
+    let state = humanoit.state.unpack_body_state(packed) catch {
+        err => return state_respond_state_error(err, mut out),
+    }
+    let bytes = humanoit.state.write_body_state(state) catch {
+        err => return state_respond_state_error(err, mut out),
+    }
+    state_respond(0, bytes, mut out)
+}
+
+@export("humanoit_state_read_face")
+pub fn state_read_face(data: [u8], mut out: [u8]) -> i32 {
+    let state = humanoit.state.read_face_state(data) catch {
+        err => return state_respond_state_error(err, mut out),
+    }
+    state_respond(0, humanoit.state.pack_face_state(state), mut out)
+}
+
+@export("humanoit_state_write_face")
+pub fn state_write_face(packed: [u8], mut out: [u8]) -> i32 {
+    let state = humanoit.state.unpack_face_state(packed) catch {
+        err => return state_respond_state_error(err, mut out),
+    }
+    let bytes = humanoit.state.write_face_state(state) catch {
+        err => return state_respond_state_error(err, mut out),
+    }
+    state_respond(0, bytes, mut out)
+}
+
+@export("humanoit_state_write_scan_face")
+pub fn state_write_scan_face(values: [f64], flags: u32, mut out: [u8]) -> i32 {
+    let generated = (flags & 1) != 0
+    let eyes = (flags & 2) != 0
+    let options = humanoit.state.ScanFaceOptions { generated, eyes }
+    let bytes = humanoit.state.write_scan_coordinates(values, options) catch {
+        err => return state_respond_scan_error(err, mut out),
+    }
+    state_respond(0, bytes, mut out)
+}
+
+@export("humanoit_state_import_scan_face")
+pub fn state_import_scan_face(data: [u8], flags: u32, expected_id: [u8], mut out: [u8]) -> i32 {
+    let wanted: Option<str> = if expected_id.len() == 0 {
+        .None
+    } else {
+        let text = match state_text(expected_id) {
+            .Some(value) => value,
+            .None => return state_respond_error("Face file digest mismatch.", mut out),
+        }
+        .Some(text)
+    }
+    let dental = (flags & 1) != 0
+    let eye = (flags & 2) != 0
+    let caps = humanoit.state.ScanFaceCapabilities { dental, eye }
+    let meta = humanoit.state.ScanFaceMetadata { id: wanted, name: .None }
+    let result = humanoit.state.import_scan_face(data, caps, meta) catch {
+        err => return state_respond_scan_error(err, mut out),
+    }
+    state_respond(0, result.id, mut out)
+}
+
+@export("humanoit_state_fingerprint")
+pub fn state_fingerprint(data: [u8], mut out: [u8]) -> i32 {
+    let digest = humanoit.state.fingerprint(data)
+    let n = digest.len()
+    if n > 0x7fff_ffff { return -1 }
+    if out.len() >= n {
+        let i: u64 = 0
+        while i < n {
+            out[i] = digest.byte(i)
+            i += 1
+        }
+    }
+    n.to_i32()
+}
+
+@export("humanoit_state_original_bytes")
+pub fn state_original_bytes(file_bytes: [u8], digest_bytes: [u8], raw: [u8], mut out: [u8]) -> i32 {
+    let file = match state_text(file_bytes) {
+        .Some(value) => value,
+        .None => return state_respond_error("Invalid UTF-8 input", mut out),
+    }
+    let digest = match state_text(digest_bytes) {
+        .Some(value) => value,
+        .None => return state_respond_error("Invalid UTF-8 input", mut out),
+    }
+    let target = humanoit.state.OriginalTarget { file, key: "", digest }
+    let decoded = humanoit.state.original_bytes_from_target(target, raw) catch {
+        humanoit.state.SourceError.Revision { file } => {
+            let message = humanoit.state.SourceError.message(humanoit.state.SourceError.Revision { file })
+            return state_respond_error(message, mut out)
+        }
+        std.compress.gzip.Error.BadMagic => return state_respond_error("Invalid compressed Creator state", mut out),
+        std.compress.gzip.Error.Corrupt => return state_respond_error("Invalid compressed Creator state", mut out),
+        std.compress.gzip.Error.Truncated => return state_respond_error("Invalid compressed Creator state", mut out),
+        std.compress.gzip.Error.ChecksumMismatch => return state_respond_error("Invalid compressed Creator state", mut out),
+        std.compress.gzip.Error.OutputTooLarge => return state_respond_error("Invalid compressed Creator state", mut out),
+    }
+    state_respond(0, decoded, mut out)
+}

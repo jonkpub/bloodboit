@@ -1,0 +1,120 @@
+// Tests for port of src/state/source.js
+namespace humanoit.state
+
+priv fn st_hash(file: str, digest: str) -> SourceHash {
+    SourceHash { file: file.clone(), digest: digest.clone() }
+}
+
+priv fn st_revision_error(target: OriginalTarget, raw: [u8]) -> Option<str> {
+    let result = original_bytes_from_target(target, raw) catch {
+        SourceError.Revision { file } => return .Some(file),
+        std.compress.gzip.Error.BadMagic => return .None,
+        std.compress.gzip.Error.Corrupt => return .None,
+        std.compress.gzip.Error.Truncated => return .None,
+        std.compress.gzip.Error.ChecksumMismatch => return .None,
+        std.compress.gzip.Error.OutputTooLarge => return .None,
+    }
+    let _ = result
+    .None
+}
+
+priv fn st_bytes_with_rejected(preset: str, kind: str, hashes: [SourceHash], raw: [u8]) -> bool {
+    let result = original_bytes_with(preset, kind, hashes, raw) catch {
+        SourceError.Revision { .. } => return true,
+        std.compress.gzip.Error.BadMagic => return true,
+        std.compress.gzip.Error.Corrupt => return true,
+        std.compress.gzip.Error.Truncated => return true,
+        std.compress.gzip.Error.ChecksumMismatch => return true,
+        std.compress.gzip.Error.OutputTooLarge => return true,
+    }
+    let _ = result
+    false
+}
+
+priv fn st_hashes_hello() -> Vec<SourceHash> {
+    let hashes: Vec<SourceHash> = []
+    hashes.push(st_hash("Ada.body", "e5d53b3ad5222924d553116e1e5a18dabd3b17f04ca0ddd74297a0bc3586234f"))
+    hashes
+}
+
+priv fn st_gzip_hello() -> [u8; 34] {
+    [
+        0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x13, 0xcb, 0x48, 0xcd, 0xc9, 0xc9, 0x57,
+        0x28, 0xce, 0x2f, 0x2d, 0x4a, 0x4e, 0xe5, 0x02,
+        0x00, 0x9f, 0xeb, 0x24, 0x66, 0x0d, 0x00, 0x00,
+        0x00, 0x00,
+    ]
+}
+
+test "source: fingerprint is lowercase SHA-256" {
+    assert fingerprint([97, 98, 99]) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    assert fingerprint([]) == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    let text = std.bytes.of_str("hello source\n")
+    assert fingerprint(text) == "e5d53b3ad5222924d553116e1e5a18dabd3b17f04ca0ddd74297a0bc3586234f"
+}
+
+test "source: original_name maps the last file for an id and checks the kind suffix" {
+    let hashes: Vec<SourceHash> = []
+    hashes.push(st_hash("One.body", "dup"))
+    hashes.push(st_hash("Two.body", "dup"))
+    hashes.push(st_hash("Face.face", "face"))
+    hashes.push(st_hash("Odd.body", "odd"))
+    assert original_name_from("dup", "body", hashes) is .Some(v) && v == "Two"
+    assert original_name_from("odd", "body", hashes) is .Some(v) && v == "Odd"
+    assert original_name_from("face", "face", hashes) is .Some(v) && v == "Face"
+    assert original_name_from("face", "body", hashes) is .None
+    assert original_name_from("odd", "face", hashes) is .None
+    assert original_name_from("missing", "body", hashes) is .None
+    assert original_name("dup", "body") is .None
+    let dot: Vec<SourceHash> = []
+    dot.push(st_hash(".body", "emp"))
+    assert original_name_from("emp", "body", dot) is .Some(v) && v == ""
+}
+
+test "source: original_target requires ue: and an exact known file" {
+    let hashes = st_hashes_hello()
+    let target = original_target("ue:Ada", "body", hashes)
+    assert target is .Some(t) && t.file == "Ada.body" && t.key == "presets/states/Ada.body.gz" && t.digest == "e5d53b3ad5222924d553116e1e5a18dabd3b17f04ca0ddd74297a0bc3586234f"
+    assert original_target("Ada", "body", hashes) is .None
+    assert original_target("ue:Ada", "face", hashes) is .None
+    assert original_target("ue:Other", "body", hashes) is .None
+    let duplicate: Vec<SourceHash> = []
+    duplicate.push(st_hash("Ada.body", "first"))
+    duplicate.push(st_hash("Ada.body", "second"))
+    assert original_target("ue:Ada", "body", duplicate) is .Some(t2) && t2.digest == "second"
+}
+
+test "source: decode_original passes plain bytes and decompresses gzip" {
+    let plain = std.bytes.of_str("hello source\n")
+    let gzip_bytes = st_gzip_hello()
+    let decoded = decode_original(plain)?
+    assert std.bytes.eq(decoded, plain)
+    let inflated = decode_original(gzip_bytes)?
+    assert std.bytes.eq(inflated, plain)
+    let compressed = std.compress.gzip.compress(plain)
+    let redecoded = decode_original(compressed)?
+    assert std.bytes.eq(redecoded, plain)
+    let near_gzip: [u8] = [31, 139, 0, 0]
+    let corrupt = try decode_original(near_gzip)
+    assert corrupt.is_err()
+}
+
+test "source: original_bytes validates the pinned revision for plain and gzip host reads" {
+    let hashes = st_hashes_hello()
+    let plain = std.bytes.of_str("hello source\n")
+    let from_plain = original_bytes_with("ue:Ada", "body", hashes, plain)?
+    assert from_plain is .Some(a) && std.bytes.eq(a, plain)
+    let gzip_bytes = st_gzip_hello()
+    let from_gzip = original_bytes_with("ue:Ada", "body", hashes, gzip_bytes)?
+    assert from_gzip is .Some(b) && std.bytes.eq(b, plain)
+    assert original_bytes_with("Ada", "body", hashes, plain)? is .None
+    assert original_bytes_with("ue:Ada", "face", hashes, plain)? is .None
+    assert original_bytes("ue:Ada", "body")? is .None
+    let target = OriginalTarget { file: "Ada.body", key: "k", digest: hashes[0].digest.clone() }
+    assert std.bytes.eq(original_bytes_from_target(target, plain)?, plain)
+    let wrong = OriginalTarget { file: "Ada.body", key: "k", digest: "00" }
+    assert st_revision_error(wrong, plain) is .Some(file) && file == "Ada.body"
+    assert st_bytes_with_rejected("ue:Ada", "body", hashes, std.bytes.of_str("wrong"))
+    assert SourceError.message(SourceError.Revision { file: "Ada.body" }) == "Incorrect Creator state revision · Ada.body"
+}

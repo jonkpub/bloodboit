@@ -1,0 +1,147 @@
+// Port of the saved solver field checks in src/app/storage.js. Keep unknown
+// Momentum targets by name. Bad angle and Epic target keys can be removed;
+// malformed fitting inputs must reject the whole operation before a write.
+namespace humanoit.editor
+
+@derive(std.Json)
+pub struct ControlCheck {
+    pub error: str = ""
+    pub angles: Vec<str> = []
+    pub targets: Vec<str> = []
+}
+
+pub fn editable_target(id: u64) -> bool { id < 30 && id != 5 && id != 22 }
+
+priv fn digits_only(name: str) -> bool {
+    if name.is_empty() { return false }
+    for i in 0..name.len() {
+        let byte = name.byte(i)
+        if byte < '0' || byte > '9' { return false }
+    }
+    true
+}
+
+pub fn joint_key(key: str) -> bool {
+    if key.len() == 0 || key.len() > 80 { return false }
+    for i in 0..key.len() {
+        let b = key.byte(i)
+        if !(b == '_' || b >= '0' && b <= '9' || b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z') {
+            return false
+        }
+    }
+    true
+}
+
+priv fn pin(key: str, value: std.json.Cursor) -> bool fails { std.json.Bad } {
+    if key.len() > 2 || !digits_only(key) || key.len() == 2 && key.starts_with("0") { return false }
+    let id = std.num.parse_u64(key) ?? 30
+    if !editable_target(id) || !(value.kind()? is .Number) { return false }
+    let v = value.as_f64()?
+    v.is_finite() && v.abs() <= 1000.0
+}
+
+@derive(Eq, Copy)
+priv enum VectorKind { Translation, Angle, Offset, Prior, Origin }
+
+priv fn vector(input: std.json.Cursor, kind: VectorKind) -> bool fails { std.json.Bad } {
+    if !(input.kind()? is .Array) { return false }
+    let want: u64 = match kind {
+        .Translation => 3,
+        .Angle => 3,
+        .Offset => 6,
+        .Prior => 288,
+        .Origin => 429,
+    }
+    let cursor = input
+    let i: u64 = 0
+    while cursor.next_elem()? is .Some(item) {
+        if i >= want || !(item.kind()? is .Number) { return false }
+        let v = item.as_f64()?
+        if !v.is_finite() { return false }
+        let valid = match kind {
+            .Translation => v.abs() <= 4.0,
+            .Angle => v.abs() <= 360.0,
+            .Offset => v.abs() <= 4.0 && (i < 3 || v > -0.99),
+            .Prior => v.abs() < 500.0,
+            .Origin => v.abs() < 500.0,
+        }
+        if !valid { return false }
+        i += 1
+    }
+    i == want
+}
+
+priv fn joints(input: std.json.Cursor, kind: VectorKind) -> bool fails { std.json.Bad } {
+    if !(input.kind()? is .Object) { return false }
+    let fields = input
+    while fields.next_field()? is .Some(field) {
+        if !joint_key(field.key_str()?) || !vector(field.value, kind)? { return false }
+    }
+    true
+}
+
+priv fn check_layers(input: std.json.Cursor) -> str fails { std.json.Bad } {
+    if !(input.kind()? is .Array) { return "Invalid body blend" }
+    let layers = input
+    while layers.next_elem()? is .Some(layer) {
+        if !(layer.kind()? is .Object) { return "Invalid body blend" }
+        if layer.opt_field("anchor")? is .Some(values) {
+            if !vector(values, .Origin)? { return "Invalid blend origin" }
+        }
+        if layer.opt_field("pins")? is .Some(pins) {
+            if !(pins.kind()? is .Object) { return "Invalid blend pins" }
+            let items = pins
+            while items.next_field()? is .Some(field) {
+                if !pin(field.key_str()?, field.value)? { return "Invalid blend pins" }
+            }
+        }
+    }
+    ""
+}
+
+pub fn check_controls(kind: Engine, doc: std.json.Cursor) -> ControlCheck fails { std.json.Bad } {
+    let report = ControlCheck {}
+    if doc.get_field("translations")? is .Some(value) {
+        if !joints(value, .Translation)? {
+            report.error = "The saved pose contains invalid translations"
+            return report
+        }
+    }
+    if doc.opt_field("angles")? is .Some(angles) {
+        let fields = angles
+        while fields.next_field()? is .Some(field) {
+            let key = field.key_str()?
+            if kind is .Momentum && digits_only(key) && field.value.kind()? is .Number &&
+                field.value.as_f64()?.is_finite() { continue }
+            if !vector(field.value, .Angle)? { report.angles.push(key.clone()) }
+        }
+    }
+    if kind is .Momentum { return report }
+    if doc.opt_field("layers")? is .Some(layers) {
+        report.error = check_layers(layers)?
+        if !report.error.is_empty() { return report }
+    }
+    if doc.opt_field("targets")? is .Some(values) {
+        let fields = values
+        while fields.next_field()? is .Some(field) {
+            let key = field.key_str()?
+            if !pin(key, field.value)? { report.targets.push(key.clone()) }
+        }
+    }
+    if doc.opt_field("poseOffsets")? is .Some(offsets) {
+        if !joints(offsets, .Offset)? {
+            report.error = "The saved pose contains invalid joint offsets"
+            return report
+        }
+    }
+    for key in ["prior", "solved", "sourceRaw"] {
+        if doc.opt_field(key)? is .Some(values) {
+            let rule: VectorKind = if key == "prior" { .Prior } else { .Origin }
+            if !vector(values, rule)? {
+                report.error = "The $key control vector is invalid"
+                return report
+            }
+        }
+    }
+    report
+}

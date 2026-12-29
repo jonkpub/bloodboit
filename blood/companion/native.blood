@@ -1,0 +1,494 @@
+// Port of companion/native.mjs
+// Probes and filesystem existence are typed boundaries; command construction, path selection,
+// checksum-free report parsing and cache expiry are implemented here.
+namespace humanoit.companion
+
+pub const CLOTH_REASON: str = "The local NeDO cloth solver is missing or failed its self-test."
+pub const GARMENT_REASON: str = "No working pattern solver was found on this machine."
+pub const VOICE_REASON: str = "The local MetaHuman speech models or Python environment are missing or failed its self-test."
+pub const PROBE_OK_TTL_MS: u64 = 60_000
+pub const PROBE_FAIL_TTL_MS: u64 = 2_000
+pub const PROBE_HOST_UNAVAILABLE: str = "Host process probing is not available on this host."
+
+pub struct NativeCommand {
+    pub program: str
+    pub args: Vec<str>
+    pub env: Vec<(str, str)>
+    pub windows_hide: bool
+}
+
+pub struct ProbeReply {
+    pub ok: bool
+    pub output: Vec<u8>
+    pub reason: Option<str> = .None
+}
+
+pub trait Probe {
+    fn run(p: Self, command: NativeCommand, timeout_ms: u64, input: [u8]) -> ProbeReply
+}
+
+@derive(Copy)
+pub struct MissingProbe {}
+
+impl Probe for MissingProbe {
+    fn run(p: MissingProbe, command: NativeCommand, timeout_ms: u64, input: [u8]) -> ProbeReply {
+        ProbeReply { ok: false, output: Vec.new<u8>(), reason: .Some(PROBE_HOST_UNAVAILABLE.clone()) }
+    }
+}
+
+pub struct ProbeStatus {
+    pub available: bool
+    pub backend: Option<str>
+    pub reason: Option<str>,
+}
+
+pub struct NativeCapability {
+    pub name: str
+    pub status: ProbeStatus,
+}
+
+pub struct NativeCapabilities {
+    pub entries: Vec<NativeCapability>
+}
+
+pub struct CachedStatus {
+    pub available: bool
+    pub backend: Option<str>
+    pub reason: Option<str>
+    pub expires: u64
+}
+
+pub struct NativeCache {
+    pub cloth: Option<CachedStatus>
+    pub garment: Option<CachedStatus>
+    pub voice: Option<CachedStatus>,
+}
+
+pub struct NativeRuntime {
+    pub platform: str
+    pub arch: str
+    pub paths: humanoit.locations.HumanPaths
+    pub root: str
+    pub python: str
+    pub source: str
+    pub base_env: Vec<(str, str)>
+    pub env: Vec<(str, str)>
+    pub cuda_graph_opt: bool
+    pub repo_root: str
+    pub solve: str
+    pub garment: str
+    pub speech: str
+    pub voice_files: Vec<str>
+    pub cache: NativeCache,
+}
+
+pub fn platform_name() -> str {
+    if std.os.windows() { "win32" }
+    else if std.os.macos() { "darwin" }
+    else if std.os.linux() { "linux" }
+    else { "wasm" }
+}
+
+pub fn arch_name() -> str {
+    match std.os.host_arch_raw() {
+        .Some(.Aarch64) => "arm64",
+        .Some(.X86_64) => "x64",
+        .None => "unknown",
+    }
+}
+
+priv fn flavor_of(platform: str) -> std.path.PathFlavor {
+    if platform == "win32" { std.path.PathFlavor.Windows } else { std.path.PathFlavor.Posix }
+}
+
+priv fn join_list(flavor: std.path.PathFlavor, base: str, parts: [str]) -> str {
+    let out = base.clone()
+    let i: u64 = 0
+    while i < parts.len() {
+        out = join_in(flavor, out, parts[i].clone())
+        i += 1
+    }
+    out
+}
+
+priv fn env_put(mut env: Vec<(str, str)>, key: str, value: str) {
+    let i: u64 = 0
+    while i < env.len() {
+        if env[i].0 == key {
+            env[i].1 = value.clone()
+            return
+        }
+        i += 1
+    }
+    env.push((key.clone(), value.clone()))
+}
+
+priv fn venv_python(flavor: std.path.PathFlavor, windows: bool, base_dir: str) -> str {
+    if windows {
+        join_list(flavor, base_dir, ["Scripts", "python.exe"])
+    } else {
+        join_list(flavor, base_dir, ["bin", "python"])
+    }
+}
+
+pub fn native_runtime(platform: str, arch: str, env: [(str, str)], home: str, repo_root: str, present: [str]) -> NativeRuntime fails { NativeError } {
+    let windows = platform == "win32"
+    let flavor = flavor_of(platform)
+    let paths = humanoit_paths(env, home, platform, arch, present)?
+    let root = paths.cloth.clone()
+    let python = if windows { "Scripts/python.exe" } else { "bin/python" }
+    let source = join_in(flavor, root, "source")
+    let base_env = Vec.new<(str, str)>()
+    env_put(mut base_env, "HOME", home)
+    env_put(mut base_env, "PYTHONNOUSERSITE", "1")
+    env_put(mut base_env, "PYTHONUTF8", "1")
+    env_put(mut base_env, "HUMANOIT_HOME", paths.root)
+    env_put(mut base_env, "WARP_CACHE_PATH", paths.warp_cache)
+    env_put(mut base_env, "HUMANOIT_CLOTH_CACHE", paths.cloth_native)
+    let allowed: [str] = [
+        "PATH", "TMPDIR", "TEMP", "TMP", "USERPROFILE", "LOCALAPPDATA", "APPDATA", "SYSTEMROOT",
+        "PROGRAMDATA", "PROGRAMFILES", "SYSTEMDRIVE", "COMSPEC", "INCLUDE", "LIB", "LIBPATH", "CUDA_PATH",
+        "CUDA_VISIBLE_DEVICES", "LD_LIBRARY_PATH",
+    ]
+    for key in allowed {
+        match env_get(env, key) {
+            .Some(val) => env_put(mut base_env, key, val),
+            .None => {}
+        }
+    }
+    let cuda_graph_opt = match env_get(env, "HUMANOIT_CUDA_GRAPH") {
+        .Some(v) => v == "1",
+        .None => false,
+    }
+    let solve = join_list(flavor, repo_root, ["scripts", "cloth-bake", "solve.py"])
+    let garment = join_list(flavor, repo_root, ["scripts", "cloth-bake", "garment.py"])
+    let speech = join_list(flavor, repo_root, ["scripts", "speech", "metahuman.py"])
+    let assets = paths.speech.clone()
+    let voice_program = venv_python(flavor, windows, join_in(flavor, assets, ".venv"))
+    let voice_files = Vec.new<str>()
+    voice_files.push(voice_program)
+    voice_files.push(join_in(flavor, assets, "face.bin"))
+    voice_files.push(join_list(flavor, assets, ["epic", "Source", "MetaHumanSpeech2Face", "Private", "DataDefs.h"]))
+    voice_files.push(join_list(flavor, assets, ["epic", "data", "NNE_AudioDrivenAnimation_AnimationDecoder.uasset"]))
+    voice_files.push(join_list(flavor, assets, ["epic", "data", "NNE_AudioDrivenAnimation_AudioEncoder.uasset"]))
+    let env_copy = env.to_vec()
+    let env_pairs = Vec.new<(str, str)>()
+    for pair in env_copy { env_pairs.push((pair.0.clone(), pair.1.clone())) }
+    NativeRuntime {
+        platform: platform.clone(),
+        arch: arch.clone(),
+        paths,
+        root,
+        python,
+        source,
+        base_env,
+        env: env_pairs,
+        cuda_graph_opt,
+        repo_root: repo_root.clone(),
+        solve,
+        garment,
+        speech,
+        voice_files,
+        cache: NativeCache { cloth: .None, garment: .None, voice: .None },
+    }
+}
+
+pub fn bake_command(rt: NativeRuntime, backend: Option<str>, progress: bool, optimizer: Option<str>) -> NativeCommand {
+    let windows = rt.platform == "win32"
+    let flavor = flavor_of(rt.platform)
+    let is_backend = backend.is_some()
+    let is_metal = match backend.clone() {
+        .Some(b) => b == "metal",
+        .None => false,
+    }
+    let args = Vec.new<str>()
+    if is_backend {
+        args.push("-u")
+        args.push("-B")
+        args.push(rt.garment.clone())
+    } else {
+        args.push("-B")
+        args.push(rt.solve.clone())
+    }
+    match backend.clone() {
+        .Some(b) => {
+            if b != "auto" {
+                args.push("--backend")
+                args.push(b)
+            }
+        }
+        .None => {}
+    }
+    if !is_backend {
+        match optimizer.clone() {
+            .Some(o) => if o == "metal" { args.push("--metal-optimizer") },
+            .None => {}
+        }
+        if progress { args.push("--progress") }
+    }
+    let venv_base: str = if is_metal {
+        join_list(flavor, rt.root, ["metal", ".venv"])
+    } else {
+        join_in(flavor, rt.root, "venv")
+    }
+    let program = venv_python(flavor, windows, venv_base)
+    let child_env = rt.base_env.clone()
+    env_put(mut child_env, "NEDO_PATH", rt.source)
+    let pythonpath: str = if is_metal {
+        ""
+    } else if is_backend {
+        let metal_src = join_list(flavor, rt.root, ["metal", "src"])
+        let out = rt.source.clone()
+        out.push(if windows { ";" } else { ":" })
+        out.push(metal_src)
+        out
+    } else {
+        rt.source.clone()
+    }
+    env_put(mut child_env, "PYTHONPATH", pythonpath)
+    let cuda_requested = match backend {
+        .Some(b) => b == "auto" || b == "cuda",
+        .None => false,
+    }
+    if cuda_requested && rt.cuda_graph_opt {
+        env_put(mut child_env, "HUMANOIT_CUDA_GRAPH", "1")
+    }
+    NativeCommand { program, args, env: child_env, windows_hide: true }
+}
+
+pub fn voice_command(rt: NativeRuntime) -> NativeCommand {
+    let windows = rt.platform == "win32"
+    let flavor = flavor_of(rt.platform)
+    let assets = rt.paths.speech.clone()
+    let venv_base = join_in(flavor, assets, ".venv")
+    let program = venv_python(flavor, windows, venv_base)
+    let args = Vec.new<str>()
+    args.push("-B")
+    args.push(rt.speech.clone())
+    args.push("--pcm")
+    NativeCommand { program, args, env: rt.base_env.clone(), windows_hide: true }
+}
+
+pub fn voice_files_present(rt: NativeRuntime, present: [str]) -> bool {
+    let i: u64 = 0
+    while i < rt.voice_files.len() {
+        let path = rt.voice_files[i]
+        let found = origins_has_present(present, path)
+        if !found { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn origins_has_present(present: [str], path: str) -> bool {
+    let i: u64 = 0
+    while i < present.len() {
+        if present[i] == path { return true }
+        i += 1
+    }
+    false
+}
+
+pub fn voice_installed_fs(rt: NativeRuntime) -> bool needs { std.sys.Fs } {
+    let i: u64 = 0
+    while i < rt.voice_files.len() {
+        let exists = std.sys.Fs.exists(rt.voice_files[i]) ?? false
+        if !exists { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn json_backend(text: str) -> Option<str> {
+    let value = try { std.json.Value.parse(text)? } catch { std.json.Bad { .. } => return .None }
+    match value.get_view("backend") {
+        .Some(v) => v.as_str(),
+        .None => .None,
+    }
+}
+
+priv fn allowed_has(allowed: [str], name: str) -> bool {
+    let i: u64 = 0
+    while i < allowed.len() {
+        if allowed[i] == name { return true }
+        i += 1
+    }
+    false
+}
+
+struct BakeCheck {
+    backend: Option<str>
+    reason: Option<str>
+}
+
+priv fn check_bake<P: Probe>(rt: NativeRuntime, probe: P, backend: Option<str>, timeout_ms: u64, allowed: [str], optimizer: Option<str>) -> BakeCheck {
+    let command = bake_command(rt, backend, false, optimizer)
+    command.args.push("--probe")
+    let reply = probe.run(command, timeout_ms, [])
+    if !reply.ok { return BakeCheck { backend: .None, reason: reply.reason } }
+    let text = try { std.text.from_utf8_slice(reply.output)? } catch { std.Malformed { .. } => return BakeCheck { backend: .None, reason: .None } }
+    let trimmed = text.trim()
+    let lines = trimmed.split("\n")
+    if lines.is_empty() { return BakeCheck { backend: .None, reason: .None } }
+    let last = lines[lines.len() - 1]
+    let backend_name = match json_backend(last) {
+        .Some(b) => b,
+        .None => return BakeCheck { backend: .None, reason: .None },
+    }
+    if !allowed_has(allowed, backend_name) { return BakeCheck { backend: .None, reason: .None } }
+    BakeCheck { backend: .Some(backend_name), reason: .None }
+}
+
+priv fn le32(bytes: [u8], at: u64) -> u64 {
+    bytes[at].to_u64() | (bytes[at + 1].to_u64() << 8) | (bytes[at + 2].to_u64() << 16) | (bytes[at + 3].to_u64() << 24)
+}
+
+priv fn check_voice_output(output: [u8]) -> bool {
+    if output.len() < 16 { return false }
+    if output[0] != 85 || output[1] != 72 || output[2] != 86 || output[3] != 49 { return false }
+    let frames: u64 = 3200
+    if le32(output, 4) != frames { return false }
+    let expected = 16 + le32(output, 8) + le32(output, 12) * 2 * (frames / 320)
+    output.len() == expected
+}
+
+priv fn unavailable(reason: Option<str>, fallback: str) -> ProbeStatus {
+    match reason {
+        .Some(r) => ProbeStatus { available: false, backend: .None, reason: .Some(r.clone()) },
+        .None => ProbeStatus { available: false, backend: .None, reason: .Some(fallback.clone()) },
+    }
+}
+
+priv fn run_probe<P: Probe>(rt: NativeRuntime, probe: P, name: str) -> ProbeStatus {
+    match name {
+        "cloth" => {
+            if rt.platform == "darwin" && rt.arch == "arm64" {
+                let first = check_bake(rt.clone(), probe, .None, 15000, ["metal"], .Some("metal"))
+                match first.backend {
+                    .Some(b) => return ProbeStatus { available: true, backend: .Some(b), reason: .None },
+                    .None => {}
+                }
+            }
+            let last = check_bake(rt, probe, .None, 15000, ["cpu"], .None)
+            match last.backend {
+                .Some(b) => ProbeStatus { available: true, backend: .Some(b), reason: .None },
+                .None => unavailable(last.reason, CLOTH_REASON),
+            }
+        }
+        "garment" => {
+            if rt.platform == "darwin" {
+                let metal = check_bake(rt.clone(), probe, .Some("metal"), 12000, ["metal"], .None)
+                match metal.backend {
+                    .Some(b) => return ProbeStatus { available: true, backend: .Some(b), reason: .None },
+                    .None => {}
+                }
+                let cpu = check_bake(rt, probe, .Some("cpu"), 23000, ["cpu"], .None)
+                match cpu.backend {
+                    .Some(b) => ProbeStatus { available: true, backend: .Some(b), reason: .None },
+                    .None => unavailable(cpu.reason, GARMENT_REASON),
+                }
+            } else {
+                let auto = check_bake(rt, probe, .Some("auto"), 35000, ["cuda", "cpu"], .None)
+                match auto.backend {
+                    .Some(b) => ProbeStatus { available: true, backend: .Some(b), reason: .None },
+                    .None => unavailable(auto.reason, GARMENT_REASON),
+                }
+            }
+        }
+        "voice" => {
+            let frames: u64 = 3200
+            let input = Vec.filled<u8>(frames * 4, 0)
+            let reply = probe.run(voice_command(rt), 15000, input)
+            if !reply.ok {
+                return unavailable(reply.reason, VOICE_REASON)
+            }
+            if !check_voice_output(reply.output) {
+                return ProbeStatus { available: false, backend: .None, reason: .Some(VOICE_REASON) }
+            }
+            ProbeStatus { available: true, backend: .Some("cpu"), reason: .None }
+        }
+        _ => ProbeStatus { available: false, backend: .None, reason: .Some(CLOTH_REASON) },
+    }
+}
+
+priv fn cached_for<P: Probe>(mut rt: NativeRuntime, probe: P, name: str, now: u64) -> ProbeStatus {
+    let cached = match name {
+        "cloth" => rt.cache.cloth.clone(),
+        "garment" => rt.cache.garment.clone(),
+        _ => rt.cache.voice.clone(),
+    }
+    match cached {
+        .Some(c) => {
+            if now < c.expires {
+                return ProbeStatus { available: c.available, backend: c.backend, reason: c.reason }
+            }
+        }
+        .None => {}
+    }
+    let status = run_probe(rt.clone(), probe, name.clone())
+    let expires = now + if status.available { PROBE_OK_TTL_MS } else { PROBE_FAIL_TTL_MS }
+    let entry = CachedStatus {
+        available: status.available,
+        backend: status.backend.clone(),
+        reason: status.reason.clone(),
+        expires,
+    }
+    match name {
+        "cloth" => { rt.cache.cloth = .Some(entry) }
+        "garment" => { rt.cache.garment = .Some(entry) }
+        _ => { rt.cache.voice = .Some(entry) }
+    }
+    status
+}
+
+pub fn native_capabilities<P: Probe>(mut rt: NativeRuntime, probe: P, key: Option<str>, now: u64) -> NativeCapabilities {
+    let entries = Vec.new<NativeCapability>()
+    let want_all = key.is_none()
+    let want_cloth = want_all || match key.clone() { .Some(k) => k == "cloth", .None => false }
+    let want_garment = want_all || match key.clone() { .Some(k) => k == "garment", .None => false }
+    let want_voice = want_all || match key.clone() { .Some(k) => k == "voice", .None => false }
+    if want_cloth {
+        let status = cached_for(mut rt, probe, "cloth", now)
+        entries.push(NativeCapability { name: "cloth", status })
+    }
+    if want_garment {
+        let status = cached_for(mut rt, probe, "garment", now)
+        entries.push(NativeCapability { name: "garment", status })
+    }
+    if want_voice {
+        let status = cached_for(mut rt, probe, "voice", now)
+        entries.push(NativeCapability { name: "voice", status })
+    }
+    NativeCapabilities { entries }
+}
+
+pub fn capability_status(caps: NativeCapabilities, name: str) -> Option<ProbeStatus> {
+    let i: u64 = 0
+    while i < caps.entries.len() {
+        if caps.entries[i].name == name {
+            return .Some(caps.entries[i].status.clone())
+        }
+        i += 1
+    }
+    .None
+}
+
+pub fn native_runtime_host(repo_root: str) -> NativeRuntime needs { std.sys.Env, std.sys.Fs } fails { NativeError } {
+    let env = system_env()
+    let platform = platform_name()
+    let arch = arch_name()
+    let home = match env_get(env, "HOME") {
+        .Some(v) => v,
+        .None => match env_get(env, "USERPROFILE") {
+            .Some(v) => v,
+            .None => "",
+        },
+    }
+    let plan = location_plan(env, home, platform, arch, [])?
+    let present: Vec<str> = []
+    for probe in plan.probes {
+        if std.sys.Fs.exists(probe.current) ?? false { continue }
+        if std.sys.Fs.exists(probe.old) ?? false { present.push(probe.old.clone()) }
+    }
+    native_runtime(platform, arch, env, home, repo_root, present)?
+}

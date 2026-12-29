@@ -1,0 +1,153 @@
+// Character tools share the same implementation in the CLI and editor.
+// The host retains object identity, typed arrays and unrecognized settings.
+namespace humanoit.character
+
+@derive(std.Json)
+priv struct CharacterMetadata {
+    age: AgeControl
+    size: GlobalSize
+    expressions: Vec<str>
+}
+
+@derive(std.Json)
+priv struct AgeHeadInput {
+    head: Head
+    years: f64
+    preset: Option<Map<str, f64>> = .None
+}
+
+@derive(std.Json)
+priv struct AgeBodyInput {
+    detail: BodyDetail
+    years: f64
+}
+
+@derive(std.Json)
+priv struct AttachmentInput {
+    slot: str
+    source: Option<AttachmentSource> = .None
+}
+
+@derive(std.Json)
+priv struct CalibrationInput {
+    controls: Vec<str>
+    actions: Vec<ExpressionAction>
+}
+
+@derive(std.Json)
+priv struct SubdivisionInput {
+    parents: Vec<Parent>
+    starts: Option<Vec<u32>> = .None
+    surface: Option<SurfaceInput> = .None
+}
+
+@derive(std.Json)
+priv struct NeckInput {
+    card: NeckCard
+    mesh: Vec<f32>
+    count: f64
+}
+
+@derive(std.Json)
+priv struct RoutingInput {
+    body: BodyRouting
+    spec: Vec<PredictorSpec>
+}
+
+@derive(std.Json)
+priv struct RoutingOutput {
+    offsets: Vec<u32>
+    ids: Vec<u16>
+}
+
+priv fn route_json(move data: RoutingInput) -> str fails { Error } {
+    // Bound allocation independently of the claimed vertex count. A corrupt
+    // predictor can otherwise multiply two short arrays into a huge table.
+    let n = data.body.vertex_count
+    if n > 2_000_000 { fail Error { message: "Invalid body origin" } }
+    let terms: u64 = 0
+    for block in data.spec.view_of() {
+        let entries = block.vertices.len() * block.channels.len()
+        if entries > 8_000_000 - terms { fail Error { message: "Invalid predictor inputs" } }
+        terms += entries
+    }
+    restore_routing(mut data.body, data.spec)?
+    let offsets = data.body.basis_offsets ?? fail Error { message: "Missing predictor output" }
+    let ids = data.body.basis_ids ?? fail Error { message: "Missing predictor output" }
+    std.json.encode(RoutingOutput { offsets, ids })
+}
+
+priv fn character_failure(message: str) -> Option<str> {
+    .Some("{\"error\":${std.json.encode(message)}}")
+}
+
+pub fn request(operation: str, input: [u8]) -> Option<str> {
+    if input.len() > 32_000_000 { return .None }
+    let text = std.text.from_utf8_slice(input) ?? return .None
+    match operation {
+        "metadata" => {
+            let c = std.json.Cursor.new(input)
+            let kind = c.kind() ?? return .None
+            if !(kind is .Object) { return .None }
+            .Some(std.json.encode(CharacterMetadata {
+                age: age_control(), size: global_size(), expressions: expression_names(),
+            }))
+        }
+        "head" => {
+            let a = std.json.decode<AgeHeadInput>(text) ?? return .None
+            .Some(std.json.encode(age_head(a.head, a.years, a.preset)))
+        }
+        "body" => {
+            let a = std.json.decode<AgeBodyInput>(text) ?? return .None
+            .Some(std.json.encode(age_body(a.detail, a.years)))
+        }
+        "attachment" => {
+            let a = std.json.decode<AttachmentInput>(text) ?? return .None
+            .Some(std.json.encode(dna_attachment(a.slot, a.source)))
+        }
+        "expressions" => {
+            let a = std.json.decode<CalibrationInput>(text) ?? return .None
+            let result = bind_expressions(a.controls, a.actions) catch {
+                Error { message } => return character_failure(message)
+            }
+            .Some(std.json.encode(result))
+        }
+        "edges" => {
+            let a = std.json.decode<FitEdgesInput>(text) ?? return .None
+            if a.vertex_count > 94_906_265 { return .None }
+            let edges = fit_edges(a)
+            .Some(std.json.encode(edges.items_view().to_vec()))
+        }
+        "subdivision" => {
+            let a = std.json.decode<SubdivisionInput>(text) ?? return .None
+            for parent in a.parents.view_of() {
+                if parent.corners.len() != parent.mids.len() { return .None }
+            }
+            if a.surface is .Some(surface) {
+                let mesh = assemble(surface, a.parents, a.starts) catch {
+                    Error { message } => return character_failure(message)
+                }
+                return .Some(std.json.encode(mesh))
+            }
+            let quads = subdivide(a.parents, a.starts) catch {
+                Error { message } => return character_failure(message)
+            }
+            .Some(std.json.encode(quads))
+        }
+        "neck" => {
+            let a = std.json.decode<NeckInput>(text) ?? return .None
+            let card = neck_portrait(a.card, a.mesh, a.count) catch {
+                Error { message } => return character_failure(message)
+            }
+            .Some(std.json.encode(card.fit.gains))
+        }
+        "routing" => {
+            let a = std.json.decode<RoutingInput>(text) ?? return .None
+            let json = route_json(move a) catch {
+                Error { message } => return character_failure(message)
+            }
+            .Some(json)
+        }
+        _ => .None
+    }
+}

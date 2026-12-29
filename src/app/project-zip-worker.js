@@ -1,6 +1,6 @@
-import {zipSync} from 'fflate'
+import {packProject} from '../platform/project-archive.js'
 
 self.onmessage=({data})=>{
-  const bytes=zipSync(data,{level:1})
+  const bytes=packProject(data)
   self.postMessage(bytes,[bytes.buffer])
 }

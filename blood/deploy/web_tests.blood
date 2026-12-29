@@ -1,0 +1,324 @@
+// Port of tests/platform/usage.test.mjs, release-assets.test.mjs and content.test.mjs web routing cases
+
+namespace humanoit.deploy
+
+const web_test_root: str = "/synthetic/output/web/"
+const web_test_now: i64 = 1797379199000
+const web_test_password: str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+const web_test_site: str = "https://humanoit.dev"
+
+priv fn web_test_server(download: Option<WebDownload>, previous: Map<str, str>) -> WebServer {
+    web_server(WebServerOptions {
+        root: web_test_root.clone(),
+        download: download.clone(),
+        usage: Option.None,
+        previous: previous.clone()
+    })
+}
+
+priv fn web_test_request(method: str, url: str) -> HttpRequest {
+    http_request(method, url)
+}
+
+priv fn web_test_header_list_has(headers: Vec<HttpHeader>, name: str, value: str) -> bool {
+    for h in headers {
+        if h.name == name && h.value == value { return true }
+    }
+    false
+}
+
+test "web server routes safely without analytics and delegates coffee" {
+    let server = web_test_server(Option.None, Map.new())
+    let disabled = web_server_handle(mut server, web_test_request("HEAD", "/activity"), web_test_now, "")
+    if disabled is .Respond(res) {
+        assert res.status == 404
+        assert res.header("Cache-Control") == .Some("no-store")
+    } else { assert false }
+    let usage_page_blocked = web_server_handle(mut server, web_test_request("GET", "/usage/"), web_test_now, "")
+    if usage_page_blocked is .Respond(res) {
+        assert res.status == 404
+        assert res.header("Cache-Control") == .Some("no-store")
+    } else { assert false }
+    let coffee = web_server_handle(mut server, web_test_request("GET", "/coffee/config"), web_test_now, "")
+    if coffee is .Coffee(req) {
+        assert req.url == "/coffee/config"
+    } else { assert false }
+    let donate = web_server_handle(mut server, web_test_request("GET", "/donate?x=1"), web_test_now, "")
+    if donate is .Coffee(req) {
+        assert req.url == "/donate?x=1"
+    } else { assert false }
+    let no_redirect = web_server_handle(mut server, web_test_request("GET", "/usage"), web_test_now, "")
+    if no_redirect is .Static(call) {
+        assert call.key == "usage"
+        assert call.file == "/synthetic/output/web/usage"
+    } else { assert false }
+}
+
+test "web server routes static files, methods, paths and retained assets" {
+    let previous: Map<str, str> = Map.new()
+    let retained_path = "/synthetic/volume/assets/headfit-12345678.js"
+    previous.insert("assets/headfit-12345678.js", retained_path.clone())
+    let server = web_test_server(Option.None, previous)
+    let root_index = web_server_handle(mut server, web_test_request("GET", "/"), web_test_now, "")
+    if root_index is .Static(call) {
+        assert call.key == "index.html"
+        assert call.file == "/synthetic/output/web/index.html"
+        assert !call.retained && call.method == "GET"
+    } else { assert false }
+    let editor = web_server_handle(mut server, web_test_request("HEAD", "/editor?x=1"), web_test_now, "")
+    if editor is .Static(call) {
+        assert call.key == "editor.html"
+        assert call.file == "/synthetic/output/web/editor.html"
+        assert call.method == "HEAD"
+    } else { assert false }
+    let asset = web_server_handle(mut server, web_test_request("GET", "/assets/app-12345678.js"), web_test_now, "")
+    if asset is .Static(call) {
+        assert call.key == "assets/app-12345678.js"
+        assert call.file == "/synthetic/output/web/assets/app-12345678.js"
+        let info = WebStaticMeta { real_path: call.file.clone(), is_file: true, size: 17 }
+        if web_static_asset(call, .Some(call.file.clone()), .Some(info)) is .Some(static_asset) {
+            assert static_asset.head_only == false
+            assert web_test_header_list_has(static_asset.headers, "Content-Type", "text/javascript")
+            assert web_test_header_list_has(static_asset.headers, "Content-Length", "17")
+            assert web_test_header_list_has(static_asset.headers, "Cache-Control", "public, max-age=31536000, immutable")
+            assert web_test_header_list_has(static_asset.headers, "Content-Security-Policy", WEB_STATIC_CSP)
+        } else { assert false }
+    } else { assert false }
+    let retained = web_server_handle(mut server, web_test_request("GET", "/assets/headfit-12345678.js"), web_test_now, "")
+    if retained is .Static(call) {
+        assert call.retained && call.file == retained_path
+        let old_meta = WebStaticMeta { real_path: retained_path.clone(), is_file: true, size: 17 }
+        if web_static_asset(call, .Some(retained_path.clone()), .Some(old_meta)) is .Some(asset_ok) {
+            assert web_test_header_list_has(asset_ok.headers, "Cache-Control", "public, max-age=31536000, immutable")
+        } else { assert false }
+    } else { assert false }
+    let method_denied = web_server_handle(mut server, web_test_request("POST", "/assets/app-12345678.js"), web_test_now, "")
+    if method_denied is .Respond(res) {
+        assert res.status == 405 && res.header("Allow") == .Some("GET, HEAD")
+    } else { assert false }
+    let hidden = web_server_handle(mut server, web_test_request("GET", "/.env"), web_test_now, "")
+    if hidden is .Respond(res) { assert res.status == 404 } else { assert false }
+    let malformed = web_server_handle(mut server, web_test_request("GET", "/a%zz"), web_test_now, "")
+    if malformed is .Respond(res) { assert res.status == 404 } else { assert false }
+    assert web_extname(".foo") == ""
+    assert web_extname("a.") == "."
+    assert web_extname("dir/a.css") == ".css"
+    assert web_content_type("x.js") == "text/javascript"
+    assert web_content_type("x.zip") == "application/zip"
+    assert web_content_type("x.html") == "text/html; charset=utf-8"
+    assert web_content_type("x.css") == "text/css"
+    assert web_content_type("x.wasm") == "application/wasm"
+    assert web_content_type("x.json") == "application/json"
+    assert web_content_type("x.txt") == "text/plain; charset=utf-8"
+    assert web_content_type("x.png") == "image/png"
+    assert web_content_type("x.webp") == "image/webp"
+    assert web_content_type("x.jpg") == "image/jpeg"
+    assert web_content_type("x.woff") == "font/woff"
+    assert web_content_type("x.woff2") == "font/woff2"
+    assert web_content_type("x.svg") == "image/svg+xml"
+    assert web_content_type("x.unknown") == "application/octet-stream"
+}
+
+test "web server mounts usage routes, preserves session state and reports startup errors" {
+    let config = UsageRoutesConfig { file: "counts.sqlite", password: web_test_password, now_ms: web_test_now }
+    let server = web_server(WebServerOptions {
+        root: web_test_root.clone(),
+        download: Option.None,
+        usage: .Some(config),
+        previous: Map.new()
+    })
+    assert server.startup_error.is_none()
+    let redirect = web_server_handle(mut server, web_test_request("POST", "/usage"), web_test_now, "")
+    if redirect is .Respond(res) {
+        assert res.status == 307 && res.header("Location") == .Some("/usage/")
+    } else { assert false }
+    let guest = web_server_handle(mut server, web_test_request("GET", "/usage/"), web_test_now, "")
+    if guest is .Respond(res) {
+        assert res.status == 200
+        assert res.body.contains("Dashboard password")
+        assert !res.body.contains("Active today")
+    } else { assert false }
+    let activity = http_request("POST", "/activity")
+    activity.set_header("Origin", web_test_site)
+    activity.set_header("Content-Type", "application/json")
+    activity.body = std.bytes.of_str("{\"id\":\"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa\",\"event\":\"active\"}")
+    let recorded = web_server_handle(mut server, activity, web_test_now, "")
+    if recorded is .Respond(res) { assert res.status == 204 } else { assert false }
+    let login = http_request("POST", "/usage/login")
+    login.set_header("Origin", web_test_site)
+    login.set_header("Content-Type", "application/x-www-form-urlencoded")
+    let form = "password="
+    form.push(web_test_password)
+    login.body = std.bytes.of_str(form)
+    let cookie = ""
+    let signed_in = web_server_handle(mut server, login, web_test_now, "web-session-token")
+    if signed_in is .Respond(res) {
+        assert res.status == 303
+        cookie = (res.header("Set-Cookie") ?? "").split(";")[0].clone()
+    } else { assert false }
+    let read = web_test_request("GET", "/usage/report.json")
+    read.set_header("Cookie", cookie)
+    let report = web_server_handle(mut server, read, web_test_now, "")
+    if report is .Respond(res) {
+        assert res.status == 200
+        assert res.body.contains("\"active\":1")
+        assert res.body.contains("\"visitors\":1")
+    } else { assert false }
+    let bad_config = UsageRoutesConfig { file: "counts.sqlite", password: "short", now_ms: web_test_now }
+    let broken = web_server(WebServerOptions {
+        root: web_test_root.clone(),
+        download: Option.None,
+        usage: .Some(bad_config),
+        previous: Map.new()
+    })
+    assert broken.startup_error == .Some("Expected a random 32-byte hex usage password.")
+    let missing = web_server_handle(mut broken, web_test_request("GET", "/usage/"), web_test_now, "")
+    if missing is .Respond(res) {
+        assert res.status == 404 && res.header("Cache-Control") == .Some("no-store")
+    } else { assert false }
+}
+
+test "web server delegates motion, character, library and download boundaries" {
+    let download = WebDownload {
+        key: .Some("companion/release.zip"),
+        has_motion: true,
+        has_character: true,
+        has_library: true
+    }
+    let server = web_test_server(.Some(download), Map.new())
+    let redirect = web_server_handle(mut server, web_test_request("GET", "/companion/release.zip?key=other"), web_test_now, "")
+    if redirect is .DownloadLocation(call) {
+        assert call.method == "GET"
+    } else { assert false }
+    let redirect_head = web_server_handle(mut server, web_test_request("HEAD", "/companion/release.zip"), web_test_now, "")
+    if redirect_head is .DownloadLocation(call) {
+        assert call.method == "HEAD"
+    } else { assert false }
+    let post = web_server_handle(mut server, web_test_request("POST", "/companion/release.zip"), web_test_now, "")
+    if post is .Respond(res) {
+        assert res.status == 405 && res.header("Allow") == .Some("GET, HEAD")
+    } else { assert false }
+    let motion = web_server_handle(mut server, web_test_request("GET", "/motion-prompt/foo?x=1"), web_test_now, "")
+    if motion is .Motion(forwarded) {
+        assert forwarded.url == "/foo?x=1"
+    } else { assert false }
+    let character = web_server_handle(mut server, web_test_request("GET", "/character/manifest.json"), web_test_now, "")
+    if character is .Character(req) {
+        assert req.method == "GET"
+    } else { assert false }
+    let library = web_server_handle(mut server, web_test_request("GET", "/library/abc"), web_test_now, "")
+    if library is .Library(call) {
+        assert call.key == "library/abc" && call.method == "GET"
+    } else { assert false }
+    let plain = web_test_server(Option.None, Map.new())
+    let no_character = web_server_handle(mut plain, web_test_request("GET", "/character/manifest.json"), web_test_now, "")
+    if no_character is .Respond(res) { assert res.status == 404 } else { assert false }
+    let no_library = web_server_handle(mut plain, web_test_request("GET", "/library/abc"), web_test_now, "")
+    if no_library is .Respond(res) { assert res.status == 404 } else { assert false }
+    let fallthrough_motion = web_server_handle(mut plain, web_test_request("GET", "/motion-prompt/foo"), web_test_now, "")
+    if fallthrough_motion is .Static(call) {
+        assert call.key == "motion-prompt/foo"
+    } else { assert false }
+    let signed = web_download_location_response(.Some("https://signed.example/object?X=1"))
+    assert signed.status == 307
+    assert signed.header("Location") == .Some("https://signed.example/object?X=1")
+    assert signed.header("Cache-Control") == .Some("private, no-store")
+    assert signed.header("Referrer-Policy") == .Some("no-referrer")
+    let failed = web_download_location_response(.None)
+    assert failed.status == 503 && failed.header("Cache-Control") == .Some("no-store")
+    let missing = web_library_outcome(.None, .None, "GET")
+    if missing is .Missing { } else { assert false }
+    let bytes = Vec.filled<u8>(4, 65)
+    let item = WebLibraryItem { bytes: 4 }
+    let upstream = WebUpstream { status: 200, content_length: .Some("4"), body: bytes.clone() }
+    let ok = web_library_outcome(.Some(item), .Some(upstream.clone()), "GET")
+    if ok is .Streaming(stream) {
+        assert stream.body.len() == 4
+        assert web_test_header_list_has(stream.headers, "Content-Type", "application/octet-stream")
+        assert web_test_header_list_has(stream.headers, "Content-Length", "4")
+        assert web_test_header_list_has(stream.headers, "Cache-Control", "public, max-age=31536000, immutable")
+        assert web_test_header_list_has(stream.headers, "X-Content-Type-Options", "nosniff")
+    } else { assert false }
+    let head = web_library_outcome(.Some(item), .Some(upstream.clone()), "HEAD")
+    if head is .Streaming(stream) {
+        assert stream.body.len() == 0
+    } else { assert false }
+    let rejected = web_library_outcome(.Some(item), .None, "GET")
+    if rejected is .BadGateway { cancel } { assert !cancel } else { assert false }
+    let wrong_length = WebUpstream { status: 200, content_length: .Some("3"), body: bytes.clone() }
+    let truncated = web_library_outcome(.Some(item), .Some(wrong_length), "GET")
+    if truncated is .BadGateway { cancel } { assert cancel } else { assert false }
+    let bad_status = WebUpstream { status: 500, content_length: .Some("4"), body: bytes.clone() }
+    let upstream_failed = web_library_outcome(.Some(item), .Some(bad_status), "GET")
+    if upstream_failed is .BadGateway { cancel } { assert cancel } else { assert false }
+}
+
+test "hosted usage planning drops privileges and web listen configuration parses env" {
+    let none = hosted_usage(HostedUsageEnv {
+        password: Option.None, volume_mount_path: "/data", is_root: true, service_id: .Some("svc")
+    }, true, "")
+    assert none.usage.is_none() && none.drop_privileges && none.messages.len() == 0
+    let wrong_mount = hosted_usage(HostedUsageEnv {
+        password: .Some(web_test_password.clone()), volume_mount_path: "/tmp", is_root: false, service_id: Option.None
+    }, true, "")
+    assert wrong_mount.usage.is_none() && wrong_mount.messages.len() == 1
+    assert wrong_mount.messages[0] == "Usage disabled: mount the persistent volume at /data."
+    let failed = hosted_usage(HostedUsageEnv {
+        password: .Some(web_test_password.clone()), volume_mount_path: "/data", is_root: false, service_id: Option.None
+    }, false, "EACCES")
+    assert failed.usage.is_none() && failed.messages[0] == "Usage directory unavailable EACCES"
+    let ready = hosted_usage(HostedUsageEnv {
+        password: .Some(web_test_password.clone()), volume_mount_path: "/data", is_root: false, service_id: Option.None
+    }, true, "")
+    if ready.usage is .Some(cfg) {
+        assert cfg.file == "/data/usage/counts.sqlite" && cfg.password == web_test_password
+        assert ready.mkdir_dir == .Some("/data/usage") && ready.mkdir_mode == 448
+        assert ready.chown_uid.is_none() && !ready.drop_privileges
+    } else { assert false }
+    let root_ready = hosted_usage(HostedUsageEnv {
+        password: .Some(web_test_password.clone()), volume_mount_path: "/data", is_root: true, service_id: Option.None
+    }, true, "")
+    assert root_ready.chown_uid == .Some(1000) && root_ready.drop_privileges
+    assert root_ready.drop_gid == 1000 && root_ready.drop_uid == 1000
+    assert web_listen_config(Option.None, Option.None, Option.None).host == "127.0.0.1"
+    assert web_listen_config(Option.None, Option.None, Option.None).port == .Some(5850)
+    assert web_listen_config(.Some(""), .Some("0"), .Some("1")).port == .Some(0)
+    assert web_listen_config(.Some("0.0.0.0"), .Some("8080"), .Some("0")).host == "0.0.0.0"
+    assert web_listen_config(Option.None, .Some("8080"), Option.None).port == .Some(8080)
+    assert web_listen_config(Option.None, .Some("bad"), Option.None).port.is_none()
+    assert web_listen_config(Option.None, .Some("70000"), Option.None).port.is_none()
+    assert web_listen_config(Option.None, Option.None, .Some("1")).hosted_downloads
+}
+
+test "web pathname decoding and static verification edge cases match browser behavior" {
+    assert web_pathname("/a/../b?x=1") == .Some("/b")
+    assert web_pathname("/a%2Fb") == .Some("/a/b")
+    assert web_pathname("//evil.com/x") == .Some("/x")
+    assert web_pathname("http://foo/bar?x") == .Some("/bar")
+    assert web_pathname("/a%zz").is_none()
+    let call = WebStaticCall {
+        method: "GET",
+        key: "assets/app-12345678.js",
+        root: web_test_root.clone(),
+        file: "/synthetic/output/web/assets/app-12345678.js",
+        retained: false
+    }
+    let meta = WebStaticMeta { real_path: call.file.clone(), is_file: true, size: 3 }
+    assert web_static_asset(call, Option.None, .Some(meta.clone())).is_none()
+    assert web_static_asset(call, .Some("/wrong"), .Some(meta.clone())).is_none()
+    let directory_meta = WebStaticMeta { real_path: call.file.clone(), is_file: false, size: 0 }
+    assert web_static_asset(call, .Some(call.file.clone()), .Some(directory_meta)).is_none()
+    assert web_static_asset(call, .Some("/synthetic/output/web/assets/app-12345678.js"), Option.None).is_none()
+    let head_call = WebStaticCall {
+        method: "HEAD",
+        key: "index.html",
+        root: web_test_root.clone(),
+        file: "/synthetic/output/web/index.html",
+        retained: false
+    }
+    let head_meta = WebStaticMeta { real_path: head_call.file.clone(), is_file: true, size: 2 }
+    if web_static_asset(head_call, .Some(head_call.file.clone()), .Some(head_meta)) is .Some(asset) {
+        assert asset.head_only
+        assert web_test_header_list_has(asset.headers, "Cache-Control", "no-cache")
+    } else { assert false }
+}

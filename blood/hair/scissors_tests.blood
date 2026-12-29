@@ -1,0 +1,364 @@
+// Port of src/hair-studio/scissors.js tests
+namespace humanoit.hair
+
+priv fn sc_line(x: f64, depth: f64) -> Vec<f32> {
+    let out = Vec.filled<f32>(knots * 3, 0.0)
+    for i in 0..knots * 3 {
+        let value: f64 = if i % 3 == 0 {
+            x
+        } else if i % 3 == 1 {
+            (i / 3).to_f64() * 2.0
+        } else {
+            depth
+        }
+        out[i] = value.to_f32()
+    }
+    out
+}
+
+priv fn sc_plain_base() -> TrimBase {
+    TrimBase { has_fibers: false, links_len: 0, cascade: false, src_len: knots * 3 }
+}
+
+priv fn sc_d1(x: f64, y: f64) -> f64 {
+    if x < 60.0 { 1.14 } else { 1.0 }
+}
+
+priv fn sc_d2(x: f64, y: f64) -> f64 {
+    1.04
+}
+
+priv fn sc_d3(x: f64, y: f64) -> f64 {
+    1.2 + 0.002 * x + 0.001 * y
+}
+
+priv fn sc_d4(x: f64, y: f64) -> f64 {
+    1.0
+}
+
+priv fn sc_projection(points: Vec<f32>, count: u64, tiles: Option<TileGrid>, perspective: bool) -> ScissorProjection {
+    ScissorProjection {
+        points: points.clone(),
+        perspective,
+        fibers: CrossingFibers { ids: Vec.filled<u16>(count, 0), times: .None },
+        base: sc_plain_base(),
+        zones: [1u8].to_vec(),
+        w: 100.0,
+        h: 100.0,
+        tiles: tiles.clone(),
+        depth_pixels: Vec.new(),
+        depth_width: 0,
+        depth_height: 0,
+        depth_inverse: Vec.new()
+    }
+}
+
+priv fn sc_concat(lines: Vec<Vec<f32>>) -> Vec<f32> {
+    let out = Vec.new<f32>()
+    for line in lines {
+        for value in line {
+            out.push(value)
+        }
+    }
+    out
+}
+
+test "only visible crossed fibers are cut and zones and filters apply" {
+    let points = sc_concat([sc_line(11.0, 1.0), sc_line(11.0, 1.1), sc_line(55.0, 1.12),
+        sc_line(66.0, 1.16), sc_line(-2.0, 1.0)].to_vec())
+    let proj = sc_projection(points, 5, .None, false)
+    let hits = crossings(proj, Vec2 { x: 0.0, y: 15.0 }, Vec2 { x: 100.0, y: 15.0 }, 0, 0.03, .None, sc_d1)
+    assert hits.len() == 2
+    let keys = hits.keys()
+    assert keys[0] == 0 && keys[1] == 2
+    let h0 = hits.get(0) ?? FiberHit { key: 0, t: 0.0, u: 0.0 }
+    let h2 = hits.get(2) ?? FiberHit { key: 0, t: 0.0, u: 0.0 }
+    assert (h0.t - 7.5).abs() < 1e-12 && (h0.u - 0.11).abs() < 1e-12
+    assert (h2.t - 7.5).abs() < 1e-12 && (h2.u - 0.55).abs() < 1e-12
+    let zone2 = crossings(proj, Vec2 { x: 0.0, y: 15.0 }, Vec2 { x: 100.0, y: 15.0 }, 2, 0.03, .None, sc_d1)
+    assert zone2.len() == 0
+    let y0 = crossings(proj, Vec2 { x: 0.0, y: 0.0 }, Vec2 { x: 100.0, y: 0.0 }, 0, 0.03, .None, sc_d1)
+    assert y0.len() == 0
+    let y46 = crossings(proj, Vec2 { x: 0.0, y: 46.0 }, Vec2 { x: 100.0, y: 46.0 }, 0, 0.03, .None, sc_d1)
+    assert y46.len() == 0
+    let zero = crossings(proj, Vec2 { x: 11.0, y: 3.0 }, Vec2 { x: 11.0, y: 3.0 }, 0, 0.03, .None, sc_d1)
+    assert zero.len() == 0
+    let reverse = crossings(proj, Vec2 { x: 100.0, y: 15.0 }, Vec2 { x: 0.0, y: 15.0 }, 0, 0.03, .None, sc_d1)
+    let rev_keys = reverse.keys()
+    assert rev_keys[0] == 0 && rev_keys[1] == 2
+    let filtered_pts = sc_concat([sc_line(11.0, 1.0), sc_line(11.0, 1.1), sc_line(55.0, 1.12),
+        sc_line(66.0, 1.16), sc_line(-2.0, 1.0)].to_vec())
+    let filtered_proj = sc_projection(filtered_pts, 5, .None, false)
+    filtered_proj.fibers.ids = [0u16, 1, 2, 3, 4].to_vec()
+    filtered_proj.zones = Vec.filled<u8>(5, 1)
+    let filter: [u8] = [1, 0, 0, 0, 0]
+    let only0 = crossings(filtered_proj, Vec2 { x: 0.0, y: 15.0 }, Vec2 { x: 100.0, y: 15.0 }, 0, 0.03, .Some(filter.to_vec()), sc_d1)
+    assert only0.len() == 1 && only0.keys()[0] == 0
+    let filter2: [u8] = [0, 0, 1, 0, 0]
+    let only2 = crossings(filtered_proj, Vec2 { x: 0.0, y: 15.0 }, Vec2 { x: 100.0, y: 15.0 }, 0, 0.03, .Some(filter2.to_vec()), sc_d1)
+    assert only2.len() == 1 && only2.keys()[0] == 2
+}
+
+test "perspective uses actual 3D intersection and nearest crossing to root" {
+    let points = sc_line(20.0, 1.0)
+    let proj = sc_projection(points, 1, .None, true)
+    proj.points[5] = 2.0
+    proj.points[6] = 34.0
+    proj.points[7] = 0.0
+    let hits = crossings(proj, Vec2 { x: 0.0, y: 1.0 }, Vec2 { x: 100.0, y: 1.0 }, 0, 0.03, .None,
+        { (_x: f64, _y: f64) -> f64 => std.f64.INFINITY })
+    assert hits.len() == 1
+    let hit = hits.get(0) ?? FiberHit { key: 0, t: 0.0, u: 0.0 }
+    assert (hit.t - 1.0 / 3.0).abs() < 1e-12
+    assert (hit.u - 0.2).abs() < 1e-12
+}
+
+test "blade depth reaches deeper layers without bypassing the body" {
+    let points = sc_concat([sc_line(40.0, 1.0), sc_line(40.0, 1.02), sc_line(40.0, 1.05)].to_vec())
+    let proj = sc_projection(points, 3, .None, false)
+    let near = crossings(proj, Vec2 { x: 0.0, y: 13.0 }, Vec2 { x: 100.0, y: 13.0 }, 0, 0.005, .None, sc_d2)
+    let near_keys = near.keys()
+    assert near.len() == 1 && near_keys[0] == 0
+    let deep = crossings(proj, Vec2 { x: 0.0, y: 13.0 }, Vec2 { x: 100.0, y: 13.0 }, 0, 0.08, .None, sc_d2)
+    let deep_keys = deep.keys()
+    assert deep.len() == 2 && deep_keys[0] == 0 && deep_keys[1] == 1
+    let deeper = crossings(proj, Vec2 { x: 0.0, y: 13.0 }, Vec2 { x: 100.0, y: 13.0 }, 0, 0.09, .None, sc_d2)
+    assert deeper.len() == 2
+}
+
+test "fiber key mirrors imported and cascade mappings" {
+    let plain = sc_plain_base()
+    assert fiber_key(plain, 50, 7) == 7
+    let imported = TrimBase { has_fibers: true, links_len: 20000, cascade: false, src_len: 0 }
+    assert fiber_key(imported, 10000, 132) == fiber_key(imported, 20000, 264)
+    assert fiber_key(imported, 10000, 132) == 264
+    let cascade = TrimBase { has_fibers: false, links_len: 0, cascade: true, src_len: 480 * knots * 3 }
+    for count in [1000u64, 8000, 20000] {
+        let keys = Set.new<u64>()
+        for i in 0..count {
+            keys.insert(fiber_key(cascade, count, i))
+        }
+        assert keys.len() == count
+        let idx = (123.0 * count.to_f64() / 480.0).ceil().to_u64()
+        assert fiber_key(cascade, count, idx) == 123
+    }
+}
+
+test "screen tile index matches full scans and falls back on wide queries" {
+    let count: u64 = 24
+    let points = Vec.filled<f32>(count * knots * 3, 0.0)
+    for i in 0..count {
+        for j in 0..knots {
+            let p = (i * knots + j) * 3
+            let t = j.to_f64()
+            let fi = i.to_f64()
+            points[p] = (10.0 + (i % 7).to_f64() * 9.0 + t * 0.7 + std.f64.sin(fi * 1.3 + t) * 3.0).to_f32()
+            points[p + 1] = (5.0 + (i % 5).to_f64() * 12.0 + t * 1.1 + std.f64.cos(fi * 0.7 + t * 0.3) * 2.0).to_f32()
+            points[p + 2] = (1.0 + 0.02 * t + 0.01 * fi).to_f32()
+        }
+    }
+    let full = sc_projection(points, count, .None, false)
+    let tiles = segment_tiles(points.view_of(), 120.0, 90.0, false, 32.0)
+    let indexed = sc_projection(points, count, .Some(tiles), false)
+    let strokes = [
+        (Vec2 { x: 5.0, y: 10.0 }, Vec2 { x: 60.0, y: 40.0 }),
+        (Vec2 { x: 110.0, y: 80.0 }, Vec2 { x: 20.0, y: 10.0 }),
+        (Vec2 { x: 40.0, y: 50.0 }, Vec2 { x: 80.0, y: 70.0 }),
+        (Vec2 { x: 0.0, y: 45.0 }, Vec2 { x: 120.0, y: 45.0 })
+    ]
+    for stroke in strokes {
+        for zone in [0u8, 2] {
+            let a = crossings(full, stroke.0, stroke.1, zone, 0.05, .None, sc_d3)
+            let b = crossings(indexed, stroke.0, stroke.1, zone, 0.05, .None, sc_d3)
+            assert a.len() == b.len()
+            for idx in 0..a.len() {
+                assert a.entries[idx].key == b.entries[idx].key
+                assert a.entries[idx].t == b.entries[idx].t
+                assert a.entries[idx].u == b.entries[idx].u
+            }
+        }
+    }
+    let indexed_tiles = segment_tiles(points.view_of(), 120.0, 90.0, false, 32.0)
+    assert indexed_tiles.segments(0.0, 0.0, 120.0, 90.0).is_none()
+    assert indexed_tiles.segments(std.f64.NAN, 0.0, 10.0, 10.0).is_none()
+    assert indexed_tiles.segments(10.0, 10.0, 5.0, 20.0).is_none()
+    let narrow = indexed_tiles.segments(10.0, 10.0, 60.0, 50.0) ?? Vec.new<u32>()
+    assert narrow.len() > 0
+    for idx in 0..narrow.len() {
+        assert narrow[idx] % knots.to_u32() != 0
+        if idx > 0 {
+            assert narrow[idx - 1] < narrow[idx]
+        }
+    }
+    let fibers = indexed_tiles.fibers(10.0, 10.0, 60.0, 50.0) ?? Vec.new<u32>()
+    assert fibers.len() > 0
+    for idx in 1..fibers.len() {
+        assert fibers[idx - 1] < fibers[idx]
+    }
+}
+
+test "perspective tile scenes with nonfinite segments match full scans" {
+    let count: u64 = 12
+    let points = Vec.filled<f32>(count * knots * 3, 0.0)
+    for i in 0..count {
+        for j in 0..knots {
+            let p = (i * knots + j) * 3
+            let t = j.to_f64()
+            points[p] = (15.0 + (i % 4).to_f64() * 20.0 + t * 1.2).to_f32()
+            points[p + 1] = (10.0 + t * 2.0 + i.to_f64()).to_f32()
+            points[p + 2] = (1.0 + 0.03 * t).to_f32()
+        }
+    }
+    points[(5 * knots + 7) * 3 + 2] = -1.0
+    points[(3 * knots + 2) * 3 + 1] = std.f32.INFINITY
+    let full = sc_projection(points, count, .None, true)
+    let tiles = segment_tiles(points.view_of(), 120.0, 90.0, true, 24.0)
+    let indexed = sc_projection(points, count, .Some(tiles), true)
+    let a = crossings(full, Vec2 { x: 5.0, y: 15.0 }, Vec2 { x: 110.0, y: 60.0 }, 0, 0.08, .None, sc_d4)
+    let b = crossings(indexed, Vec2 { x: 5.0, y: 15.0 }, Vec2 { x: 110.0, y: 60.0 }, 0, 0.08, .None, sc_d4)
+    assert a.len() == b.len()
+    for idx in 0..a.len() {
+        assert a.entries[idx].key == b.entries[idx].key
+        assert a.entries[idx].t == b.entries[idx].t
+    }
+}
+
+test "scene depth decodes bytes and flips rows" {
+    let pixels: [u8] = [128, 0, 0, 0, 255, 255, 255, 255, 64, 0, 0, 0, 0, 0, 0, 0]
+    let identity: [f64] = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]
+    assert scene_depth_at(pixels, 2, 2, 2.0, 2.0, identity, 0.0, 1.0) == 0.0
+    assert scene_depth_at(pixels, 2, 2, 2.0, 2.0, identity, 1.0, 1.0) == std.f64.INFINITY
+    assert scene_depth_at(pixels, 2, 2, 2.0, 2.0, identity, 0.0, 0.0) == 0.5
+    assert scene_depth_at(pixels, 2, 2, 2.0, 2.0, identity, 1.0, 0.0) == 1.0
+    assert scene_depth_at(pixels, 2, 2, 2.0, 2.0, identity, -0.1, 0.0) == std.f64.NEG_INFINITY
+    assert scene_depth_at(pixels, 2, 2, 2.0, 2.0, identity, 2.0, 0.0) == std.f64.NEG_INFINITY
+    let inverse: [f64] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 2.0, -1.0, 0.0, 0.0, -4.0, 1.0]
+    assert (scene_depth_at(pixels, 2, 2, 2.0, 2.0, inverse, 0.0, 0.0) - 10.0 / 3.0).abs() < 1e-12
+}
+
+test "project scene applies local projection and boundary modifier" {
+    let out = Vec.filled<f32>(knots * 3, 0.0)
+    for j in 0..knots {
+        out[j * 3] = j.to_f32()
+        out[j * 3 + 1] = (j * 2).to_f32()
+        out[j * 3 + 2] = 1.0
+    }
+    let identity = Vec.filled<f64>(16, 0.0)
+    identity[0] = 1.0
+    identity[5] = 1.0
+    identity[10] = 1.0
+    identity[15] = 1.0
+    let boundary = ProjectBoundary {
+        out,
+        ids: [0u16].to_vec(),
+        times: .None,
+        base: sc_plain_base(),
+        zones: [1u8].to_vec(),
+        local: identity.clone(),
+        projection: identity.clone(),
+        perspective: false,
+        w: 100.0,
+        h: 200.0,
+        depth_pixels: Vec.new(),
+        depth_width: 0,
+        depth_height: 0,
+        depth_inverse: Vec.new()
+    }
+    let proj = project(move boundary, false, { (mut _a: [f32], _i: u64, _j: u64) -> () => () })
+    assert proj.points.len() == knots * 3
+    assert (proj.points[0].to_f64() - 50.0).abs() < 1e-4
+    assert (proj.points[1].to_f64() - 100.0).abs() < 1e-4
+    assert (proj.points[2].to_f64() + 1.0).abs() < 1e-6
+    assert (proj.points[3].to_f64() - 100.0).abs() < 1e-4
+    assert (proj.points[4].to_f64() + 100.0).abs() < 1e-4
+    assert proj.tiles.is_some()
+    let out2 = Vec.filled<f32>(knots * 3, 0.0)
+    for j in 0..knots {
+        out2[j * 3] = j.to_f32()
+        out2[j * 3 + 1] = (j * 2).to_f32()
+        out2[j * 3 + 2] = 1.0
+    }
+    let boundary2 = ProjectBoundary {
+        out: out2,
+        ids: [0u16].to_vec(),
+        times: .None,
+        base: sc_plain_base(),
+        zones: [1u8].to_vec(),
+        local: identity.clone(),
+        projection: identity.clone(),
+        perspective: false,
+        w: 100.0,
+        h: 200.0,
+        depth_pixels: Vec.new(),
+        depth_width: 0,
+        depth_height: 0,
+        depth_inverse: Vec.new()
+    }
+    let moved = project(move boundary2, true, { (mut a: [f32], i: u64, _j: u64) -> () => a[i] = a[i] + 1.0 })
+    assert (moved.points[0].to_f64() - 50.0).abs() < 1e-4
+    assert (moved.points[3].to_f64() - 150.0).abs() < 1e-4
+    let out3 = Vec.filled<f32>(knots * 3, 0.0)
+    out3[3] = 1.0
+    let perspective = Vec.filled<f64>(16, 0.0)
+    perspective[0] = 1.0
+    perspective[5] = 1.0
+    perspective[10] = 1.0
+    perspective[15] = 2.0
+    let boundary3 = ProjectBoundary {
+        out: out3,
+        ids: [0u16].to_vec(),
+        times: .None,
+        base: sc_plain_base(),
+        zones: [1u8].to_vec(),
+        local: identity,
+        projection: perspective,
+        perspective: true,
+        w: 100.0,
+        h: 200.0,
+        depth_pixels: Vec.new(),
+        depth_width: 0,
+        depth_height: 0,
+        depth_inverse: Vec.new()
+    }
+    let divided = project(move boundary3, false, { (mut _a: [f32], _i: u64, _j: u64) -> () => () })
+    assert (divided.points[3].to_f64() - 75.0).abs() < 1e-4
+}
+
+test "scissors pointer gate, labels and cut list follow the UI rules" {
+    let ui = ScissorsUi { zone: 1, cut_depth: 30.0, guide_filter: .None }
+    let guards = ScissorsGuards { root_visible: true, mesh_visible: true, preview_or_playback: false }
+    let ok = ScissorsPointer { button: 0, alt_key: false, drag_active: false }
+    assert scissors_start(ok, guards, ui) is .Start
+    let right = ScissorsPointer { button: 2, alt_key: false, drag_active: false }
+    assert scissors_start(right, guards, ui) is .Ignore
+    let alt = ScissorsPointer { button: 0, alt_key: true, drag_active: false }
+    assert scissors_start(alt, guards, ui) is .Ignore
+    let drag = ScissorsPointer { button: 0, alt_key: false, drag_active: true }
+    assert scissors_start(drag, guards, ui) is .Ignore
+    let hidden_root = ScissorsGuards { root_visible: false, mesh_visible: true, preview_or_playback: false }
+    assert scissors_start(ok, hidden_root, ui) is .Ignore
+    let hidden_mesh = ScissorsGuards { root_visible: true, mesh_visible: false, preview_or_playback: false }
+    assert scissors_start(ok, hidden_mesh, ui) is .Ignore
+    let empty_ui = ScissorsUi { zone: 1, cut_depth: 30.0, guide_filter: .Some(Vec.new()) }
+    let playing = ScissorsGuards { root_visible: true, mesh_visible: true, preview_or_playback: true }
+    assert scissors_start(ok, guards, empty_ui) is .Ignore
+    assert scissors_start(ok, playing, ui) is .Pause
+    assert scissors_pause_message == "Pause playback before cutting hair."
+    assert hit_label(1) == "1 strand"
+    assert hit_label(3) == "3 strands"
+    assert trimmed_message(1) == "Trimmed 1 strand."
+    assert trimmed_message(4) == "Trimmed 4 strands."
+    assert no_hits_message(true) == "No visible strands under the brush."
+    assert no_hits_message(false) == "No visible strands crossed the line."
+    let hits = FiberHits { entries: [
+        FiberHit { key: 7, t: 2.5, u: 0.1 },
+        FiberHit { key: 9, t: 4.0, u: 0.2 }
+    ].to_vec() }
+    let cuts = cut_list(hits)
+    assert cuts.len() == 2
+    assert cuts[0].key == 7 && cuts[0].t == 2.5
+    assert cuts[1].key == 9 && cuts[1].t == 4.0
+    assert scissors_should_cancel(1, 2, 1, 2) == false
+    assert scissors_should_cancel(1, 2, 3, 2)
+    assert scissors_should_cancel(1, 2, 1, 5)
+}

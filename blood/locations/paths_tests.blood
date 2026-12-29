@@ -1,0 +1,173 @@
+// Port of tests/platform/humanoit-home.test.mjs
+namespace humanoit.locations
+
+priv fn cat(a: str, b: str) -> str {
+    let out = a.clone()
+    out.push(b)
+    out
+}
+
+priv fn no_exists(path: str) -> bool {
+    false
+}
+
+test "human paths default everything installed under home/Humanoit" {
+    let home = "/home/Humanoit home"
+    let p = humanoit_paths(EnvVars {}, home, .Darwin, "arm64", { path => no_exists(path) })?
+    let root = "/home/Humanoit home/Humanoit"
+    assert p.root == root
+    assert p.releases == cat(root, "/Companion")
+    assert p.connections == cat(root, "/PrivateAssets/Companion/connections.json")
+    assert p.projects == cat(root, "/Projects")
+    assert p.settings == "/home/Humanoit home/Library/Application Support/Humanoit"
+    assert p.safe_hair == cat(root, "/Runtimes/safe-hair/v1-arm64")
+    assert p.cloth == cat(root, "/Runtimes/cloth-bake")
+    assert p.epic == cat(root, "/PrivateAssets/Epic")
+    assert p.models == cat(root, "/PrivateAssets/Packages")
+    assert p.hair_jobs == cat(root, "/PrivateAssets/Companion/hair-jobs")
+    assert p.cloth_native == cat(root, "/Caches/cloth-native")
+    assert p.logs == cat(root, "/Logs")
+    let companion = companion_paths(home, EnvVars {}, .Darwin, "arm64", { path => no_exists(path) })?
+    assert companion.pack == cat(root, "/PrivateAssets/Companion/Imported")
+    assert companion.root == cat(root, "/PrivateAssets/Companion/Packages")
+    assert companion.source == .Some(cat(root, "/PrivateAssets/Epic"))
+}
+
+test "HUMANOIT_HOME moves every installed location and never falls back" {
+    let home = "/home/Humanoit home"
+    let custom = "/home/Humanoit home/Elsewhere"
+    let present = Set.new<str>()
+    present.insert("/home/Humanoit home/Library/Application Support/Humanoit/safe-hair")
+    present.insert("/home/Humanoit home/.local/share/ultrahuman/cloth-bake")
+    let env = EnvVars { humanoit_home: .Some(custom.clone()) }
+    let p = humanoit_paths(env, home, .Darwin, "arm64", { path => present.contains(path) })?
+    assert p.root == custom
+    assert p.releases == cat(custom, "/Companion")
+    assert p.safe_hair == cat(custom, "/Runtimes/safe-hair/v1-arm64")
+    assert p.cloth == cat(custom, "/Runtimes/cloth-bake")
+    assert p.hair_jobs == cat(custom, "/PrivateAssets/Companion/hair-jobs")
+    assert p.cloth_native == cat(custom, "/Caches/cloth-native")
+    assert p.logs == cat(custom, "/Logs")
+    let companion = companion_paths(home, env, .Darwin, "arm64", { path => no_exists(path) })?
+    assert companion.root == cat(custom, "/PrivateAssets/Companion/Packages")
+}
+
+test "projects and settings stay personal whatever HUMANOIT_HOME says" {
+    let home = "/home/Humanoit home"
+    let target = "/home/Humanoit home/Elsewhere"
+    let env = EnvVars { humanoit_home: .Some(target.clone()) }
+    let p = humanoit_paths(env, home, .Darwin, "arm64", { path => no_exists(path) })?
+    assert p.projects == cat(home, "/Humanoit/Projects")
+    assert p.settings == cat(home, "/Library/Application Support/Humanoit")
+    let env2 = EnvVars { humanoit_projects: .Some(target.clone()) }
+    let p2 = humanoit_paths(env2, home, .Linux, "x64", { path => no_exists(path) })?
+    assert p2.projects == target
+    assert p2.settings == cat(home, "/.config/humanoit")
+    let message = try {
+        let _ = humanoit_paths(EnvVars { humanoit_projects: .Some("Projects") }, home, .Linux, "x64", { path => no_exists(path) })?
+        ""
+    } catch { e => error_text(e) }
+    assert message == "HUMANOIT_PROJECTS requires an absolute path."
+}
+
+test "relative HUMANOIT_HOME is rejected and Windows absolute roots are strict" {
+    let home = "/home/Humanoit home"
+    for value in ["relative", "./Humanoit", "../Humanoit", "~/Humanoit"] {
+        let message = try {
+            let _ = humanoit_paths(EnvVars { humanoit_home: .Some(value.clone()) }, home, .Darwin, "arm64", { path => no_exists(path) })?
+            ""
+        } catch { e => error_text(e) }
+        assert message == "HUMANOIT_HOME requires an absolute path."
+    }
+    for value in ["Humanoit", "\\Humanoit", "C:Humanoit", "/Humanoit"] {
+        assert !absolute_root(value, .Win32)
+    }
+    for value in ["C:\\Humanoit", "d:/Humanoit", "\\\\server\\share\\Humanoit"] {
+        assert absolute_root(value, .Win32)
+    }
+    assert !absolute_root("relative", .Darwin)
+    assert absolute_root("/relative", .Darwin)
+    let message = try {
+        let _ = humanoit_paths(EnvVars { humanoit_home: .Some("\\Humanoit") }, "C:\\Users\\Test", .Win32, "x64", { path => no_exists(path) })?
+        ""
+    } catch { e => error_text(e) }
+    assert message == "HUMANOIT_HOME requires an absolute path."
+}
+
+test "explicit overrides keep their meaning" {
+    let home = "/home/Humanoit home"
+    let env = EnvVars {
+        humanoit_packages_root: .Some("/packs"),
+        humanoit_epic_root: .Some("/epic"),
+        forma_nedo_home: .Some("/nedo"),
+    }
+    let p = humanoit_paths(env.clone(), home, .Darwin, "arm64", { path => no_exists(path) })?
+    assert p.models == "/packs"
+    assert p.epic == "/epic"
+    assert p.cloth == "/nedo"
+    let companion = companion_paths(home, env.clone(), .Darwin, "arm64", { path => no_exists(path) })?
+    assert companion.pack == "/epic"
+    assert companion.root == "/packs"
+    assert companion.source == .None
+    let imported = EnvVars { humanoit_import_root: .Some("/import") }
+    let companion2 = companion_paths(home, imported, .Darwin, "arm64", { path => no_exists(path) })?
+    assert companion2.source == .Some("/import")
+}
+
+test "existing installations keep using older folders until the new one exists" {
+    let home = "/home/Humanoit home"
+    let root = cat(home, "/Humanoit")
+    let app_data = cat(home, "/Library/Application Support/Humanoit")
+    let present = Set.new<str>()
+    present.insert(cat(home, "/.local/share/ultrahuman/cloth-bake"))
+    present.insert(cat(home, "/.cache/forma/cloth"))
+    present.insert(cat(home, "/.forma/hair-jobs"))
+    present.insert(cat(home, "/Library/Logs/Humanoit"))
+    present.insert(cat(app_data, "/safe-hair"))
+    let old = humanoit_paths(EnvVars {}, home, .Darwin, "arm64", { path => present.contains(path) })?
+    assert old.cloth == cat(home, "/.local/share/ultrahuman/cloth-bake")
+    assert old.cloth_native == cat(home, "/.cache/forma/cloth")
+    assert old.hair_jobs == cat(home, "/.forma/hair-jobs")
+    assert old.logs == cat(home, "/Library/Logs/Humanoit")
+    assert old.safe_hair == cat(app_data, "/safe-hair/v1-arm64")
+    for path in ["Runtimes/cloth-bake", "Runtimes/safe-hair", "Caches/cloth-native",
+        "PrivateAssets/Companion/hair-jobs", "Logs"] {
+        present.insert(cat(cat(root, "/"), path))
+    }
+    let current = humanoit_paths(EnvVars {}, home, .Darwin, "arm64", { path => present.contains(path) })?
+    assert current.cloth.starts_with(root)
+    assert current.cloth_native.starts_with(root)
+    assert current.hair_jobs.starts_with(root)
+    assert current.logs.starts_with(root)
+    assert current.safe_hair == cat(root, "/Runtimes/safe-hair/v1-arm64")
+}
+
+test "Windows keeps LOCALAPPDATA folders and uses the profile folder for new installs" {
+    let home = "C:\\Users\\Test"
+    let local = "C:\\Users\\Test\\AppData\\Local"
+    let present = Set.new<str>()
+    present.insert(cat(local, "\\Humanoit\\cloth-bake"))
+    let env = EnvVars { localappdata: .Some(local.clone()) }
+    let p = humanoit_paths(env, home, .Win32, "x64", { path => present.contains(path) })?
+    assert p.root == cat(home, "\\Humanoit")
+    assert p.cloth == cat(local, "\\Humanoit\\cloth-bake")
+    assert p.settings == cat(local, "\\Humanoit")
+    assert p.safe_hair == cat(home, "\\Humanoit\\Runtimes\\safe-hair\\v1-x64")
+    let fresh = humanoit_paths(EnvVars { localappdata: .Some(local.clone()) }, home, .Win32, "x64", { path => no_exists(path) })?
+    assert fresh.cloth == cat(home, "\\Humanoit\\Runtimes\\cloth-bake")
+    let linux = humanoit_paths(EnvVars { xdg_config_home: .Some("/xdg") }, "/home/u", .Linux, "x64", { path => no_exists(path) })?
+    assert linux.settings == "/xdg/humanoit"
+    assert linux.logs == "/home/u/Humanoit/Logs"
+}
+
+test "cache env reports the root and cache locations" {
+    let home = "/home/Humanoit home"
+    let p = humanoit_paths(EnvVars {}, home, .Darwin, "arm64", { path => no_exists(path) })?
+    let c = cache_env(p)
+    assert c.humanoit_home == cat(home, "/Humanoit")
+    assert c.warp_cache_path == cat(home, "/Humanoit/Caches/warp")
+    assert c.humanoit_cloth_cache == cat(home, "/Humanoit/Caches/cloth-native")
+    assert host_platform("win32") == .Win32
+    assert host_platform("linux") == .Linux
+    assert host_platform("darwin") == .Darwin
+}

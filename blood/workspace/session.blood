@@ -1,0 +1,148 @@
+// Port of src/app/projects.js and src/app/assistant-recovery.js. Object
+// identity, browser history and durable transactions remain host services.
+namespace humanoit.workspace
+
+@derive(Copy, Eq)
+pub enum Origin {
+    File
+    Browser
+    Draft
+}
+
+pub fn origin(file: str, browser: bool) -> Origin {
+    if !file.is_empty() { .File } else if browser { .Browser } else { .Draft }
+}
+
+pub fn visit_key(file: str, folder: str, id: str) -> Option<str> {
+    match origin(file, !id.is_empty()) {
+        .Draft => .None,
+        .Browser => .Some("browser:$id"),
+        .File => if folder.is_empty() { .Some("file:$file") } else { .Some("file:$folder:$file") },
+    }
+}
+
+priv fn json_value(doc: std.json.Cursor, key: str) -> str fails { std.json.Bad } {
+    if doc.get_field(key)? is .Some(v) {
+        return std.text.from_utf8_slice(v.raw()?) ?? "null"
+    }
+    "null"
+}
+
+// Match the previous IndexedDB source tuple even for a draft from an older
+// version, where an absent element in the tuple was encoded as JSON null.
+pub fn recovery_identity(doc: std.json.Cursor) -> str fails { std.json.Bad } {
+    let path = std.json.encode(doc.field("path")?.as_str()?)
+    let file = doc.str_or("file", "")?
+    let source = "[$path,"
+    match origin(file, doc.bool_or("browser", false)?) {
+        .File => {
+            let folder = json_value(doc, "folderId")?
+            source.push("\"file\",$folder,${std.json.encode(file)}]")
+        },
+        .Browser => {
+            let id = json_value(doc, "id")?
+            source.push("\"browser\",$id]")
+        },
+        .Draft => {
+            let engine = json_value(doc, "engine")?
+            let preset = json_value(doc, "preset")?
+            source.push("\"draft\",$engine,$preset]")
+        },
+    }
+    source
+}
+
+priv fn workspace_selection(doc: std.json.Cursor) -> str fails { std.json.Bad } {
+    let engine = json_value(doc, "engine")?
+    let file = doc.str_or("file", "")?
+    match origin(file, doc.bool_or("browser", false)?) {
+        .File => {
+            let version = json_value(doc, "version")?
+            let updated = json_value(doc, "updated")?
+            let folder = json_value(doc, "folderId")?
+            "{\"file\":${std.json.encode(file)},\"version\":$version,\"updated\":$updated,\"engine\":$engine,\"folderId\":$folder}"
+        },
+        .Browser => {
+            let id = json_value(doc, "id")?
+            "{\"id\":$id}"
+        },
+        .Draft => {
+            let preset = json_value(doc, "preset")?
+            let fresh = doc.bool_or("fresh", false)?
+            let out = "{\"draft\":true,\"engine\":$engine,\"preset\":$preset,\"fresh\":${std.json.encode(fresh)}"
+            if fresh && doc.get_field("name")?.is_some() {
+                let title = json_value(doc, "name")?
+                out.push(",\"name\":$title")
+            }
+            let study = doc.str_or("study", "")?
+            if study == "footsie" || study == "face-fidelity" { out.push(",\"study\":${std.json.encode(study)}") }
+            out.push("}")
+            out
+        },
+    }
+}
+
+@derive(std.Json, Copy)
+pub struct RecoveryStatus {
+    pub ready: bool
+    pub sameRecord: bool
+    pub sameWrite: bool
+    pub sameOrigin: bool
+    pub sameRevision: bool
+    pub sameKey: bool
+}
+
+pub fn verified(r: RecoveryStatus) -> bool {
+    r.ready && r.sameRecord && r.sameWrite && r.sameOrigin && r.sameRevision && r.sameKey
+}
+
+pub const RETENTION_MS: u64 = 14 * 86_400_000
+
+priv fn recovery_action(force: bool, tracking: bool, linked: bool, control: bool, dirty: bool) -> str {
+    if !force && !tracking && !(linked && control) { return "ignore" }
+    if !force && !dirty { return "discard" }
+    "write"
+}
+
+@derive(std.Json)
+pub struct Save {
+    pub file: str = ""
+    pub name: str = ""
+    pub versioned: bool
+    pub sameFolder: bool
+    pub busy: bool
+    pub checkpoint: bool = false
+}
+
+@derive(std.Json)
+pub struct Destination {
+    pub file: str = ""
+    pub create: bool = false
+    pub error: str = ""
+}
+
+pub fn destination(s: Save) -> Destination {
+    let working = s.file.ends_with(".humanoit") && s.versioned && s.sameFolder
+    if s.checkpoint && (s.busy || !working || s.name.is_empty()) {
+        return Destination { error: "Choose a working project first." }
+    }
+    if s.busy { return Destination { error: "Finish the current edit before saving." } }
+    if !s.name.is_empty() { return Destination { file: "${s.name}.humanoit", create: true } }
+    if !working { return Destination { error: "Choose a new project name to save a copy." } }
+    Destination { file: s.file.clone() }
+}
+
+priv fn session_request(operation: str, doc: std.json.Cursor) -> Option<str> fails { std.json.Bad } {
+    match operation {
+        "identity" => .Some(recovery_identity(doc)?),
+        "selection" => .Some(workspace_selection(doc)?),
+        "visit" => .Some(std.json.encode(visit_key(doc.str_or("file", "")?, doc.str_or("folderId", "")?, doc.str_or("id", "")?))),
+        "destination" => .Some(std.json.encode(destination(doc.decode<Save>()?))),
+        "verified" => .Some(std.json.encode(verified(doc.decode<RecoveryStatus>()?))),
+        "retention" => .Some(std.json.encode(RETENTION_MS)),
+        "recovery_action" => .Some(std.json.encode(recovery_action(doc.bool_or("force", false)?,
+            doc.bool_or("tracking", false)?, doc.bool_or("linked", false)?,
+            doc.bool_or("control", false)?, doc.bool_or("dirty", true)?))),
+        _ => migration_request(operation, doc)?,
+    }
+}

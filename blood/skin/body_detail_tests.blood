@@ -1,0 +1,246 @@
+// Port of tests/body-detail.test.mjs, tests/platform/page-pack.test.mjs and
+// tests/platform/packages.test.mjs (body tile validation, cache, slot and relief)
+namespace humanoit.skin
+
+priv fn bd_access(conversion: bool, package_file: bool) -> BodyDetailAccess {
+    BodyDetailAccess { conversion, package_file }
+}
+
+priv fn bd_fnv(bytes: [u8]) -> u64 {
+    let h: u64 = 14695981039346656037
+    for b in bytes { h = (h ^ b.to_u64()).wrapping_mul(1099511628211) }
+    h
+}
+
+priv fn bd_index_error(value: f64) -> str {
+    let out = ""
+    let _ = validate_body_detail_index(value) catch {
+        BodyDetailError { message } => { out = message.clone(); 0u64 }
+    }
+    out
+}
+
+priv fn bd_bytes_error(length: u64) -> str {
+    let out = ""
+    validate_body_detail_bytes(length) catch {
+        BodyDetailError { message } => { out = message.clone() }
+    }
+    out
+}
+
+test "body detail index, bytes, availability and texture metadata validate" {
+    assert validate_body_detail_index(0.0)? == 0
+    assert validate_body_detail_index(2.0)? == 2
+    assert validate_body_detail_index(8.0)? == 8
+    assert validate_body_detail_index(-0.0)? == 0
+    assert bd_index_error(1.5) == "Invalid body texture index"
+    assert bd_index_error(-1.0) == "Invalid body texture index"
+    assert bd_index_error(9.0) == "Invalid body texture index"
+    assert bd_index_error(std.f64.NAN) == "Invalid body texture index"
+    assert bd_index_error(std.f64.INFINITY) == "Invalid body texture index"
+    assert bd_bytes_error(2048 * 2048 * 4) == ""
+    assert bd_bytes_error(2048 * 2048 * 4 - 1) == "Invalid body detail map"
+    assert bd_bytes_error(0) == "Invalid body detail map"
+    assert !body_detail_available(bd_access(false, false))
+    assert body_detail_available(bd_access(true, false))
+    assert body_detail_available(bd_access(false, true))
+    assert body_detail_available(bd_access(true, true))
+    let info = body_detail_texture(2)
+    assert info.name == "Body normal and cavity · 1002 · 2"
+    assert info.width == 2048 && info.height == 2048
+    assert info.rgba && info.generate_mipmaps && info.needs_update
+    assert info.min_filter == TextureFilter.LinearMipmapLinear
+    assert info.mag_filter == TextureFilter.Linear
+    assert info.anisotropy == 4 && !info.repeat_wrap
+    assert body_detail_texture_name(8) == "Body normal and cavity · 1002 · 8"
+}
+
+test "comparison shares the body tile until the last material releases it" {
+    let pool = BodyDetailPool.new()
+    assert pool.acquire_begin(2.0, bd_access(false, false))? is AcquireAction.Missing
+    assert pool.entries.len() == 0
+    let first = pool.acquire_begin(2.0, bd_access(false, true))?
+    assert match first {
+        .AwaitNew { index, token } => index == 2 && token == 1
+        _ => false
+    }
+    let second = pool.acquire_begin(2.0, bd_access(true, false))?
+    assert match second {
+        .AwaitExisting { index, token } => index == 2 && token == 1
+        _ => false
+    }
+    assert pool.entries.get(2)?.waiters == 2
+    let failed = pool.complete_bytes(2, 1, 17)
+    assert failed.len() == 0
+    assert pool.entries.len() == 0
+    assert pool.warnings.get(pool.warnings.len() - 1)? == "Invalid body detail map"
+
+    let retry = pool.acquire_begin(2.0, bd_access(false, true))?
+    assert match retry {
+        .AwaitNew { index, token } => index == 2 && token == 2
+        _ => false
+    }
+    let wait = pool.acquire_begin(2.0, bd_access(false, true))?
+    assert match wait {
+        .AwaitExisting { index, token } => index == 2 && token == 2
+        _ => false
+    }
+    let handles = pool.complete_bytes(2, 2, BODY_DETAIL_BYTES)
+    assert handles.len() == 2
+    assert pool.entries.get(2)?.owners == 2 && !pool.entries.get(2)?.pending
+    let third = pool.acquire_begin(2.0, bd_access(false, true))?
+    assert match third {
+        .Handle(handle) => handle.index == 2 && handle.token == 2 && !handle.released
+        _ => false
+    }
+    assert pool.entries.get(2)?.owners == 3
+    // Package availability is rechecked before hitting a live cache entry.
+    assert pool.acquire_begin(2.0, bd_access(false, false))? is AcquireAction.Missing
+    assert pool.entries.get(2)?.owners == 3
+    assert handles.len() == 2
+    assert handles[0].released == false && handles[1].released == false
+}
+
+test "cache handles release idempotently and remove the entry at zero owners" {
+    let pool = BodyDetailPool.new()
+    let start = pool.acquire_begin(3.0, bd_access(false, true))?
+    let token = match start {
+        .AwaitNew { token, .. } => token
+        _ => 0
+    }
+    let handles = pool.complete_bytes(3, token, BODY_DETAIL_BYTES)
+    assert handles.len() == 1
+    let cached = pool.acquire_begin(3.0, bd_access(false, true))?
+    assert match cached {
+        .Handle(handle) => handle.index == 3 && handle.token == token && !handle.released
+        _ => false
+    }
+    let a = BodyDetailHandle { index: 3, token: token, released: false }
+    let b = BodyDetailHandle { index: 3, token: token, released: false }
+    assert !pool.release(mut a)
+    assert pool.entries.get(3)?.owners == 1
+    assert !pool.release(mut a)
+    assert pool.entries.get(3)?.owners == 1
+    assert pool.release(mut b)
+    assert pool.entries.len() == 0
+    assert !pool.release(mut a)
+    assert !pool.release(mut b)
+}
+
+test "failed loaders delete their pending entry and warn with the loader message" {
+    let pool = BodyDetailPool.new()
+    let start = pool.acquire_begin(1.0, bd_access(false, true))?
+    let token = match start {
+        .AwaitNew { token, .. } => token
+        _ => 0
+    }
+    let _ = pool.acquire_begin(1.0, bd_access(false, true))?
+    pool.complete_error(1, token, "Missing or invalid")
+    assert pool.entries.len() == 0
+    assert pool.warnings.get(0)? == "Missing or invalid"
+    // A late completion for the removed token is ignored.
+    let late = pool.complete_bytes(1, token, BODY_DETAIL_BYTES)
+    assert late.len() == 0 && pool.entries.len() == 0
+    let fresh = pool.acquire_begin(1.0, bd_access(false, true))?
+    assert match fresh {
+        .AwaitNew { token: next, .. } => next == token + 1
+        _ => false
+    }
+}
+
+test "procedural relief follows the body layout and matches the reference bytes" {
+    let detail = procedural_detail(.None)
+    assert detail.index == 2.0 && detail.procedural
+    assert detail.texture.name == "Humanoit body relief · 2"
+    assert detail.texture.width == 512 && detail.texture.height == 512
+    assert detail.texture.rgba && detail.texture.generate_mipmaps && detail.texture.needs_update
+    assert detail.texture.min_filter == TextureFilter.LinearMipmapLinear
+    assert detail.texture.mag_filter == TextureFilter.Linear
+    assert detail.texture.anisotropy == 1 && detail.texture.repeat_wrap
+    assert detail.pixels.len() == 512 * 512 * 4
+    assert bd_fnv(detail.pixels.view_of()) == 0xb6f89b4ccaffb330
+    assert detail.pixels[0] == 128 && detail.pixels[1] == 128
+    assert detail.pixels[2] == 0 && detail.pixels[3] == 255
+    let other = procedural_detail(.Some(7.5))
+    assert other.index == 7.5
+    assert other.texture.name == "Humanoit body relief · 7.5"
+    let small = relief_tile(5.0, 64.0)
+    assert small.len() == 64 * 64 * 4
+    assert bd_fnv(small.view_of()) == 0x415c94b45fc96e90
+    assert small[0] == 128 && small[1] == 128 && small[2] == 0 && small[3] == 255
+    assert small[4] == 128 && small[5] == 128 && small[6] == 9 && small[7] == 255
+    let zero = relief_tile(0.0, 512.0)
+    assert bd_fnv(zero.view_of()) == 0x833574d0c9a5af77
+}
+
+test "body texture slot publishes only the latest choice and disposes on close" {
+    let initial = SlotTexture { index: 2.0, token: 10, procedural: false }
+    let slot = body_texture_slot(initial)
+    assert slot.select(2.0) is SlotSelectAction.Ignored
+    assert slot.version == 0
+    let load5 = slot.select(5.0)
+    assert match load5 {
+        .Load { ticket, index, procedural, notify } => ticket == 1 && index == 5.0
+            && !procedural && notify == "Loading body texture 5…"
+        _ => false
+    }
+    assert slot.select(5.0) is SlotSelectAction.Ignored
+    let load7 = slot.select(7.0)
+    let ticket7 = match load7 {
+        .Load { ticket, index, .. } => { assert index == 7.0; ticket }
+        _ => 0
+    }
+    assert slot.version == 2
+    let stale = slot.complete(1, 5.0, .Some(50))
+    assert stale.released_next is .Some(token) && token == 50
+    assert stale.published is .None
+    assert slot.disposed_tokens.view_of() == [50]
+    assert slot.current is .Some(item) && item.index == 2.0 && item.token == 10
+    let live = slot.complete(ticket7, 7.0, .Some(70))
+    assert live.released_current is .Some(token) && token == 10
+    assert live.notify_message is .Some(message) && message == ""
+    assert live.published is .Some(item) && item.index == 7.0 && item.token == 70
+    assert slot.disposed_tokens.view_of() == [50, 10]
+    let load2 = slot.select(2.0)
+    assert match load2 {
+        .Load { ticket, notify, .. } => ticket == 3 && notify == "Loading body texture 2…"
+        _ => false
+    }
+    let back = slot.select(7.0)
+    assert back is SlotSelectAction.ClearStatus
+    assert slot.version == 4
+    let load9 = slot.select(9.0)
+    let ticket9 = match load9 {
+        .Load { ticket, .. } => ticket
+        _ => 0
+    }
+    let unavailable = slot.complete(ticket9, 9.0, .None)
+    assert unavailable.notify_message is .Some(message) && message == "Body texture 9 unavailable. Showing 7."
+    assert slot.current is .Some(item) && item.index == 7.0 && item.token == 70
+    let released = slot.dispose()
+    assert released is .Some(token) && token == 70
+    assert slot.current is .None
+    assert slot.select(5.0) is SlotSelectAction.Ignored
+    assert slot.disposed_tokens.view_of() == [50, 10, 70]
+
+    let procedural = body_texture_slot(SlotTexture { index: 2.0, token: 1, procedural: true })
+    let started = procedural.select(4.0)
+    assert match started {
+        .Load { ticket, index, procedural, notify } => ticket == 1 && index == 4.0
+            && procedural && notify == "Loading body texture 4…"
+        _ => false
+    }
+    let done = procedural.complete(1, 4.0, .Some(2))
+    assert done.published is .Some(item) && item.procedural && item.index == 4.0
+}
+
+test "body detail GLSL matches the JS template including both blocks" {
+    let glsl = body_detail_glsl()
+    assert glsl.len() == 2301
+    assert glsl.starts_with("\nuniform sampler2D bodyDetailMap;")
+    assert glsl.ends_with("\n#endif\n")
+    assert glsl.contains("void nativeBodyRelief(vec3 p,float suit,float stocking,inout vec3 slope,inout float cavity){")
+    assert glsl.contains("#ifdef STUDIO_PREVIEW")
+    assert glsl.contains("void bodyRelief(vec3 p,float suit,float stocking,inout CustomChannels mapped,inout float cavity){")
+    assert glsl.contains("cavity*=1.-min(.72,amount*mix(detail.a,broad.a,suit))*(1.-customBody.w);")
+}

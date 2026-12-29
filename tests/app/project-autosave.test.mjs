@@ -12,6 +12,8 @@ const result=await build({
     export {run} from './src/automation/files.js'
   `},
   bundle:true,format:'esm',write:false,plugins:[{name:'fixtures',setup(build){
+    // Preserve import.meta.url for the real engine when the fixture is a data: URL.
+    build.onResolve({filter:/\/blood\.js$/},()=>({path:new URL('../../src/blood.js',import.meta.url).href,external:true}))
     const mocks={
       'project-catalog':'export const projectStore={id:"root",save:(...args)=>globalThis.write(...args)},recordVisit=()=>{}',
       'project-dialogs':'export let launcher,saveAs,unsavedChanges',

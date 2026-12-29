@@ -1,0 +1,236 @@
+// Port of tests/platform/release-assets.test.mjs
+
+namespace humanoit.deploy
+
+const rel_day: i64 = 86400000
+const rel_start: i64 = 1700000000000
+const rel_root: str = "/synthetic/release-test"
+const rel_dir: str = "/synthetic/release-test/volume"
+
+priv fn rel_entry(name: str, kind: ReleaseDirKind) -> ReleaseEntry {
+    ReleaseEntry { name: name.clone(), kind }
+}
+
+priv fn rel_file(name: str, data: str) -> ReleaseFile {
+    ReleaseFile { name: name.clone(), data: std.bytes.of_str(data) }
+}
+
+priv fn rel_insert_files(mut entries: Vec<ReleaseEntry>, files: Vec<ReleaseFile>, kind: ReleaseDirKind) {
+    for f in files {
+        entries.push(ReleaseEntry { name: f.name.clone(), kind })
+    }
+}
+
+priv fn rel_source_real() -> str {
+    std.path.join(rel_root, "assets")
+}
+
+priv fn rel_old_names() -> Vec<str> {
+    ["headfit-12345678.js", "design-12345678.js", "review-capture-12345678.js", "photo-fit-12345678.js"]
+}
+
+test "release directory planning, asset names and eligibility" {
+    let plan = release_directory("/data", .Some("/data/editor-assets"), false)
+    if plan is .Ready(p) {
+        assert p.dir == "/data/editor-assets"
+        assert p.create_dir && p.mode == 448
+        assert p.chown_uid.is_none()
+    } else { assert false }
+    if release_directory("/data", .Some("/data/editor-assets"), true) is .Ready(root_plan) {
+        assert root_plan.chown_uid == .Some(1000)
+    } else { assert false }
+    if release_directory("/other", .Some("/data/editor-assets"), false) is .NotMounted { } else { assert false }
+    if release_directory("/data", .None, false) is .Unavailable { } else { assert false }
+    if release_directory("/data", .Some("/data/elsewhere"), false) is .Unavailable { } else { assert false }
+    assert release_asset_name("headfit-12345678.js")
+    assert release_asset_name("design-87654321.css")
+    assert release_asset_name("a-b-12345678.js")
+    assert !release_asset_name("secret.json")
+    assert !release_asset_name("pack-worker.js")
+    assert !release_asset_name("secret-12345678.map")
+    assert !release_asset_name("unhashed.js")
+    assert !release_asset_name("design-1234567.js")
+    assert !release_asset_name("design-123456789.js")
+    assert !release_asset_name("design-1234567!.js")
+    assert !release_asset_name("-12345678.js")
+    assert release_eligible(rel_entry("headfit-12345678.js", .File))
+    assert !release_eligible(rel_entry("headfit-12345678.js", .Directory))
+    assert !release_eligible(rel_entry("link-12345678.js", .Other))
+    assert !release_eligible(rel_entry(".headfit-12345678.js", .File))
+    assert !release_eligible(rel_entry("secret.json", .File))
+}
+
+priv fn rel_index_with(names: Vec<str>, value: Option<i64>) -> str {
+    let out = "{"
+    let first = true
+    for name in names {
+        if !first { out.push(",") }
+        first = false
+        out.push("\"")
+        out.push(name)
+        out.push("\":")
+        if value is .Some(v) { std.text.push_i64(mut out, v) } else { out.push("null") }
+    }
+    out.push("}")
+    out
+}
+
+test "old modules survive replacement, rogue files stay private and assets expire" {
+    let old = rel_old_names()
+    let source_entries: Vec<ReleaseEntry> = Vec.new()
+    let source_files: Vec<ReleaseFile> = Vec.new()
+    for name in old {
+        source_entries.push(rel_entry(name, .File))
+        source_files.push(rel_file(name, "A"))
+    }
+    let denied = ["secret.json", "pack-worker.js", "secret-12345678.map", "unhashed.js", ".hidden-12345678.js"]
+    for name in denied {
+        source_entries.push(rel_entry(name, .File))
+        source_files.push(rel_file(name, "D"))
+    }
+    source_entries.push(rel_entry("link-12345678.js", .Other))
+    let input1 = ReleaseRetainInput {
+        root: rel_root.clone(), dir: rel_dir.clone(), now_ms: rel_start,
+        source_real: rel_source_real(), volume_real: rel_dir.clone(),
+        source_entries, volume_entries: Vec.new(), source_files,
+        volume_files: Map.new(), corrupt_names: Vec.new()
+    }
+    let p1 = release_retain(input1)?
+    assert p1.active && p1.index_written && p1.failed == 0
+    assert p1.previous.len() == 0 && p1.published.len() == 4
+    assert p1.next_index == rel_index_with(old, Option.None)
+    assert p1.log == "Editor assets in build: 4 retained: 0 storage errors: 0"
+    for name in old {
+        assert p1.volume_files.contains(name)
+    }
+    assert p1.volume_files.contains(".releases.json")
+    assert !p1.volume_files.contains("secret.json") && !p1.volume_files.contains("link-12345678.js")
+    let vol_entries2: Vec<ReleaseEntry> = Vec.new()
+    for name in old { vol_entries2.push(rel_entry(name, .File)) }
+    vol_entries2.push(rel_entry("rogue-12345678.js", .File))
+    vol_entries2.push(rel_entry("design-87654321.js", .Directory))
+    vol_entries2.push(rel_entry(".releases.json", .File))
+    let vol_files2 = p1.volume_files.clone()
+    vol_files2.insert("rogue-12345678.js", std.bytes.of_str("unverified"))
+    let input2 = ReleaseRetainInput {
+        root: rel_root.clone(), dir: rel_dir.clone(), now_ms: rel_start + 15 * rel_day,
+        source_real: rel_source_real(), volume_real: rel_dir.clone(),
+        source_entries: [rel_entry("design-87654321.js", .File)],
+        volume_entries: vol_entries2,
+        source_files: [rel_file("design-87654321.js", "B")],
+        volume_files: vol_files2, corrupt_names: Vec.new()
+    }
+    let p2 = release_retain(input2)?
+    assert p2.active && p2.index_written && p2.failed == 1
+    assert p2.degraded == .Some("Editor asset retention degraded EISDIR")
+    assert p2.previous.len() == 4
+    for name in old {
+        let key = "assets/"
+        key.push(name)
+        let expect_path = rel_dir.clone()
+        expect_path.push("/")
+        expect_path.push(name)
+        assert p2.previous.contains(key)
+        assert p2.previous.get_cloned(key) == .Some(expect_path)
+    }
+    assert !p2.previous.contains("assets/rogue-12345678.js")
+    assert p2.next_index == rel_index_with(old, .Some(rel_start + 15 * rel_day))
+    assert p2.log == "Editor assets in build: 1 retained: 4 storage errors: 1"
+    assert p2.volume_files.contains("rogue-12345678.js")
+    assert !p2.volume_files.contains("design-87654321.js")
+}
+
+test "retained assets survive until fourteen days after retirement and then expire" {
+    let old = rel_old_names()
+    let source_entries: Vec<ReleaseEntry> = Vec.new()
+    let source_files: Vec<ReleaseFile> = Vec.new()
+    for name in old {
+        source_entries.push(rel_entry(name, .File))
+        source_files.push(rel_file(name, "A"))
+    }
+    let p1 = release_retain(ReleaseRetainInput {
+        root: rel_root.clone(), dir: rel_dir.clone(), now_ms: rel_start,
+        source_real: rel_source_real(), volume_real: rel_dir.clone(),
+        source_entries, volume_entries: Vec.new(), source_files,
+        volume_files: Map.new(), corrupt_names: Vec.new()
+    })?
+    let vol_entries2: Vec<ReleaseEntry> = Vec.new()
+    for name in old { vol_entries2.push(rel_entry(name, .File)) }
+    vol_entries2.push(rel_entry("rogue-12345678.js", .File))
+    vol_entries2.push(rel_entry("design-87654321.js", .Directory))
+    vol_entries2.push(rel_entry(".releases.json", .File))
+    let vol_files2 = p1.volume_files.clone()
+    vol_files2.insert("rogue-12345678.js", std.bytes.of_str("unverified"))
+    let p2 = release_retain(ReleaseRetainInput {
+        root: rel_root.clone(), dir: rel_dir.clone(), now_ms: rel_start + 15 * rel_day,
+        source_real: rel_source_real(), volume_real: rel_dir.clone(),
+        source_entries: [rel_entry("design-87654321.js", .File)],
+        volume_entries: vol_entries2,
+        source_files: [rel_file("design-87654321.js", "B")],
+        volume_files: vol_files2, corrupt_names: Vec.new()
+    })?
+    let vol_entries3: Vec<ReleaseEntry> = Vec.new()
+    for name in old { vol_entries3.push(rel_entry(name, .File)) }
+    vol_entries3.push(rel_entry("rogue-12345678.js", .File))
+    vol_entries3.push(rel_entry(".releases.json", .File))
+    let p3 = release_retain(ReleaseRetainInput {
+        root: rel_root.clone(), dir: rel_dir.clone(), now_ms: rel_start + 28 * rel_day,
+        source_real: rel_source_real(), volume_real: rel_dir.clone(),
+        source_entries: [rel_entry("design-87654321.js", .File)],
+        volume_entries: vol_entries3,
+        source_files: [rel_file("design-87654321.js", "B")],
+        volume_files: p2.volume_files.clone(), corrupt_names: Vec.new()
+    })?
+    assert p3.previous.len() == 4 && p3.failed == 0
+    assert p3.volume_files.contains("design-87654321.js")
+    assert p3.next_index.contains("\"design-87654321.js\":null")
+    let vol_entries4: Vec<ReleaseEntry> = Vec.new()
+    for name in old { vol_entries4.push(rel_entry(name, .File)) }
+    vol_entries4.push(rel_entry("rogue-12345678.js", .File))
+    vol_entries4.push(rel_entry("design-87654321.js", .File))
+    vol_entries4.push(rel_entry(".releases.json", .File))
+    let p4 = release_retain(ReleaseRetainInput {
+        root: rel_root.clone(), dir: rel_dir.clone(), now_ms: rel_start + 30 * rel_day,
+        source_real: rel_source_real(), volume_real: rel_dir.clone(),
+        source_entries: [rel_entry("design-87654321.js", .File)],
+        volume_entries: vol_entries4,
+        source_files: [rel_file("design-87654321.js", "B")],
+        volume_files: p3.volume_files.clone(), corrupt_names: Vec.new()
+    })?
+    assert p4.previous.len() == 0 && p4.unlinked.len() == 4 && p4.failed == 0
+    assert p4.log == "Editor assets in build: 1 retained: 0 storage errors: 0"
+    for name in old { assert !p4.volume_files.contains(name) }
+    assert p4.volume_files.contains("rogue-12345678.js")
+    assert p4.volume_files.contains("design-87654321.js")
+}
+
+test "asset retention rejects invalid roots, disables without a volume and reports write failures" {
+    let disabled = release_retain(ReleaseRetainInput {
+        root: rel_root.clone(), dir: "", now_ms: rel_start,
+        source_real: "wrong", volume_real: "wrong",
+        source_entries: Vec.new(), volume_entries: Vec.new(),
+        source_files: Vec.new(), volume_files: Map.new(), corrupt_names: Vec.new()
+    })?
+    assert !disabled.active && disabled.previous.len() == 0 && disabled.log.len() == 0
+    let bad = try {
+        release_retain(ReleaseRetainInput {
+            root: rel_root.clone(), dir: rel_dir.clone(), now_ms: rel_start,
+            source_real: "/wrong", volume_real: rel_dir.clone(),
+            source_entries: Vec.new(), volume_entries: Vec.new(),
+            source_files: Vec.new(), volume_files: Map.new(), corrupt_names: Vec.new()
+        })?
+    }
+    assert bad.is_err()
+    let corrupt = release_retain(ReleaseRetainInput {
+        root: rel_root.clone(), dir: rel_dir.clone(), now_ms: rel_start,
+        source_real: rel_source_real(), volume_real: rel_dir.clone(),
+        source_entries: [rel_entry("headfit-12345678.js", .File)],
+        volume_entries: Vec.new(),
+        source_files: [rel_file("headfit-12345678.js", "A")],
+        volume_files: Map.new(), corrupt_names: ["headfit-12345678.js"]
+    })?
+    assert corrupt.failed == 1 && corrupt.published.len() == 0
+    assert corrupt.degraded == .Some("Editor asset retention degraded verification failed")
+    assert !corrupt.volume_files.contains("headfit-12345678.js")
+    assert corrupt.index_written && corrupt.volume_files.contains(".releases.json")
+}

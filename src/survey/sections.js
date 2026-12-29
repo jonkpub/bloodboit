@@ -1,73 +1,245 @@
-import {refineSurface} from './surface.js'
-import {smooth,extent,normals} from '../math/mesh.js'
-import {tapeSamples,readMeasures} from '../epic/tapes.js'
+import {engine,input,output,invoke} from '../blood.js'
+import {surfaceControls} from './surface.js'
 
 // Catmull-Rom interpolation of a small table of measurements. Distances
 // down from the crown and anterior offsets are fractions of model height.
 // Lateral and sagittal gains are percentages, independent of the pose.
 export function validateSections({units,rows,armOffset}){
-  if(!Number.isFinite(units)||!(units>0)||!Array.isArray(rows)||rows.length<2||rows.some((r,i)=>
-    !Array.isArray(r)||r.length!==4||!r.every(Number.isFinite)||
-    (i&&r[0]<=rows[i-1][0])||Math.abs(r[1])>50||Math.abs(r[2])>50||Math.abs(r[3])>units*.08
-  ))throw Error('Invalid body section measurements')
-  if(!Number.isFinite(armOffset)||Math.abs(armOffset)>units*.08)
-    throw Error('Invalid arm depth')
-}
-function profile({units,rows}){
-  const last=rows.length-1
-  const table=new Float32Array(2001*3)
-  for(let k=0,i=0;k<=2000;k++){
-    const level=units*k/2000
-    while(i<last-1&&rows[i+1][0]<level)i++
-    const a=rows[Math.max(i-1,0)],b=rows[i],c=rows[i+1],d=rows[Math.min(i+2,last)]
-    const span=c[0]-b[0],t=Math.max(0,Math.min(1,(level-b[0])/span))
-    for(let j=1;j<=3;j++){
-      const m=span*(c[j]-a[j])/(c[0]-a[0]),n=span*(d[j]-b[j])/(d[0]-b[0])
-      table[3*k+j-1]=(b[j]+(c[j]-b[j])*t*t*(3-2*t)+t*(1-t)*(m*(1-t)-n*t))/(j===3?units:100)
+  if(!Number.isFinite(units)||!(units>0)||!Array.isArray(rows)||rows.length<2)
+    throw Error('Invalid body section measurements')
+  const table=new Float64Array(rows.length*4)
+  for(let i=0;i<rows.length;i++){
+    const row=rows[i]
+    if(!Array.isArray(row)||row.length!==4)throw Error('Invalid body section measurements')
+    for(let j=0;j<4;j++){
+      const value=row[j]
+      table[4*i+j]=typeof value==='number'?value:NaN
     }
   }
-  return table
+  const arm=typeof armOffset==='number'?armOffset:NaN,status=new Uint32Array(1)
+  invoke(
+    engine.humanoit_survey_validate_sections,
+    units,
+    input(Float64Array,table),
+    arm,
+    output(Uint32Array,status)
+  )
+  if(status[0]===1)throw Error('Invalid body section measurements')
+  if(status[0]===2)throw Error('Invalid arm depth')
+  if(status[0]!==0)throw Error('Invalid body section measurements')
+}
+
+const encoder=new TextEncoder()
+function stringTable(names){
+  const encoded=new Array(names.length)
+  let size=0
+  for(let i=0;i<names.length;i++){
+    const value=encoder.encode(names[i])
+    encoded[i]=value
+    size+=value.length
+  }
+  const data=new Uint8Array(size),offsets=new Uint32Array(names.length+1)
+  let at=0
+  for(let i=0;i<names.length;i++){
+    offsets[i]=at
+    data.set(encoded[i],at)
+    at+=encoded[i].length
+  }
+  offsets[names.length]=at
+  return {data,offsets}
+}
+function lengthOf(value,allowMissing){
+  if(value==null){
+    if(allowMissing)return 0
+    throw RangeError('Invalid mesh dimensions or indices.')
+  }
+  if(typeof value.length!=='number'||!Number.isInteger(value.length)||value.length<0)
+    throw RangeError('Invalid mesh dimensions or indices.')
+  return value.length
+}
+function copyTo(target,offset,source,length){
+  if(target.set)target.set(source.subarray?source.subarray(0,length):source,offset)
+  else for(let i=0;i<length;i++)target[offset+i]=source[i]
+}
+function like(source,length){
+  if(Array.isArray(source))return new Array(length)
+  if(ArrayBuffer.isView(source))return new source.constructor(length)
+  return new Float32Array(length)
 }
 
 export function fitSections(data,rest,detail){
   const shape=detail.sections
   validateSections(shape)
-  const field=profile(shape)
-  const positions=rest.positions.slice(),joints=rest.joints.slice()
-  const [bottom,top]=extent(positions),height=top-bottom
-  const {anchor,jointNames}=data
-  const joint=k=>3*jointNames.indexOf(k)
-  const legs=['_l','_r'].map(s=>[joint('thigh'+s),joint('calf'+s),joint('foot'+s)])
-  const width=(detail.sectionWidth??100)/100,depth=(detail.sectionDepth??100)/100
-  function warp(p,i,arm){
-    const x=p[i],y=p[i+1],z=p[i+2],v=(top-y)/height
-    // Interpolate between stations too. Rounding introduces steps across
-    // neighboring faces when a relatively steep profile changes scale.
-    const row=Math.max(0,Math.min(2000,v*2000)),lo=Math.min(1999,Math.floor(row))
-    const k=lo*3,t=row-lo
-    const sample=j=>field[k+j]+t*(field[k+3+j]-field[k+j])
-    const [hip,knee,ankle]=legs[+(x<0)]
-    const base=rest.joints
-    const [a,b]=y>base[knee+1]?[hip,knee]:[knee,ankle]
-    const f=Math.min(1,Math.max(0,(y-base[b+1])/(base[a+1]-base[b+1])))
-    // Center each leg on its own fitted bone. A smooth transition at the
-    // pelvis keeps the shared midline connected. Exclude the arms in A-pose.
-    const leg=smooth(.505,.546,v)*smooth(0,.026,Math.abs(x)/height)
-    const cx=(base[b]+(base[a]-base[b])*f)*leg
-    const cz=(base[b+2]+(base[a+2]-base[b+2])*f)*leg
-    p[i]+=width*(1-arm)*(x-cx)*sample(0)
-    p[i+2]+=depth*((1-arm)*((z-cz)*sample(1)+height*sample(2))+arm*height*shape.armOffset/shape.units)
+  if(!data||!data.anchor||!data.triangles||!Array.isArray(data.jointNames)||
+    !data.contours||typeof data.contours.length!=='number'||
+    !rest||!rest.positions||!rest.joints||!rest.raw)
+    throw RangeError('Invalid mesh dimensions or indices.')
+  const anchor=data.anchor,triangles=data.triangles,names=stringTable(data.jointNames)
+  const contours=data.contours
+  const count=contours.length
+  const kinds=new Uint32Array(count),vertexOffsets=new Uint32Array(count+1),
+    hasNormals=new Uint32Array(count),contourNormals=new Float32Array(count*3),
+    hasAnchors=new Uint32Array(count),weightOffsets=new Uint32Array(count+1),
+    anchorOffsets=new Uint32Array(count+1)
+  const vertexLengths=new Array(count),anchorLengths=new Array(count),weightLengths=new Array(count)
+  const kindsMap=new Map([['Semantic',0],['IndexedLine',1],['Axis',2],['Circumference',3]])
+  let totalV=0,totalA=0,totalW=0
+  for(let i=0;i<count;i++){
+    const def=contours[i]
+    if(!def)throw RangeError('Invalid mesh dimensions or indices.')
+    const kind=kindsMap.get(def.type)??4
+    kinds[i]=kind
+    const vl=lengthOf(def.vertex,true),al=def.anchors?lengthOf(def.anchors,false):0,
+      wl=kind===0?lengthOf(def.weights,true):0
+    vertexLengths[i]=vl
+    anchorLengths[i]=al
+    weightLengths[i]=wl
+    vertexOffsets[i]=totalV
+    anchorOffsets[i]=totalA
+    weightOffsets[i]=totalW
+    totalV+=vl
+    totalA+=al
+    totalW+=wl
+    if(def.normal!=null){
+      hasNormals[i]=1
+      for(let j=0;j<3;j++){
+        const value=def.normal[j]
+        contourNormals[3*i+j]=value===undefined?NaN:value
+      }
+    }
+    if(def.anchors)hasAnchors[i]=1
   }
-  for(let i=0;i<positions.length;i+=3){
-    const arm=smooth(.146,.227,Math.abs(anchor[i]))*smooth(.68,.83,anchor[i+1])
-    warp(positions,i,arm)
+  vertexOffsets[count]=totalV
+  anchorOffsets[count]=totalA
+  weightOffsets[count]=totalW
+  const contourVertices=new Uint32Array(totalV)
+  for(let i=0;i<count;i++){
+    const def=contours[i],vl=vertexLengths[i]
+    if(vl)copyTo(contourVertices,vertexOffsets[i],def.vertex,vl)
   }
-  for(let i=1;i<jointNames.length;i++){
-    const arm=/^(upperarm|lowerarm|wrist|hand|middle|index|ring|pinky|thumb|elbow)_/.test(jointNames[i])
-    warp(joints,3*i,+arm)
+  const contourWeights=new Float64Array(totalW)
+  for(let i=0;i<count;i++){
+    const wl=weightLengths[i]
+    if(wl)copyTo(contourWeights,weightOffsets[i],contours[i].weights,wl)
   }
-  if(shape.surface)refineSurface(data,positions,shape.surface)
-  const n=normals(positions,data.triangles),cm=Float32Array.from(positions,x=>100*x)
-  const samples=tapeSamples(data,cm,n),values=readMeasures(data,samples,cm,rest.raw)
-  return {...rest,positions,joints,normals:n,samples,values}
+  const anchorA=new Uint32Array(totalA),anchorB=new Uint32Array(totalA),
+    anchorC=new Uint32Array(totalA),anchorU=new Float64Array(totalA),
+    anchorV=new Float64Array(totalA),anchorW=new Float64Array(totalA)
+  let apos=0
+  for(let i=0;i<count;i++){
+    const anchors=contours[i].anchors,al=anchorLengths[i]
+    for(let j=0;j<al;j++){
+      const sample=anchors[j]
+      if(!sample||typeof sample.length!=='number'||sample.length<6)
+        throw RangeError('Invalid mesh dimensions or indices.')
+      anchorA[apos]=sample[0]
+      anchorB[apos]=sample[1]
+      anchorC[apos]=sample[2]
+      anchorU[apos]=sample[3]
+      anchorV[apos]=sample[4]
+      anchorW[apos]=sample[5]
+      apos++
+    }
+  }
+  const rows=new Float64Array(shape.rows.length*4)
+  for(let i=0;i<shape.rows.length;i++)for(let j=0;j<4;j++)rows[4*i+j]=shape.rows[i][j]
+  const hasSurface=Boolean(shape.surface)
+  const settings=new Float64Array(22)
+  if(hasSurface){
+    for(let i=0;i<surfaceControls.length;i++){
+      const id=surfaceControls[i][0],n=shape.surface[id]??0
+      settings[i]=typeof n==='number'?n:NaN
+    }
+  }
+  const width=+(detail.sectionWidth??100),depth=+(detail.sectionDepth??100)
+  const positions=rest.positions,joints=rest.joints
+  const outPositions=like(positions,positions.length),
+    outJoints=like(joints,joints.length),
+    outNormals=new Float32Array(positions.length),
+    outValues=new Float64Array(count),
+    sampleCounts=new Uint32Array(count)
+  let capacity=0
+  for(let i=0;i<count;i++){
+    const kind=kinds[i],vl=vertexLengths[i],al=anchorLengths[i]
+    if(kind===1||kind===2)capacity+=hasAnchors[i]?al:vl
+    else if(kind===3)capacity+=vl>0?vl+1:0
+    else if(kind===4&&vl>=2)capacity+=(vl-1)*Math.floor(16/(vl-1))
+  }
+  const sampleA=new Uint32Array(capacity),sampleB=new Uint32Array(capacity),
+    sampleC=new Uint32Array(capacity),sampleU=new Float64Array(capacity),
+    sampleV=new Float64Array(capacity),sampleW=new Float64Array(capacity),
+    status=new Uint32Array(2)
+  invoke(
+    engine.humanoit_survey_fit_sections,
+    input(Float32Array,anchor),
+    input(Uint32Array,triangles),
+    anchor.length/3,
+    input(Uint8Array,names.data),
+    input(Uint32Array,names.offsets),
+    input(Uint32Array,kinds),
+    input(Uint32Array,vertexOffsets),
+    input(Uint32Array,contourVertices),
+    input(Uint32Array,hasNormals),
+    input(Float32Array,contourNormals),
+    input(Uint32Array,hasAnchors),
+    input(Uint32Array,weightOffsets),
+    input(Float64Array,contourWeights),
+    input(Uint32Array,anchorOffsets),
+    input(Uint32Array,anchorA),
+    input(Uint32Array,anchorB),
+    input(Uint32Array,anchorC),
+    input(Float64Array,anchorU),
+    input(Float64Array,anchorV),
+    input(Float64Array,anchorW),
+    input(Float32Array,positions),
+    input(Float32Array,joints),
+    input(Float64Array,rest.raw),
+    shape.units,
+    input(Float64Array,rows),
+    shape.armOffset,
+    width,
+    depth,
+    hasSurface?1:0,
+    input(Float64Array,settings),
+    output(Float32Array,outPositions),
+    output(Float32Array,outJoints),
+    output(Float32Array,outNormals),
+    output(Float64Array,outValues),
+    output(Uint32Array,sampleCounts),
+    output(Uint32Array,sampleA),
+    output(Uint32Array,sampleB),
+    output(Uint32Array,sampleC),
+    output(Float64Array,sampleU),
+    output(Float64Array,sampleV),
+    output(Float64Array,sampleW),
+    output(Uint32Array,status)
+  )
+  if(status[0]===1)throw Error('Invalid body section measurements')
+  if(status[0]===2)throw Error('Invalid arm depth')
+  if(status[0]===3){
+    const entry=surfaceControls[status[1]-1]
+    throw Error('Invalid surface control '+(entry?entry[0]:'unknown'))
+  }
+  if(status[0]!==0)throw Error('Invalid body section measurements')
+  let total=0
+  for(let i=0;i<count;i++)total+=sampleCounts[i]
+  if(total>capacity)throw RangeError('Invalid mesh dimensions or indices.')
+  const samples=new Array(count)
+  let offset=0
+  for(let i=0;i<count;i++){
+    const n=sampleCounts[i],list=new Array(n)
+    for(let k=0;k<n;k++){
+      list[k]=[sampleA[offset],sampleB[offset],sampleC[offset],sampleU[offset],sampleV[offset],sampleW[offset]]
+      offset++
+    }
+    samples[i]=list
+  }
+  return {
+    ...rest,
+    positions:outPositions,
+    joints:outJoints,
+    normals:outNormals,
+    samples,
+    values:Array.from(outValues)
+  }
 }

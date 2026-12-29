@@ -1,0 +1,217 @@
+// Port of src/character/centered.js
+namespace humanoit.character
+
+pub struct CenteredLayer {
+    pub rows: u64
+    pub reference: Vec<f64> = []
+    pub center: Vec<f64> = []
+}
+
+priv fn center_nan() -> f64 {
+    let z: f64 = 0.0
+    z / z
+}
+
+priv fn center_nan32() -> f32 {
+    let z: f32 = 0.0
+    z / z
+}
+
+priv fn center_f32_at(xs: [f32], i: u64) -> f64 {
+    if i < xs.len() { xs[i].to_f64() } else { center_nan() }
+}
+
+priv fn center_f64_at(xs: [f64], i: u64) -> f64 {
+    if i < xs.len() { xs[i] } else { center_nan() }
+}
+
+/// A fitted origin is in metres. The tape solver works in centimetres before
+/// floor placement and sculpting. Undo that fixed fit once per prediction,
+/// then apply only the displacement from the selected control origin.
+pub fn center_predictor(mut layer: CenteredLayer, origin: [f32], fit: [f64],
+                        controls: Vec<f64>, vertices: Option<Vec<u64>>) {
+    let rows = layer.rows
+    let reference = Vec.filled<f64>(rows, 0.0)
+    match vertices {
+        .None => {
+            let i: u64 = 0
+            while i < rows {
+                reference[i] = 100.0 * center_f32_at(origin, i) + center_f64_at(fit, i)
+                i += 1
+            }
+        }
+        .Some(vs) => {
+            let i: u64 = 0
+            while i < rows {
+                match vs.get_cloned(i / 3) {
+                    .Some(v) => {
+                        let j = 3 * v + i % 3
+                        reference[i] = 100.0 * center_f32_at(origin, j) + center_f64_at(fit, j)
+                    }
+                    .None => reference[i] = center_nan(),
+                }
+                i += 1
+            }
+        }
+    }
+    layer.reference = reference
+    layer.center = controls.clone()
+}
+
+@derive(std.Json)
+pub struct PredictorSpec {
+    pub position: bool = false
+    pub vertices: Vec<f64> = []
+    pub channels: Vec<f64> = []
+    pub cols: u64 = 0
+    pub rows: u64 = 0
+}
+
+@derive(std.Json)
+pub struct BodyRouting {
+    pub vertex_count: u64
+    pub raw_names: Vec<str>
+    pub joint_names: Vec<str>
+    pub origin_raw: Vec<f32>
+    pub origin_mesh: Vec<f32>
+    pub origin_joints: Vec<f32>
+    pub unfit_mesh: Vec<f64>
+    pub unfit_joints: Vec<f64>
+    pub basis_offsets: Option<Vec<u32>> = .None
+    pub basis_ids: Option<Vec<u16>> = .None
+    pub base: Option<Vec<f32>> = .None
+    pub joint_base: Option<Vec<f32>> = .None
+    pub starter_mesh: Option<Vec<f32>> = .None
+}
+
+priv fn center_integer(x: f64) -> bool {
+    x.is_finite() && x == x.trunc()
+}
+
+priv fn center_finite32(xs: [f32]) -> bool {
+    for x in xs {
+        if !x.to_f64().is_finite() { return false }
+    }
+    true
+}
+
+priv fn center_finite64(xs: [f64]) -> bool {
+    for x in xs {
+        if !x.is_finite() { return false }
+    }
+    true
+}
+
+/// Uint16Array stores numbers modulo 2^16 after truncation.
+priv fn center_to_u16(x: f64) -> u16 {
+    if !x.is_finite() || x == 0.0 { return 0 }
+    let t = x.trunc()
+    let q = (t / 65536.0).trunc()
+    let r = t - q * 65536.0
+    let positive = if r < 0.0 { r + 65536.0 } else { r }
+    positive.to_u16()
+}
+
+/// Recreate predictor routing. The last two spec entries are joints and
+/// globals, not surface blocks. Mutates body.basis_offsets and body.basis_ids.
+pub fn restore_routing(mut body: BodyRouting, spec: [PredictorSpec]) -> () fails { Error } {
+    let n = body.vertex_count
+    let conflict = body.basis_offsets.is_some() || body.basis_ids.is_some() ||
+        body.base.is_some() || body.joint_base.is_some() || body.starter_mesh.is_some()
+    if !conflict {
+        for entry in spec {
+            if entry.position { conflict = true }
+        }
+    }
+    if conflict { fail Error { message: "Conflicting body origins" } }
+
+    let raw_len = body.raw_names.len()
+    let joint_count = body.joint_names.len()
+    let n3 = 3 * n
+    let j3 = 3 * joint_count
+    let origins_ok = body.origin_raw.len() == raw_len &&
+        center_finite32(body.origin_raw.view_of()) &&
+        body.origin_mesh.len() == n3 &&
+        center_finite32(body.origin_mesh.view_of()) &&
+        body.origin_joints.len() == j3 &&
+        center_finite32(body.origin_joints.view_of()) &&
+        body.unfit_mesh.len() == n3 &&
+        center_finite64(body.unfit_mesh.view_of()) &&
+        body.unfit_joints.len() == j3 &&
+        center_finite64(body.unfit_joints.view_of())
+    if !origins_ok { fail Error { message: "Invalid body origin" } }
+
+    let block_count = if spec.len() >= 2 { spec.len() - 2 } else { 0 }
+    let starts = Vec.filled<u32>(n + 1, 0)
+    let seen = Vec.filled<u8>(n, 0)
+    let last: f64 = -1.0
+    let raw_len_f = raw_len.to_f64()
+    let n_f = n.to_f64()
+    let bi: u64 = 0
+    while bi < block_count {
+        let block = spec[bi]
+        let vlen = block.vertices.len()
+        let clen = block.channels.len()
+        let inputs_ok = vlen > 0 && vlen * 3 == block.rows && !(block.vertices[0] <= last) &&
+            clen > 0 && clen == block.cols
+        if inputs_ok {
+            let ci: u64 = 0
+            while ci < clen {
+                let id = block.channels[ci]
+                if !center_integer(id) || id < 0.0 || id >= raw_len_f ||
+                    (ci > 0 && id <= block.channels[ci - 1]) {
+                    inputs_ok = false
+                    break
+                }
+                ci += 1
+            }
+        }
+        if !inputs_ok { fail Error { message: "Invalid predictor inputs" } }
+        last = block.vertices[0]
+        let vi: u64 = 0
+        while vi < vlen {
+            let v = block.vertices[vi]
+            let output_ok = center_integer(v) && v >= 0.0 && v < n_f
+            if output_ok {
+                let vu = v.to_u64()
+                output_ok = seen[vu] == 0 && !(vi > 0 && v <= block.vertices[vi - 1])
+                if output_ok {
+                    seen[vu] = 1
+                    starts[vu + 1] = block.cols.to_u32()
+                }
+            }
+            if !output_ok { fail Error { message: "Invalid predictor output" } }
+            vi += 1
+        }
+        bi += 1
+    }
+    let missing = false
+    for s in seen {
+        if s == 0 { missing = true }
+    }
+    if missing { fail Error { message: "Missing predictor output" } }
+    let si: u64 = 1
+    while si <= n {
+        starts[si] = starts[si].wrapping_add(starts[si - 1])
+        si += 1
+    }
+    let total = starts[n].to_u64()
+    let ids = Vec.filled<u16>(total, 0)
+    let bj: u64 = 0
+    while bj < block_count {
+        let block = spec[bj]
+        for vf in block.vertices.view_of() {
+            let v = vf.to_u64()
+            let first = starts[v].to_u64()
+            let channels = block.channels.view_of()
+            let k: u64 = 0
+            while k < channels.len() {
+                ids[first + k] = center_to_u16(channels[k])
+                k += 1
+            }
+        }
+        bj += 1
+    }
+    body.basis_offsets = .Some(starts)
+    body.basis_ids = .Some(ids)
+}

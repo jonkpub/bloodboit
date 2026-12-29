@@ -1,5 +1,6 @@
 // Keep the fitted A-pose. Profile names identify homologous joints for
 // retargeting, while the local bind frames still belong to this character.
+import {engine,input,output,invoke} from '../blood.js'
 const mixamo={pelvis:'mixamorigHips',spine_01:'mixamorigSpine',spine_03:'mixamorigSpine1',spine_05:'mixamorigSpine2',
   neck_01:'mixamorigNeck',head:'mixamorigHead'}
 const godot={pelvis:'Hips',spine_01:'Spine',spine_03:'Chest',spine_05:'UpperChest',neck_01:'Neck',head:'Head'}
@@ -46,75 +47,161 @@ export const gameRigProfiles={
     ['l','r'].flatMap(s=>twistBase.map(t=>[t+'_'+s,t+'_'+s])))}
 }
 
-// Several helper joints can map to the same parent. Merge those weights
-// and pad unused slots with zeroes as required by glTF.
-function remapSkin(geometry,palette){
-  const {skinIndex,skinWeight}=geometry.attributes
-  const ids=skinIndex.array,weights=skinWeight.array
-  if(skinIndex.itemSize!==4||skinWeight.itemSize!==4)throw Error('Expected four skin influences per vertex.')
-  for(let i=0;i<ids.length;i+=4){
-    let end=i,total=0
-    for(let j=i;j<i+4;j++){
-      const w=weights[j]
-      if(w===0)continue
-      const id=palette[ids[j]]
-      if(id==null||!(w>0&&Number.isFinite(w)))throw Error('Invalid game skin influence.')
-      let k=i
-      while(k<end&&ids[k]!==id)k++
-      if(k===end){ids[k]=id;weights[k]=w;end++}
-      else weights[k]+=w
-    }
-    // Re-read after merging into float32. The unrounded source sum can
-    // leave a collapsed single-joint row just above the glTF limit of 1.
-    for(let k=i;k<end;k++)total+=weights[k]
-    if(!total)throw Error('Missing game skin influences.')
-    for(let k=i;k<end;k++)weights[k]/=total
-    for(let k=end;k<i+4;k++)ids[k]=weights[k]=0
+const encoder=new TextEncoder(),decoder=new TextDecoder('utf-8',{fatal:true})
+const MESSAGES=new Uint8Array(256)
+
+function encodeNames(names){
+  const parts=[],offsets=new Uint32Array(names.length+1)
+  let total=0
+  for(let i=0;i<names.length;i++){
+    const bytes=encoder.encode(names[i])
+    parts.push(bytes)
+    offsets[i]=total
+    total+=bytes.length
   }
+  offsets[names.length]=total
+  const bytes=new Uint8Array(total)
+  for(let i=0;i<parts.length;i++)bytes.set(parts[i],offsets[i])
+  return {bytes,offsets}
 }
 
-// Only the temporary export scene is modified. Its expression deltas are
-// already fitted to the face, eyes, teeth and lashes in neutral space.
+// Several helper joints can map to the same parent. Merge those weights
+// and pad unused slots with zeroes as required by glTF. The scene graph,
+// weight remapping and profile naming all execute in humanoit.rig.
 export function reduceGameRig(out,{root,bones,skeleton,segmentDrivers},{profile='mixamo',preserveTwists=false}={}){
   const spec=gameRigProfiles[profile]
   if(!spec)throw Error('Unsupported game rig profile: '+profile)
-  const required=spec.names
-  const optional=preserveTwists?spec.twists:{}
-  const requiredKept=bones.filter(b=>Object.hasOwn(required,b.name))
-  if(new Set(requiredKept.map(b=>b.name)).size!==Object.keys(required).length||requiredKept.length!==Object.keys(required).length)
-    throw Error('Missing or duplicate joint in game skeleton.')
-  const rename={...required,...optional}
-  const kept=bones.filter(b=>Object.hasOwn(rename,b.name))
-  if(new Set(kept.map(b=>b.name)).size!==kept.length)
-    throw Error('Duplicate optional joint in game skeleton.')
-  const index=new Map(kept.map((bone,i)=>[bone,i]))
-  const hips=kept.find(b=>b.name==='pelvis')
-  function ancestor(bone){
-    while(bone?.isBone&&!index.has(bone))bone=bone.parent
-    return bone
+  const objects=[]
+  out.traverse(obj=>objects.push(obj))
+  const indices=new Map(objects.map((obj,i)=>[obj,i]))
+  const rootIndex=indices.get(root)
+  if(rootIndex===undefined||!Array.isArray(bones)&&!ArrayBuffer.isView(bones))
+    throw RangeError('Invalid game skeleton graph.')
+  const nodeCount=objects.length
+  const names=encodeNames(objects.map(obj=>String(obj.name??'')))
+  const nodeParent=new Int32Array(nodeCount)
+  const xforms=new Float64Array(nodeCount*10)
+  const isBone=new Uint8Array(nodeCount)
+  for(let i=0;i<nodeCount;i++){
+    const obj=objects[i]
+    nodeParent[i]=obj.parent&&indices.has(obj.parent)?indices.get(obj.parent):-1
+    const o=i*10,p=obj.position,q=obj.quaternion,s=obj.scale
+    xforms[o]=p.x;xforms[o+1]=p.y;xforms[o+2]=p.z
+    xforms[o+3]=q.x;xforms[o+4]=q.y;xforms[o+5]=q.z;xforms[o+6]=q.w
+    xforms[o+7]=s.x;xforms[o+8]=s.y;xforms[o+9]=s.z
+    isBone[i]=obj.isBone?1:0
   }
-  // When a twist is retained, collapse its response weights onto that
-  // control even if the full rig binds them directly to the segment.
-  const palette=bones.map((bone,i)=>index.get(ancestor(bones[segmentDrivers?.[i]]??bone))??index.get(hips))
-  const converted=new Set()
-  out.traverse(mesh=>{
-    if(!mesh.isSkinnedMesh||converted.has(mesh.geometry))return
-    if(mesh.skeleton!==skeleton)throw Error('Unexpected second skeleton in game export.')
-    remapSkin(mesh.geometry,palette)
-    converted.add(mesh.geometry)
+  const rigBones=new Uint32Array(bones.length)
+  for(let i=0;i<bones.length;i++){
+    const id=indices.get(bones[i])
+    if(id===undefined)throw RangeError('Invalid game skeleton graph.')
+    rigBones[i]=id
+  }
+  const drivers=new Int32Array(bones.length).fill(-1)
+  if(segmentDrivers)for(let i=0;i<bones.length;i++){
+    const d=segmentDrivers[i]
+    if(Number.isInteger(d))drivers[i]=d
+  }
+  const meshes=[]
+  const geometryIds=new Map()
+  let totalSkin=0
+  out.traverse(obj=>{
+    if(!obj.isSkinnedMesh)return
+    const geometry=obj.geometry
+    const attributes=geometry?.attributes
+    const skinIndex=attributes?.skinIndex,skinWeight=attributes?.skinWeight
+    if(!skinIndex||!skinWeight)throw TypeError('Invalid game skin attributes.')
+    const ids=skinIndex.array,weights=skinWeight.array
+    if(!ids||!weights||typeof ids.length!=='number'||typeof weights.length!=='number')
+      throw TypeError('Invalid game skin attributes.')
+    if(skinIndex.itemSize===4&&skinWeight.itemSize===4&&
+      (ids.length!==weights.length||ids.length%4!==0))
+      throw Error('Invalid game skin influence.')
+    let gid=geometryIds.get(geometry)
+    if(gid===undefined){gid=geometryIds.size;geometryIds.set(geometry,gid)}
+    const meta={skinned:1,skeleton:obj.skeleton===skeleton?0:1,geometry:gid,
+      indexItem:skinIndex.itemSize,weightItem:skinWeight.itemSize,ids,weights,offset:totalSkin}
+    totalSkin+=ids.length
+    if(!Number.isSafeInteger(totalSkin)||totalSkin>0xffffffff)
+      throw RangeError('Invalid game skin attributes.')
+    meshes.push(meta)
   })
-
-  // attach preserves world transforms, including rigid jewelry and nails
-  // that were attached to a removed finger helper or toe.
-  for(const bone of kept){
-    const parent=ancestor(bone.parent)
-    if(parent!==bone.parent)parent.attach(bone)
-    bone.name=rename[bone.name]
+  if(meshes.some(m=>m.ids.length!==m.weights.length))throw Error('Invalid game skin influence.')
+  const meshMeta=new Uint32Array(meshes.length*5)
+  const meshOffsets=new Uint32Array(meshes.length+1)
+  const skinIndices=new Uint32Array(totalSkin)
+  const skinWeights=new Float32Array(totalSkin)
+  let offset=0
+  for(let i=0;i<meshes.length;i++){
+    const m=meshes[i],o=i*5
+    meshMeta[o]=m.skinned;meshMeta[o+1]=m.skeleton;meshMeta[o+2]=m.geometry
+    meshMeta[o+3]=m.indexItem;meshMeta[o+4]=m.weightItem
+    meshOffsets[i]=offset
+    skinIndices.set(m.ids,offset)
+    skinWeights.set(m.weights,offset)
+    offset+=m.ids.length
   }
-  for(const [i,bone] of bones.entries())if(!index.has(bone)){
-    for(const child of bone.children.slice())if(!child.isBone)kept[palette[i]].attach(child)
+  meshOffsets[meshes.length]=offset
+  const outParent=new Int32Array(nodeCount)
+  const outXforms=new Float64Array(nodeCount*10)
+  const outBones=new Uint32Array(bones.length)
+  const outNames=new Uint8Array(Math.max(128*bones.length,1))
+  const outNameOffsets=new Uint32Array(bones.length+1)
+  const outSkinIndices=new Uint32Array(totalSkin)
+  const outSkinWeights=new Float32Array(totalSkin)
+  const status=new Uint32Array(4)
+  invoke(engine.humanoit_rig_game_reduce,
+    input(Uint8Array,names.bytes),input(Uint32Array,names.offsets),
+    input(Int32Array,nodeParent),input(Float64Array,xforms),input(Uint8Array,isBone),
+    input(Uint32Array,rigBones),input(Int32Array,drivers),
+    input(Uint32Array,meshMeta),input(Uint32Array,meshOffsets),
+    input(Uint32Array,skinIndices),input(Float32Array,skinWeights),
+    input(Uint8Array,encoder.encode(profile)),Number(Boolean(preserveTwists)),
+    0,rootIndex,
+    output(Int32Array,outParent),output(Float64Array,outXforms),
+    output(Uint32Array,outBones),output(Uint8Array,outNames),output(Uint32Array,outNameOffsets),
+    output(Uint32Array,outSkinIndices),output(Float32Array,outSkinWeights),
+    output(Uint8Array,MESSAGES),output(Uint32Array,status))
+  if(status[0]){
+    const length=Math.min(status[1],MESSAGES.length)
+    throw Error(decoder.decode(MESSAGES.subarray(0,length)))
   }
-  for(const bone of bones)if(!index.has(bone))bone.removeFromParent()
+  const keptCount=status[1],nameBytes=status[2]
+  // Apply parent changes and local transforms computed in Blood, preserving
+  // the identity of every Three.js object.
+  for(let i=1;i<nodeCount;i++){
+    if(outParent[i]===nodeParent[i])continue
+    const obj=objects[i]
+    if(outParent[i]>=0){
+      objects[outParent[i]].add(obj)
+      const o=i*10
+      obj.position.set(outXforms[o],outXforms[o+1],outXforms[o+2])
+      obj.quaternion.set(outXforms[o+3],outXforms[o+4],outXforms[o+5],outXforms[o+6])
+      obj.scale.set(outXforms[o+7],outXforms[o+8],outXforms[o+9])
+    }
+  }
+  for(let i=1;i<nodeCount;i++){
+    if(outParent[i]<0)objects[i].removeFromParent()
+  }
+  const kept=[]
+  for(let i=0;i<keptCount;i++){
+    const node=outBones[i],bone=objects[node]
+    kept.push(bone)
+    const start=outNameOffsets[i],end=outNameOffsets[i+1]
+    if(end<=nameBytes&&end>=start)bone.name=decoder.decode(outNames.subarray(start,end))
+  }
+  const geometryApplied=new Set()
+  for(let i=0;i<meshes.length;i++){
+    const m=meshes[i]
+    if(geometryApplied.has(m.geometry))continue
+    geometryApplied.add(m.geometry)
+    const start=meshOffsets[i],end=meshOffsets[i+1]
+    const ids=m.ids,weights=m.weights
+    const nextIds=outSkinIndices.subarray(start,end)
+    const nextWeights=outSkinWeights.subarray(start,end)
+    if(ids.set){ids.set(nextIds);weights.set(nextWeights)}
+    else for(let k=0;k<ids.length;k++){ids[k]=nextIds[k];weights[k]=nextWeights[k]}
+  }
   root.updateMatrixWorld(true)
   skeleton.bones=kept
   skeleton.boneInverses=[]

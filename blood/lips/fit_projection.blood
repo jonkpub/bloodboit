@@ -1,0 +1,486 @@
+// Port of src/lips/fit-projection.js
+namespace humanoit.lips
+
+@derive(Copy)
+pub enum ProjectionError {
+    Corners
+    WiderMouth
+    CurveOrder
+    NoCurves
+}
+
+/// Exact diagnostic text used by the JavaScript implementation.
+pub fn ProjectionError.message(e: ProjectionError) -> str {
+    match e {
+        .Corners => "Mark both corners and the four lip curves."
+        .WiderMouth => "Mark a wider mouth or use a closer crop."
+        .CurveOrder => "Check the order and spacing of the lip curves."
+        .NoCurves => "Lip alignment requires the fitting package."
+    }
+}
+
+/// Custom lip curve indices supplied by the host fitting package.
+pub struct LipCurves {
+    pub philtrum_l: Vec<u32>
+    pub upper_outer_l: Vec<u32>
+    pub lower_outer_l: Vec<u32>
+}
+
+/// Host rig boundary: mirror vertex mapping and either the custom curves or
+/// the fixed profile-only rims.
+pub struct LipRig {
+    pub mirror: Vec<u32>
+    pub profile_only: bool = false
+    pub curves: Option<LipCurves> = .None
+}
+
+@derive(Copy)
+pub struct ProjectionAngles {
+    pub yaw: f64 = 0.0
+    pub pitch: f64 = 0.0
+}
+
+pub struct PositionOffset {
+    pub xyz: Vec<f64>
+}
+
+pub struct ProjectionLines {
+    pub upper: Vec<(f64, f64)>
+    pub inner_upper: Vec<(f64, f64)>
+    pub inner_lower: Vec<(f64, f64)>
+    pub lower: Vec<(f64, f64)>
+}
+
+@derive(Copy)
+pub struct ProjectionView {
+    pub yaw: f64
+    pub pitch: f64
+    pub roll: f64
+    pub height: f64
+    pub x: f64
+    pub y: f64
+}
+
+@derive(Copy)
+pub struct ProjectionPlacement {
+    pub portrait: bool
+    pub width_error: Option<f64>
+    pub level_error: Option<f64>
+}
+
+pub struct ProjectionOutput {
+    pub lines: ProjectionLines
+    pub view: ProjectionView
+    pub residual: Vec<f64>
+    pub placement: ProjectionPlacement
+    pub error: f64
+}
+
+@derive(Copy)
+priv struct ProjFrame {
+    width: f64
+    roll: f64
+    cx: f64
+    cy: f64
+}
+
+@derive(Copy)
+priv struct ProjCamera {
+    cy: f64
+    sy: f64
+    cp: f64
+    sp: f64
+}
+
+priv struct ProjTarget {
+    width: f64
+    roll: f64
+    cx: f64
+    cy: f64
+    samples: Vec<Vec<f64>>
+}
+
+pub struct LipProjection {
+    paths: Vec<Vec<u32>>
+    target: ProjTarget
+    pub portrait: bool
+    eye_level: f64
+    eye_width: f64
+    mirror_3896: u32
+}
+
+priv fn proj_distance(a: (f64, f64), b: (f64, f64)) -> f64 {
+    let dx = a.0 - b.0
+    let dy = a.1 - b.1
+    (dx * dx + dy * dy).sqrt()
+}
+
+priv fn proj_angle(a: (f64, f64), b: (f64, f64)) -> f64 {
+    (b.1 - a.1).atan2(b.0 - a.0)
+}
+
+priv fn proj_average(a: (f64, f64), b: (f64, f64)) -> (f64, f64) {
+    ((a.0 + b.0) / 2.0, (a.1 + b.1) / 2.0)
+}
+
+priv fn proj_rotate(x: f64, y: f64, theta: f64) -> (f64, f64) {
+    let c = theta.cos()
+    let s = theta.sin()
+    (x * c - y * s, x * s + y * c)
+}
+
+priv fn proj_frame(left: (f64, f64), right: (f64, f64)) -> ProjFrame {
+    let width = proj_distance(left, right)
+    let roll = proj_angle(left, right)
+    let center = proj_average(left, right)
+    ProjFrame { width, roll, cx: center.0, cy: center.1 }
+}
+
+priv fn proj_frame_unit(f: ProjFrame, p: (f64, f64)) -> (f64, f64) {
+    let rotated = proj_rotate((p.0 - f.cx) * 100.0 / f.width, (p.1 - f.cy) * 100.0 / f.width, -f.roll)
+    (rotated.0 + 50.0, rotated.1)
+}
+
+priv fn proj_interpolate(path: [(f64, f64)], x: f64) -> f64 {
+    let i: u64 = 1
+    while i < path.len() {
+        let l = path[i - 1]
+        let r = path[i]
+        if r.0 > l.0 && x <= r.0 {
+            let t = max_f(0.0, (x - l.0) / (r.0 - l.0))
+            return l.1 + (r.1 - l.1) * t
+        }
+        i += 1
+    }
+    path[path.len() - 1].1
+}
+
+priv fn proj_sampled(path: [(f64, f64)]) -> Vec<f64> {
+    let out: Vec<f64> = []
+    let i: u64 = 0
+    while i < 23 {
+        out.push(proj_interpolate(path, (i + 1).to_f64() * 100.0 / 24.0))
+        i += 1
+    }
+    out
+}
+
+priv fn proj_target(trace: LipTrace) -> ProjTarget fails { ProjectionError } {
+    let curves = trace_curves(trace)
+    let i: u64 = 0
+    while i < curves.len() {
+        let curve = curves[i].view_of()
+        if curve.len() < 3 {
+            fail .Corners
+        }
+        let j: u64 = 0
+        while j < curve.len() {
+            let p = curve[j]
+            if !p.0.is_finite() || !p.1.is_finite() {
+                fail .Corners
+            }
+            j += 1
+        }
+        if curve[0].0 >= curve[curve.len() - 1].0 {
+            fail .Corners
+        }
+        i += 1
+    }
+    let f = proj_frame(curves[0][0], curves[0][curves[0].len() - 1])
+    if f.width < 12.0 {
+        fail .WiderMouth
+    }
+    let samples: Vec<Vec<f64>> = []
+    i = 0
+    while i < curves.len() {
+        let local: Vec<(f64, f64)> = []
+        for point in curves[i].view_of() {
+            local.push(proj_frame_unit(f, point))
+        }
+        samples.push(proj_sampled(local.view_of()))
+        i += 1
+    }
+    let upper = samples[0].view_of()
+    let a = samples[1].view_of()
+    let b = samples[2].view_of()
+    let lower = samples[3].view_of()
+    let max_span = -1.0e308
+    let ordered = true
+    let finite = true
+    let k: u64 = 0
+    while k < upper.len() {
+        if !upper[k].is_finite() || !a[k].is_finite() || !b[k].is_finite() || !lower[k].is_finite() {
+            finite = false
+        }
+        let span = lower[k] - upper[k]
+        if span > max_span {
+            max_span = span
+        }
+        if upper[k] > a[k] + 2.0 || a[k] > b[k] + 2.0 || b[k] > lower[k] + 2.0 {
+            ordered = false
+        }
+        k += 1
+    }
+    if !finite || max_span < 3.0 || !ordered {
+        fail .CurveOrder
+    }
+    ProjTarget { width: f.width, roll: f.roll, cx: f.cx, cy: f.cy, samples }
+}
+
+priv fn proj_mirror_id(rig: LipRig, id: u32) -> u32 {
+    let idx = id.to_u64()
+    if idx < rig.mirror.len() {
+        rig.mirror[idx]
+    } else {
+        id
+    }
+}
+
+priv fn proj_mirror(rig: LipRig, path: [u32]) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let i = path.len()
+    let j: u64 = 0
+    while j < i {
+        let k = i - 1 - j
+        if k >= 1 {
+            out.push(proj_mirror_id(rig, path[k]))
+        }
+        j += 1
+    }
+    let m: u64 = 0
+    while m < path.len() {
+        out.push(path[m])
+        m += 1
+    }
+    out
+}
+
+priv fn proj_paths(rig: LipRig) -> Vec<Vec<u32>> fails { ProjectionError } {
+    let upper_rim: Vec<u32> = []
+    let lower_rim: Vec<u32> = []
+    if rig.profile_only {
+        let upper: [u32] = [12104, 6163, 6155, 6151, 6094, 6096, 6099, 6089, 6085, 6087, 6093, 6137, 6139, 6135]
+        let lower: [u32] = [2878, 3104, 3103, 3087, 3088, 3122, 3091, 3092, 3093, 3094, 3100, 3096, 3097, 3108]
+        for id in upper { upper_rim.push(id) }
+        for id in lower { lower_rim.push(id) }
+    } else {
+        if rig.curves is .Some(curves) {
+            let k = curves.philtrum_l.len()
+            while k > 1 {
+                k -= 1
+                upper_rim.push(curves.philtrum_l[k])
+            }
+            for id in curves.upper_outer_l.view_of() { upper_rim.push(id) }
+            for id in curves.lower_outer_l.view_of() { lower_rim.push(id) }
+        } else {
+            fail .NoCurves
+        }
+    }
+    let seam = lip_seam()
+    let paths: Vec<Vec<u32>> = []
+    paths.push(proj_mirror(rig, upper_rim.view_of()))
+    paths.push(proj_mirror(rig, seam[0].view_of()))
+    paths.push(proj_mirror(rig, seam[1].view_of()))
+    paths.push(proj_mirror(rig, lower_rim.view_of()))
+    paths
+}
+
+/// Validate the trace and prepare one lip projection.
+pub fn lip_projection(rig: LipRig, trace: LipTrace) -> LipProjection fails { ProjectionError } {
+    let paths = proj_paths(rig)?
+    let target = proj_target(trace)?
+    let portrait = false
+    let eye_width = 0.0
+    let eye_angle = target.roll
+    let eye_center: Option<(f64, f64)> = .None
+    if trace.face is .Some(face) {
+        if face.eye_center is .Some(center) {
+            if center.0.is_finite() && center.1.is_finite() {
+                if face.eye_width is .Some(width) {
+                    if width.is_finite() && width >= target.width * 1.1 && width <= target.width * 4.0 {
+                        portrait = true
+                        eye_width = width
+                        eye_center = .Some(center)
+                    }
+                }
+            }
+        }
+        if face.eye_angle is .Some(angle) {
+            if angle.is_finite() {
+                eye_angle = angle
+            }
+        }
+    }
+    let eye_level = if portrait {
+        match eye_center {
+            .Some(center) => proj_rotate(target.cx - center.0, target.cy - center.1, -eye_angle).1,
+            .None => 0.0
+        }
+    } else {
+        0.0
+    }
+    let mirror_3896 = proj_mirror_id(rig, 3896)
+    LipProjection { paths, target, portrait, eye_level, eye_width, mirror_3896 }
+}
+
+priv fn proj_xy(positions: [f64], id: u32, offset: Option<PositionOffset>, cam: ProjCamera) -> (f64, f64) {
+    let i = id.to_u64() * 3
+    let ox = match offset {
+        .Some(o) => if i < o.xyz.len() { o.xyz[i] } else { 0.0 },
+        .None => 0.0
+    }
+    let oy = match offset {
+        .Some(o) => if i + 1 < o.xyz.len() { o.xyz[i + 1] } else { 0.0 },
+        .None => 0.0
+    }
+    let oz = match offset {
+        .Some(o) => if i + 2 < o.xyz.len() { o.xyz[i + 2] } else { 0.0 },
+        .None => 0.0
+    }
+    let x = 1000.0 * (positions[i] + ox)
+    let y = 1000.0 * (positions[i + 1] + oy) - 1602.0
+    let z = 1000.0 * (positions[i + 2] + oz) - 55.0
+    (
+        cam.cy * x - cam.sy * z,
+        -cam.cp * y - cam.sp * (cam.sy * x + cam.cy * z)
+    )
+}
+
+priv fn proj_camera(angles: ProjectionAngles) -> ProjCamera {
+    ProjCamera {
+        cy: angles.yaw.cos(),
+        sy: angles.yaw.sin(),
+        cp: angles.pitch.cos(),
+        sp: angles.pitch.sin()
+    }
+}
+
+priv fn project_path(path: [u32], k: u64, target: ProjTarget, f: ProjFrame, positions: [f64], offset: Option<PositionOffset>, cam: ProjCamera) -> (Vec<(f64, f64)>, Vec<f64>) {
+    let local: Vec<(f64, f64)> = []
+    for id in path {
+        local.push(proj_frame_unit(f, proj_xy(positions, id, offset, cam)))
+    }
+    let line: Vec<(f64, f64)> = []
+    for p in local.view_of() {
+        let rotated = proj_rotate(p.0 - 50.0, p.1, target.roll)
+        line.push((
+            target.cx + target.width * rotated.0 / 100.0,
+            target.cy + target.width * rotated.1 / 100.0
+        ))
+    }
+    let samples = proj_sampled(local.view_of())
+    let errors: Vec<f64> = []
+    let i: u64 = 0
+    while i < samples.len() {
+        errors.push(samples[i] - target.samples[k][i])
+        i += 1
+    }
+    (line, errors)
+}
+
+/// Project one posed mesh into the traced lip frame and report residuals.
+pub fn LipProjection.project(proj: LipProjection, positions: [f64], angles: ProjectionAngles, offset: Option<PositionOffset>) -> ProjectionOutput {
+    let cam = proj_camera(angles)
+    let ref = proj.target
+    let f = proj_frame(
+        proj_xy(positions, 12074, offset, cam),
+        proj_xy(positions, 6135, offset, cam)
+    )
+    let roll = ref.roll - f.roll
+    let rotated_center = proj_rotate(f.cx, f.cy, roll)
+    let view = ProjectionView {
+        yaw: angles.yaw,
+        pitch: angles.pitch,
+        roll,
+        height: f.width / 0.77,
+        x: -rotated_center.0,
+        y: rotated_center.1
+    }
+    let p0 = project_path(proj.paths[0].view_of(), 0, ref, f, positions, offset, cam)
+    let p1 = project_path(proj.paths[1].view_of(), 1, ref, f, positions, offset, cam)
+    let p2 = project_path(proj.paths[2].view_of(), 2, ref, f, positions, offset, cam)
+    let p3 = project_path(proj.paths[3].view_of(), 3, ref, f, positions, offset, cam)
+    let lines = ProjectionLines {
+        upper: p0.0.clone(),
+        inner_upper: p1.0.clone(),
+        inner_lower: p2.0.clone(),
+        lower: p3.0.clone()
+    }
+    let top = p0.1.view_of()
+    let a = p1.1.view_of()
+    let b = p2.1.view_of()
+    let bottom = p3.1.view_of()
+    let residual: Vec<f64> = []
+    let seam: Vec<f64> = []
+    let total = 0.0
+    let count: u64 = 0
+    let i: u64 = 0
+    while i < top.len() {
+        residual.push(top[i])
+        total += top[i].abs()
+        count += 1
+        residual.push(bottom[i])
+        total += bottom[i].abs()
+        count += 1
+        let gap = ref.samples[2][i] - ref.samples[1][i]
+        seam.push((a[i] + b[i]) * 0.5)
+        if gap > 0.9 {
+            residual.push(a[i])
+            total += a[i].abs()
+            count += 1
+            residual.push(b[i])
+            total += b[i].abs()
+            count += 1
+            let side = ((i + 1).to_f64() * 2.0 / 24.0 - 1.0).abs()
+            residual.push((0.4 + side) * (b[i] - a[i] + 0.28 * gap * side))
+        } else {
+            let s = seam[i]
+            residual.push(s)
+            total += s.abs()
+            count += 1
+            let opening = gap + b[i] - a[i]
+            residual.push(max_f(0.0, opening - 1.2))
+            residual.push(min_f(0.0, opening + 1.8))
+        }
+        i += 1
+    }
+    let rows = [top, seam.view_of(), bottom]
+    for row in rows {
+        let j: u64 = 2
+        while j + 2 < row.len() {
+            residual.push(0.46 * (row[j + 2] - row[j - 2]))
+            residual.push(0.55 * (row[j + 2] + row[j - 2] - 2.0 * row[j]))
+            j += 1
+        }
+    }
+    let width_error: Option<f64> = .None
+    let level_error: Option<f64> = .None
+    if proj.portrait {
+        let l = proj_xy(positions, proj.mirror_3896, offset, cam)
+        let r = proj_xy(positions, 3896, offset, cam)
+        let mid = proj_average(l, r)
+        let scale = proj.eye_width / proj_distance(l, r)
+        let level = proj_rotate(f.cx - mid.0, f.cy - mid.1, -proj_angle(l, r)).1
+        let we = f.width * scale - ref.width
+        let le = level * scale - proj.eye_level
+        width_error = .Some(we)
+        level_error = .Some(le)
+        residual.push(240.0 * we / ref.width)
+        residual.push(195.0 * le / ref.width)
+    }
+    let error = total / count.to_f64() * ref.width / 100.0
+    ProjectionOutput {
+        lines,
+        view,
+        residual,
+        placement: ProjectionPlacement { portrait: proj.portrait, width_error, level_error },
+        error
+    }
+}
+
+/// Pure boundary for projectLips: the host applies the rig to data.anchor and
+/// supplies the posed positions in metres.
+pub fn project_lips(positions: [f64], rig: LipRig, trace: LipTrace, angles: ProjectionAngles) -> ProjectionOutput fails { ProjectionError } {
+    let proj = lip_projection(rig, trace)?
+    proj.project(positions, angles, .None)
+}

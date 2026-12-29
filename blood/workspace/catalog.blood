@@ -1,0 +1,135 @@
+// Port of src/app/project-catalog.js and project-library.js. IndexedDB
+// values, File objects and thumbnail URLs never need to cross the boundary.
+namespace humanoit.workspace
+
+pub const VISIT_LIMIT: u64 = 100
+
+@derive(Copy)
+priv struct Rank {
+    pub index: u64
+    pub time: f64
+}
+
+priv fn most_recent(a: Rank, b: Rank) -> Ordering {
+    if a.time > b.time { return .Less }
+    if a.time < b.time { return .Greater }
+    if a.index == b.index { return .Equal }
+    if a.index < b.index { .Less } else { .Greater }
+}
+
+@derive(std.Json)
+pub struct Project {
+    pub file: str = ""
+    pub folderId: str = ""
+    pub id: str = ""
+    pub updated: f64 = 0.0
+}
+
+// Ties retain the original order, so the chooser never swaps two equally
+// recent files, including a file and browser save with identical names.
+pub fn project_order(items: [Project], recent: Map<str, f64>) -> Vec<u64> {
+    let ranks: Vec<Rank> = []
+    for i in 0..items.len() {
+        let item = items[i]
+        let time = item.updated
+        if visit_key(item.file, item.folderId, item.id) is .Some(key) {
+            time = std.num.max(time, recent.get(key) ?? 0.0)
+        }
+        ranks.push(Rank { index: i, time })
+    }
+    ranks.sort_by(most_recent)
+    let order = Vec.with_capacity<u64>(ranks.len())
+    for r in ranks { order.push(r.index) }
+    order
+}
+
+pub fn record_visit(recent: Map<str, f64>, key: str, time: f64) -> Map<str, f64> {
+    let ranks: Vec<Rank> = []
+    let keys = recent.keys_view()
+    for i in 0..keys.len() {
+        let at = if keys[i] == key { time } else { recent.get(keys[i]) ?? 0.0 }
+        ranks.push(Rank { index: i, time: at })
+    }
+    if !recent.contains(key) { ranks.push(Rank { index: keys.len(), time }) }
+    ranks.sort_by(most_recent)
+    let out: Map<str, f64> = Map.new()
+    for rank in ranks {
+        if out.len() == VISIT_LIMIT { break }
+        let name = if rank.index == keys.len() { key.clone() } else { keys[rank.index].clone() }
+        out.insert(move name, rank.time)
+    }
+    out
+}
+
+priv fn visits(doc: std.json.Cursor) -> Map<str, f64> fails { std.json.Bad } {
+    let out: Map<str, f64> = Map.new()
+    let .Some(obj) = doc.opt_field("recent")? else { return out }
+    if !(obj.kind()? is .Object) { return out }
+    let cursor = obj
+    while cursor.next_field()? is .Some(field) {
+        let key = field.key_str()?
+        if !(key.starts_with("file:") || key.starts_with("browser:")) { continue }
+        let n = field.value.as_f64() ?? 0.0
+        if n.is_finite() && n >= 0.0 { out.insert(move key, n) }
+        if out.len() >= 10_000 { break }
+    }
+    out
+}
+
+@derive(std.Json)
+pub struct Fetch {
+    pub file: str = ""
+    pub styles: bool = false
+    pub preview: bool = false
+    pub mesh: bool = false
+    pub write: bool = false
+}
+
+@derive(std.Json)
+pub struct Endpoint {
+    pub url: str
+    pub method: str
+    pub content: str
+}
+
+pub fn endpoint(input: Fetch) -> Endpoint {
+    let url = "/api/humanoit/projects"
+    if input.styles { url.push("/hairstyles") }
+    if !input.file.is_empty() {
+        let part = ""
+        std.enc.push_percent(mut part, input.file, .Component)
+        // encodeURIComponent additionally leaves ! ' ( ) * unescaped.
+        part = part.replace("%21", "!").replace("%27", "'").replace("%28", "(").replace("%29", ")").replace("%2A", "*")
+        url.push("?file=")
+        url.push(part)
+    }
+    if input.preview { url.push("&thumbnail=1") } else if input.mesh { url.push("&mesh=1") }
+    let content = if input.preview { "image/jpeg" }
+        else if !input.file.is_empty() && !input.write { "application/octet-stream" }
+        else { "application/json" }
+    Endpoint { url, method: if input.write { "POST" } else { "GET" }, content }
+}
+
+pub fn project_extension(name: str) -> bool {
+    let lower = name.ascii_lower_str()
+    lower.ends_with(".humanoit") || lower.ends_with(".ultrahuman") || lower.ends_with(".forma")
+}
+
+priv fn catalog_request(operation: str, doc: std.json.Cursor) -> Option<str> fails { std.json.Bad } {
+    match operation {
+        "build" => .Some(std.json.encode(build_plan(doc.decode<BuildOptions>()?))),
+        "order" => {
+            let rows = doc.field("items")?.decode<Vec<Project>>()?
+            .Some(std.json.encode(project_order(rows, visits(doc)?)))
+        },
+        "record_visit" => {
+            let item = doc.field("origin")?.decode<Project>()?
+            let .Some(key) = visit_key(item.file, item.folderId, item.id) else { return .Some("null") }
+            let updated = record_visit(visits(doc)?, key, doc.field("now")?.as_f64()?)
+            .Some(std.json.encode(updated))
+        },
+        "endpoint" => .Some(std.json.encode(endpoint(doc.decode<Fetch>()?))),
+        "project_extension" => .Some(std.json.encode(project_extension(doc.as_str()?))),
+        _ => .None,
+    }
+}

@@ -1,0 +1,237 @@
+// Port of mcp/discovery.mjs.
+namespace humanoit.mcp
+
+pub const CATALOG_VERSION: u64 = 1
+pub const CATALOG_MAX_TOOLS: u64 = 512
+pub const CATALOG_MAX_TEXT: u64 = 512 * 1024
+pub const CATALOG_MAX_DESCRIPTION: u64 = 16000
+
+pub struct CatalogTool {
+    pub name: str
+    pub description: str
+    pub input_schema: std.json.Value
+    pub output_schema: std.json.Value
+    pub read_only: bool
+    pub destructive: bool
+    pub open_world: bool
+}
+
+pub struct CatalogData {
+    pub version: u64
+    pub tools: Vec<CatalogTool>
+    pub guides: Vec<(str, str)>
+    pub hair_brief: str
+}
+
+pub fn catalog_tool_to_json(tool: CatalogTool) -> std.json.Value {
+    let annotations = Vec.new<(str, std.json.Value)>()
+    annotations.push(("readOnlyHint", std.json.Value.Bool(tool.read_only)))
+    annotations.push(("destructiveHint", std.json.Value.Bool(tool.destructive)))
+    annotations.push(("openWorldHint", std.json.Value.Bool(tool.open_world)))
+    let out = Vec.new<(str, std.json.Value)>()
+    out.push(("name", std.json.Value.Str(tool.name.clone())))
+    out.push(("description", std.json.Value.Str(tool.description.clone())))
+    out.push(("inputSchema", tool.input_schema.clone()))
+    out.push(("outputSchema", tool.output_schema.clone()))
+    out.push(("annotations", json_object_from(annotations)))
+    json_object_from(out)
+}
+
+priv fn loose_object_schema(value: std.json.Value) -> Option<std.json.Value> {
+    if !value.is_object() { return .None }
+    let kind = json_field(value, "type") ?? return .None
+    let kind_text = kind.as_str() ?? return .None
+    if kind_text != "object" { return .None }
+    let entries = json_entries(value) ?? return .None
+    let out = Vec.new<(str, std.json.Value)>()
+    out.push(("type", std.json.Value.Str("object")))
+    for (key, field) in entries {
+        if key == "type" { continue }
+        out.push((key.clone(), field.clone()))
+    }
+    .Some(json_object_from(out))
+}
+
+priv fn catalog_tool_parse(value: std.json.Value) -> Option<CatalogTool> {
+    if !value.is_object() { return .None }
+    let name_value = json_field(value, "name") ?? return .None
+    let name = name_value.as_str() ?? return .None
+    if !is_tool_name(name) { return .None }
+    let description_value = json_field(value, "description") ?? return .None
+    let description = description_value.as_str() ?? return .None
+    if utf16_len(description) > CATALOG_MAX_DESCRIPTION { return .None }
+    let input_value = json_field(value, "inputSchema") ?? return .None
+    let input_schema = loose_object_schema(input_value) ?? return .None
+    let output_value = json_field(value, "outputSchema") ?? return .None
+    let output_schema = loose_object_schema(output_value) ?? return .None
+    let annotations_value = json_field(value, "annotations") ?? return .None
+    if !annotations_value.is_object() { return .None }
+    let read_only_field = json_field(annotations_value, "readOnlyHint") ?? return .None
+    let read_only = read_only_field.as_bool() ?? return .None
+    let destructive_field = json_field(annotations_value, "destructiveHint") ?? return .None
+    let destructive = destructive_field.as_bool() ?? return .None
+    let open_field = json_field(annotations_value, "openWorldHint") ?? return .None
+    let open_world = open_field.as_bool() ?? return .None
+    .Some(CatalogTool {
+        name,
+        description,
+        input_schema,
+        output_schema,
+        read_only,
+        destructive,
+        open_world,
+    })
+}
+
+priv fn text_value(value: std.json.Value) -> Option<str> {
+    let s = value.as_str() ?? return .None
+    let n = utf16_len(s)
+    if n < 1 || n > CATALOG_MAX_TEXT { return .None }
+    .Some(s)
+}
+
+pub fn catalog_parse(value: std.json.Value) -> Option<CatalogData> {
+    if !value.is_object() { return .None }
+    let version_value = json_field(value, "version") ?? return .None
+    if !json_f64_is(version_value, 1.0) { return .None }
+    let tools_value = json_field(value, "tools") ?? return .None
+    if !tools_value.is_array() { return .None }
+    let count = tools_value.len()
+    if count < 1 || count > CATALOG_MAX_TOOLS { return .None }
+    let tools = Vec.with_capacity<CatalogTool>(count)
+    for i in 0..count {
+        let item = tools_value.at_view(i) ?? return .None
+        tools.push(catalog_tool_parse(item.to_owned()) ?? return .None)
+    }
+    let guides_value = json_field(value, "guides") ?? return .None
+    if !guides_value.is_object() { return .None }
+    let guides = Vec.new<(str, str)>()
+    for (key, field) in json_entries(guides_value) ?? [] {
+        if !is_guide_name(key) { return .None }
+        let text = text_value(field) ?? return .None
+        let found = for i in 0..guides.len() {
+            if guides[i].0 == key {
+                guides[i].1 = text.clone()
+                break true
+            }
+        } else { false }
+        if !found { guides.push((key.clone(), text)) }
+    }
+    let hair_value = json_field(value, "hairBrief") ?? return .None
+    let hair_brief = text_value(hair_value) ?? return .None
+    .Some(CatalogData { version: 1, tools, guides, hair_brief })
+}
+
+pub struct DiscoveryState {
+    pub fallback: Vec<CatalogTool>
+    pub live: Option<CatalogData>
+    pub waiting: bool
+    pub deadline: u64
+}
+
+pub struct DiscoveryAccept {
+    pub accepted: bool
+    pub finished: bool
+    pub notified: bool
+    pub tools: Option<Vec<(str, ToolDef)>>
+}
+
+@derive(Copy, Eq)
+pub struct DiscoveryReset {
+    pub finished: bool
+    pub notified: bool
+}
+
+pub fn discovery_new(fallback: Vec<CatalogTool>) -> DiscoveryState {
+    DiscoveryState { fallback: fallback.clone(), live: .None, waiting: false, deadline: 0 }
+}
+
+pub fn discovery_begin(mut state: DiscoveryState, now: u64) -> bool {
+    let finished = discovery_finish(mut state)
+    state.waiting = true
+    state.deadline = now + CATALOG_TIMEOUT_MS
+    finished
+}
+
+pub fn discovery_finish(mut state: DiscoveryState) -> bool {
+    if !state.waiting { return false }
+    state.waiting = false
+    true
+}
+
+pub fn discovery_tick(mut state: DiscoveryState, now: u64) -> bool {
+    if state.waiting && now >= state.deadline {
+        state.waiting = false
+        return true
+    }
+    false
+}
+
+pub fn discovery_reset(mut state: DiscoveryState) -> DiscoveryReset {
+    let finished = discovery_finish(mut state)
+    let notified = state.live is .Some(_)
+    state.live = .None
+    DiscoveryReset { finished, notified }
+}
+
+pub fn discovery_ready(state: DiscoveryState) -> bool {
+    state.waiting
+}
+
+pub fn discovery_tools(state: DiscoveryState) -> Vec<CatalogTool> {
+    if state.live is .Some(live) { return live.tools.clone() }
+    state.fallback.clone()
+}
+
+pub fn discovery_guides(state: DiscoveryState) -> Option<Vec<(str, str)>> {
+    if state.live is .Some(live) { return .Some(live.guides.clone()) }
+    .None
+}
+
+pub fn discovery_hair_brief(state: DiscoveryState) -> Option<str> {
+    if state.live is .Some(live) { return .Some(live.hair_brief.clone()) }
+    .None
+}
+
+pub fn discovery_live(state: DiscoveryState) -> bool {
+    state.live is .Some(_)
+}
+
+priv fn fallback_pair(state: DiscoveryState, name: str) -> Option<CatalogTool> {
+    let i = state.fallback.len()
+    while i > 0 {
+        if state.fallback[i - 1].name == name { return .Some(state.fallback[i - 1].clone()) }
+        i -= 1
+    }
+    .None
+}
+
+pub fn discovery_accept(mut state: DiscoveryState, value: std.json.Value, table: ToolTable) -> DiscoveryAccept {
+    let finished = discovery_finish(mut state)
+    let parsed = catalog_parse(value)
+    if parsed is .None {
+        return DiscoveryAccept { accepted: false, finished, notified: false, tools: .None }
+    }
+    let next = parsed ?? return DiscoveryAccept { accepted: false, finished, notified: false, tools: .None }
+    let resolved = Vec.with_capacity<(str, ToolDef)>(next.tools.len())
+    let seen = Set.new<str>()
+    for i in 0..next.tools.len() {
+        let item = next.tools[i]
+        if !seen.insert(item.name.clone()) {
+            return DiscoveryAccept { accepted: false, finished, notified: false, tools: .None }
+        }
+        let same = false
+        if fallback_pair(state, item.name) is .Some(known) {
+            same = json_deep_equal(known.input_schema, item.input_schema) &&
+                json_deep_equal(known.output_schema, item.output_schema)
+        }
+        let def = if same {
+            tool_table_find(table, item.name) ?? forwarded_tool_def()
+        } else {
+            forwarded_tool_def()
+        }
+        resolved.push((item.name.clone(), def))
+    }
+    state.live = .Some(next)
+    DiscoveryAccept { accepted: true, finished, notified: true, tools: .Some(resolved) }
+}

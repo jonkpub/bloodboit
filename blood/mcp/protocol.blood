@@ -1,0 +1,446 @@
+// Port of src/automation/protocol.js (MCP wire subset), companion/ports.mjs and src/automation/tool-catalog.js helpers.
+namespace humanoit.mcp
+
+@derive(Show, Eq)
+pub struct McpError {
+    pub message: str
+}
+
+pub fn error(message: str) -> McpError { McpError { message: message.clone() } }
+
+pub const ENDPOINT: str = "/humanoit/v1"
+pub const DEFAULT_PORT: u64 = 5867
+pub const EDITOR_SUSPEND: u64 = 4001
+pub const MAX_INPUT: u64 = 64 * 1024
+pub const MAX_OUTPUT: u64 = 24 * 1024 * 1024
+pub const MCP_PORTS: [u64; 3] = [5867, 15867, 25867]
+pub const CATALOG_TIMEOUT_MS: u64 = 3000
+
+pub fn is_mcp_port(port: u64) -> bool {
+    port == 5867 || port == 15867 || port == 25867
+}
+
+pub fn sign(code: str, nonce: str, role: str) -> str {
+    let message: str = ENDPOINT.clone()
+    message.push("/")
+    message.push(role)
+    message.push("/")
+    message.push(nonce)
+    let key = std.bytes.of_str(code)
+    let data = std.bytes.of_str(message)
+    let tag = std.crypto.hmac_sha256(key.view_of(), data.view_of())
+    std.enc.hex_32(tag)
+}
+
+pub fn signature_equals(expected: str, actual: str) -> bool {
+    let n = if expected.len() > actual.len() { expected.len() } else { actual.len() }
+    let diff: u8 = if expected.len() == actual.len() { 0 } else { 1 }
+    let i: u64 = 0
+    while i < n {
+        let a: u8 = if i < expected.len() { expected.byte(i) } else { 0 }
+        let b: u8 = if i < actual.len() { actual.byte(i) } else { 0 }
+        diff |= a ^ b
+        i += 1
+    }
+    diff == 0
+}
+
+pub fn is_ascii_hex(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+pub fn is_lower_hex_64(s: str) -> bool {
+    if s.len() != 64 { return false }
+    for i in 0..64 {
+        let b = s.byte(i)
+        if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) { return false }
+    }
+    true
+}
+
+pub fn is_uuid_v4(s: str) -> bool {
+    if s.len() != 36 { return false }
+    for i in 0..36 {
+        let b = s.byte(i)
+        if i == 8 || i == 13 || i == 18 || i == 23 {
+            if b != '-' { return false }
+            continue
+        }
+        if i == 14 {
+            if b != '4' { return false }
+            continue
+        }
+        if i == 19 {
+            if !(b == '8' || b == '9' || b == 'a' || b == 'b' || b == 'A' || b == 'B') { return false }
+            continue
+        }
+        if !is_ascii_hex(b) { return false }
+    }
+    true
+}
+
+pub fn is_uuid_canonical(s: str) -> bool {
+    if s.len() != 36 { return false }
+    for i in 0..36 {
+        let b = s.byte(i)
+        if i == 8 || i == 13 || i == 18 || i == 23 {
+            if b != '-' { return false }
+            continue
+        }
+        if !is_ascii_hex(b) { return false }
+    }
+    true
+}
+
+pub fn is_tool_name(name: str) -> bool {
+    if name == "humanoit_pair" || name == "humanoit_editor_catalog" { return false }
+    if !name.starts_with("humanoit_") { return false }
+    let rest = name.len() - 9
+    if rest < 1 || rest > 80 { return false }
+    for i in 9..name.len() {
+        let b = name.byte(i)
+        if !((b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_') { return false }
+    }
+    true
+}
+
+pub fn is_guide_name(name: str) -> bool {
+    let n = name.len()
+    if n < 1 || n > 64 { return false }
+    let first = name.byte(0)
+    if !(first >= 'a' && first <= 'z') { return false }
+    for i in 1..n {
+        let b = name.byte(i)
+        if !((b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-') { return false }
+    }
+    true
+}
+
+pub fn is_garment_id(s: str) -> bool {
+    let n = s.len()
+    if n < 1 || n > 80 { return false }
+    for i in 0..n {
+        let b = s.byte(i)
+        if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-') { return false }
+    }
+    true
+}
+
+pub fn is_hex_color(s: str) -> bool {
+    if s.len() != 7 || s.byte(0) != '#' { return false }
+    for i in 1..7 {
+        if !is_ascii_hex(s.byte(i)) { return false }
+    }
+    true
+}
+
+pub fn utf16_len(s: str) -> u64 {
+    let n: u64 = 0
+    for c in s.chars() {
+        if c > 0xFFFF { n += 2 } else { n += 1 }
+    }
+    n
+}
+
+pub fn json_value_parse(text: str) -> Option<std.json.Value> {
+    let parsed = try { std.json.Value.parse(text)? }
+    if parsed is .Ok(value) { .Some(value) } else { .None }
+}
+
+pub fn json_field(value: std.json.Value, key: str) -> Option<std.json.Value> {
+    if value.get_view(key) is .Some(found) { .Some(found.to_owned()) } else { .None }
+}
+
+pub fn json_entries(value: std.json.Value) -> Option<Vec<(str, std.json.Value)>> {
+    match value {
+        .Object { keys, values } => {
+            let out = Vec.with_capacity<(str, std.json.Value)>(keys.len())
+            for i in 0..keys.len() {
+                out.push((keys[i].clone(), values[i].clone()))
+            }
+            .Some(out)
+        }
+        _ => .None
+    }
+}
+
+pub fn json_array_items(value: std.json.Value) -> Option<Vec<std.json.Value>> {
+    if !value.is_array() { return .None }
+    let out = Vec.with_capacity<std.json.Value>(value.len())
+    for i in 0..value.len() {
+        if value.at_view(i) is .Some(item) { out.push(item.to_owned()) }
+    }
+    .Some(out)
+}
+
+pub fn json_deep_equal(a: std.json.Value, b: std.json.Value) -> bool {
+    if a.is_null() || b.is_null() { return a.is_null() && b.is_null() }
+    if a.is_bool() || b.is_bool() {
+        if !(a.is_bool() && b.is_bool()) { return false }
+        let x = a.as_bool() ?? false
+        let y = b.as_bool() ?? true
+        return x == y
+    }
+    if a.is_number() || b.is_number() {
+        if !(a.is_number() && b.is_number()) { return false }
+        let x = a.as_f64() ?? 0.0
+        let y = b.as_f64() ?? 1.0
+        return x == y
+    }
+    if a.is_str() || b.is_str() {
+        if !(a.is_str() && b.is_str()) { return false }
+        let x = a.as_str() ?? ""
+        let y = b.as_str() ?? ""
+        return x == y
+    }
+    if a.is_array() || b.is_array() {
+        if !(a.is_array() && b.is_array()) { return false }
+        if a.len() != b.len() { return false }
+        for i in 0..a.len() {
+            if a.at_view(i) is .Some(x) && b.at_view(i) is .Some(y) {
+                if !json_deep_equal(x.clone(), y.clone()) { return false }
+            } else { return false }
+        }
+        return true
+    }
+    if a.is_object() || b.is_object() {
+        if !(a.is_object() && b.is_object()) { return false }
+        if a.len() != b.len() { return false }
+        let entries = json_entries(a) ?? []
+        for (key, value) in entries {
+            if b.get_view(key) is .Some(other) {
+                if !json_deep_equal(value, other.clone()) { return false }
+            } else { return false }
+        }
+        return true
+    }
+    true
+}
+
+pub fn json_is_integer(value: std.json.Value) -> bool {
+    if value.as_f64() is .Some(x) {
+        if x < 0.0 || x > 9007199254740991.0 { return false }
+        return x == x.to_i64().to_f64()
+    }
+    false
+}
+
+pub fn json_u64(value: std.json.Value) -> Option<u64> {
+    if !json_is_integer(value) { return .None }
+    .Some(value.as_f64()?.to_u64())
+}
+
+pub fn json_f64_is(value: std.json.Value, expected: f64) -> bool {
+    if value.as_f64() is .Some(x) { x == expected } else { false }
+}
+
+pub fn json_object_exact_keys(value: std.json.Value, allowed: [str]) -> bool {
+    if json_entries(value) is .Some(entries) {
+        if entries.len() > allowed.len() { return false }
+        let seen = Set.new<str>()
+        for (key, _) in entries {
+            let ok = for a in 0..allowed.len() {
+                if key == allowed[a] { break true }
+            } else { false }
+            if !ok || !seen.insert(key.clone()) { return false }
+        }
+        return true
+    }
+    false
+}
+
+pub fn json_string_entry(key: str, value: str) -> (str, std.json.Value) {
+    (key.clone(), std.json.Value.Str(value.clone()))
+}
+
+pub fn json_bool_entry(key: str, value: bool) -> (str, std.json.Value) {
+    (key.clone(), std.json.Value.Bool(value))
+}
+
+pub fn json_u64_entry(key: str, value: u64) -> (str, std.json.Value) {
+    (key.clone(), std.json.Value.from_u64(value))
+}
+
+pub fn json_object_from(entries: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let builder = std.json.object()
+    for (key, value) in entries {
+        builder.push(key, value)
+    }
+    builder.finish()
+}
+
+pub fn json_string_array(items: Vec<str>) -> std.json.Value {
+    let list = std.buf.new<std.json.Value>()
+    for i in 0..items.len() {
+        list.push(std.json.Value.Str(items[i].clone()))
+    }
+    std.json.Value.List(list)
+}
+
+pub fn parse_port_digits(digits: str) -> Option<u64> {
+    if digits.is_empty() || digits.len() > 5 { return .None }
+    let value: u64 = 0
+    for i in 0..digits.len() {
+        let b = digits.byte(i)
+        if b < '0' || b > '9' { return .None }
+        value = value * 10 + (b - '0').to_u64()
+    }
+    if value > 65535 { return .None }
+    .Some(value)
+}
+
+pub fn editor_origin(value: str) -> str fails { McpError } {
+    let scheme_https = value.starts_with("https://")
+    let scheme_http = value.starts_with("http://")
+    if !scheme_https && !scheme_http {
+        fail McpError { message: "Use the exact HTTPS or loopback editor origin without a trailing slash." }
+    }
+    let rest = if scheme_https { value[8..] } else { value[7..] }
+    if rest.is_empty() { fail McpError { message: "Use the exact HTTPS or loopback editor origin without a trailing slash." } }
+    for i in 0..rest.len() {
+        let b = rest.byte(i)
+        if b == '/' || b == '?' || b == '#' || b == '@' || b <= ' ' || b == 127 {
+            fail McpError { message: "Use the exact HTTPS or loopback editor origin without a trailing slash." }
+        }
+        if b >= 'A' && b <= 'Z' {
+            fail McpError { message: "Use the exact HTTPS or loopback editor origin without a trailing slash." }
+        }
+    }
+    let host: str = ""
+    let port: u64 = 0
+    let has_port = false
+    if rest.byte(0) == '[' {
+        let close = rest.find("]") ?? rest.len()
+        if close == rest.len() { fail McpError { message: "Use the exact HTTPS or loopback editor origin without a trailing slash." } }
+        host = rest[0..close + 1]
+        if close + 1 < rest.len() {
+            if rest.byte(close + 1) != ':' { fail McpError { message: "Use the exact HTTPS or loopback editor origin without a trailing slash." } }
+            if close + 2 >= rest.len() { fail McpError { message: "Use the exact HTTPS or loopback editor origin without a trailing slash." } }
+            has_port = true
+            let digits = rest[close + 2..]
+            let parsed = parse_port_digits(digits)
+            if parsed is .None { fail McpError { message: "Use the exact HTTPS or loopback editor origin without a trailing slash." } }
+            port = parsed ?? 0
+            if digits.len() > 1 && digits.byte(0) == '0' { fail McpError { message: "Use the exact HTTPS or loopback editor origin without a trailing slash." } }
+        }
+        let inside = if close > 1 { rest[1..close] } else { "" }
+        if inside.is_empty() { fail McpError { message: "Use the exact HTTPS or loopback editor origin without a trailing slash." } }
+        for i in 0..inside.len() {
+            let b = inside.byte(i)
+            if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || b == ':' || b == '.') {
+                fail McpError { message: "Use the exact HTTPS or loopback editor origin without a trailing slash." }
+            }
+        }
+        if !scheme_https {
+            if host != "[::1]" { fail McpError { message: "Use the exact HTTPS or loopback editor origin without a trailing slash." } }
+        }
+    } else {
+        let colon_at = rest.find(":") ?? rest.len()
+        let has_colon = colon_at < rest.len()
+        if has_colon {
+            host = if colon_at > 0 { rest[0..colon_at] } else { "" }
+            let digits = rest[colon_at + 1..]
+            if digits.is_empty() { fail McpError { message: "Use the exact HTTPS or loopback editor origin without a trailing slash." } }
+            let parsed = parse_port_digits(digits)
+            if parsed is .None { fail McpError { message: "Use the exact HTTPS or loopback editor origin without a trailing slash." } }
+            port = parsed ?? 0
+            if digits.len() > 1 && digits.byte(0) == '0' { fail McpError { message: "Use the exact HTTPS or loopback editor origin without a trailing slash." } }
+            has_port = true
+        } else {
+            host = rest
+        }
+        if host.is_empty() { fail McpError { message: "Use the exact HTTPS or loopback editor origin without a trailing slash." } }
+        for i in 0..host.len() {
+            let b = host.byte(i)
+            if !((b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-' || b == '.') {
+                fail McpError { message: "Use the exact HTTPS or loopback editor origin without a trailing slash." }
+            }
+        }
+        if !scheme_https {
+            if !(host == "localhost" || host == "127.0.0.1") {
+                fail McpError { message: "Use the exact HTTPS or loopback editor origin without a trailing slash." }
+            }
+        }
+    }
+    if has_port {
+        let default_port = if scheme_https { 443 } else { 80 }
+        if port == default_port { fail McpError { message: "Use the exact HTTPS or loopback editor origin without a trailing slash." } }
+    }
+    value.clone()
+}
+
+pub struct PairInput {
+    pub code: str
+    pub port: Option<u64>
+}
+
+pub fn pair_input_parse(value: std.json.Value) -> Option<PairInput> {
+    if !value.is_object() { return .None }
+    let code: Option<str> = .None
+    let port: Option<u64> = .None
+    for (key, field) in json_entries(value) ?? [] {
+        if key == "code" {
+            let s = field.as_str() ?? return .None
+            if !is_uuid_v4(s) { return .None }
+            code = .Some(s)
+        } else if key == "port" {
+            let number = json_u64(field) ?? return .None
+            if !is_mcp_port(number) { return .None }
+            port = .Some(number)
+        } else {
+            return .None
+        }
+    }
+    if code is .None { return .None }
+    .Some(PairInput { code: code ?? "", port })
+}
+
+pub fn hello_parse(value: std.json.Value) -> Option<str> {
+    if !json_object_exact_keys(value, ["nonce"]) { return .None }
+    let nonce = json_field(value, "nonce") ?? return .None
+    let s = nonce.as_str() ?? return .None
+    if !is_uuid_v4(s) { return .None }
+    .Some(s)
+}
+
+pub fn proof_parse(value: std.json.Value) -> Option<str> {
+    if !json_object_exact_keys(value, ["signature"]) { return .None }
+    let signature = json_field(value, "signature") ?? return .None
+    let s = signature.as_str() ?? return .None
+    if !is_lower_hex_64(s) { return .None }
+    .Some(s)
+}
+
+pub enum Reply {
+    Result { id: str, value: std.json.Value }
+    Progress { id: str, message: str }
+    Error { id: str, message: str }
+}
+
+pub fn reply_parse(value: std.json.Value) -> Option<Reply> {
+    if !value.is_object() { return .None }
+    let entries = json_entries(value) ?? return .None
+    if entries.len() != 2 { return .None }
+    let id_value = json_field(value, "id") ?? return .None
+    let id = id_value.as_str() ?? return .None
+    if !is_uuid_v4(id) { return .None }
+    if json_field(value, "result") is .Some(result) {
+        if json_field(value, "progress") is .Some(_) || json_field(value, "error") is .Some(_) { return .None }
+        return .Some(Reply.Result { id, value: result })
+    }
+    if json_field(value, "progress") is .Some(progress) {
+        if json_field(value, "error") is .Some(_) { return .None }
+        let message = progress.as_str() ?? return .None
+        let n = utf16_len(message)
+        if n < 1 || n > 180 { return .None }
+        return .Some(Reply.Progress { id, message })
+    }
+    if json_field(value, "error") is .Some(error) {
+        let message = error.as_str() ?? return .None
+        if utf16_len(message) > 180 { return .None }
+        return .Some(Reply.Error { id, message })
+    }
+    .None
+}
+
+pub const PAIR_TOOL_SCHEMA_JSON: str = r#"{"$schema":"http://json-schema.org/draft-07/schema#","type":"object","properties":{"code":{"type":"string","format":"uuid","pattern":"^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-4[0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12})$"},"port":{"type":"number","enum":[5867,15867,25867]}},"required":["code"],"additionalProperties":false}"#

@@ -1,0 +1,122 @@
+// Port of services/web-assets.mjs allowlist validation and output staging
+namespace humanoit.services
+
+priv fn pass_real(path: str) -> Option<str> {
+    .Some(path.clone())
+}
+
+priv fn test_read(path: str) -> Option<Vec<u8>> {
+    if path == "/repo/public/licenses/index.html" { return .Some(std.bytes.of_str("license")) }
+    if path == "/repo/public/humanoit.png" { return .Some(std.bytes.of_str("png")) }
+    .None
+}
+
+test "manifest lines trim and split CRLF or LF only" {
+    let names = web_asset_file_names("licenses/index.html\r\nhumanoit.png\n")
+    assert names.len() == 2
+    assert names[0] == "licenses/index.html"
+    assert names[1] == "humanoit.png"
+    let spaced = web_asset_file_names("  a\r\nb  ")
+    assert spaced.len() == 2
+    assert spaced[0] == "a"
+    let empty = web_asset_file_names("")
+    assert empty.len() == 1
+    assert empty[0] == ""
+    let blank = web_asset_file_names("\n")
+    assert blank.len() == 1
+    assert blank[0] == ""
+    let lone = web_asset_file_names("a\rb")
+    assert lone.len() == 1
+    assert lone[0] == "a\rb"
+    let middle = web_asset_file_names("a\n\nb")
+    assert middle.len() == 3
+    assert middle[1] == ""
+}
+
+test "build start validates files and emits in manifest order" {
+    let manifest = "licenses/index.html\nhumanoit.png\n"
+    let cli = Vec.new<WebAsset>()
+    cli.push(WebAsset { file_name: "companion/cli.zip", source: std.bytes.of_str("cli") })
+    let ignored = web_assets_build_start("/repo/public", manifest, false, cli.clone(),
+        { path => pass_real(path) }, { path => test_read(path) })?
+    assert ignored.len() == 2
+    assert ignored[0].file_name == "licenses/index.html"
+    assert ignored[0].source.view_of() == std.bytes.of_str("license").view_of()
+    assert ignored[1].file_name == "humanoit.png"
+    let emitted = web_assets_build_start("/repo/public", manifest, true, cli,
+        { path => pass_real(path) }, { path => test_read(path) })?
+    assert emitted.len() == 3
+    assert emitted[0].file_name == "companion/cli.zip"
+    assert emitted[1].file_name == "licenses/index.html"
+    assert emitted[2].file_name == "humanoit.png"
+}
+
+test "build start rejects private dot dotdot linked missing and unlisted paths" {
+    let hidden = try {
+        let _ = web_assets_build_start("/repo/public", ".hidden\n", false, [],
+            { path => pass_real(path) }, { path => test_read(path) })?
+        "ok"
+    } catch { e => error_text(e) }
+    assert hidden == "Unexpected web asset .hidden"
+    let dotdot = try {
+        let _ = web_assets_build_start("/repo/public", "licenses/../licenses/index.html\n", false, [],
+            { path => pass_real(path) }, { path => test_read(path) })?
+        "ok"
+    } catch { e => error_text(e) }
+    assert dotdot == "Unexpected web asset licenses/../licenses/index.html"
+    let linked = try {
+        let _ = web_assets_build_start("/repo/public", "linked.png\n", false, [],
+            { path => if path == "/repo/public/linked.png" { .Some("/repo/other.png") } else { .Some(path.clone()) } },
+            { path => test_read(path) })?
+        "ok"
+    } catch { e => error_text(e) }
+    assert linked == "Unexpected web asset linked.png"
+    let unlisted = try {
+        let _ = web_assets_build_start("/repo/public", "missing.png\n", false, [],
+            { path => pass_real(path) }, { path => test_read(path) })?
+        "ok"
+    } catch { e => error_text(e) }
+    assert unlisted == "Unexpected web asset missing.png"
+    let absent = try {
+        let _ = web_assets_build_start("/repo/public", "licenses/index.html\n", false, [],
+            { _path => .None }, { path => test_read(path) })?
+        "ok"
+    } catch { e => error_text(e) }
+    assert absent == "Unexpected web asset licenses/index.html"
+    let missing_read = try {
+        let _ = web_assets_build_start("/repo/public", "licenses/index.html\n", false, [],
+            { path => pass_real(path) }, { _path => .None })?
+        "ok"
+    } catch { e => error_text(e) }
+    assert missing_read == "Unexpected web asset licenses/index.html"
+}
+
+test "stage directory only runs for the local output/web build" {
+    let cwd = "/repo"
+    assert web_assets_stage_dir(false, .None, .Some("/repo/output/web"), cwd,
+        { path => pass_real(path) })?.is_none()
+    assert web_assets_stage_dir(true, .Some("https://humanoit.dev"), .Some("/repo/output/web"),
+        cwd, { path => pass_real(path) })?.is_none()
+    assert web_assets_stage_dir(true, .None, .None, cwd,
+        { path => pass_real(path) })?.is_none()
+    assert web_assets_stage_dir(true, .None, .Some("/repo/other"), cwd,
+        { path => pass_real(path) })?.is_none()
+    let staged = web_assets_stage_dir(true, .None, .Some("/repo/output/web"), cwd,
+        { path => pass_real(path) })?
+    assert staged == .Some("/repo/output/web")
+    let relative = web_assets_stage_dir(true, .Some(""), .Some("output/web"), cwd,
+        { path => pass_real(path) })?
+    assert relative == .Some("output/web")
+    let linked = try {
+        let _ = web_assets_stage_dir(true, .None, .Some("/repo/output/web"), cwd,
+            { _path => .Some("/elsewhere/output/web") })?
+        "ok"
+    } catch { e => error_text(e) }
+    assert linked == "Unexpected linked output directory."
+    let missing = try {
+        let _ = web_assets_stage_dir(true, .None, .Some("/repo/output/web"), cwd,
+            { _path => .None })?
+        "ok"
+    } catch { e => error_text(e) }
+    assert missing == "Unexpected linked output directory."
+}

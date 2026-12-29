@@ -1,0 +1,184 @@
+// Port of tests/companion/railway.test.mjs character host cases
+
+namespace humanoit.deploy
+
+const character_test_body: str = "test package"
+
+priv fn character_test_pin_len() -> u64 {
+    std.bytes.of_str(character_test_body).len()
+}
+
+priv fn character_test_sha(data: str) -> str {
+    let b = std.bytes.of_str(data)
+    std.enc.hex_32(std.crypto.sha256(b.view_of()))
+}
+
+priv fn character_test_files(extra: bool) -> str {
+    let sha = character_test_sha(character_test_body)
+    let names = ["model.json", "calibration.bin", "pose.student", "body.student",
+        "face.student", "skinning.student", "detail.student", "layout.bin",
+        "lining.bin", "studio/epic.ao", "studio/epic.skin", "foot.gz"]
+    let out = "{"
+    let i: u64 = 0
+    while i < names.len() {
+        if i > 0 { out.push(",") }
+        out.push("\"")
+        out.push(names[i])
+        out.push("\":{\"bytes\":")
+        std.text.push_u64(mut out, character_test_pin_len())
+        out.push(",\"sha256\":\"")
+        out.push(sha)
+        out.push("\"}")
+        i += 1
+    }
+    if extra {
+        out.push(",\"makeup-Test.gz\":{\"bytes\":")
+        std.text.push_u64(mut out, character_test_pin_len())
+        out.push(",\"sha256\":\"")
+        out.push(sha)
+        out.push("\"}")
+    }
+    out.push("}")
+    out
+}
+
+priv fn character_test_manifest_for(files_json: str, version: u64) -> str {
+    let rev = character_test_sha(files_json)
+    let out = "{\"version\":"
+    std.text.push_u64(mut out, version)
+    out.push(",\"revision\":\"")
+    out.push(rev)
+    out.push("\",\"files\":")
+    out.push(files_json)
+    out.push("}")
+    out
+}
+
+priv fn character_test_header(res: CharacterResponse, name: str) -> Option<str> {
+    for h in res.headers {
+        if h.name == name { return .Some(h.value.clone()) }
+    }
+    .None
+}
+
+test "character hosting validates release, routes hashes and aliases, and verifies bytes" {
+    let files = character_test_files(true)
+    let manifest = character_test_manifest_for(files, 1)
+    let host = character_host(manifest)?
+    assert host.manifest_index() == manifest
+    let sha = character_test_sha(character_test_body)
+    let fetch_ok = CharacterFetch {
+        status: 200,
+        content_length: .Some("12"),
+        body: std.bytes.of_str(character_test_body)
+    }
+    if character_serve(host, "GET", "/character/manifest.json", .None) is .Response(manifest_res) {
+        assert manifest_res.status == 200
+        assert std.text.from_utf8(manifest_res.body)? == manifest
+        assert character_test_header(manifest_res, "Content-Type") == .Some("application/json")
+        assert character_test_header(manifest_res, "Cache-Control") == .Some("no-store")
+        assert character_test_header(manifest_res, "Cross-Origin-Resource-Policy") == .Some("same-origin")
+        assert character_test_header(manifest_res, "X-Content-Type-Options") == .Some("nosniff")
+    } else { assert false }
+    if character_serve(host, "HEAD", "/character/manifest.json", .None) is .Response(head_res) {
+        assert head_res.status == 200 && head_res.body.len() == 0
+        let clen = ""
+        std.text.push_u64(mut clen, manifest.len())
+        assert character_test_header(head_res, "Content-Length") == .Some(clen)
+    } else { assert false }
+    if character_serve(host, "GET", "/character/unknown", .None) is .Next {
+    } else { assert false }
+    if character_serve(host, "GET", "/character/body.student", .None) is .Next {
+    } else { assert false }
+    let sha_path = "/character/"
+    sha_path.push(sha)
+    if character_serve(host, "GET", sha_path, .Some(fetch_ok.clone())) is .Response(body_res) {
+        assert body_res.status == 200
+        assert std.text.from_utf8(body_res.body)? == character_test_body
+        assert character_test_header(body_res, "Content-Type") == .Some("application/octet-stream")
+        assert character_test_header(body_res, "Content-Length") == .Some("12")
+        assert !body_res.cancel_upstream
+    } else { assert false }
+    if character_serve(host, "HEAD", sha_path, .Some(CharacterFetch { status: 200, content_length: .Some("12"), body: Vec.new() })) is .Response(head_body) {
+        assert head_body.status == 200 && head_body.body.len() == 0
+        assert character_test_header(head_body, "Content-Length") == .Some("12")
+    } else { assert false }
+    if character_serve(host, "GET", "/character/pose.student", .Some(fetch_ok.clone())) is .Response(alias_res) {
+        assert alias_res.status == 200
+        assert std.text.from_utf8(alias_res.body)? == character_test_body
+    } else { assert false }
+    let makeup_path = "/character/"
+    makeup_path.push(sha)
+    if character_serve(host, "GET", makeup_path, .Some(fetch_ok.clone())) is .Response(makeup_res) {
+        assert makeup_res.status == 200
+    } else { assert false }
+    let zeros = Vec.filled<u8>(12, 0)
+    if character_serve(host, "GET", sha_path, .Some(CharacterFetch { status: 200, content_length: .Some("12"), body: zeros })) is .Response(bad_hash) {
+        assert bad_hash.status == 502 && bad_hash.body.len() == 0
+        assert character_test_header(bad_hash, "Cache-Control") == .Some("no-store")
+        assert character_test_header(bad_hash, "Content-Type").is_none()
+        assert !bad_hash.cancel_upstream
+    } else { assert false }
+    if character_serve(host, "GET", sha_path, .Some(CharacterFetch { status: 200, content_length: .Some("1"), body: Vec.filled<u8>(1, 0) })) is .Response(short) {
+        assert short.status == 502 && short.cancel_upstream
+    } else { assert false }
+    if character_serve(host, "GET", sha_path, .Some(CharacterFetch { status: 403, content_length: .Some("12"), body: Vec.new() })) is .Response(forbidden) {
+        assert forbidden.status == 502 && forbidden.cancel_upstream
+    } else { assert false }
+    if character_serve(host, "GET", sha_path, .None) is .Response(missing) {
+        assert missing.status == 502
+    } else { assert false }
+}
+
+priv fn character_test_err(manifest: str) -> u8 {
+    let result = try { character_host(manifest)? }
+    match result {
+        .Ok(_) => 0,
+        .Err(CharacterError.IncompleteRelease) => 1,
+        .Err(CharacterError.InvalidFile) => 2
+    }
+}
+
+test "character release rejects incomplete manifests and invalid pins" {
+    let good = character_test_files(false)
+    let sha = character_test_sha(character_test_body)
+    assert character_test_err("{}") == 1
+    assert character_test_err(character_test_manifest_for(good, 2)) == 1
+    assert character_test_err(character_test_manifest_for("{}", 1)) == 1
+    assert character_test_err(character_test_manifest_for("[]", 1)) == 1
+    let pin = "{\"bytes\":12,\"sha256\":\""
+    pin.push(sha)
+    pin.push("\"}")
+    let extra = good[0..good.len() - 1].clone()
+    extra.push(",\"other.bin\":")
+    extra.push(pin)
+    extra.push("}")
+    assert character_test_err(character_test_manifest_for(extra, 1)) == 2
+    let bad_name = good[0..good.len() - 1].clone()
+    bad_name.push(",\"makeup-a1.gz\":")
+    bad_name.push(pin)
+    bad_name.push("}")
+    assert character_test_err(character_test_manifest_for(bad_name, 1)) == 2
+    let ok_name = good[0..good.len() - 1].clone()
+    ok_name.push(",\"makeup-AB.gz\":")
+    ok_name.push(pin)
+    ok_name.push("}")
+    assert character_test_err(character_test_manifest_for(ok_name, 1)) == 0
+    let zero_bytes = good.replace("\"bytes\":12", "\"bytes\":0")
+    assert character_test_err(character_test_manifest_for(zero_bytes, 1)) == 2
+    let huge_bytes = good.replace("\"bytes\":12", "\"bytes\":64000001")
+    assert character_test_err(character_test_manifest_for(huge_bytes, 1)) == 2
+    let string_bytes = good.replace("\"bytes\":12", "\"bytes\":\"12\"")
+    assert character_test_err(character_test_manifest_for(string_bytes, 1)) == 2
+    let extra_field = good.replace("{\"bytes\":12", "{\"extra\":1,\"bytes\":12")
+    assert character_test_err(character_test_manifest_for(extra_field, 1)) == 2
+    let bad_sha = good.replace(sha, "bad")
+    assert character_test_err(character_test_manifest_for(bad_sha, 1)) == 2
+}
+
+test "character release requires matching revision digest" {
+    let good = character_test_files(false)
+    let manifest = character_test_manifest_for(good, 1)
+    let bad = manifest.replace("\"revision\":\"", "\"revision\":\"0000")
+    assert character_test_err(bad) == 1
+}

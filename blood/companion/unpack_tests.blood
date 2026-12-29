@@ -1,0 +1,263 @@
+// Tests for unpack.blood (companion/unpack.mjs)
+namespace humanoit.companion
+
+struct SyntheticFile {
+    name: str
+    data: Vec<u8>,
+}
+
+struct SyntheticRelease {
+    item: ReleaseItem
+    archive: Vec<u8>
+}
+
+priv fn tpush16(mut out: Vec<u8>, v: u64) {
+    out.push((v & 255).to_u8())
+    out.push(((v >> 8) & 255).to_u8())
+}
+
+priv fn tpush32(mut out: Vec<u8>, v: u64) {
+    out.push((v & 255).to_u8())
+    out.push(((v >> 8) & 255).to_u8())
+    out.push(((v >> 16) & 255).to_u8())
+    out.push(((v >> 24) & 255).to_u8())
+}
+
+priv fn upush_text(mut out: Vec<u8>, s: str) {
+    let j: u64 = 0
+    while j < s.len() { out.push(s.byte(j)); j += 1 }
+}
+
+priv fn tzip(files: Vec<SyntheticFile>) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    let offsets = Vec.new<u64>()
+    let sizes = Vec.new<u64>()
+    let names = Vec.new<str>()
+    for file in files {
+        offsets.push(out.len())
+        sizes.push(file.data.len())
+        names.push(file.name.clone())
+        tpush32(mut out, 0x04034b50)
+        tpush16(mut out, 20)
+        tpush16(mut out, 0)
+        tpush16(mut out, 0)
+        tpush16(mut out, 0)
+        tpush16(mut out, 0)
+        tpush32(mut out, 0)
+        tpush32(mut out, file.data.len())
+        tpush32(mut out, file.data.len())
+        tpush16(mut out, file.name.len())
+        tpush16(mut out, 0)
+        upush_text(mut out, file.name)
+        let k: u64 = 0
+        while k < file.data.len() { out.push(file.data[k]); k += 1 }
+    }
+    let cd_start = out.len()
+    let i: u64 = 0
+    while i < offsets.len() {
+        let name = names[i]
+        let size = sizes[i]
+        tpush32(mut out, 0x02014b50)
+        tpush16(mut out, 20)
+        tpush16(mut out, 20)
+        tpush16(mut out, 0)
+        tpush16(mut out, 0)
+        tpush16(mut out, 0)
+        tpush16(mut out, 0)
+        tpush32(mut out, 0)
+        tpush32(mut out, size)
+        tpush32(mut out, size)
+        tpush16(mut out, name.len())
+        tpush16(mut out, 0)
+        tpush16(mut out, 0)
+        tpush16(mut out, 0)
+        tpush16(mut out, 0)
+        tpush32(mut out, 0)
+        tpush32(mut out, offsets[i])
+        upush_text(mut out, name)
+        i += 1
+    }
+    let cd_size = out.len() - cd_start
+    tpush32(mut out, 0x06054b50)
+    tpush16(mut out, 0)
+    tpush16(mut out, 0)
+    tpush16(mut out, offsets.len())
+    tpush16(mut out, offsets.len())
+    tpush32(mut out, cd_size)
+    tpush32(mut out, cd_start)
+    tpush16(mut out, 0)
+    out
+}
+
+priv fn make_release(files: Vec<SyntheticFile>) -> SyntheticRelease {
+    let json: str = "{"
+    let i: u64 = 0
+    while i < files.len() {
+        if i > 0 { json.push(",") }
+        json.push("\"")
+        json.push(files[i].name.clone())
+        json.push("\":\"")
+        json.push(sha256_hex_bytes(files[i].data.clone()))
+        json.push("\"")
+        i += 1
+    }
+    json.push("}")
+    let installer: str = "const releaseFiles="
+    installer.push(json)
+    installer.push("\n// synthetic installer\n")
+    let installer_sha = sha256_hex_bytes(std.bytes.of_str(installer))
+    let entries = Vec.new<SyntheticFile>()
+    for file in files {
+        let full: str = RELEASE_PREFIX.clone()
+        full.push(file.name)
+        entries.push(SyntheticFile { name: full, data: file.data.clone() })
+    }
+    entries.push(SyntheticFile { name: "Humanoit Companion/install.mjs", data: std.bytes.of_str(installer) })
+    let archive = tzip(entries)
+    let sha = sha256_hex_bytes(archive.clone())
+    let fname: str = "humanoit-companion-cli-"
+    fname.push(sha[0..16].clone())
+    fname.push(".zip")
+    SyntheticRelease {
+        item: ReleaseItem {
+            platform: "cli",
+            arch: "any",
+            file: fname,
+            size: archive.len(),
+            sha256: sha,
+            installer_sha256: installer_sha,
+        },
+        archive,
+    }
+}
+
+priv fn sample_files() -> Vec<SyntheticFile> {
+    let out = Vec.new<SyntheticFile>()
+    out.push(SyntheticFile { name: "companion/main.mjs", data: std.bytes.of_str("export const companionServer=1\n") })
+    out.push(SyntheticFile { name: "companion/origin.json", data: std.bytes.of_str("{\"origin\":\"https://humanoit.dev\"}\n") })
+    out
+}
+
+test "unpack: registry names reject ambiguity before extraction" {
+    let bad: [str] = [
+        "Humanoit Companion/../../outside",
+        "Humanoit Companion//double",
+        "Humanoit Companion/trailing/",
+        "Humanoit Companion/dot./x",
+        "Humanoit Companion/ space",
+        "Humanoit Companion/CON.txt",
+        "Humanoit Companion/com1",
+        "Humanoit Companion/lpt9.js",
+        "Humanoit Companion/a\\b",
+        "Other/install.mjs",
+        "Humanoit Companion/",
+    ]
+    for name in bad {
+        assert !valid_archive_name(name)
+    }
+    let good: [str] = ["Humanoit Companion/install.mjs", "Humanoit Companion/companion/main.mjs", "Humanoit Companion/a-b_c 1.txt"]
+    for name in good {
+        assert valid_archive_name(name)
+    }
+    let rel = make_release(sample_files())
+    assert validate_release(rel.item.clone(), rel.archive.clone(), StdDigest {})?.files.len() == 3
+}
+
+test "unpack: checksum mismatch, unsafe entries and tampered files fail" {
+    let rel = make_release(sample_files())
+    let bad_item = rel.item.clone()
+    bad_item.size = bad_item.size + 1
+    let checksum = try { validate_release(bad_item, rel.archive.clone(), StdDigest {})? }
+    assert checksum.is_err()
+    // unsafe entry with matching archive checksum
+    let entries = Vec.new<SyntheticFile>()
+    entries.push(SyntheticFile { name: "Humanoit Companion/../../outside", data: std.bytes.of_str("bad") })
+    let archive = tzip(entries)
+    let sha = sha256_hex_bytes(archive.clone())
+    let item = ReleaseItem {
+        platform: "cli",
+        arch: "any",
+        file: "humanoit-companion-cli-x.zip",
+        size: archive.len(),
+        sha256: sha,
+        installer_sha256: "b",
+    }
+    let unsafe_result = try { validate_release(item, archive, StdDigest {})? }
+    assert unsafe_result.is_err()
+    // wrong installer digest
+    let bad_installer = rel.item.clone()
+    bad_installer.installer_sha256 = sha256_hex_bytes([])
+    let install_result = try { validate_release(bad_installer, rel.archive.clone(), StdDigest {})? }
+    assert install_result.is_err()
+    // duplicate case-insensitive names
+    let dups = Vec.new<SyntheticFile>()
+    dups.push(SyntheticFile { name: "Humanoit Companion/A", data: std.bytes.of_str("1") })
+    dups.push(SyntheticFile { name: "Humanoit Companion/a", data: std.bytes.of_str("2") })
+    let dup_archive = tzip(dups)
+    let dup_sha = sha256_hex_bytes(dup_archive.clone())
+    let dup_item = ReleaseItem {
+        platform: "cli",
+        arch: "any",
+        file: "x",
+        size: dup_archive.len(),
+        sha256: dup_sha,
+        installer_sha256: "b",
+    }
+    let dup_result = try { validate_release(dup_item, dup_archive, StdDigest {})? }
+    assert dup_result.is_err()
+    // invalid file digest inside valid envelope
+    let files = Vec.new<SyntheticFile>()
+    files.push(SyntheticFile { name: "companion/main.mjs", data: std.bytes.of_str("original") })
+    let json: str = "{\"companion/main.mjs\":\""
+    json.push(sha256_hex_bytes(std.bytes.of_str("different")))
+    json.push("\"}")
+    let installer: str = "const releaseFiles="
+    installer.push(json)
+    let installer_sha = sha256_hex_bytes(std.bytes.of_str(installer))
+    let bad_entries = Vec.new<SyntheticFile>()
+    bad_entries.push(SyntheticFile { name: "Humanoit Companion/companion/main.mjs", data: std.bytes.of_str("original") })
+    bad_entries.push(SyntheticFile { name: "Humanoit Companion/install.mjs", data: std.bytes.of_str(installer) })
+    let bad_archive = tzip(bad_entries)
+    let bad_sha = sha256_hex_bytes(bad_archive.clone())
+    let bad_item = ReleaseItem {
+        platform: "cli",
+        arch: "any",
+        file: "x",
+        size: bad_archive.len(),
+        sha256: bad_sha,
+        installer_sha256: installer_sha,
+    }
+    let file_result = try { validate_release(bad_item, bad_archive, StdDigest {})? }
+    assert file_result.is_err()
+}
+
+test "unpack: writes private staged release and detects changed installed code" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("companion-unpack-")?
+        defer t.close_quiet()
+        let rel = make_release(sample_files())
+        let root = t.path()
+        let dir = unpack_release(root.clone(), rel.item.clone(), rel.archive.clone(), StdDigest {})?
+        let expected_dir = std.path.join(root, rel.item.sha256[0..16].clone())
+        assert dir == expected_dir
+        let main = std.path.join(dir, "companion/main.mjs")
+        let data = std.sys.Fs.read_text(main)?
+        assert data == "export const companionServer=1\n"
+        let st = std.sys.Fs.lstat(main)?
+        if !std.os.windows() {
+            assert (st.mode.to_u64() & 0o777) == 0o600
+        }
+        // second unpack of same version is idempotent while files match
+        let again = unpack_release(root.clone(), rel.item.clone(), rel.archive.clone(), StdDigest {})?
+        assert again == dir
+        // tampered installed file rejects before activation
+        std.sys.Fs.write(main, std.bytes.of_str("changed"))?
+        let changed_ok = try { unpack_release(root, rel.item, rel.archive, StdDigest {})?; true } catch {
+            UnpackError.ChangedInstall => false,
+            UnpackError.ChecksumMismatch | UnpackError.UnexpectedEntry | UnpackError.InvalidEntryPoint | UnpackError.UnsupportedArchive | UnpackError.IncompleteArchive | UnpackError.InvalidFile => true,
+            std.sys.IoError { .. } => true,
+            std.os.Errno { .. } => true,
+        }
+        assert !changed_ok
+    }
+}

@@ -1,68 +1,103 @@
 // The welded surface and the local face template use different
 // reference frames. Match expression displacement at the weighted center of
 // each bone, without moving any bind joint or changing the DNA.
-import {Vector3,Matrix3,Matrix4} from 'three'
-import {HEAD} from '../head/archive.js'
+import {Vector3,Matrix4} from 'three'
+import {engine,input,inOut,output,invoke} from '../blood.js'
 
+function matrixArray(value,label){
+  const elements=value?.elements
+  if(!elements||elements.length!==16)throw RangeError('Invalid '+label+' matrix.')
+  return elements
+}
 export function fitDisplacements(bones,map,unique,count,space,face,m,skeleton){
-  const world=bones.map(b=>b.matrixWorld.clone())
-  const ref=world.map(()=>new Vector3()),src=world.map(()=>new Vector3())
-  const dw=new Float64Array(world.length),extra=dw.slice()
-  const ps=new Vector3(),pt=new Vector3()
-  const project=new Matrix3().setFromMatrix4(space.root.clone().multiply(space.model.clone().invert()))
-  const parent=Int32Array.from({length:map.length},(_,i)=>map[face.parents[i]])
-  for(let i=0;i<face.skinOffsets.length-1;i++){
-    const skin=i<HEAD
-    if(skin){
-      ps.fromArray(face.head,3*i).applyMatrix4(space.frame)
-      pt.fromArray(m.positions,3*i)
-    }
-    for(let j=face.skinOffsets[i];j<face.skinOffsets[i+1];j++){
-      const id=map[face.skinIds[j]]
-      if(id<count)continue
-      const w=face.skinWeights[j]
-      if(!skin){extra[id]+=w;continue}
-      const mix=w*face.mask[i]
-      src[id].addScaledVector(ps,mix);ref[id].addScaledVector(pt,mix)
-      dw[id]+=mix
+  const nb=bones.length
+  if(!Number.isInteger(count)||count<0||count>nb)throw RangeError('Invalid bone dimensions.')
+  const mapIn=Int32Array.from(map)
+  const uniqueIn=Uint32Array.from(unique)
+  for(const value of uniqueIn)if(value>=mapIn.length)throw RangeError('Invalid face dimensions.')
+  const skinOffsets=Uint32Array.from(face.skinOffsets)
+  const head=Float32Array.from(face.head)
+  const skinIds=Uint32Array.from(face.skinIds)
+  const skinWeights=Float32Array.from(face.skinWeights)
+  const mask=Float32Array.from(face.mask)
+  const hasField=Number(face.fieldOffsets!=null)
+  const fieldOffsets=Uint32Array.from(face.fieldOffsets??[])
+  const fieldIds=Uint32Array.from(face.fieldIds??[])
+  const fieldGains=Float32Array.from(face.fieldGains??[])
+  const parents=Uint32Array.from(face.parents)
+  const spot=Float32Array.from(m.positions)
+  const boneWorld=new Float64Array(nb*16)
+  for(let i=0;i<nb;i++)boneWorld.set(matrixArray(bones[i].matrixWorld,'bone world'),i*16)
+  const root=Float64Array.from(matrixArray(space.root,'space root'))
+  const model=Float64Array.from(matrixArray(space.model,'space model'))
+  const frame=Float64Array.from(matrixArray(space.frame,'space frame'))
+  const worldState=new Float64Array(nb*16)
+  const refState=new Float64Array(nb*3)
+  const srcState=new Float64Array(nb*3)
+  const dwState=new Float64Array(nb)
+  const extraState=new Float64Array(nb)
+  const correctionState=new Float64Array(nb*3)
+  const parentState=new Int32Array(mapIn.length)
+  const supportState=new Int32Array(mapIn.length)
+  const mapState=new Int32Array(mapIn.length)
+  const uniqueState=new Uint32Array(uniqueIn.length)
+  const projectState=new Float64Array(9)
+  invoke(engine.humanoit_rig_alignment_fit,
+    input(Float64Array,boneWorld),input(Int32Array,mapIn),input(Uint32Array,uniqueIn),count,
+    input(Float64Array,root),input(Float64Array,model),input(Float64Array,frame),
+    input(Uint32Array,skinOffsets),input(Float32Array,head),input(Uint32Array,skinIds),
+    input(Float32Array,skinWeights),input(Float32Array,mask),hasField,
+    input(Uint32Array,fieldOffsets),input(Uint32Array,fieldIds),input(Float32Array,fieldGains),
+    input(Uint32Array,parents),input(Float32Array,spot),
+    output(Float64Array,worldState),output(Float64Array,refState),output(Float64Array,srcState),
+    output(Float64Array,dwState),output(Float64Array,extraState),output(Float64Array,correctionState),
+    output(Int32Array,parentState),output(Int32Array,supportState),output(Int32Array,mapState),
+    output(Uint32Array,uniqueState),output(Float64Array,projectState))
+  const world=bones.map(()=>new Matrix4())
+  const correction=bones.map(()=>new Vector3())
+  const worldView=()=>{for(let i=0;i<nb;i++)world[i].fromArray(worldState,i*16)}
+  const correctionView=()=>{for(let i=0;i<nb;i++)correction[i].fromArray(correctionState,i*3)}
+  const boneXforms=new Float64Array(nb*10)
+  const boneInverses=new Float64Array(nb*16)
+  const positions=new Float64Array(nb*3)
+  const packBones=()=>{
+    for(let i=0;i<nb;i++){
+      const bone=bones[i],o=i*10,p=bone.position,q=bone.quaternion,s=bone.scale
+      boneXforms[o]=p.x;boneXforms[o+1]=p.y;boneXforms[o+2]=p.z
+      boneXforms[o+3]=q.x;boneXforms[o+4]=q.y;boneXforms[o+5]=q.z;boneXforms[o+6]=q.w
+      boneXforms[o+7]=s.x;boneXforms[o+8]=s.y;boneXforms[o+9]=s.z
+      positions[i*3]=p.x;positions[i*3+1]=p.y;positions[i*3+2]=p.z
     }
   }
-  // Handles without skin support follow their nearest supported driver.
-  // A physical parent can belong to a different moving patch of skin.
-  const support=parent.slice()
-  if(face.fieldOffsets)for(const i of unique){
-    support[i]=-1
-    for(let j=face.fieldOffsets[i];j<face.fieldOffsets[i+1];j++){
-      const id=map[face.fieldIds[j]]
-      if(face.fieldGains[j]>.5&&id<map[i]&&(dw[id]||extra[id])){support[i]=id;break}
-    }
+  const packInverses=()=>{
+    if(!skeleton?.boneInverses||skeleton.boneInverses.length<nb)
+      throw RangeError('Invalid skeleton bone inverses.')
+    for(let i=0;i<nb;i++)boneInverses.set(matrixArray(skeleton.boneInverses[i],'bone inverse'),i*16)
   }
-  const correction=world.map(()=>new Vector3())
-  for(let i=count;i<bones.length;i++)if(dw[i]>0){
-    src[i].divideScalar(dw[i])
-    ref[i].divideScalar(dw[i])
-  }
-  const relative=new Matrix4(),tmp=new Matrix3(),v=new Vector3(),d=new Vector3()
   return function correct(raw,transfer){
-    for(const i of unique){
-      const k=map[i],p=parent[i],bone=bones[k]
-      world[k].compose(bone.position,bone.quaternion,bone.scale).premultiply(world[p])
-      const delta=correction[k]
-      if(dw[k]>0){
-        relative.multiplyMatrices(world[k],skeleton.boneInverses[k])
-        v.copy(src[k]).applyMatrix4(relative).sub(src[k]).applyMatrix3(project)
-        d.copy(ref[k]).applyMatrix4(relative).sub(ref[k])
-        delta.subVectors(v,d).multiplyScalar(dw[k]/(dw[k]+extra[k]))
-      }else if(extra[k]||support[i]<0)delta.setScalar(0)
-      else delta.copy(correction[support[i]])
+    packBones()
+    packInverses()
+    invoke(engine.humanoit_rig_alignment_update,
+      input(Float64Array,refState),input(Float64Array,srcState),input(Float64Array,dwState),
+      input(Float64Array,extraState),input(Int32Array,parentState),input(Int32Array,supportState),
+      input(Int32Array,mapState),input(Uint32Array,uniqueState),input(Float64Array,projectState),
+      count,inOut(Float64Array,worldState),inOut(Float64Array,correctionState),
+      input(Float64Array,boneXforms),input(Float64Array,boneInverses))
+    if(transfer){
+      worldView()
+      correctionView()
+      transfer(raw,world,correction)
+      for(let i=0;i<nb;i++)correction[i].toArray(correctionState,i*3)
+      for(let i=0;i<nb;i++)world[i].toArray(worldState,i*16)
+      packBones()
     }
-    transfer?.(raw,world,correction)
-    for(const i of unique){
-      const k=map[i],p=parent[i],bone=bones[k],delta=correction[k]
-      // Parent translation is already inherited. Only the differential is
-      // converted to local space. World orientations and scales are intact.
-      d.subVectors(delta,correction[p])
-      if(d.lengthSq()>1e-24)bone.position.add(d.applyMatrix3(tmp.setFromMatrix4(world[p]).invert()))
+    invoke(engine.humanoit_rig_alignment_apply,
+      input(Float64Array,worldState),input(Float64Array,correctionState),
+      input(Int32Array,parentState),input(Int32Array,mapState),input(Uint32Array,uniqueState),
+      inOut(Float64Array,positions))
+    for(let i=0;i<uniqueState.length;i++){
+      const k=mapState[uniqueState[i]]
+      if(k>=0&&k<nb)bones[k].position.set(positions[k*3],positions[k*3+1],positions[k*3+2])
     }
   }
 }

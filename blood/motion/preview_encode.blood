@@ -1,0 +1,325 @@
+// Port of src/motion/preview-encode.js
+namespace humanoit.motion
+
+pub struct InputAttribute {
+    pub name: str
+    pub item_size: u64
+    pub array: ArrayData
+    pub count: Option<u64> = .None
+}
+
+pub struct MaterialSlot {
+    pub name: str
+    pub vertex_colors: bool = false
+    pub color_hex: u32 = 0xffffff
+}
+
+pub struct TearRun {
+    pub pattern: bool = false
+    pub id: str
+}
+
+pub struct MeshInput {
+    pub id: str
+    pub geometry_id: u64 = 0
+    pub index_id: u64 = 0
+    pub index_version: u64 = 0
+    pub attributes: Vec<InputAttribute> = []
+    pub index: ArrayData = .U32([])
+    pub groups: Vec<MeshGroup> = []
+    pub wale_indices: Option<Vec<u32>> = .None
+    pub wale_id: Option<u64> = .None
+    pub material: Vec<MaterialSlot> = []
+    pub render_order: f64 = 0.0
+    pub cast_shadow: bool = false
+    pub pre_settled: bool = false
+    pub tear_runs: Option<Vec<TearRun>> = .None
+}
+
+pub struct HeadInput {
+    pub anchor: Vec<f32> = []
+    pub teeth: Vec<f32> = []
+    pub eye_left: Vec<f32> = []
+    pub eye_right: Vec<f32> = []
+    pub lashes: Vec<f32> = []
+    pub raw: Vec<f32> = []
+}
+
+pub struct RefinementInput {
+    pub mask: Option<Vec<u8>> = .None
+    pub weights: Vec<f32> = []
+    pub base: u64 = 0
+    pub positions: Vec<f32> = []
+}
+
+pub struct FrameInput {
+    pub head: HeadInput = HeadInput {}
+    pub positions: Vec<f32> = []
+    pub joints: Vec<f32> = []
+    pub rotations: Vec<f32> = []
+    pub loads: Vec<f64> = []
+    pub pupil: Option<f64> = .None
+    pub calf_motion: Option<Vec<CalfChannel>> = .None
+    pub footsie: bool = false
+    pub foot_pressure: Vec<f32> = []
+    pub digits: DataValue = .Undefined
+    pub refinement: Option<RefinementInput> = .None
+    pub refinement_key: Option<u64> = .None
+}
+
+priv struct SourceStamp {
+    geometry_id: u64
+    index_id: u64
+    index_version: u64
+    wale_id: Option<u64>
+    id: str
+}
+
+pub struct PreviewEncoder {
+    patch_key: Option<u64>,
+    layout: Option<PreviewLayout>,
+    sources: Vec<SourceStamp>,
+    width: u64,
+    initialized: bool,
+}
+
+pub fn encode_preview() -> PreviewEncoder {
+    PreviewEncoder {
+        patch_key: .None
+        layout: .None
+        sources: []
+        width: 0
+        initialized: false
+    }
+}
+
+priv fn find_input_attr(attrs: Vec<InputAttribute>, name: str) -> Option<InputAttribute> {
+    for a in attrs { if a.name == name { return .Some(a.clone()) } }
+    .None
+}
+
+priv fn has_input_attr(attrs: Vec<InputAttribute>, name: str) -> bool {
+    find_input_attr(attrs, name).is_some()
+}
+
+priv fn describe_mesh(mesh: MeshInput) -> MeshLayout fails { EncodeError } {
+    let wale_present = mesh.wale_indices is .Some(_)
+    let wale_attr = has_input_attr(mesh.attributes, "waleStrain")
+    let knit_attr = has_input_attr(mesh.attributes, "knitMagnitude")
+    if wale_present != wale_attr || wale_present != knit_attr {
+        fail .IncompleteKnitLayout
+    }
+    let has_color = has_input_attr(mesh.attributes, "color")
+    let attributes = Vec.new<MeshAttribute>()
+    for a in mesh.attributes {
+        if a.name == "position" || a.name == "normal" || a.name == "waleStrain" ||
+           a.name == "knitMagnitude" { continue }
+        attributes.push(MeshAttribute { name: a.name.clone(), item_size: a.item_size, array: a.array.clone() })
+    }
+    let dyed: Option<Vec<str>> = if has_color {
+        let names = Vec.new<str>()
+        for m in mesh.material {
+            if m.vertex_colors && m.color_hex == 0xffffff { names.push(m.name.clone()) }
+        }
+        .Some(names)
+    } else {
+        Option<Vec<str>>.None
+    }
+    let tear_ids: Option<Vec<str>> = match mesh.tear_runs {
+        .Some(runs) => {
+            let ids = Vec.new<str>()
+            for r in runs { if r.pattern { ids.push(r.id.clone()) } }
+            if ids.len() > 0 { .Some(ids) } else { Option<Vec<str>>.None }
+        }
+        .None => Option<Vec<str>>.None
+    }
+    let regions = Vec.new<str>()
+    for m in mesh.material { regions.push(m.name.clone()) }
+    let position = match find_input_attr(mesh.attributes, "position") {
+        .Some(v) => v
+        .None => fail .IncompleteKnitLayout
+    }
+    let count = match position.count {
+        .Some(c) => c
+        .None => {
+            if position.item_size == 0 { 0 } else { array_len(position.array) / position.item_size }
+        }
+    }
+    MeshLayout {
+        id: mesh.id.clone()
+        render_order: mesh.render_order
+        cast_shadow: mesh.cast_shadow
+        attributes: attributes
+        dyed: dyed
+        index: mesh.index.clone()
+        groups: mesh.groups.clone()
+        wale_indices: mesh.wale_indices.clone()
+        pre_settled: mesh.pre_settled
+        tear_ids: tear_ids
+        regions: regions
+        count: count
+    }
+}
+
+priv fn stamp_of(mesh: MeshInput) -> SourceStamp {
+    SourceStamp {
+        geometry_id: mesh.geometry_id
+        index_id: mesh.index_id
+        index_version: mesh.index_version
+        wale_id: mesh.wale_id
+        id: mesh.id.clone()
+    }
+}
+
+priv fn opt_u64_eq(a: Option<u64>, b: Option<u64>) -> bool {
+    match (a, b) {
+        (.None, .None) => true
+        (.Some(x), .Some(y)) => x == y
+        _ => false
+    }
+}
+
+priv fn source_changed(old: SourceStamp, mesh: MeshInput, layout: MeshLayout) -> bool {
+    old.geometry_id != mesh.geometry_id || mesh.id != layout.id ||
+    old.index_id != mesh.index_id || old.index_version != mesh.index_version ||
+    !opt_u64_eq(old.wale_id, mesh.wale_id)
+}
+
+priv fn f32_array_attr(attrs: Vec<InputAttribute>, name: str) -> Option<Vec<f32>> fails { EncodeError } {
+    let a = match find_input_attr(attrs, name) {
+        .Some(v) => v
+        .None => return Option<Vec<f32>>.None
+    }
+    match a.array {
+        .F32(v) => .Some(v)
+        _ => fail .InvalidAttributeKind
+    }
+}
+
+pub fn PreviewEncoder.encode(mut enc: PreviewEncoder, frame: FrameInput, meshes: Vec<MeshInput>, motion: Option<Vec<f32>>) -> PreviewSample fails { EncodeError } {
+    let refinement = frame.refinement.clone()
+    let eff_key: Option<u64> = match refinement {
+        .Some(_) => .Some(frame.refinement_key.unwrap_or(0))
+        .None => Option<u64>.None
+    }
+    let current_layout = enc.layout.clone()
+    let rebuild = !enc.initialized || current_layout is .None || !opt_u64_eq(enc.patch_key, eff_key) ||
+        enc.sources.len() != meshes.len()
+    if !rebuild {
+        match current_layout {
+            .Some(l) => {
+                let mets = layout_meshes(l)
+                for i in 0..meshes.len() {
+                    if i >= mets.len() || source_changed(enc.sources[i], meshes[i], mets[i]) {
+                        rebuild = true
+                        break
+                    }
+                }
+            }
+            .None => rebuild = true
+        }
+    }
+    if rebuild {
+        let new_meshes = Vec.new<MeshLayout>()
+        for i in 0..meshes.len() {
+            new_meshes.push(describe_mesh(meshes[i].clone())?)
+        }
+        let mask: Option<Vec<u8>> = match refinement {
+            .Some(r) => r.mask
+            .None => Option<Vec<u8>>.None
+        }
+        let weights: Option<Vec<f32>> = match frame.refinement {
+            .Some(r) => {
+                let n = if r.base < r.weights.len() { r.base } else { r.weights.len() }
+                .Some(r.weights[0..n].to_vec())
+            }
+            .None => Option<Vec<f32>>.None
+        }
+        let new_layout = PreviewLayout { mask: mask, weights: weights, meshes: .Some(new_meshes) }
+        enc.width = knit_length(new_layout)
+        enc.layout = .Some(new_layout)
+        let stamps = Vec.new<SourceStamp>()
+        for i in 0..meshes.len() { stamps.push(stamp_of(meshes[i])) }
+        enc.sources = stamps
+        enc.patch_key = eff_key
+        enc.initialized = true
+    }
+    let layout = match enc.layout.clone() {
+        .Some(l) => l
+        .None => fail .BadRefinement
+    }
+    let layout_meshes_v = layout_meshes(layout)
+    let positions = Vec.new<Vec<f32>>()
+    let base_positions = match refinement {
+        .Some(r) => r.positions
+        .None => frame.positions.clone()
+    }
+    positions.push(base_positions)
+    let head = frame.head.clone()
+    positions.push(head.anchor)
+    positions.push(head.teeth)
+    positions.push(head.eye_left)
+    positions.push(head.eye_right)
+    positions.push(head.lashes)
+    let strain = Vec.new<Option<Vec<f32>>>()
+    let knit_values = if enc.width > 0 { Vec.filled<f32>(enc.width, 0.0) } else { Vec.filled<f32>(0, 0.0) }
+    let offset: u64 = 0
+    for i in 0..meshes.len() {
+        let attrs = meshes[i].attributes.clone()
+        let pos = f32_array_attr(attrs, "position")?
+        let chosen: Vec<f32> = match pos { .Some(v) => v, .None => Vec.new<f32>() }
+        positions.push(chosen)
+        let st = f32_array_attr(attrs, "strain")?
+        strain.push(st)
+        if i < layout_meshes_v.len() {
+            let mesh = layout_meshes_v[i].clone()
+            if mesh.wale_indices is .Some(ids) {
+                let mag = match f32_array_attr(attrs, "knitMagnitude")? {
+                    .Some(v) => v
+                    .None => fail .IncompleteKnitLayout
+                }
+                if offset + mag.len() > knit_values.len() { fail .IncompleteKnitLayout }
+                for k in 0..mag.len() { knit_values[offset + k] = mag[k] }
+                offset += mesh.count
+                let wale = match f32_array_attr(attrs, "waleStrain")? {
+                    .Some(v) => v
+                    .None => fail .IncompleteKnitLayout
+                }
+                for id in ids {
+                    if id >= wale.len() { fail .IncompleteKnitLayout }
+                    knit_values[offset] = wale[id]
+                    offset += 1
+                }
+            }
+        }
+    }
+    let final_knit = if enc.width > 0 { Option<Vec<f32>>.Some(knit_values) } else { Option<Vec<f32>>.None }
+    let feet: Option<FeetSample> = if frame.footsie {
+        let contact = Vec.new<f32>()
+        for i in 0..frame.foot_pressure.len() {
+            let p = frame.foot_pressure[i]
+            let nonzero = p != 0.0 && !p.is_nan()
+            if nonzero {
+                contact.push(i.to_f64().to_f32())
+                contact.push(p)
+            }
+        }
+        .Some(FeetSample { contact: contact, digits: frame.digits.clone() })
+    } else {
+        Option<FeetSample>.None
+    }
+    PreviewSample {
+        layout: .Some(layout)
+        positions: positions
+        strain: strain
+        knit: final_knit
+        motion: motion.clone()
+        pupil: frame.pupil
+        calf_motion: frame.calf_motion.clone()
+        joints: frame.joints.clone()
+        rotations: frame.rotations.clone()
+        raw: frame.head.raw.clone()
+        loads: frame.loads.clone()
+        feet: feet
+    }
+}

@@ -1,0 +1,148 @@
+// Port of src/survey/fair.js
+
+namespace humanoit.survey
+
+priv struct FairRow {
+    pub i: u64
+    pub shoulder: f64
+    pub chest: f64
+    pub lower: f64
+    pub back: f64
+    pub idx: Vec<u64>
+    pub weights: Vec<f64>
+}
+
+priv struct FairPatches {
+    pub all: Vec<FairRow>
+    pub back: Vec<FairRow>
+}
+
+priv fn tangent_point(a: [f32], n: [f32], i: u64, k: u64) -> Vec3 {
+    let dx = a[k].to_f64() - a[i].to_f64()
+    let dy = a[k + 1].to_f64() - a[i + 1].to_f64()
+    let dz = a[k + 2].to_f64() - a[i + 2].to_f64()
+    let nx = n[i].to_f64()
+    let ny = n[i + 1].to_f64()
+    let nz = n[i + 2].to_f64()
+    let d = nx * dx + ny * dy + nz * dz
+    Vec3 { x: dx - nx * d, y: dy - ny * d, z: dz - nz * d }
+}
+
+priv fn vec_length_hypot(v: Vec3) -> f64 {
+    (v.x * v.x + v.y * v.y + v.z * v.z).sqrt()
+}
+
+priv fn tangent_weights(data: SurveyData) -> FairPatches {
+    let a = data.anchor
+    let vertex_count = if data.vertex_count > 0 { data.vertex_count } else { a.len() / 3 }
+    let (offsets, neighbors) = topology_arrays(vertex_count, data.triangles)
+    let n = mesh_normals(a, data.triangles)
+    let rows = Vec.new<FairRow>()
+    let back_rows = Vec.new<FairRow>()
+    let i: u64 = 0
+    while i < a.len() {
+        let x = a[i].to_f64().abs()
+        let y = a[i + 1].to_f64()
+        let z = a[i + 2].to_f64()
+        if x > 0.265 || y < 0.64 || y > 1.532 {
+            i += 3
+            continue
+        }
+        let chest = smooth_step(0.019, 0.093, z) * smooth_step(0.181, 0.139, x) *
+            smooth_step(1.095, 1.193, y) * smooth_step(1.45, 1.359, y)
+        let lower = smooth_step(0.64, 0.79, y) * smooth_step(1.24, 1.04, y) *
+            smooth_step(0.211, 0.173, x) *
+            smooth_step(0.011, 0.073, js_max(x, (y - 0.91) * 0.73))
+        let shoulder = smooth_step(1.245, 1.35, y) * smooth_step(1.49, 1.42, y) *
+            smooth_step(0.028, 0.092, x) * smooth_step(0.265, 0.207, x)
+        let trap = smooth_step(1.255, 1.405, y) * smooth_step(1.532, 1.498, y) * smooth_step(0.219, 0.107, x)
+        let spine = smooth_step(0.948, 1.066, y) * smooth_step(1.425, 1.24, y) * smooth_step(0.091, 0.018, x)
+        let crest = shoulder * smooth_step(0.244, 0.212, x) * smooth_step(0.078, 0.165, x) *
+            smooth_step(1.315, 1.4, y)
+        let flank = smooth_step(0.978, 1.088, y) * smooth_step(1.292, 1.17, y) *
+            smooth_step(0.162, 0.097, x) * smooth_step(0.039, 0.096, x) * smooth_step(0.027, -0.050, z)
+        let a1 = js_max(trap, spine * 0.48) * smooth_step(-0.016, -0.056, z)
+        let back = js_max(js_max(a1, 0.16 * crest), 0.65 * flank)
+        if falsy(chest) && falsy(lower) && falsy(shoulder) && falsy(back) {
+            i += 3
+            continue
+        }
+        let v = i / 3
+        let idx = Vec.new<u64>()
+        let raw = Vec.new<f64>()
+        let total: f64 = 0.0
+        let contributions = Map.new<u64, f64>()
+        let start = offsets[v].to_u64()
+        let end = offsets[v + 1].to_u64()
+        let j = start
+        while j < end {
+            let j0 = neighbors[j].to_u64() * 3
+            let j1 = neighbors[j + 1].to_u64() * 3
+            let u = tangent_point(a, n, i, j0)
+            let w = tangent_point(a, n, i, j1)
+            let l = vec_length_hypot(u)
+            let r = vec_length_hypot(w)
+            if js_min(l, r) < 0.0001 {
+                j += 2
+                continue
+            }
+            let cosine = clamp_f64((u.x * w.x + u.y * w.y + u.z * w.z) / (l * r), -0.95, 1.0)
+            let t = ((1.0 - cosine) / (1.0 + cosine)).sqrt()
+            let old0 = contributions.lookup(j0) ?? 0.0
+            contributions.insert(j0, old0 + t / l)
+            let old1 = contributions.lookup(j1) ?? 0.0
+            contributions.insert(j1, old1 + t / r)
+            j += 2
+        }
+        let keys = contributions.keys_view()
+        for key in keys {
+            idx.push(key)
+            let weight = contributions.lookup(key) ?? 0.0
+            raw.push(weight)
+            total += weight
+        }
+        if truthy(total) {
+            let weights = Vec.with_capacity<f64>(raw.len())
+            for w in raw {
+                weights.push(w / total)
+            }
+            let row = FairRow { i, shoulder, chest, lower, back, idx, weights }
+            if truthy(back) {
+                back_rows.push(row.clone())
+            }
+            rows.push(row)
+        }
+        i += 3
+    }
+    FairPatches { all: rows, back: back_rows }
+}
+
+priv fn apply_row(row: FairRow, mut p: [f32], source: [f32], bust: f64, hip: f64, cap: f64, back_blend: f64) {
+    let amount = js_max(js_max(row.chest * bust + row.lower * hip, row.shoulder * cap), row.back * back_blend)
+    if falsy(amount) { return }
+    for axis in 0..3 {
+        let mean: f64 = 0.0
+        for j in 0..row.idx.len() {
+            mean += row.weights[j] * source[row.idx[j] + axis].to_f64()
+        }
+        p[row.i + axis] = (p[row.i + axis].to_f64() + (mean - source[row.i + axis].to_f64()) * amount * 0.65).to_f32()
+    }
+}
+
+pub fn fair_torso(data: SurveyData, mut p: [f32], bust: f64, hip: f64, cap: f64, back_blend: f64) {
+    if falsy(bust) && falsy(hip) && falsy(cap) && falsy(back_blend) { return }
+    let patches = tangent_weights(data)
+    let use_all = truthy(bust) || truthy(hip) || truthy(cap)
+    for _pass in 0..13 {
+        let source = p.to_vec()
+        if use_all {
+            for row in patches.all {
+                apply_row(row, mut p, source, bust, hip, cap, back_blend)
+            }
+        } else {
+            for row in patches.back {
+                apply_row(row, mut p, source, bust, hip, cap, back_blend)
+            }
+        }
+    }
+}

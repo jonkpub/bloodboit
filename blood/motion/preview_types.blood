@@ -1,0 +1,276 @@
+// Port of src/motion/{preview-layout,preview-encode,preview-decode,preview-input}.js
+namespace humanoit.motion
+
+/// Error raised when a preview layout or sample cannot be encoded.
+pub enum EncodeError {
+    IncompleteKnitLayout
+    BadKnitMagnitude
+    BadRefinement
+    InvalidAttributeKind
+}
+
+/// Error raised when decoded preview buffers do not match the layout.
+pub enum DecodeError {
+    MismatchedKnitSamples
+    MismatchedLockFan
+    MismatchedSupport
+    MismatchedFaceKey
+    BadSubdivision
+    ForcedSubdivision
+}
+
+/// A small JSON-like value for typed host boundaries.
+pub enum DataValue {
+    Undefined
+    Null
+    Bool(bool)
+    Number(f64)
+    Text(str)
+    List(Vec<DataValue>)
+    Object(Vec<(str, DataValue)>)
+}
+
+/// Typed array payloads carried by layout attributes and mesh indices.
+pub enum ArrayData {
+    F32(Vec<f32>)
+    U32(Vec<u32>)
+    U16(Vec<u16>)
+    I16(Vec<i16>)
+    U8(Vec<u8>)
+}
+
+pub fn array_len(a: ArrayData) -> u64 {
+    match a {
+        .F32(v) => v.len()
+        .U32(v) => v.len()
+        .U16(v) => v.len()
+        .I16(v) => v.len()
+        .U8(v) => v.len()
+    }
+}
+
+pub fn array_kind(a: ArrayData) -> u8 {
+    match a {
+        .F32(_) => 1
+        .U32(_) => 2
+        .U16(_) => 3
+        .I16(_) => 4
+        .U8(_) => 5
+    }
+}
+
+pub fn array_eq(a: ArrayData, b: ArrayData) -> bool {
+    if array_kind(a) != array_kind(b) || array_len(a) != array_len(b) { return false }
+    match a {
+        .F32(x) => {
+            let y = match b { .F32(v) => v, _ => return false }
+            for i in 0..x.len() { if x[i] != y[i] { return false } }
+            true
+        }
+        .U32(x) => {
+            let y = match b { .U32(v) => v, _ => return false }
+            for i in 0..x.len() { if x[i] != y[i] { return false } }
+            true
+        }
+        .U16(x) => {
+            let y = match b { .U16(v) => v, _ => return false }
+            for i in 0..x.len() { if x[i] != y[i] { return false } }
+            true
+        }
+        .I16(x) => {
+            let y = match b { .I16(v) => v, _ => return false }
+            for i in 0..x.len() { if x[i] != y[i] { return false } }
+            true
+        }
+        .U8(x) => {
+            let y = match b { .U8(v) => v, _ => return false }
+            for i in 0..x.len() { if x[i] != y[i] { return false } }
+            true
+        }
+    }
+}
+
+pub fn array_to_f32(a: ArrayData) -> Option<Vec<f32>> {
+    match a { .F32(v) => .Some(v.clone()), _ => .None }
+}
+
+pub fn array_to_u32(a: ArrayData) -> Option<Vec<u32>> {
+    match a { .U32(v) => .Some(v.clone()), _ => .None }
+}
+
+pub fn array_f32_at(a: ArrayData, i: u64) -> f32 {
+    match a { .F32(v) => v[i], _ => 0.0 }
+}
+
+pub fn data_get(v: DataValue, key: str) -> Option<DataValue> {
+    match v {
+        .Object(entries) => {
+            for e in entries { if e.0 == key { return .Some(e.1.clone()) } }
+            .None
+        }
+        _ => .None
+    }
+}
+
+pub fn data_has(v: DataValue, key: str) -> bool {
+    data_get(v, key).is_some()
+}
+
+pub fn data_number(v: DataValue) -> Option<f64> {
+    match v { .Number(n) => .Some(n), _ => .None }
+}
+
+pub fn data_get_number(v: DataValue, key: str) -> Option<f64> {
+    let x = data_get(v, key)?
+    data_number(x)
+}
+
+pub fn data_get_bool(v: DataValue, key: str) -> Option<bool> {
+    match data_get(v, key) {
+        .Some(.Bool(b)) => .Some(b)
+        _ => .None
+    }
+}
+
+pub fn data_get_text(v: DataValue, key: str) -> Option<str> {
+    match data_get(v, key) {
+        .Some(.Text(s)) => .Some(s)
+        _ => .None
+    }
+}
+
+pub fn data_get_list(v: DataValue, key: str) -> Option<Vec<DataValue>> {
+    match data_get(v, key) {
+        .Some(.List(xs)) => .Some(xs)
+        _ => .None
+    }
+}
+
+pub fn data_list_at(v: DataValue, key: str, i: u64) -> Option<DataValue> {
+    let xs = data_get_list(v, key)?
+    match xs.get_view(i) {
+        .Some(x) => .Some(x.to_owned())
+        .None => .None
+    }
+}
+
+/// Return a new object with one key replaced in place or appended.
+pub fn data_put(v: DataValue, key: str, value: DataValue) -> DataValue {
+    match v {
+        .Object(entries) => {
+            let out = Vec.new<(str, DataValue)>()
+            let found = false
+            for e in entries {
+                if e.0 == key { out.push((e.0.clone(), value.clone())); found = true }
+                else { out.push((e.0.clone(), e.1.clone())) }
+            }
+            if !found { out.push((key.clone(), value.clone())) }
+            .Object(out)
+        }
+        _ => .Object([(key.clone(), value.clone())])
+    }
+}
+
+pub fn data_obj() -> DataValue { .Object([]) }
+
+pub struct MeshAttribute {
+    pub name: str
+    pub item_size: u64
+    pub array: ArrayData
+}
+
+pub struct MeshGroup {
+    pub start: u64
+    pub count: u64
+    pub material_index: u64
+}
+
+pub struct MeshLayout {
+    pub id: str
+    pub render_order: f64
+    pub cast_shadow: bool
+    pub attributes: Vec<MeshAttribute>
+    pub dyed: Option<Vec<str>>
+    pub index: ArrayData
+    pub groups: Vec<MeshGroup>
+    pub wale_indices: Option<Vec<u32>>
+    pub pre_settled: bool
+    pub tear_ids: Option<Vec<str>>
+    pub regions: Vec<str>
+    pub count: u64
+}
+
+pub struct PreviewLayout {
+    pub mask: Option<Vec<u8>>
+    pub weights: Option<Vec<f32>>
+    pub meshes: Option<Vec<MeshLayout>>
+}
+
+pub struct NamedNumber {
+    pub key: str
+    pub value: f64
+}
+
+pub struct CalfChannel {
+    pub drive: Vec<NamedNumber>
+    pub glide: f64
+    pub fullness: f64
+}
+
+pub struct FeetSample {
+    pub contact: Vec<f32>
+    pub digits: DataValue
+}
+
+pub struct PreviewSample {
+    pub id: Option<u64> = .None
+    pub layout: Option<PreviewLayout> = .None
+    pub positions: Vec<Vec<f32>> = []
+    pub strain: Vec<Option<Vec<f32>>> = []
+    pub knit: Option<Vec<f32>> = .None
+    pub motion: Option<Vec<f32>> = .None
+    pub pupil: Option<f64> = .None
+    pub calf_motion: Option<Vec<CalfChannel>> = .None
+    pub joints: Vec<f32> = []
+    pub rotations: Vec<f32> = []
+    pub raw: Vec<f32> = []
+    pub loads: Vec<f64> = []
+    pub feet: Option<FeetSample> = .None
+    pub contact: Option<Vec<u32>> = .None
+    pub contact_size: u64 = 0
+    pub support: Option<Vec<u8>> = .None
+    pub join_contacts: Vec<Option<Vec<u32>>> = []
+    pub fan: Option<Vec<u8>> = .None
+    pub expressions: Vec<Vec<i16>> = []
+    pub knit_kind: u8 = 1
+}
+
+pub fn layout_meshes(layout: PreviewLayout) -> Vec<MeshLayout> {
+    match layout.meshes {
+        .Some(v) => v.clone()
+        .None => Vec.new<MeshLayout>()
+    }
+}
+
+pub fn mesh_attribute(mesh: MeshLayout, name: str) -> Option<MeshAttribute> {
+    for a in mesh.attributes {
+        if a.name == name { return .Some(a.clone()) }
+    }
+    .None
+}
+
+pub fn mesh_index_u32(mesh: MeshLayout) -> Option<Vec<u32>> {
+    array_to_u32(mesh.index)
+}
+
+pub struct DecodeBody {
+    pub anchor: Vec<f32> = []
+    pub triangles: Vec<u32> = []
+    pub indices: Vec<u32> = []
+    pub base_indices: Vec<u32> = []
+}
+
+pub struct DecodeTrack {
+    pub count: f64 = 0.0
+    pub raw: Vec<f32> = []
+}

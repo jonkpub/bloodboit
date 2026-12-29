@@ -1,0 +1,705 @@
+// Port of deploy/bucket.mjs
+
+namespace humanoit.deploy
+
+pub const BUCKET_ENDPOINT: str = "https://t3.storageapi.dev"
+pub const BUCKET_SERVICE: str = "s3"
+pub const BUCKET_TIMEOUT_MS: u64 = 60000
+pub const BUCKET_RETRIES: u64 = 2
+
+@derive(Copy)
+pub enum BucketError {
+    InvalidCompanionFilename,
+    UnknownLibraryObject,
+    InvalidBucketConfig,
+    InvalidDownloadMethod,
+    ExpectedSingleCliRelease,
+    InvalidCliRelease
+}
+
+pub fn bucket_error_message(e: BucketError) -> str {
+    match e {
+        BucketError.InvalidCompanionFilename => "Invalid Companion filename.",
+        BucketError.UnknownLibraryObject => "Unknown library object.",
+        BucketError.InvalidBucketConfig => "Incomplete or unexpected Railway bucket configuration.",
+        BucketError.InvalidDownloadMethod => "Invalid download method.",
+        BucketError.ExpectedSingleCliRelease => "Expected a single CLI release.",
+        BucketError.InvalidCliRelease => "Invalid CLI release."
+    }
+}
+
+pub struct BucketConfig {
+    pub endpoint: str
+    pub bucket_name: str
+    pub region_name: str
+    pub url_style: str
+    pub access_key_id: str
+    pub secret_access_key: str
+}
+
+pub struct WebObjectCatalog {
+    entries: Map<str, u64>
+}
+
+pub fn web_object_catalog() -> WebObjectCatalog {
+    WebObjectCatalog { entries: Map.new() }
+}
+
+pub fn WebObjectCatalog.insert(mut c: WebObjectCatalog, key: str, bytes: u64) {
+    c.entries.insert(key.clone(), bytes)
+}
+
+pub fn WebObjectCatalog.contains(c: WebObjectCatalog, key: str) -> bool {
+    c.entries.contains(key)
+}
+
+pub fn WebObjectCatalog.bytes(c: WebObjectCatalog, key: str) -> Option<u64> {
+    c.entries.get_cloned(key)
+}
+
+pub struct BucketObject {
+    pub key: str
+    config: BucketConfig
+}
+
+pub struct BucketRequestOptions {
+    pub headers: Vec<HttpHeader>
+    pub body: Vec<u8>
+}
+
+pub struct BucketRequest {
+    pub url: str
+    pub method: str
+    pub headers: Vec<HttpHeader>
+    pub body: Vec<u8>
+    pub redirect: str
+    pub timeout_ms: u64
+    pub retries: u64
+}
+
+pub struct HostedLibraryItem {
+    pub bytes: u64
+    pub request: BucketRequest
+}
+
+pub struct HostedObjects {
+    pub key: str
+    pub file: str
+    config: BucketConfig
+}
+
+pub struct BucketEnv {
+    pub aws_endpoint_url: str
+    pub aws_s3_bucket_name: str
+    pub aws_default_region: str
+    pub aws_s3_url_style: str
+    pub aws_access_key_id: str
+    pub aws_secret_access_key: str
+    pub humanoit_character_manifest: Option<str>
+}
+
+pub struct CliRelease {
+    pub platform: str
+    pub arch: str
+    pub size: u64 = 0
+    pub sha256: str
+    pub file: str
+}
+
+pub struct CliManifest {
+    pub protocol: u64
+    pub downloads: Vec<CliRelease>
+}
+
+pub struct HostedDownload {
+    pub objects: HostedObjects
+    pub character: Option<CharacterHost>
+    catalog: WebObjectCatalog
+}
+
+priv fn bucket_u64(n: u64) -> str {
+    let s = ""
+    std.text.push_u64(mut s, n)
+    s
+}
+
+priv fn bucket_slice(s: str, start: u64, end: u64) -> str {
+    s[start..end].clone()
+}
+
+priv fn bucket_sha256_hex(data: [u8]) -> str {
+    std.enc.hex_32(std.crypto.sha256(data))
+}
+
+priv fn bucket_hmac_hex(key: [u8], data: str) -> str {
+    let b = std.bytes.of_str(data)
+    std.enc.hex_str(std.crypto.hmac_sha256(key, b.view_of()))
+}
+
+priv fn bucket_is_lower_hex(s: str, len: u64) -> bool {
+    if s.len() != len { return false }
+    let i: u64 = 0
+    while i < len {
+        let b = s.byte(i)
+        if !((b >= 48 && b <= 57) || (b >= 97 && b <= 102)) { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn bucket_bucket_name_ok(name: str) -> bool {
+    if name.len() < 3 || name.len() > 63 { return false }
+    let i: u64 = 0
+    while i < name.len() {
+        let b = name.byte(i)
+        if !((b >= 48 && b <= 57) || (b >= 97 && b <= 122) || b == 45) { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn bucket_style_ok(style: str) -> bool {
+    style == "virtual" || style == "virtual-host" || style == "path" || style == "path-style"
+}
+
+priv fn bucket_config_valid(config: BucketConfig) -> bool {
+    config.endpoint == BUCKET_ENDPOINT &&
+        bucket_bucket_name_ok(config.bucket_name) &&
+        bucket_style_ok(config.url_style) &&
+        config.region_name.len() > 0 &&
+        config.access_key_id.len() > 0 &&
+        config.secret_access_key.len() > 0
+}
+
+priv fn bucket_virtual_style(config: BucketConfig) -> bool {
+    config.url_style.starts_with("virtual")
+}
+
+priv fn bucket_host(config: BucketConfig) -> str {
+    if bucket_virtual_style(config) {
+        let host = config.bucket_name.clone()
+        host.push(".")
+        host.push("t3.storageapi.dev")
+        host
+    } else {
+        "t3.storageapi.dev"
+    }
+}
+
+priv fn bucket_path(config: BucketConfig, key: str) -> str {
+    let path = ""
+    if bucket_virtual_style(config) {
+        path.push("/")
+    } else {
+        path.push("/")
+        path.push(config.bucket_name)
+        path.push("/")
+    }
+    if key.starts_with("/") { path = key.clone() }
+    else { path.push(key) }
+    path
+}
+
+priv fn bucket_object_url(config: BucketConfig, key: str) -> str {
+    let url = "https://"
+    url.push(bucket_host(config))
+    url.push(bucket_path(config, key))
+    url
+}
+
+priv fn bucket_floor_div(a: i64, b: i64) -> i64 {
+    if a >= 0 { a / b } else { -((-a + b - 1) / b) }
+}
+
+priv fn bucket_pad2(n: i64) -> str {
+    let s = ""
+    if n < 10 { s.push("0") }
+    std.text.push_i64(mut s, n)
+    s
+}
+
+priv fn bucket_pad4(n: i64) -> str {
+    let s = ""
+    if n < 1000 { s.push("0") }
+    if n < 100 { s.push("0") }
+    if n < 10 { s.push("0") }
+    std.text.push_i64(mut s, n)
+    s
+}
+
+priv fn bucket_datetime(now_ms: i64) -> str {
+    let secs = bucket_floor_div(now_ms, 1000)
+    let days = bucket_floor_div(secs, 86400)
+    let rem = secs - days * 86400
+    let hour = rem / 3600
+    let minute = (rem - hour * 3600) / 60
+    let second = rem - hour * 3600 - minute * 60
+    let z = days + 719468
+    let era = if z >= 0 { z } else { z - 146096 } / 146097
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let y = yoe + era * 400
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }
+    let yy = if m <= 2 { y + 1 } else { y }
+    let out = bucket_pad4(yy)
+    out.push(bucket_pad2(m))
+    out.push(bucket_pad2(d))
+    out.push("T")
+    out.push(bucket_pad2(hour))
+    out.push(bucket_pad2(minute))
+    out.push(bucket_pad2(second))
+    out.push("Z")
+    out
+}
+
+priv fn bucket_hex_digit(v: u8) -> u8 {
+    if v < 10 { 48 + v } else { 55 + v }
+}
+
+priv fn bucket_rfc3986_encode(s: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        let keep = (b >= 48 && b <= 57) || (b >= 65 && b <= 90) ||
+            (b >= 97 && b <= 122) || b == 45 || b == 46 || b == 95 || b == 126
+        if keep {
+            std.text.push_byte(mut out, b & 127)
+        } else {
+            out.push("%")
+            std.text.push_byte(mut out, bucket_hex_digit(b / 16) & 127)
+            std.text.push_byte(mut out, bucket_hex_digit(b % 16) & 127)
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn bucket_form_encode(s: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        let keep = (b >= 48 && b <= 57) || (b >= 65 && b <= 90) ||
+            (b >= 97 && b <= 122) || b == 42 || b == 45 || b == 46 || b == 95
+        if b == 32 {
+            out.push("+")
+        } else if keep {
+            std.text.push_byte(mut out, b & 127)
+        } else {
+            out.push("%")
+            std.text.push_byte(mut out, bucket_hex_digit(b / 16) & 127)
+            std.text.push_byte(mut out, bucket_hex_digit(b % 16) & 127)
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn bucket_utf8_len(b: u8) -> u64 {
+    if b >= 240 { 4 } else if b >= 224 { 3 } else if b >= 192 { 2 } else { 1 }
+}
+
+priv fn bucket_upper(s: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b >= 128 {
+            let n = bucket_utf8_len(b)
+            let end = if i + n <= s.len() { i + n } else { s.len() }
+            out.push(s[i..end])
+            i = end
+        } else {
+            let c: u8 = if b >= 97 && b <= 122 { b - 32 } else { b }
+            std.text.push_byte(mut out, c & 127)
+            i += 1
+        }
+    }
+    out
+}
+
+priv fn bucket_signing_key(config: BucketConfig, date: str) -> [u8; 32] {
+    let prefix = "AWS4"
+    prefix.push(config.secret_access_key)
+    let pb = std.bytes.of_str(prefix)
+    let db = std.bytes.of_str(date)
+    let k_date = std.crypto.hmac_sha256(pb.view_of(), db.view_of())
+    let rb = std.bytes.of_str(config.region_name)
+    let k_region = std.crypto.hmac_sha256(k_date, rb.view_of())
+    let sb = std.bytes.of_str(BUCKET_SERVICE)
+    let k_service = std.crypto.hmac_sha256(k_region, sb.view_of())
+    let ab = std.bytes.of_str("aws4_request")
+    std.crypto.hmac_sha256(k_service, ab.view_of())
+}
+
+priv fn bucket_signature(config: BucketConfig, datetime: str, canonical_request: str) -> (str, str) {
+    let date = bucket_slice(datetime, 0, 8)
+    let scope = date.clone()
+    scope.push("/")
+    scope.push(config.region_name)
+    scope.push("/")
+    scope.push(BUCKET_SERVICE)
+    scope.push("/aws4_request")
+    let cr_bytes = std.bytes.of_str(canonical_request)
+    let request_hash = bucket_sha256_hex(cr_bytes.view_of())
+    let to_sign = "AWS4-HMAC-SHA256\n"
+    to_sign.push(datetime)
+    to_sign.push("\n")
+    to_sign.push(scope)
+    to_sign.push("\n")
+    to_sign.push(request_hash)
+    let key = bucket_signing_key(config, date)
+    let signature = bucket_hmac_hex(key, to_sign)
+    (scope, signature)
+}
+
+priv fn bucket_sign_url_query(config: BucketConfig, key: str, method: str, now_ms: i64) -> str {
+    let datetime = bucket_datetime(now_ms)
+    let date = bucket_slice(datetime, 0, 8)
+    let scope = date
+    scope.push("/")
+    scope.push(config.region_name)
+    scope.push("/")
+    scope.push(BUCKET_SERVICE)
+    scope.push("/aws4_request")
+    let credential = config.access_key_id.clone()
+    credential.push("/")
+    credential.push(scope)
+    let canonical_search = "X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential="
+    canonical_search.push(bucket_rfc3986_encode(credential))
+    canonical_search.push("&X-Amz-Date=")
+    canonical_search.push(datetime)
+    canonical_search.push("&X-Amz-Expires=300&X-Amz-SignedHeaders=host")
+    let host = bucket_host(config)
+    let path = bucket_path(config, key)
+    let canonical_headers = "host:"
+    canonical_headers.push(host)
+    let canonical = bucket_upper(method)
+    canonical.push("\n")
+    canonical.push(path)
+    canonical.push("\n")
+    canonical.push(canonical_search)
+    canonical.push("\n")
+    canonical.push(canonical_headers)
+    canonical.push("\n\nhost\nUNSIGNED-PAYLOAD")
+    let (_, signature) = bucket_signature(config, datetime, canonical)
+    let url = bucket_object_url(config, key)
+    url.push("?X-Amz-Expires=300&X-Amz-Date=")
+    url.push(datetime)
+    url.push("&X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=")
+    url.push(bucket_form_encode(credential))
+    url.push("&X-Amz-SignedHeaders=host&X-Amz-Signature=")
+    url.push(signature)
+    url
+}
+
+priv fn bucket_unsignable(name: str) -> bool {
+    name == "authorization" || name == "content-type" || name == "content-length" ||
+        name == "user-agent" || name == "presigned-expires" || name == "expect" ||
+        name == "x-amzn-trace-id" || name == "range" || name == "connection"
+}
+
+priv fn bucket_trim_header_value(s: str) -> str {
+    s.trim()
+}
+
+priv fn bucket_collapse_ws(s: str) -> str {
+    let out = ""
+    let pending_space = false
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        let ws = b == 32 || b == 9 || b == 10 || b == 13
+        if ws {
+            if out.len() > 0 { pending_space = true }
+            i += 1
+        } else if b >= 128 {
+            let n = bucket_utf8_len(b)
+            let end = if i + n <= s.len() { i + n } else { s.len() }
+            if pending_space { out.push(" ") }
+            pending_space = false
+            out.push(s[i..end])
+            i = end
+        } else {
+            if pending_space { out.push(" ") }
+            pending_space = false
+            std.text.push_byte(mut out, b & 127)
+            i += 1
+        }
+    }
+    out
+}
+
+priv fn bucket_str_less(a: str, b: str) -> bool {
+    let n: u64 = if a.len() < b.len() { a.len() } else { b.len() }
+    let i: u64 = 0
+    while i < n {
+        let ab = a.byte(i)
+        let bb = b.byte(i)
+        if ab != bb { return ab < bb }
+        i += 1
+    }
+    a.len() < b.len()
+}
+
+priv fn bucket_sort_strs(values: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = values.clone()
+    let n = out.len()
+    if n < 2 { return out }
+    let i: u64 = 1
+    while i < n {
+        let item = out[i].clone()
+        let j = i
+        while j > 0 && bucket_str_less(item, out[j - 1]) {
+            out[j] = out[j - 1].clone()
+            j -= 1
+        }
+        out[j] = item
+        i += 1
+    }
+    out
+}
+
+priv fn bucket_sign_headers(
+    config: BucketConfig,
+    key: str,
+    method: str,
+    options: BucketRequestOptions,
+    now_ms: i64
+) -> BucketRequest {
+    let datetime = bucket_datetime(now_ms)
+    let date = bucket_slice(datetime, 0, 8)
+    let scope = date
+    scope.push("/")
+    scope.push(config.region_name)
+    scope.push("/")
+    scope.push(BUCKET_SERVICE)
+    scope.push("/aws4_request")
+    let effective_method = method.clone()
+    if effective_method.len() == 0 {
+        if options.body.len() > 0 { effective_method = "POST" } else { effective_method = "GET" }
+    }
+    let headers: Map<str, str> = Map.new()
+    for h in options.headers {
+        let name = bucket_lower(h.name)
+        if name == "host" { continue }
+        headers.insert(name, bucket_trim_header_value(h.value))
+    }
+    if !headers.contains("x-amz-content-sha256") {
+        headers.insert("x-amz-content-sha256", "UNSIGNED-PAYLOAD")
+    }
+    headers.insert("x-amz-date", datetime.clone())
+    let signable_names: Vec<str> = Vec.new()
+    signable_names.push("host")
+    for name in headers.keys_view() {
+        if !bucket_unsignable(name) { signable_names.push(name.clone()) }
+    }
+    let signed_names = bucket_sort_strs(signable_names)
+    let host = bucket_host(config)
+    let canonical_headers = ""
+    let first = true
+    for name in signed_names {
+        if !first { canonical_headers.push("\n") }
+        first = false
+        canonical_headers.push(name)
+        canonical_headers.push(":")
+        if name == "host" {
+            canonical_headers.push(host)
+        } else if headers.get_view(name) is .Some(value) {
+            canonical_headers.push(bucket_collapse_ws(value))
+        }
+    }
+    let signed_headers = ""
+    let first_signed = true
+    for name in signed_names {
+        if !first_signed { signed_headers.push(";") }
+        first_signed = false
+        signed_headers.push(name)
+    }
+    let body_hash = headers.get_cloned("x-amz-content-sha256") ?? bucket_sha256_hex(options.body.view_of())
+    let path = bucket_path(config, key)
+    let canonical = bucket_upper(effective_method)
+    canonical.push("\n")
+    canonical.push(path)
+    canonical.push("\n")
+    canonical.push("\n")
+    canonical.push(canonical_headers)
+    canonical.push("\n\n")
+    canonical.push(signed_headers)
+    canonical.push("\n")
+    canonical.push(body_hash)
+    let (_, signature) = bucket_signature(config, datetime, canonical)
+    let auth = "AWS4-HMAC-SHA256 Credential="
+    auth.push(config.access_key_id)
+    auth.push("/")
+    auth.push(scope)
+    auth.push(", SignedHeaders=")
+    auth.push(signed_headers)
+    auth.push(", Signature=")
+    auth.push(signature)
+    headers.insert("authorization", auth)
+    let names = bucket_sort_strs(headers.keys())
+    let out_headers: Vec<HttpHeader> = Vec.new()
+    for name in names {
+        let value = headers.get_cloned(name).unwrap_or("")
+        out_headers.push(HttpHeader { name: name.clone(), value: value.clone() })
+    }
+    BucketRequest {
+        url: bucket_object_url(config, key),
+        method: effective_method,
+        headers: out_headers,
+        body: options.body.clone(),
+        redirect: "error",
+        timeout_ms: BUCKET_TIMEOUT_MS,
+        retries: BUCKET_RETRIES
+    }
+}
+
+priv fn bucket_lower(s: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b >= 128 {
+            let n = bucket_utf8_len(b)
+            let end = if i + n <= s.len() { i + n } else { s.len() }
+            out.push(s[i..end])
+            i = end
+        } else {
+            let c: u8 = if b >= 65 && b <= 90 { b + 32 } else { b }
+            std.text.push_byte(mut out, c & 127)
+            i += 1
+        }
+    }
+    out
+}
+
+pub fn bucket_object(config: BucketConfig, key: str) -> BucketObject fails { BucketError } {
+    if !bucket_config_valid(config) { fail .InvalidBucketConfig }
+    BucketObject { key: key.clone(), config: config.clone() }
+}
+
+pub fn companion_object(config: BucketConfig, file: str) -> BucketObject fails { BucketError } {
+    let prefix = "humanoit-companion-cli-"
+    if !file.starts_with(prefix) || !file.ends_with(".zip") || file.len() != 43 {
+        fail .InvalidCompanionFilename
+    }
+    let middle = bucket_slice(file, 23, 39)
+    if !bucket_is_lower_hex(middle, 16) { fail .InvalidCompanionFilename }
+    let key = "companion/"
+    key.push(file)
+    bucket_object(config, key)?
+}
+
+pub fn library_object(config: BucketConfig, key: str, catalog: WebObjectCatalog) -> BucketObject fails { BucketError } {
+    if !catalog.contains(key) { fail .UnknownLibraryObject }
+    bucket_object(config, key)?
+}
+
+pub fn BucketObject.url(obj: BucketObject) -> str {
+    bucket_object_url(obj.config, obj.key)
+}
+
+pub fn BucketObject.location(obj: BucketObject, method: str, now_ms: i64) -> str fails { BucketError } {
+    if method != "GET" && method != "HEAD" { fail .InvalidDownloadMethod }
+    bucket_sign_url_query(obj.config, obj.key, method, now_ms)
+}
+
+pub fn BucketObject.request(obj: BucketObject, method: str, now_ms: i64) -> BucketRequest {
+    bucket_sign_headers(obj.config, obj.key, method, BucketRequestOptions { headers: Vec.new(), body: Vec.new() }, now_ms)
+}
+
+pub fn BucketObject.request_with(obj: BucketObject, method: str, options: BucketRequestOptions, now_ms: i64) -> BucketRequest {
+    bucket_sign_headers(obj.config, obj.key, method, options, now_ms)
+}
+
+pub fn hosted_objects(config: BucketConfig, file: str) -> HostedObjects fails { BucketError } {
+    let object = companion_object(config, file)?
+    HostedObjects { key: object.key.clone(), file: file.clone(), config: object.config.clone() }
+}
+
+pub fn HostedObjects.location(obj: HostedObjects, method: str, now_ms: i64) -> str fails { BucketError } {
+    let companion = companion_object(obj.config, obj.file)?
+    companion.location(method, now_ms)?
+}
+
+pub fn HostedObjects.library(
+    obj: HostedObjects,
+    path: str,
+    method: str,
+    catalog: WebObjectCatalog,
+    now_ms: i64
+) -> Option<HostedLibraryItem> {
+    let record = catalog.bytes(path)
+    if record is .None { return .None }
+    let object = try {
+        library_object(obj.config, path, catalog)?
+    } catch {
+        BucketError.InvalidCompanionFilename => return .None,
+        BucketError.UnknownLibraryObject => return .None,
+        BucketError.InvalidBucketConfig => return .None,
+        BucketError.InvalidDownloadMethod => return .None,
+        BucketError.ExpectedSingleCliRelease => return .None,
+        BucketError.InvalidCliRelease => return .None
+    }
+    .Some(HostedLibraryItem { bytes: record.unwrap_or(0), request: object.request(method, now_ms) })
+}
+
+pub fn hosted_download(
+    env: BucketEnv,
+    manifest: CliManifest,
+    catalog: WebObjectCatalog
+) -> HostedDownload fails { BucketError, CharacterError } {
+    if manifest.protocol != 1 || manifest.downloads.len() != 1 { fail .ExpectedSingleCliRelease }
+    let item = manifest.downloads[0]
+    if item.platform != "cli" || item.arch != "any" ||
+       !bucket_is_lower_hex(item.sha256, 64) {
+        fail .InvalidCliRelease
+    }
+    let expected_file = "humanoit-companion-cli-"
+    expected_file.push(bucket_slice(item.sha256, 0, 16))
+    expected_file.push(".zip")
+    if item.file != expected_file { fail .InvalidCliRelease }
+    let style: str = if env.aws_s3_url_style.len() > 0 { env.aws_s3_url_style.clone() } else { "virtual" }
+    let config = BucketConfig {
+        endpoint: env.aws_endpoint_url.clone(),
+        bucket_name: env.aws_s3_bucket_name.clone(),
+        region_name: env.aws_default_region.clone(),
+        url_style: style,
+        access_key_id: env.aws_access_key_id.clone(),
+        secret_access_key: env.aws_secret_access_key.clone()
+    }
+    let objects = hosted_objects(config, item.file)?
+    let character: Option<CharacterHost> = .None
+    if env.humanoit_character_manifest is .Some(json) {
+        if json.len() > 0 {
+            character = .Some(character_host(json)?)
+        }
+    }
+    HostedDownload { objects, character, catalog: catalog.clone() }
+}
+
+pub fn HostedDownload.key(download: HostedDownload) -> str {
+    download.objects.key.clone()
+}
+
+pub fn HostedDownload.location(
+    download: HostedDownload,
+    method: str,
+    now_ms: i64
+) -> str fails { BucketError } {
+    download.objects.location(method, now_ms)?
+}
+
+pub fn HostedDownload.library(
+    download: HostedDownload,
+    path: str,
+    method: str,
+    now_ms: i64
+) -> Option<HostedLibraryItem> {
+    download.objects.library(path, method, download.catalog, now_ms)
+}

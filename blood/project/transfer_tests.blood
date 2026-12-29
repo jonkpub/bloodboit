@@ -1,0 +1,50 @@
+namespace humanoit.project
+
+priv fn push_record(mut bytes: std.bytes.Bytes, path: str, values: [u8]) {
+    bytes.push_byte(path.len().to_u8())
+    bytes.push_str(path)
+    bytes.push_u32_le(values.len().to_u32())
+    bytes.push_bytes(values)
+}
+
+test "packed streams have a bounded and reversible wire representation" {
+    let input = std.bytes.Bytes.new()
+    push_record(mut input, "project.json", "{\"preset\":\"neutral\"}")
+    let face_size = input.len()
+    push_record(mut input, "faces.json", "[]")
+    let editor_size = input.len()
+    push_record(mut input, "thumbnail.jpg", [255, 216, 255, 217])
+    let wire = pack(input.view_of())?
+    for (selection, want) in [(Selection.Store, input.len()), (.Editor, editor_size), (.Face, face_size), (.Recovery, face_size)] {
+        let tiny: [u8; 1] = [99]
+        let count = unpack(wire, selection, mut tiny)?
+        assert count == want && tiny[0] == 99
+        let out = Vec.filled<u8>(count, 0)
+        assert unpack(wire, selection, mut out)? == count
+        for i in 0..count { assert out[i] == input.view_of()[i] }
+    }
+    let damaged = wire.clone()
+    damaged[45] = damaged[45] ^ 128
+    let raw = Vec.filled<u8>(input.len(), 0)
+    assert (try unpack(damaged, .Store, mut raw)).is_err()
+}
+
+test "truncated, duplicate, missing and unrecognized project records fail" {
+    let frames = std.bytes.Bytes.new()
+    push_record(mut frames, "project.json", "{}")
+    for n in 0..frames.len() { assert (try pack(frames.view_of()[0..n])).is_err() }
+    for invalid in ["project.json", "../outside", "assets/0", "extra.dat"] {
+        let data = frames.clone()
+        push_record(mut data, invalid, "")
+        assert (try pack(data.view_of())).is_err()
+    }
+    let archive = zip.Archive.new()
+    archive.put("extra.dat", "unused", .Stored)?
+    let no_doc = archive.to_bytes()
+    let out: [u8; 1] = [0]
+    assert (try unpack(no_doc, .Face, mut out)).is_err()
+    archive.put("project.json", "{}", .Stored)?
+    let wire = archive.to_bytes()
+    assert (try unpack(wire, .Store, mut out)).is_err()
+    assert unpack(wire, .Editor, mut out)? == 19
+}

@@ -1,0 +1,279 @@
+// Port of src/dynamics/loads.js field state, preparation and preview
+namespace humanoit.dynamics
+
+pub struct LocalShared {
+    pub anchor: Vec<f64>
+    pub reference: Vec<f64>
+    pub rise: Vec<f64>
+    pub drag: Vec<f64>
+    pub drag_present: bool
+    pub state_count: u64
+    pub have_previous: bool
+    pub previous_region: Option<u64>
+}
+
+pub struct LoadBuild {
+    pub fields: Vec<LoadField>
+    pub shared: LocalShared
+}
+
+pub fn LoadBuild.prepare_field(mut b: LoadBuild, index: u64, zone: Option<PatchParents>) {
+    let kind = b.fields[index].kind
+    if kind is .Garment {
+        if b.fields[index].path_present {
+            let rid = match zone {
+                .Some(r) => r.id,
+                .None => return,
+            };
+            if b.fields[index].path_previous is .Some(prev) && prev == rid {
+                return
+            }
+            b.fields[index].path_previous = .Some(rid)
+            let r = match zone {
+                .Some(v) => v,
+                .None => return,
+            };
+            let n = b.shared.anchor.len() / 3
+            let target_count = if r.count > n { r.count } else { n }
+            let ns: Vec<Option<EdgeSample>> = Vec.filled(target_count, .None)
+            let q: u64 = 0
+            while q < n {
+                if q < b.fields[index].path_samples.len() {
+                    ns[q] = b.fields[index].path_samples[q]
+                }
+                q += 1
+            }
+            let edges = b.fields[index].path_edges.clone()
+            let j: u64 = 0
+            let i = r.base
+            while j < r.parents.len() {
+                let pa = r.parents[j].to_u64()
+                let pb = r.parents[j + 1].to_u64()
+                if pa < ns.len() && pb < ns.len()
+                    && ns[pa] is .Some(a) && ns[pb] is .Some(bb)
+                {
+                    let x = (a.x + bb.x) * 0.5
+                    let y = (a.y + bb.y) * 0.5
+                    let z = (a.z + bb.z) * 0.5
+                    let e1 = a.edge
+                    let e2 = bb.edge
+                    project_edge(mut ns, edges, e1, i, x, y, z, n, b.fields[index].radius)
+                    if e1 != e2 {
+                        project_edge(mut ns, edges, e2, i, x, y, z, n, b.fields[index].radius)
+                    }
+                }
+                i += 1
+                j += 2
+            }
+            b.fields[index].path_samples = ns
+        }
+        return
+    }
+    let anchor_copy = b.shared.anchor.clone()
+    if b.fields[index].kind is .LocalDrag || b.fields[index].kind is .LocalRise {
+        local_prepare(mut b.shared, zone, anchor_copy);
+    }
+}
+
+priv fn clear_vec(mut v: [f64]) {
+    let i: u64 = 0
+    while i < v.len() {
+        v[i] = 0.0
+        i += 1
+    }
+}
+
+priv fn local_prepare(
+    mut shared: LocalShared,
+    zone: Option<PatchParents>,
+    anchor: [f64]
+) {
+    let _ = anchor
+    if zone is .None {
+        shared.have_previous = false
+        shared.reference = shared.anchor.clone()
+        if shared.drag_present {
+            clear_vec(mut shared.drag)
+        }
+        return
+    }
+    let r = match zone {
+        .Some(v) => v,
+        .None => PatchParents { id: 0, base: 0, count: 0, parents: Vec.new() },
+    }
+    let changed = !shared.have_previous || shared.previous_region is .None
+        || (shared.previous_region is .Some(prev) && prev != r.id)
+    if changed {
+        shared.have_previous = true
+        shared.previous_region = .Some(r.id)
+        let count = r.count
+        let reference = Vec.filled<f64>(3 * count, 0.0)
+        let q: u64 = 0
+        while q < shared.anchor.len() && q < 3 * count {
+            reference[q] = shared.anchor[q]
+            q += 1
+        }
+        let j: u64 = 0
+        let i = r.base
+        while j < r.parents.len() {
+            let a = 3 * r.parents[j].to_u64()
+            let bb = 3 * r.parents[j + 1].to_u64()
+            reference[3 * i] = (reference[a] + reference[bb]) * 0.5
+            reference[3 * i + 1] = (reference[a + 1] + reference[bb + 1]) * 0.5
+            reference[3 * i + 2] = (reference[a + 2] + reference[bb + 2]) * 0.5
+            i += 1
+            j += 2
+        }
+        shared.reference = reference
+        shared.rise = Vec.filled(count, 0.0)
+        shared.drag = Vec.new()
+        shared.drag_present = false
+    }
+    clear_vec(mut shared.rise)
+    if shared.drag_present {
+        clear_vec(mut shared.drag)
+    }
+}
+
+priv fn garment_apply(
+    field: LoadField,
+    mut p: [f64],
+    k: u64,
+    y: f64,
+    weight: f64,
+    normals: [f64],
+    mut stack: [f64]
+) -> (f64, f64) {
+    if weight == 0.0 || weight != weight {
+        return (0.0, 0.0)
+    }
+    let x = if field.path_present {
+        path_distance(field.path_samples, k / 3)
+    } else {
+        y.abs()
+    }
+    if x >= field.radius {
+        return (0.0, 0.0)
+    }
+    let edge = field.half * 0.7
+    let edge_cap = if field.shoulder < edge { field.shoulder } else { edge }
+    let bed = 1.0 - smooth_ld((x - field.half + edge_cap) / (edge_cap * 1.7))
+    let deformation: f64 = 0.0
+    if field.spread != 0.0 && field.spread == field.spread {
+        let raw = x - field.half * 0.6
+        let d0 = if raw > 0.0 { raw } else { 0.0 }
+        let d = d0 / field.spread
+        let roll = smooth_ld(d / 1.85) * (1.0 - smooth_ld((d - 1.85) / 1.15))
+        deformation = (-d * d).exp() * (1.0 - smooth_ld(d - 2.0))
+            - 0.0038 * field.bulge * roll
+    } else {
+        let roll = smooth_ld((x - field.half) / field.shoulder)
+            * (1.0 - smooth_ld((x - field.half - field.shoulder) / field.shoulder))
+        deformation = bed - 0.0045 * field.bulge * roll
+    }
+    let amount = field.limit * weight * deformation
+    if stack.len() > 0 {
+        let idx = k / 3
+        if idx < stack.len() {
+            let cap = if field.waist {
+                if field.limit > 0.015 { field.limit } else { 0.015 }
+            } else {
+                0.015
+            }
+            let lo = -0.008 - stack[idx]
+            let hi0 = cap - stack[idx]
+            let hi = if hi0 > 0.0 { hi0 } else { 0.0 }
+            amount = clamp3_ld(amount, lo, hi)
+            stack[idx] += amount
+        }
+    }
+    p[k] -= amount * normals[k]
+    p[k + 1] -= amount * normals[k + 1]
+    p[k + 2] -= amount * normals[k + 2]
+    (weight * bed * field.load, amount)
+}
+
+pub fn LoadField.coordinate(f: LoadField, i: u64) -> f64 {
+    if !f.has_plane {
+        return 0.0
+    }
+    if i * 3 + 2 < f.points_in.len() {
+        f.points_in[3 * i + 1]
+            + f.plane.x * f.points_in[3 * i].abs()
+            + f.plane.z * f.points_in[3 * i + 2]
+            - f.plane.level
+    } else {
+        0.0
+    }
+}
+
+pub fn LoadField.falloff(f: LoadField, p: [f64], k: u64) -> f64 {
+    let _ = p
+    let x = if f.path_present {
+        path_distance(f.path_samples, k / 3)
+    } else {
+        let i = k / 3
+        if i * 3 + 2 < f.points_in.len() {
+            f.points_in[3 * i + 1]
+                + f.plane.x * f.points_in[3 * i].abs()
+                + f.plane.z * f.points_in[3 * i + 2]
+                - f.plane.level
+        } else {
+            0.0
+        }
+    }
+    1.0 - smooth_ld((x.abs() - f.radius) / 0.024)
+}
+
+pub fn create_pressure_preview() -> PressurePreview {
+    PressurePreview {
+        traction: Vec.new(),
+        load: Vec.new(),
+        field: make_pressure_field(),
+    }
+}
+
+pub struct PressurePreview {
+    pub traction: Vec<f64>
+    pub load: Vec<f64>
+    field: PressureField,
+}
+
+pub fn PressurePreview.begin(mut p: PressurePreview, surface: [f64]) {
+    let count = surface.len() / 3
+    if p.traction.len() != count {
+        p.traction = Vec.filled(count, 0.0)
+        p.load = Vec.filled(count, 0.0)
+    } else {
+        let i: u64 = 0
+        while i < count {
+            p.traction[i] = 0.0
+            i += 1
+        }
+    }
+}
+
+pub fn PressurePreview.display(
+    mut p: PressurePreview,
+    surface: [f64],
+    triangles: [u32],
+    mut pressure: [f64]
+) {
+    let field = p.field
+    let traction = p.traction.clone()
+    let load = p.load.clone()
+    field.project(surface, triangles, traction, mut load)
+    p.load = load
+    p.field = field
+    let i: u64 = 0
+    while i < pressure.len() && i < p.load.len() {
+        let value = p.load[i]
+        if value > 0.0 && value == value {
+            let mapped = -ind_expm1(-12.0 * value)
+            if mapped > pressure[i] {
+                pressure[i] = mapped
+            }
+        }
+        i += 1
+    }
+}

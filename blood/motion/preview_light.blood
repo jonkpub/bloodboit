@@ -1,0 +1,371 @@
+// Port of layerLightTrack from src/clothing/layer-light.js used by src/motion/preview-decode.js
+namespace humanoit.motion
+
+pub struct LightItem {
+    pub id: str
+    pub kind: str
+    pub regions: Vec<(str, f64)> = []
+}
+
+pub struct LightTrack {
+    pub size: u64
+    pub key: str
+    layers: Vec<LightLayer>
+}
+
+priv struct LightLayer {
+    j: u64
+    kind: str
+    slot: str
+    opacity: Vec<f64>
+    receive: bool
+    indices: Vec<u32>
+    groups: Vec<MeshGroup>
+    count: u64
+    offset: u64
+    sources: Vec<u64>
+}
+
+priv fn slot_of(kind: str) -> Option<str> {
+    if kind == "motoJacket" || kind == "checkShirt" { return .Some("coat") }
+    if kind == "knitCrew" || kind == "hoodie" || kind == "tourTee" || kind == "laceTie" { return .Some("top") }
+    if kind == "plaidMini" || kind == "cutoff" || kind == "cargo" { return .Some("bottom") }
+    if kind == "slipDress" || kind == "plaidDress" { return .Some("dress") }
+    if kind == "longTee" || kind == "meshTop" { return .Some("base") }
+    if kind == "boots" || kind == "buckles" || kind == "strider" || kind == "highTops" { return .Some("feet") }
+    if kind == "hipChain" || kind == "eyeletBelt" { return .Some("belt") }
+    if kind == "pendant" || kind == "crossChain" || kind == "lockChain" { return .Some("neck") }
+    if kind == "stocking" || kind == "tights" { return .Some("stocking") }
+    if kind == "beanie" { return .Some("hat") }
+    if kind == "glasses" { return .Some("eyes") }
+    if kind == "choker" || kind == "velvetBand" { return .Some("collar") }
+    Option<str>.None
+}
+
+priv fn radius(src: str, dst: str) -> Option<f64> {
+    if src == "coat" {
+        if dst == "top" { return .Some(0.022) }
+        if dst == "dress" { return .Some(0.023) }
+        if dst == "base" { return .Some(0.020) }
+        if dst == "bottom" { return .Some(0.02) }
+        return Option<f64>.None
+    }
+    if src == "top" {
+        if dst == "base" { return .Some(0.015) }
+        if dst == "bottom" { return .Some(0.018) }
+        return Option<f64>.None
+    }
+    if src == "dress" {
+        if dst == "base" { return .Some(0.012) }
+        if dst == "stocking" { return .Some(0.042) }
+        return Option<f64>.None
+    }
+    if src == "bottom" {
+        if dst == "stocking" { return .Some(0.032) }
+        return Option<f64>.None
+    }
+    if src == "feet" {
+        if dst == "stocking" { return .Some(0.011) }
+        return Option<f64>.None
+    }
+    if src == "belt" {
+        if dst == "bottom" { return .Some(0.009) }
+        return Option<f64>.None
+    }
+    if src == "neck" {
+        if dst == "base" || dst == "top" || dst == "dress" { return .Some(0.006) }
+        return Option<f64>.None
+    }
+    Option<f64>.None
+}
+
+priv fn light_has_attr(mesh: MeshLayout, name: str) -> bool {
+    for a in mesh.attributes { if a.name == name { return true } }
+    false
+}
+
+priv fn bool_text(b: bool) -> str { if b { "true" } else { "false" } }
+
+priv fn num_text(x: f64) -> str {
+    if x == x.floor() && x.abs() < 1000000000000000.0 {
+        let n = x.to_i64()
+        return "$n"
+    }
+    "$x"
+}
+
+priv fn region_opacity(item: LightItem, key: str) -> f64 {
+    let fallback: Option<f64> = .None
+    for e in item.regions {
+        if e.0 == key { return e.1 }
+        if e.0 == "whole" { fallback = .Some(e.1) }
+    }
+    match fallback {
+        .Some(v) => v
+        .None => 0.0
+    }
+}
+
+pub fn layer_light_track(items: Vec<LightItem>, meshes: Vec<MeshLayout>) -> Option<LightTrack> {
+    if items.len() < 2 { return Option<LightTrack>.None }
+    let layers = Vec.new<LightLayer>()
+    for j in 0..meshes.len() {
+        let desc = meshes[j]
+        let found: Option<LightItem> = .None
+        for item in items {
+            if item.id == desc.id { found = .Some(item.clone()); break }
+        }
+        let item = match found { .Some(v) => v, .None => continue }
+        let slot = match slot_of(item.kind) { .Some(v) => v, .None => continue }
+        let opacity = Vec.new<f64>()
+        for k in desc.regions {
+            opacity.push(region_opacity(item, k))
+        }
+        layers.push(LightLayer {
+            j: j
+            kind: item.kind.clone()
+            slot: slot
+            opacity: opacity
+            receive: light_has_attr(desc, "occlusion")
+            indices: match array_to_u32(desc.index) { .Some(v) => v, .None => Vec.new<u32>() }
+            groups: desc.groups.clone()
+            count: desc.count
+            offset: 0
+            sources: []
+        })
+    }
+    let size: u64 = 0
+    for i in 0..layers.len() {
+        let dst_slot = layers[i].slot.clone()
+        let sources = Vec.new<u64>()
+        for s in 0..layers.len() {
+            if layers[i].receive && radius(layers[s].slot, dst_slot).is_some() {
+                sources.push(s)
+            }
+        }
+        layers[i].sources = sources.clone()
+        layers[i].offset = size
+        if sources.len() > 0 { size += layers[i].count }
+    }
+    if size == 0 { return Option<LightTrack>.None }
+    // The signature matches signature(layers) in layer-light.js.
+    let layer_parts = Vec.new<str>()
+    for l in layers {
+        let parts = Vec.new<str>()
+        parts.push(l.kind.clone())
+        parts.push(num_text(l.count.to_f64()))
+        parts.push(bool_text(l.receive))
+        parts.push("0")
+        parts.push("0")
+        parts.push("0")
+        for o in l.opacity { parts.push(num_text(o)) }
+        layer_parts.push(std.text.join(parts, "/"))
+    }
+    .Some(LightTrack { size: size, key: std.text.join(layer_parts, "|"), layers: layers })
+}
+
+priv struct LightBounds {
+    min: Vec<f64>
+    max: Vec<f64>
+}
+
+priv fn light_bounds(points: [f32]) -> LightBounds {
+    let mn = Vec.filled<f64>(3, std.f64.INFINITY)
+    let mx = Vec.filled<f64>(3, std.f64.NEG_INFINITY)
+    let i: u64 = 0
+    while i + 2 < points.len() {
+        for d in 0..3 {
+            let v = points[i + d].to_f64()
+            if v < mn[d] { mn[d] = v }
+            if v > mx[d] { mx[d] = v }
+        }
+        i += 3
+    }
+    LightBounds { min: mn, max: mx }
+}
+
+priv fn deposit(mut grid: Vec<f32>, n: u64, stride: u64, x: f64, y: f64, z: f64, a: f64) {
+    let i = x.floor()
+    let j = y.floor()
+    let k = z.floor()
+    let at = i.to_u64() + n * j.to_u64() + stride * k.to_u64()
+    let fx = x - i
+    let fy = y - j
+    let fz = z - k
+    let l = a * (1.0 - fx)
+    let r = a * fx
+    let p = (1.0 - fy) * (1.0 - fz)
+    let q = fy * (1.0 - fz)
+    let s = (1.0 - fy) * fz
+    let t = fy * fz
+    grid[at] = (grid[at].to_f64() + l * p).to_f32()
+    grid[at + 1] = (grid[at + 1].to_f64() + r * p).to_f32()
+    grid[at + n] = (grid[at + n].to_f64() + l * q).to_f32()
+    grid[at + n + 1] = (grid[at + n + 1].to_f64() + r * q).to_f32()
+    grid[at + stride] = (grid[at + stride].to_f64() + l * s).to_f32()
+    grid[at + stride + 1] = (grid[at + stride + 1].to_f64() + r * s).to_f32()
+    grid[at + stride + n] = (grid[at + stride + n].to_f64() + l * t).to_f32()
+    grid[at + stride + n + 1] = (grid[at + stride + n + 1].to_f64() + r * t).to_f32()
+}
+
+priv fn sample_grid(grid: Vec<f32>, n: u64, stride: u64, x: f64, y: f64, z: f64) -> f64 {
+    let i = x.floor()
+    let j = y.floor()
+    let k = z.floor()
+    let at = i.to_u64() + n * j.to_u64() + stride * k.to_u64()
+    let b = at + stride
+    let fx = x - i
+    let fy = y - j
+    let fz = z - k
+    let l = 1.0 - fx
+    let a = (grid[at].to_f64() * l + grid[at + 1].to_f64() * fx) * (1.0 - fy) +
+        (grid[at + n].to_f64() * l + grid[at + n + 1].to_f64() * fx) * fy
+    let c = (grid[b].to_f64() * l + grid[b + 1].to_f64() * fx) * (1.0 - fy) +
+        (grid[b + n].to_f64() * l + grid[b + n + 1].to_f64() * fx) * fy
+    a + (c - a) * fz
+}
+
+priv fn cells(d: f64, step: f64) -> u64 {
+    (d / step).ceil().to_u64() + 10
+}
+
+priv fn scatter(src: LightLayer, dst: LightLayer, src_points: [f32], dst_points: [f32],
+                dst_normals: [f32], mut out: Vec<f32>, radius: f64) {
+    let sb = light_bounds(src_points)
+    let db = light_bounds(dst_points)
+    let smin = sb.min
+    let smax = sb.max
+    let dmin = db.min
+    let dmax = db.max
+    let box_min = Vec.filled<f64>(3, 0.0)
+    let box_max = Vec.filled<f64>(3, 0.0)
+    for d in 0..3 {
+        let lo = dmin[d] - radius * 3.0
+        let hi = dmax[d] + radius * 3.0
+        box_min[d] = if lo > smin[d] { lo } else { smin[d] }
+        box_max[d] = if hi < smax[d] { hi } else { smax[d] }
+        if box_min[d] > box_max[d] { return }
+    }
+    let span_x = box_max[0] - box_min[0]
+    let span_y = box_max[1] - box_min[1]
+    let span_z = box_max[2] - box_min[2]
+    let step = radius
+    while cells(span_x, step) * cells(span_y, step) * cells(span_z, step) > 400000 {
+        step *= 1.5
+    }
+    let n = cells(span_x, step)
+    let m = cells(span_y, step)
+    let h = cells(span_z, step)
+    let stride = n * m
+    let length = stride * h
+    let scratch = Vec.filled<f32>(length, 0.0)
+    let scale = 1.0 / step
+    let start_x = (0.0 - (box_min[0] - 4.0 * step)) * scale
+    let start_y = (0.0 - (box_min[1] - 4.0 * step)) * scale
+    let start_z = (0.0 - (box_min[2] - 4.0 * step)) * scale
+    let ids = src.indices.clone()
+    for g in src.groups {
+        let opacity = src.opacity[g.material_index]
+        if !(opacity > 0.01) { continue }
+        let factor = opacity * 0.5 * scale * scale
+        let i = g.start
+        while i + 2 < g.start + g.count && i + 2 < ids.len() {
+            let a = ids[i].to_u64() * 3
+            let b = ids[i + 1].to_u64() * 3
+            let c = ids[i + 2].to_u64() * 3
+            let x = start_x + (src_points[a].to_f64() + src_points[b].to_f64() + src_points[c].to_f64()) * (scale / 3.0)
+            if !(x >= 2.0 && x < n.to_f64() - 3.0) { i += 3; continue }
+            let y = start_y + (src_points[a + 1].to_f64() + src_points[b + 1].to_f64() + src_points[c + 1].to_f64()) * (scale / 3.0)
+            if !(y >= 2.0 && y < m.to_f64() - 3.0) { i += 3; continue }
+            let z = start_z + (src_points[a + 2].to_f64() + src_points[b + 2].to_f64() + src_points[c + 2].to_f64()) * (scale / 3.0)
+            if !(z >= 2.0 && z < h.to_f64() - 3.0) { i += 3; continue }
+            let ux = src_points[b].to_f64() - src_points[a].to_f64()
+            let uy = src_points[b + 1].to_f64() - src_points[a + 1].to_f64()
+            let uz = src_points[b + 2].to_f64() - src_points[a + 2].to_f64()
+            let vx = src_points[c].to_f64() - src_points[a].to_f64()
+            let vy = src_points[c + 1].to_f64() - src_points[a + 1].to_f64()
+            let vz = src_points[c + 2].to_f64() - src_points[a + 2].to_f64()
+            let cx = uy * vz - uz * vy
+            let cy = uz * vx - ux * vz
+            let cz = ux * vy - uy * vx
+            let area = factor * (cx * cx + cy * cy + cz * cz).sqrt()
+            deposit(mut scratch, n, stride, x, y, z, area)
+            i += 3
+        }
+    }
+    // A separable tent blur approximates the solid angle of a nearby sheet.
+    let offsets = [1u64, n, stride]
+    for off in offsets {
+        let block = if off == 1 { n } else if off == n { stride } else { length }
+        let line: u64 = 0
+        while line < length {
+            let end = line + block
+            let kk: u64 = 0
+            while kk < off {
+                let prev: f32 = 0.0
+                let i = line + kk
+                while i + off < end && i + off < length {
+                    let old = scratch[i]
+                    let val = 0.25 * (prev.to_f64() + 2.0 * old.to_f64() + scratch[i + off].to_f64())
+                    scratch[i] = val.to_f32()
+                    prev = old
+                    i += off
+                }
+                kk += 1
+            }
+            line += block
+        }
+    }
+    let start_x2 = (0.0 - (box_min[0] - 4.0 * step)) * scale
+    let start_y2 = (0.0 - (box_min[1] - 4.0 * step)) * scale
+    let start_z2 = (0.0 - (box_min[2] - 4.0 * step)) * scale
+    let i: u64 = 0
+    let j = dst.offset
+    while i + 2 < dst_points.len() {
+        let x = start_x2 + dst_points[i].to_f64() * scale
+        if x >= 2.0 && x < n.to_f64() - 3.0 {
+            let y = start_y2 + dst_points[i + 1].to_f64() * scale
+            if y >= 2.0 && y < m.to_f64() - 3.0 {
+                let z = start_z2 + dst_points[i + 2].to_f64() * scale
+                if z >= 2.0 && z < h.to_f64() - 3.0 {
+                    let dx = dst_normals[i].to_f64()
+                    let dy = dst_normals[i + 1].to_f64()
+                    let dz = dst_normals[i + 2].to_f64()
+                    let near = sample_grid(scratch, n, stride, x + 0.45 * dx, y + 0.45 * dy, z + 0.45 * dz)
+                    let far = sample_grid(scratch, n, stride, x + 1.65 * dx, y + 1.65 * dy, z + 1.65 * dz)
+                    let coverage = near + 0.52 * far
+                    let old = out[j].to_f64()
+                    out[j] = (1.0 - (1.0 - old) / (1.0 + 3.8 * coverage)).to_f32()
+                }
+            }
+        }
+        i += 3
+        j += 1
+    }
+}
+
+pub fn LightTrack.read(track: LightTrack, sample: PreviewSample) -> Vec<u8> {
+    let amount = Vec.filled<f32>(track.size, 0.0)
+    for i in 0..track.layers.len() {
+        let dst = track.layers[i].clone()
+        if dst.sources.len() == 0 { continue }
+        if dst.j + 6 >= sample.positions.len() { continue }
+        let dst_points = sample.positions[dst.j + 6].clone()
+        let dst_normals = decode_normals(dst_points.clone(), dst.indices.clone(), dst_points.len())
+        for si in dst.sources {
+            let src = track.layers[si].clone()
+            if src.j + 6 >= sample.positions.len() { continue }
+            let src_points = sample.positions[src.j + 6].clone()
+            let r = radius(src.slot, dst.slot) ?? 0.0
+            scatter(src, dst, src_points.view_of(), dst_points.view_of(),
+                dst_normals.view_of(), mut amount, r)
+        }
+    }
+    let bytes = Vec.filled<u8>(track.size, 0)
+    for i in 0..track.size {
+        let v = 255.0 * amount[i].to_f64()
+        let rounded = (v + 0.5).floor()
+        if rounded < 0.0 { bytes[i] = 0 } else if rounded > 255.0 { bytes[i] = 255 } else { bytes[i] = rounded.to_u8() }
+    }
+    bytes
+}

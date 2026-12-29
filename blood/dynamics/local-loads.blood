@@ -1,0 +1,694 @@
+// Port of src/dynamics/local-loads.js
+namespace humanoit.dynamics
+
+const local_cap: f64 = 0.008
+const local_omega: f64 = 2.0 * 3.141592653589793 * 7.5
+
+pub struct SourceGeom {
+    pub id: u64
+    pub center: (f64, f64, f64)
+    pub side: VertexSide
+    pub support: Vec<Zone>
+    pub radius: f64
+    pub zone: Zone
+}
+
+pub struct LocalState {
+    pub key: u64
+    pub value: (f64, f64, f64)
+    pub velocity: (f64, f64, f64)
+    pub source: Option<SourceGeom>
+    pub held: bool
+    pub released: bool
+    pub dead: bool
+}
+
+pub fn create_local_loads(body: Body, ids: Ids, regions: Regions) -> LocalLoads {
+    LocalLoads {
+        states: Vec.new(),
+        settling: false,
+        anchor: body.anchor.clone(),
+        ids: ids.clone(),
+        regions: regions.clone(),
+    }
+}
+
+pub fn LocalLoads.reset(mut l: LocalLoads) {
+    l.states.clear()
+    l.settling = false
+}
+
+pub fn LocalLoads.recovering(l: LocalLoads) -> bool { l.settling }
+
+pub fn LocalLoads.retained(l: LocalLoads) -> bool {
+    let i: u64 = 0
+    while i < l.states.len() {
+        if !l.states[i].dead { return true }
+        i += 1
+    }
+    false
+}
+
+
+@derive(Copy)
+pub struct LocalVecResult {
+    pub value: (f64, f64, f64)
+    pub velocity: (f64, f64, f64)
+    pub moving: bool
+}
+
+priv fn lv_add(a: (f64, f64, f64), b: (f64, f64, f64)) -> (f64, f64, f64) {
+    (a.0 + b.0, a.1 + b.1, a.2 + b.2)
+}
+
+priv fn lv_scale(a: (f64, f64, f64), k: f64) -> (f64, f64, f64) {
+    (a.0 * k, a.1 * k, a.2 * k)
+}
+
+priv fn lv_len_sq(a: (f64, f64, f64)) -> f64 {
+    a.0 * a.0 + a.1 * a.1 + a.2 * a.2
+}
+
+priv fn lv_len(a: (f64, f64, f64)) -> f64 { lv_len_sq(a).sqrt() }
+
+priv fn lv_distance_sq(a: (f64, f64, f64), b: (f64, f64, f64)) -> f64 {
+    let dx = a.0 - b.0
+    let dy = a.1 - b.1
+    let dz = a.2 - b.2
+    dx * dx + dy * dy + dz * dz
+}
+
+priv fn lv_clamp_len(a: (f64, f64, f64), max_len: f64) -> (f64, f64, f64) {
+    let len = lv_len(a)
+    if len > max_len && len > 0.0 {
+        let s = max_len / len
+        (a.0 * s, a.1 * s, a.2 * s)
+    } else {
+        a
+    }
+}
+
+priv fn local_move(
+    value: (f64, f64, f64),
+    velocity: (f64, f64, f64),
+    goal: (f64, f64, f64),
+    ms: f64,
+    damping: f64,
+    elasticity: f64
+) -> LocalVecResult {
+    let finite = ms - ms == 0.0
+    let dt = if finite {
+        clamp3_ld(ms, 0.0, 50.0) * 0.001
+    } else {
+        1.0 / 60.0
+    }
+    let steps0 = (dt * 240.0).ceil()
+    let steps = if steps0 < 1.0 { 1.0 } else { steps0 }
+    let h = dt / steps
+    let freq = local_omega * (clamp3_ld(elasticity * 0.01, 0.25, 2.0)).sqrt()
+    let drag = 2.0 * freq * clamp3_ld(0.36 * damping / 70.0, 0.14, 1.0)
+    let v = value
+    let vel = velocity
+    let step: u64 = 0
+    let step_count = steps.to_u64()
+    while step < step_count {
+        let k = h * freq * freq
+        vel = lv_add(vel, lv_scale(goal, k))
+        vel = lv_add(vel, lv_scale(v, -k))
+        let damp_factor = (-h * drag).exp()
+        vel = lv_scale(vel, damp_factor)
+        v = lv_clamp_len(lv_add(v, lv_scale(vel, h)), local_cap)
+        step += 1
+    }
+    if lv_distance_sq(v, goal) > 1e-10 || lv_len_sq(vel) > 1e-7 {
+        LocalVecResult { value: v, velocity: vel, moving: true }
+    } else {
+        LocalVecResult { value: goal, velocity: (0.0, 0.0, 0.0), moving: false }
+    }
+}
+
+priv fn source_width(source: PatchSource) -> f64 {
+    match source.width {
+        .Some(v) => v,
+        .None => source.radius,
+    }
+}
+
+priv fn source_length(source: PatchSource) -> f64 {
+    match source.length {
+        .Some(v) => v,
+        .None => source.radius,
+    }
+}
+
+priv fn local_footprint(
+    anchor: [f64],
+    ids: Ids,
+    regions: Regions,
+    source: PatchSource,
+    width: f64,
+    length: f64
+) -> (Vec<u32>, Vec<u32>) {
+    let points: Vec<u32> = Vec.new()
+    let rim: Vec<u32> = Vec.new()
+    let zones: Vec<Zone> = Vec.new()
+    if source.support.len() > 0 {
+        zones = source.support.clone()
+    } else {
+        zones.push(source.zone)
+    }
+    let zi: u64 = 0
+    while zi < zones.len() {
+        let indices = regions.get(zones[zi])
+        let k: u64 = 0
+        while k < indices.len() {
+            let iu = indices[k]
+            let i = iu.to_u64()
+            let side_ok = true
+            match source.side {
+                .Left => {
+                    if i < ids.side.len() && !(ids.side[i] is .Left) { side_ok = false }
+                }
+                .Right => {
+                    if i < ids.side.len() && !(ids.side[i] is .Right) { side_ok = false }
+                }
+                _ => {}
+            }
+            if side_ok {
+                let ay = anchor[3 * i + 1]
+                let dy = ay - source.center.1
+                if dy.abs() <= length {
+                    let dx = anchor[3 * i] - source.center.0
+                    let dz = anchor[3 * i + 2] - source.center.2
+                    let radial = dx * dx + dz * dz
+                    if radial < width * width {
+                        points.push(iu)
+                        let d = radial + dy * dy
+                        let rim_in = 0.65 * width
+                        if source.radius != 0.0 && source.radius == source.radius
+                            && d > rim_in * rim_in && d < width * width
+                        {
+                            rim.push(iu)
+                        }
+                    }
+                }
+            }
+            k += 1
+        }
+        zi += 1
+    }
+    (points, rim)
+}
+
+priv fn local_attachment(
+    anchor: [f64],
+    ids: Ids,
+    regions: Regions,
+    source: PatchSource
+) -> f64 {
+    let callback = match source.attached {
+        .Some(cb) => cb,
+        .None => return 1.0,
+    }
+    let width = source_width(source)
+    let length = source_length(source)
+    let fp = local_footprint(anchor, ids, regions, source, width, length)
+    let rim = fp.1
+    if rim.len() == 0 {
+        let cb = callback
+        return clamp01_ld(cb((source.attached_data, source.center)))
+    }
+    let sum: f64 = 0.0
+    let r: u64 = 0
+    while r < rim.len() {
+        let i = rim[r].to_u64()
+        let p = (anchor[3 * i], anchor[3 * i + 1], anchor[3 * i + 2])
+        let cb = callback
+        sum += clamp01_ld(cb((source.attached_data, p)))
+        r += 1
+    }
+    sum / rim.len().to_f64()
+}
+
+priv fn side_field_side(s: VertexSide) -> FieldSide {
+    match s {
+        .Left => .Left,
+        .Right => .Right,
+        .None => .Center,
+    }
+}
+
+priv fn add_local_field(
+    mut fields: Vec<LoadField>,
+    anchor: [f64],
+    ids: Ids,
+    regions: Regions,
+    source_id: u64,
+    source_side: VertexSide,
+    center: (f64, f64, f64),
+    radius: f64,
+    width: f64,
+    length: f64,
+    zone: Zone,
+    support: Vec<Zone>,
+    source: PatchSource,
+    limit: f64,
+    value: Option<(f64, f64, f64)>,
+    first: bool
+) -> bool {
+    let fp = local_footprint(anchor, ids, regions, source, width, length)
+    let points = fp.0
+    let result = LoadResult {
+        id: source_id,
+        side: side_field_side(source_side),
+        peak: 0.0,
+        rise: 0.0,
+        travel: 0.0,
+    }
+    if value is .None {
+        result.rise = 0.0
+    } else if value is .Some(v) {
+        result.travel = lv_len(v)
+    }
+    if points.len() == 0 {
+        return false
+    }
+    let is_drag = value.is_some()
+    let sample_fn: Option<fn(([f64], (f64, f64, f64))) -> f64> = if is_drag { .None } else { source.sample }
+    let sample_data = if is_drag { Vec.new() } else { source.sample_data.clone() }
+    fields.push(LoadField {
+        points,
+        support: Vec.new(),
+        limit,
+        refine: !is_drag,
+        kind: if is_drag { .LocalDrag } else { .LocalRise },
+        has_response: false,
+        response: Vec.new(),
+        result,
+        id: source_id,
+        side: side_field_side(source_side),
+        half: 0.0,
+        spread: 0.0,
+        bulge: 0.0,
+        load: 0.0,
+        radius,
+        waist: false,
+        shoulder: 0.0,
+        has_plane: false,
+        plane: Plane { x: 0.0, z: 0.0, level: 0.0 },
+        points_in: Vec.new(),
+        path_present: false,
+        path_id: 0,
+        path_edges: Vec.new(),
+        path_samples: Vec.new(),
+        path_previous: .None,
+        local_center: center,
+        local_width: width,
+        local_length: length,
+        local_value: value,
+        local_sample: sample_fn,
+        local_sample_data: sample_data,
+        prepare_local: first,
+    })
+    true
+}
+
+pub fn LocalLoads.build(
+    mut l: LocalLoads,
+    mut fields: Vec<LoadField>,
+    tools: LoadTools,
+    softness: Softness,
+    ms: f64
+) -> LocalShared {
+    l.settling = false
+    let shared = LocalShared {
+        anchor: l.anchor.clone(),
+        reference: l.anchor.clone(),
+        rise: Vec.new(),
+        drag: Vec.new(),
+        drag_present: false,
+        state_count: l.states.len(),
+        have_previous: false,
+        previous_region: .None,
+    }
+    let sources = tools.patches
+    if sources.len() == 0 && l.states.len() == 0 {
+        return shared
+    }
+    let first = true
+    let si: u64 = 0
+    while si < l.states.len() {
+        if !l.states[si].dead {
+            l.states[si].held = false
+        }
+        si += 1
+    }
+    let damping = match tools.damping {
+        .Some(v) => v,
+        .None => 70.0,
+    }
+    let elasticity = match tools.elasticity {
+        .Some(v) => v,
+        .None => 100.0,
+    }
+    let pi: u64 = 0
+    while pi < sources.len() {
+        let source = tools.patches[pi]
+        let compliance = clamp01_ld(softness.get(source.zone))
+        if compliance == 0.0 || compliance != compliance {
+            pi += 1
+            continue
+        }
+        if source.vector is .None {
+            let added = add_local_field(
+                mut fields,
+                l.anchor,
+                l.ids,
+                l.regions,
+                source.id,
+                source.side,
+                source.center,
+                source.radius,
+                source_width(source),
+                source_length(source),
+                source.zone,
+                source.support,
+                source,
+                source.limit * compliance,
+                .None,
+                first,
+            )
+            if added { first = false }
+            pi += 1
+            continue
+        }
+        let key = source.key
+        let state_idx: Option<u64> = .None
+        let q: u64 = 0
+        while q < l.states.len() {
+            if !l.states[q].dead && l.states[q].key == key {
+                state_idx = .Some(q)
+            }
+            q += 1
+        }
+        if state_idx is .None {
+            l.states.push(LocalState {
+                key,
+                value: (0.0, 0.0, 0.0),
+                velocity: (0.0, 0.0, 0.0),
+                source: .None,
+                held: false,
+                released: false,
+                dead: false,
+            })
+            state_idx = .Some(l.states.len() - 1)
+        }
+        let sidx = state_idx ?? 0
+        let att = local_attachment(l.anchor, l.ids, l.regions, source)
+        let region_gain = if source.zone is .Feet { 0.2 } else { 1.0 }
+        let gain = region_gain * 0.065 * source.grip * compliance * att
+        let vec0: (f64, f64, f64) = match source.vector {
+            .Some(v) => v,
+            .None => (0.0, 0.0, 0.0),
+        }
+        let goal = lv_clamp_len(lv_scale(vec0, gain), local_cap)
+        if l.states[sidx].source is .None {
+            if lv_len_sq(goal) < 1e-12 {
+                pi += 1
+                continue
+            }
+            l.states[sidx].value = goal
+        }
+        l.states[sidx].source = .Some(SourceGeom {
+            id: source.id,
+            center: source.center,
+            side: source.side,
+            support: source.support.clone(),
+            radius: source.radius,
+            zone: source.zone,
+        })
+        l.states[sidx].held = true
+        l.states[sidx].released = false
+        let moved = local_move(
+            l.states[sidx].value,
+            l.states[sidx].velocity,
+            goal,
+            ms,
+            damping,
+            elasticity,
+        )
+        l.states[sidx].value = moved.value
+        l.states[sidx].velocity = moved.velocity
+        if moved.moving {
+            l.settling = true
+        }
+        pi += 1
+    }
+    let goal: (f64, f64, f64) = (0.0, 0.0, 0.0)
+    let idx: u64 = 0
+    while idx < l.states.len() {
+        if l.states[idx].dead {
+            idx += 1
+            continue
+        }
+        let source_opt = l.states[idx].source
+        if source_opt is .None {
+            l.states[idx].dead = true
+            idx += 1
+            continue
+        }
+        let geom = match source_opt {
+            .Some(g) => g,
+            .None => SourceGeom {
+                id: 0,
+                center: (0.0, 0.0, 0.0),
+                side: .None,
+                support: Vec.new(),
+                radius: 0.0,
+                zone: .Torso,
+            },
+        }
+        let comp = softness.get(geom.zone)
+        let delete = comp == 0.0 || comp != comp
+        if tools.active_sources is .Some(active) {
+            if !active.contains(geom.id) {
+                delete = true
+            }
+        }
+        if delete {
+            l.states[idx].dead = true
+            idx += 1
+            continue
+        }
+        if !l.states[idx].held {
+            if !l.states[idx].released {
+                let kick = lv_scale(l.states[idx].value, -0.5 * local_omega)
+                l.states[idx].velocity = lv_add(l.states[idx].velocity, kick)
+                l.states[idx].released = true
+            }
+            let moved = local_move(
+                l.states[idx].value,
+                l.states[idx].velocity,
+                goal,
+                ms,
+                damping,
+                elasticity,
+            )
+            l.states[idx].value = moved.value
+            l.states[idx].velocity = moved.velocity
+            if !moved.moving {
+                l.states[idx].dead = true
+                idx += 1
+                continue
+            }
+            l.settling = true
+        }
+        if lv_len_sq(l.states[idx].value) > 1e-12 {
+            let value = l.states[idx].value
+            let pseudo = PatchSource {
+                id: geom.id,
+                key: 0,
+                center: geom.center,
+                side: geom.side,
+                radius: geom.radius,
+                width: .None,
+                length: .None,
+                zone: geom.zone,
+                support: geom.support.clone(),
+                limit: 0.0,
+                vector: .None,
+                grip: 0.0,
+                attached: .None,
+                attached_data: Vec.new(),
+                sample: .None,
+                sample_data: Vec.new(),
+            }
+            let added = add_local_field(
+                mut fields,
+                l.anchor,
+                l.ids,
+                l.regions,
+                geom.id,
+                geom.side,
+                geom.center,
+                geom.radius,
+                geom.radius,
+                geom.radius,
+                geom.zone,
+                geom.support,
+                pseudo,
+                lv_len(value),
+                .Some(value),
+                first,
+            )
+            if added { first = false }
+        }
+        idx += 1
+    }
+    l.settling = l.settling
+    let live_count: u64 = 0
+    let ci: u64 = 0
+    while ci < l.states.len() {
+        if !l.states[ci].dead { live_count += 1 }
+        ci += 1
+    }
+    shared.state_count = live_count
+    shared
+}
+
+pub fn LoadBuild.falloff(b: LoadBuild, index: u64, p: [f64], k: u64) -> f64 {
+    let f = b.fields[index]
+    match f.kind {
+        .Garment => f.falloff(p, k),
+        .LocalDrag => {
+            let i = k / 3
+            let dy = (b.shared.anchor[3 * i + 1] - f.local_center.1).abs()
+            let dx = b.shared.anchor[3 * i] - f.local_center.0
+            let dz = b.shared.anchor[3 * i + 2] - f.local_center.2
+            let dxz = (dx * dx + dz * dz).sqrt()
+            let m = if dy - f.local_length > dxz - f.local_width {
+                dy - f.local_length
+            } else {
+                dxz - f.local_width
+            }
+            1.0 - smooth_ld(1.0 + m / 0.012)
+        }
+        .LocalRise => {
+            let i = k / 3
+            let dy = (b.shared.anchor[3 * i + 1] - f.local_center.1).abs()
+            let dx = b.shared.anchor[3 * i] - f.local_center.0
+            let dz = b.shared.anchor[3 * i + 2] - f.local_center.2
+            let dxz = (dx * dx + dz * dz).sqrt()
+            let m = if dy - f.local_length > dxz - f.local_width {
+                dy - f.local_length
+            } else {
+                dxz - f.local_width
+            }
+            1.0 - smooth_ld(1.0 + m / 0.012)
+        }
+    }
+}
+
+pub fn LoadBuild.apply_field(
+    mut b: LoadBuild,
+    index: u64,
+    mut p: [f64],
+    k: u64,
+    y: f64,
+    weight: f64,
+    normals: [f64],
+    mut stack: [f64]
+) -> f64 {
+    let kind = b.fields[index].kind
+    if kind is .Garment {
+        let result = garment_apply(b.fields[index], mut p, k, y, weight, normals, mut stack)
+        if result.1 > b.fields[index].result.peak {
+            b.fields[index].result.peak = result.1
+        }
+        return result.0
+    }
+    if kind is .LocalDrag {
+        let value: (f64, f64, f64) = match b.fields[index].local_value {
+            .Some(v) => v,
+            .None => (0.0, 0.0, 0.0),
+        }
+        let center = b.fields[index].local_center
+        let i = k / 3
+        if i * 3 + 2 >= b.shared.reference.len() {
+            return 0.0
+        }
+        let point = (
+            b.shared.reference[3 * i],
+            b.shared.reference[3 * i + 1],
+            b.shared.reference[3 * i + 2],
+        )
+        let radius0 = b.fields[index].radius
+        let dist = lv_distance_sq(point, center).sqrt()
+        let weight_local = 1.0 - smooth_ld(dist / radius0)
+        if weight_local <= 0.0 {
+            return 0.0
+        }
+        if b.shared.state_count == 1 {
+            p[k] += value.0 * weight_local
+            p[k + 1] += value.1 * weight_local
+            p[k + 2] += value.2 * weight_local
+            return 0.0
+        }
+        let ref_len = b.shared.reference.len()
+        if !b.shared.drag_present || b.shared.drag.len() < ref_len {
+            b.shared.drag = Vec.filled(ref_len, 0.0)
+            b.shared.drag_present = true
+        }
+        let old = (
+            b.shared.drag[k],
+            b.shared.drag[k + 1],
+            b.shared.drag[k + 2],
+        )
+        let added = (
+            old.0 + value.0 * weight_local,
+            old.1 + value.1 * weight_local,
+            old.2 + value.2 * weight_local,
+        )
+        let next = lv_clamp_len(added, local_cap)
+        p[k] += next.0 - old.0
+        p[k + 1] += next.1 - old.1
+        p[k + 2] += next.2 - old.2
+        b.shared.drag[k] = next.0
+        b.shared.drag[k + 1] = next.1
+        b.shared.drag[k + 2] = next.2
+        return 0.0
+    }
+    // LocalRise sample patch.
+    let i = k / 3
+    if i * 3 + 2 >= b.shared.reference.len() || i >= b.shared.rise.len() {
+        return 0.0
+    }
+    let point = (
+        b.shared.reference[3 * i],
+        b.shared.reference[3 * i + 1],
+        b.shared.reference[3 * i + 2],
+    )
+    let intensity = match b.fields[index].local_sample {
+        .Some(cb) => {
+            let callback = cb
+            callback((b.fields[index].local_sample_data.clone(), point))
+        }
+        .None => 0.0,
+    }
+    if !(intensity > 0.0) {
+        return 0.0
+    }
+    let amount = (b.fields[index].limit * clamp01_ld(intensity)).to_f32().to_f64()
+    let delta = amount - b.shared.rise[i]
+    if delta <= 0.0 {
+        return 0.0
+    }
+    b.shared.rise[i] = amount
+    p[k] += normals[k] * delta
+    p[k + 1] += normals[k + 1] * delta
+    p[k + 2] += normals[k + 2] * delta
+    if amount > b.fields[index].result.rise {
+        b.fields[index].result.rise = amount
+    }
+    0.0
+}

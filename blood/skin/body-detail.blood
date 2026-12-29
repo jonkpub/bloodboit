@@ -1,0 +1,551 @@
+// Port of src/skin/body-detail.js and its procedural relief tile from
+// src/skin/relief-tile.js. Texture creation, loading and disposal are host
+// boundaries; validation, cache ownership, procedural pixels and slot state
+// transitions are pure.
+namespace humanoit.skin
+
+pub struct BodyDetailError {
+    pub message: str
+}
+
+pub const BODY_DETAIL_SIZE: u64 = 2048
+pub const BODY_DETAIL_BYTES: u64 = 2048 * 2048 * 4
+pub const BODY_DETAIL_DEFAULT_INDEX: u64 = 2
+pub const BODY_RELIEF_SIZE: u64 = 512
+pub const BODY_RELIEF_TILE_MM: f64 = 55.0
+
+@derive(Copy, Eq)
+pub enum TextureFilter {
+    Linear
+    LinearMipmapLinear
+}
+
+pub struct TextureDescription {
+    pub name: str
+    pub width: u64
+    pub height: u64
+    pub rgba: bool
+    pub generate_mipmaps: bool
+    pub min_filter: TextureFilter
+    pub mag_filter: TextureFilter
+    pub anisotropy: u64
+    pub repeat_wrap: bool
+    pub needs_update: bool
+}
+
+pub struct ProceduralDetail {
+    pub index: f64
+    pub texture: TextureDescription
+    pub pixels: Vec<u8>
+    pub procedural: bool
+}
+
+@derive(Copy)
+pub struct BodyDetailHandle {
+    pub index: u64
+    pub token: u64
+    pub released: bool
+}
+
+@derive(Copy)
+pub struct BodyDetailEntry {
+    pub token: u64
+    pub pending: bool
+    pub owners: u64
+    pub waiters: u64
+}
+
+pub struct BodyDetailPool {
+    pub entries: Map<u64, BodyDetailEntry>
+    pub next_token: u64
+    pub warnings: Vec<str>
+}
+
+@derive(Copy)
+pub struct BodyDetailAccess {
+    pub conversion: bool
+    pub package_file: bool
+}
+
+@derive(Copy)
+pub enum AcquireAction {
+    Missing
+    AwaitNew { index: u64, token: u64 }
+    AwaitExisting { index: u64, token: u64 }
+    Handle(BodyDetailHandle)
+}
+
+@derive(Copy)
+pub struct SlotTexture {
+    pub index: f64
+    pub token: u64
+    pub procedural: bool
+}
+
+pub struct BodyTextureSlot {
+    pub current: Option<SlotTexture>
+    pub requested: f64
+    pub version: u64
+    pub procedural: bool
+    pub disposed_tokens: Vec<u64>
+}
+
+pub enum SlotSelectAction {
+    Ignored
+    ClearStatus
+    Load { ticket: u64, index: f64, procedural: bool, notify: str }
+}
+
+pub struct SlotComplete {
+    pub released_next: Option<u64>
+    pub notify_message: Option<str>
+    pub published: Option<SlotTexture>
+    pub released_current: Option<u64>
+}
+
+// ---------------------------------------------------------------------------
+// Body detail load/cache boundary
+
+pub fn validate_body_detail_index(index: f64) -> u64 fails { BodyDetailError } {
+    if !index.is_finite() || index != index.trunc() || index < 0.0 || index > 8.0 {
+        fail BodyDetailError { message: "Invalid body texture index" }
+    }
+    index.to_u64()
+}
+
+pub fn validate_body_detail_bytes(length: u64) -> () fails { BodyDetailError } {
+    if length != BODY_DETAIL_BYTES {
+        fail BodyDetailError { message: "Invalid body detail map" }
+    }
+}
+
+pub fn body_detail_available(access: BodyDetailAccess) -> bool {
+    access.conversion || access.package_file
+}
+
+pub fn body_detail_texture_name(index: u64) -> str {
+    "Body normal and cavity · 1002 · $index"
+}
+
+pub fn body_detail_texture(index: u64) -> TextureDescription {
+    TextureDescription {
+        name: body_detail_texture_name(index)
+        width: BODY_DETAIL_SIZE
+        height: BODY_DETAIL_SIZE
+        rgba: true
+        generate_mipmaps: true
+        min_filter: .LinearMipmapLinear
+        mag_filter: .Linear
+        anisotropy: 4
+        repeat_wrap: false
+        needs_update: true
+    }
+}
+
+pub fn BodyDetailPool.new() -> BodyDetailPool {
+    BodyDetailPool {
+        entries: Map.new<u64, BodyDetailEntry>()
+        next_token: 1
+        warnings: Vec.new<str>()
+    }
+}
+
+pub fn BodyDetailPool.acquire_begin(mut pool: BodyDetailPool, index: f64,
+                                     access: BodyDetailAccess)
+    -> AcquireAction fails { BodyDetailError } {
+    let valid = validate_body_detail_index(index)?
+    if !body_detail_available(access) { return .Missing }
+    let existing = pool.entries.lookup(valid)
+    if existing is .Some(found) {
+        let current = found
+        let token = current.token
+        if current.pending {
+            current.waiters += 1
+            pool.entries.insert(valid, current)
+            return .AwaitExisting { index: valid, token }
+        }
+        current.owners += 1
+        pool.entries.insert(valid, current)
+        return .Handle(BodyDetailHandle { index: valid, token, released: false })
+    }
+    let token = pool.next_token
+    pool.next_token += 1
+    pool.entries.insert(valid, BodyDetailEntry { token, pending: true, owners: 0, waiters: 1 })
+    .AwaitNew { index: valid, token }
+}
+
+pub fn BodyDetailPool.complete_bytes(mut pool: BodyDetailPool, index: u64, token: u64, length: u64)
+    -> Vec<BodyDetailHandle> {
+    let Some(entry) = pool.entries.lookup(index) else { return Vec.new<BodyDetailHandle>() }
+    if entry.token != token || !entry.pending { return Vec.new<BodyDetailHandle>() }
+    if length != BODY_DETAIL_BYTES {
+        pool.entries.remove(index)
+        pool.warnings.push("Invalid body detail map")
+        return Vec.new<BodyDetailHandle>()
+    }
+    let count = entry.waiters
+    entry.pending = false
+    entry.waiters = 0
+    entry.owners = count
+    pool.entries.insert(index, entry)
+    let handles = Vec.with_capacity<BodyDetailHandle>(count)
+    for _ in 0..count {
+        handles.push(BodyDetailHandle { index, token, released: false })
+    }
+    handles
+}
+
+pub fn BodyDetailPool.complete_error(mut pool: BodyDetailPool, index: u64, token: u64, message: str) {
+    let Some(entry) = pool.entries.lookup(index) else { return }
+    if entry.token != token || !entry.pending { return }
+    pool.entries.remove(index)
+    pool.warnings.push(message.clone())
+}
+
+pub fn BodyDetailPool.release(mut pool: BodyDetailPool, mut handle: BodyDetailHandle) -> bool {
+    if handle.released { return false }
+    handle.released = true
+    let Some(entry) = pool.entries.lookup(handle.index) else { return false }
+    if entry.token != handle.token || entry.owners == 0 { return false }
+    entry.owners -= 1
+    if entry.owners == 0 {
+        pool.entries.remove(handle.index)
+        return true
+    }
+    pool.entries.insert(handle.index, entry)
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Procedural relief tile (src/skin/relief-tile.js)
+
+@derive(Copy)
+pub struct ReliefRng {
+    pub state: u64
+}
+
+pub fn ReliefRng.next(mut rng: ReliefRng) -> f64 {
+    let mask = 4294967295u64
+    rng.state = (rng.state + 1831565813) & mask
+    let a = rng.state
+    let mixed = ((a ^ (a >> 15)) * (a | 1)) & mask
+    let product = ((mixed ^ (mixed >> 7)) * (61 | mixed)) & mask
+    let summed = (mixed + product) & mask
+    let t = summed ^ mixed
+    ((t ^ (t >> 14)) & mask).to_f64() / 4294967296.0
+}
+
+priv fn round_js(x: f64) -> f64 {
+    (x + 0.5).floor()
+}
+
+priv fn wrap_index(value: i64, n: i64) -> u64 {
+    let m = value % n
+    let wrapped = if m < 0 { m + n } else { m }
+    wrapped.to_u64()
+}
+
+priv fn low_noise(mut rng: ReliefRng, n: u64, waves: u64, max_k: u64) -> Vec<f32> {
+    let out = Vec.filled<f32>(n * n, 0.0)
+    let cs = Vec.filled<f32>(n, 0.0)
+    let sn = Vec.filled<f32>(n, 0.0)
+    let norm: f64 = 0.0
+    let tau = 6.283185307179586
+    let kf = max_k.to_f64()
+    for _ in 0..waves {
+        let kx = round_js((rng.next() * 2.0 - 1.0) * kf)
+        let ky_raw = round_js((rng.next() * 2.0 - 1.0) * kf)
+        let ky = if ky_raw == 0.0 { 1.0 } else { ky_raw }
+        let ph = rng.next() * tau
+        let amp = 1.0 / (1.0 + (kx * kx + ky * ky).sqrt())
+        norm += amp
+        for x in 0..n {
+            let a = tau * kx * x.to_f64() / n.to_f64()
+            cs[x] = a.cos().to_f32()
+            sn[x] = a.sin().to_f32()
+        }
+        let i: u64 = 0
+        for y in 0..n {
+            let b = tau * ky * y.to_f64() / n.to_f64() + ph
+            let cb = b.cos() * amp
+            let sb = b.sin() * amp
+            for x in 0..n {
+                let wave = cs[x].to_f64() * cb - sn[x].to_f64() * sb
+                out[i] = (out[i].to_f64() + wave).to_f32()
+                i += 1
+            }
+        }
+    }
+    for i in 0..out.len() {
+        out[i] = (out[i].to_f64() / norm).to_f32()
+    }
+    out
+}
+
+pub fn relief_tile(index: f64, size: f64) -> Vec<u8> {
+    let n_i = size.to_i64()
+    let n = n_i.to_u64()
+    let vi = index.to_i64()
+    let v = ((vi % 9) + 9) % 9
+    let seed = (v.to_u64() + 1) * 2654435769u64
+    let rng = ReliefRng { state: seed & 4294967295 }
+    let px = BODY_RELIEF_TILE_MM / n.to_f64()
+    let gx = 30 + (rng.next() * 16.0).floor().to_i64()
+    let gy_round = round_js(gx.to_f64() * (0.75 + rng.next() * 0.5))
+    let gy = if gy_round < 8.0 { 8i64 } else { gy_round.to_i64() }
+    let furrow_w = 0.2 + rng.next() * 0.14
+    let furrow_d = 0.018 + rng.next() * 0.02
+    let pore_count = 120 + (rng.next() * 300.0).floor().to_i64()
+    let low_amp = 0.006 + rng.next() * 0.008
+    let low = low_noise(mut rng, n, 6, 4)
+    let modulation = low_noise(mut rng, n, 5, 6)
+    let pts_len = (gx * gy * 2).to_u64()
+    let pts = Vec.filled<f32>(pts_len, 0.0)
+    for i in 0..pts.len() { pts[i] = rng.next().to_f32() }
+    let dep = Vec.filled<f32>(n * n, 0.0)
+    let sx = BODY_RELIEF_TILE_MM / gx.to_f64()
+    let sy = BODY_RELIEF_TILE_MM / gy.to_f64()
+    for y in 0..n {
+        let cv = y.to_f64() / n.to_f64() * gy.to_f64()
+        let cy = cv.floor().to_i64()
+        for x in 0..n {
+            let cu = x.to_f64() / n.to_f64() * gx.to_f64()
+            let cx = cu.floor().to_i64()
+            let f1: f64 = 1e9
+            let f2: f64 = 1e9
+            let oy: i64 = -1
+            while oy <= 1 {
+                let row = wrap_index(cy + oy + gy, gy) * gx.to_u64()
+                let ox: i64 = -1
+                while ox <= 1 {
+                    let k = (row + wrap_index(cx + ox + gx, gx)) * 2
+                    let dx = (cx.to_f64() + ox.to_f64() + pts[k].to_f64() - cu) * sx
+                    let dy = (cy.to_f64() + oy.to_f64() + pts[k + 1].to_f64() - cv) * sy
+                    let d = dx * dx + dy * dy
+                    if d < f1 {
+                        f2 = f1
+                        f1 = d
+                    } else if d < f2 {
+                        f2 = d
+                    }
+                    ox += 1
+                }
+                oy += 1
+            }
+            let t = (f2.sqrt() - f1.sqrt()) / furrow_w
+            if t < 1.0 {
+                let idx = y * n + x
+                let base = furrow_d * (0.65 + 0.35 * modulation[idx].to_f64())
+                dep[idx] = (base * (1.0 - t) * (1.0 - t)).to_f32()
+            }
+        }
+    }
+    // Variable pore pits, splatted with wraparound.
+    let p: i64 = 0
+    while p < pore_count {
+        let cx = rng.next() * n.to_f64()
+        let cy = rng.next() * n.to_f64()
+        let r1 = rng.next()
+        let r2 = rng.next()
+        let rad = (0.1 + r1 * r2 * 0.22) / px
+        let d0 = 0.015 + rng.next() * 0.045
+        let span = (rad * 2.6).ceil().to_i64()
+        let inv = 1.0 / (rad * rad)
+        let x0 = cx.floor().to_i64()
+        let y0 = cy.floor().to_i64()
+        let oy: i64 = -span
+        while oy <= span {
+            let yy = y0 + oy
+            let dy = yy.to_f64() - cy
+            let row = wrap_index(yy, n_i) * n
+            let ox: i64 = -span
+            while ox <= span {
+                let xx = x0 + ox
+                let dx = xx.to_f64() - cx
+                let idx = row + wrap_index(xx, n_i)
+                let weight = d0 * (-(dx * dx + dy * dy) * inv).exp()
+                dep[idx] = (dep[idx].to_f64() + weight).to_f32()
+                ox += 1
+            }
+            oy += 1
+        }
+        p += 1
+    }
+    let h = Vec.filled<f32>(n * n, 0.0)
+    for i in 0..h.len() {
+        h[i] = (low[i].to_f64() * low_amp - dep[i].to_f64()).to_f32()
+    }
+    let out = Vec.filled<u8>(n * n * 4, 0)
+    let k_scale = 254.0 / (2.0 * px)
+    let cav = 255.0 / 0.06
+    for y in 0..n {
+        let yu = wrap_index(y.to_i64() - 1, n_i) * n
+        let yd = wrap_index(y.to_i64() + 1, n_i) * n
+        let yr = y * n
+        for x in 0..n {
+            let i = yr + x
+            let sxv = 128.0 + (h[yr + wrap_index(x.to_i64() + 1, n_i)].to_f64()
+                - h[yr + wrap_index(x.to_i64() - 1, n_i)].to_f64()) * k_scale
+            let syv = 128.0 + (h[yd + x].to_f64() - h[yu + x].to_f64()) * k_scale
+            let c = dep[i].to_f64() * cav
+            let o = 4 * i
+            out[o] = if sxv < 0.0 { 0 } else if sxv > 255.0 { 255 } else { (sxv + 0.5).floor().to_u8() }
+            out[o + 1] = if syv < 0.0 { 0 } else if syv > 255.0 { 255 } else { (syv + 0.5).floor().to_u8() }
+            out[o + 2] = if c > 255.0 { 255 } else { (c + 0.5).floor().to_u8() }
+            out[o + 3] = 255
+        }
+    }
+    out
+}
+
+pub fn procedural_detail(index: Option<f64>) -> ProceduralDetail {
+    let value = index ?? 2.0
+    let pixels = relief_tile(value, 512.0)
+    ProceduralDetail {
+        index: value
+        texture: TextureDescription {
+            name: "Humanoit body relief · ${js_number(value)}"
+            width: BODY_RELIEF_SIZE
+            height: BODY_RELIEF_SIZE
+            rgba: true
+            generate_mipmaps: true
+            min_filter: .LinearMipmapLinear
+            mag_filter: .Linear
+            anisotropy: 1
+            repeat_wrap: true
+            needs_update: true
+        }
+        pixels
+        procedural: true
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Latest-selection texture slot
+
+pub fn body_texture_slot(initial: SlotTexture) -> BodyTextureSlot {
+    BodyTextureSlot {
+        current: .Some(initial)
+        requested: initial.index
+        version: 0
+        procedural: initial.procedural
+        disposed_tokens: Vec.new<u64>()
+    }
+}
+
+priv fn js_number(value: f64) -> str {
+    if value.is_finite() && value == value.trunc() && value.abs() < 9007199254740992.0 {
+        let rounded = value.to_i64()
+        return "$rounded"
+    }
+    std.text.show(value)
+}
+
+pub fn BodyTextureSlot.select(mut slot: BodyTextureSlot, index: f64) -> SlotSelectAction {
+    let Some(current) = slot.current else { return .Ignored }
+    if index == slot.requested { return .Ignored }
+    slot.requested = index
+    slot.version += 1
+    let ticket = slot.version
+    if current.index == index { return .ClearStatus }
+    let text = js_number(index)
+    .Load {
+        ticket
+        index
+        procedural: slot.procedural
+        notify: "Loading body texture $text…"
+    }
+}
+
+pub fn BodyTextureSlot.complete(mut slot: BodyTextureSlot, ticket: u64, index: f64,
+                                next_token: Option<u64>) -> SlotComplete {
+    if slot.version != ticket {
+        if next_token is .Some(token) { slot.disposed_tokens.push(token) }
+        return SlotComplete {
+            released_next: next_token
+            notify_message: .None
+            published: .None
+            released_current: .None
+        }
+    }
+    let Some(next_token_value) = next_token else {
+        let current_index = match slot.current { .Some(item) => item.index, .None => 0.0 }
+        let message = "Body texture ${js_number(index)} unavailable. Showing ${js_number(current_index)}."
+        return SlotComplete {
+            released_next: .None
+            notify_message: .Some(message)
+            published: .None
+            released_current: .None
+        }
+    }
+    let old_token: Option<u64> = match slot.current { .Some(item) => .Some(item.token), .None => .None }
+    if old_token is .Some(token) { slot.disposed_tokens.push(token) }
+    let next = SlotTexture { index, token: next_token_value, procedural: slot.procedural }
+    slot.current = .Some(next)
+    SlotComplete {
+        released_next: .None
+        notify_message: .Some("")
+        published: .Some(next)
+        released_current: old_token
+    }
+}
+
+pub fn BodyTextureSlot.dispose(mut slot: BodyTextureSlot) -> Option<u64> {
+    slot.version += 1
+    let released: Option<u64> = match slot.current { .Some(item) => .Some(item.token), .None => .None }
+    if released is .Some(token) { slot.disposed_tokens.push(token) }
+    slot.current = .None
+    released
+}
+
+pub fn body_detail_glsl() -> str {
+    let text = """
+uniform sampler2D bodyDetailMap;
+uniform float bodyDefinition;
+uniform bool generatedRelief;
+// Combine the three rest-space height gradients before posing. The same
+// gradient drives the viewport normal and UV bake, including across seams.
+void nativeBodyRelief(vec3 p,float suit,float stocking,inout vec3 slope,inout float cavity){
+  vec3 q=p/.055,dx=dFdx(q),dy=dFdy(q);
+  vec3 w=abs(cross(dx,dy));
+  w/=max(1.e-12,max(w.x,max(w.y,w.z)));
+  w*=w;w*=w;w/=max(1.e-6,w.x+w.y+w.z);
+  float gain=bodyDefinition*(1.-suit)*(1.-stocking)*(1.-smoothstep(1.31,1.346,p.y));
+  float fade=1.-smoothstep(.008,.054,max(length(dx),length(dy)));
+  if(gain<=0.||fade<=0.)return;
+  vec3 x=textureGrad(bodyDetailMap,q.zy+.23,dx.zy,dy.zy).rgb;
+  vec3 y=textureGrad(bodyDetailMap,q.xz+.46,dx.xz,dy.xz).rgb;
+  vec3 z=textureGrad(bodyDetailMap,q.xy,dx.xy,dy.xy).rgb;
+  vec2 zero=vec2(128./255.);
+  vec3 gradient=vec3(0.,x.g-zero.y,x.r-zero.x)*w.x
+               +vec3(y.r-zero.x,0.,y.g-zero.y)*w.y
+               +vec3(z.rg-zero,0.)*w.z;
+  slope+=gradient*(.68*fade*gain);
+  cavity*=1.-min(.45,.36*gain*fade*dot(w,vec3(x.b,y.b,z.b)))*(1.-customBody.w);
+}
+#ifdef STUDIO_PREVIEW
+// The second tile uses the active body layout, independently of the face.
+// Filter out the fine grain under the opaque fitting layer. Its broad
+// contours can still catch light without changing the fabric or opacity.
+void bodyRelief(vec3 p,float suit,float stocking,inout CustomChannels mapped,inout float cavity){
+  vec2 uv=vec2(2.*vTileUV.x-1.,1.-vTileUV.y);
+  vec2 dx=dFdx(uv),dy=dFdy(uv);
+  float amount=bodyDefinition*(1.-stocking)*(1.-smoothstep(1.31,1.346,p.y));
+  float panel=smoothstep(.925,.985,p.y)*(1.-smoothstep(1.16,1.21,p.y));
+  amount*=mix(1.,panel,suit);
+  if(amount<=0.||uv.x<0.)return;
+  float lod=.5*log2(max(1.,max(dot(dx,dx),dot(dy,dy))*2048.*2048.));
+  vec4 broad=textureLod(bodyDetailMap,uv,max(2.3,lod));
+  vec4 detail=textureGrad(bodyDetailMap,uv,dx,dy);
+  vec2 slope=(broad.xy*2.-1.)/max(.4,broad.z*2.-1.);
+  vec2 fine=(detail.xy*2.-1.)/max(.4,detail.z*2.-1.)-slope;
+  // Increase the larger forms without magnifying pores at high strength.
+  mapped.bodySlope.xy=amount*slope;
+  mapped.bodySlope.zw=min(amount,1.)*(1.-suit)*fine;
+  cavity*=1.-min(.72,amount*mix(detail.a,broad.a,suit))*(1.-customBody.w);
+}
+#endif
+"""
+
+    "\n${text}\n"
+}

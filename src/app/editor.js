@@ -1,3 +1,4 @@
+import {engine,request as callBlood} from '../blood.js'
 import {groomMismatch,recordGroomEdit} from '../portrait/fiber-recipe.js'
 import {moduleFailure} from '../platform/module-errors.js'
 import {prepareAtlas} from '../head/tissue/atlas/index.js'
@@ -13,7 +14,6 @@ import {torsoPreview} from '../epic/torso.js'
 import {measurementPreview} from './measurement-preview.js'
 import {bindControl} from './control-properties.js'
 import {markerProperties} from './selection-properties.js'
-import {posing} from './pose-gizmo.js'
 import {applySupports} from './support-locks.js'
 import {jointProperties} from './parts.js'
 import {clothingWorkspace} from '../clothing/workspace.js'
@@ -38,7 +38,7 @@ import {profileNames,qualitySet} from '../studio/quality.js'
 import {overlay} from './overlay.js'
 import {startPrecision} from './precision-panel.js'
 import {rangeDialog} from './range-report.js'
-import {shell,pages,libraryOverlay} from './shell.js'
+import {shell,libraryOverlay} from './shell.js'
 import {project} from './models.js'
 import {normalizeProject,lastSavedProject,rememberSavedProject,legacyDraft,listProjects,saveProject,saveOutfit,removeProject,saveAsset,readProject,needsPrivateCopy,labelOf,bundle,projectFilename} from './storage.js'
 import {knownEngine,savedEngine,UnsupportedEngine} from './studio-presets.js'
@@ -78,8 +78,24 @@ const requestedFile=query.get('project')
 const params=requestedFile?new URLSearchParams([...query].filter(([key])=>['tab','tool','motion','precision'].includes(key))):query
 // Reload linked presets in this tab until Save or Open.
 const preview=!requestedFile&&history.state?.presetPreview
-const validTab=(tab,s)=>['Body','Style','Clothing','Pose'].includes(tab)||s.engine==='epic'&&['Face','Eyes','Hair','Hands','Feet','Dynamics','Animation'].includes(tab)
-const cropFor=tab=>({Face:'head',Eyes:'eyes',Hair:'head',Hands:'hands',Feet:'feet'})[tab]||'full'
+const cropFor=tab=>callBlood('editor.crop',{tab})
+function transition(mode,next,options){
+  const {tab,sub:page,motion,crop,isolatedHands,featureTool,s}=ctx
+  return callBlood('editor.'+mode,{engine:s.engine,tab,page,next,crop,
+    isolated:!!isolatedHands,lashes:featureTool==='lashes',dynamic:!!motion.dynamic,
+    clothing:!!motion.clothing,feet:!!motion.feet,active:!!motion.active,...options})
+}
+function timeline(action){
+  return callBlood('workspace.timeline',{action,undo:ctx.undo.length,redo:ctx.redo.length})
+}
+function gesturePlan(end,{scene=true,neck,measure,resetFit,range,measurementId}){
+  const {tab,sub:page,motion,s,pending}=ctx
+  return callBlood('editor.gesture',{engine:s.engine,tab,page,drag:!end,scene:!!scene,
+    dynamic:!!motion.dynamic,active:!!motion.active,neck:!!neck,measure:!!measure,
+    resetFit:!!resetFit,adjustRange:!!range,rebounds:!!ctx.rebounds,reference:!!s.reference,
+    linked:!!ctx.file,layered:!!s.layers?.at(-1),creatorFit:!!s.ranges?.creatorFit,
+    fatPinned:Number.isFinite(s.targets?.[27]),fatChanged:measurementId===27,poseChanged:s.pose!==pending.s.pose})
+}
 const ctx={
   measurements:measurementPreview(),
   bindControl(...args){bindControl(ctx,...args)},
@@ -176,9 +192,11 @@ const ctx={
   },
   remember(snapshot){
     if(!snapshot)return
+    const step=timeline('commit')
+    if(!step)throw new Error('Invalid editor history')
+    if(step.evict)ctx.undo.shift()
     ctx.undo.push(snapshot)
-    if(ctx.undo.length>90)ctx.undo.shift()
-    ctx.redo.length=0
+    ctx.redo.length=step.redo
     ctx.files.recovery.changed()
   },
   frozen(includeView=false){
@@ -206,7 +224,7 @@ const ctx={
     if(ctx.loading)return
     const first=!ctx.pending
     if(first)ctx.pending=ctx.checkpoint()
-    const end=phase!=='drag',{panel,measure,resetFit,scene=true,range,fit}=options
+    const end=phase!=='drag',{panel,measure,scene=true,fit}=options
     try{
       const goal=ctx.gazeGoal
       write(ctx.s)
@@ -218,15 +236,8 @@ const ctx={
         ctx.panel(true);ctx.repaint();ctx.notify(lockMessage)
         return
       }
-      // Static shape gestures share a preview lifetime. A local sculpt
-      // keeps its fitted skeleton. Global edits still solve the moving pins.
-      const face=ctx.tab==='Face'||ctx.tab==='Eyes'
-      const digits=(ctx.tab==='Hands'||ctx.tab==='Feet')&&ctx.sub==='Shape'
-      const modeling=ctx.tab==='Body'||digits||face
-      // Pose gestures move the fitted skeleton. Keep the identity cache
-      // intact and carry clothing with the skin until the final contact fit.
-      const pose=posing(ctx)||(ctx.tab==='Hands'||ctx.tab==='Feet')&&ctx.sub==='Pose'
-      const bodyEditing=scene&&!end&&(pose||ctx.s.engine==='epic'&&modeling)&&!ctx.motion.active&&!ctx.motion.dynamic
+      const plan=gesturePlan(end,options)
+      const {preview:bodyEditing,adjust}=plan
       if(!bodyEditing){ctx.bodyPreview=null;ctx.measurements.cancel()}
       else{
         if(!ctx.bodyPreview||first){
@@ -242,8 +253,8 @@ const ctx={
             // Face and digit controls leave body measurements alone. The
             // neck is the exception because it moves the skeleton as well.
             ctx.bodyPreview={base,delta:new Float32Array(base.length),scale:1}
-            if(!measure&&!options.neck&&(face||pose||digits)){
-              ctx.bodyPreview.pose=face?{face:ctx.body.head.facePreview(ctx.model.head)}:{}
+            if(plan.previewPose){
+              ctx.bodyPreview.pose=plan.previewFace?{face:ctx.body.head.facePreview(ctx.model.head)}:{}
             }else ctx.bodyPreview.fit={fixedSculpt:!!measure}
           }
         }
@@ -261,9 +272,8 @@ const ctx={
         // A subsequent body fit is a new edit on top of the blended shape.
         const layer=ctx.s.layers.at(-1)
         if(layer?.sources.some(v=>v.weight>0))layer.sealed=true
-        if(bodyEditing&&!resetFit&&ctx.s.reference&&!ctx.file&&!layer){
-          const stableFat=!ctx.s.ranges?.creatorFit&&Number.isFinite(ctx.s.targets[27])
-          const fatOnly=stableFat&&options.measurementId===27
+        if(plan.sample){
+          const {stableFat,fatOnly}=plan
           const gesture=ctx.bodyPreview
           if(ctx.measurements.request(gesture,ctx.model,ctx.s.targets,{stableFat,fatOnly},sample=>{
             if(gesture!==ctx.bodyPreview||!ctx.pending||ctx.loading)return
@@ -275,10 +285,9 @@ const ctx={
           }))return
         }
       }
-      const adjust=end&&(range||measure||ctx.rebounds)
-      if(scene&&end&&pose&&ctx.supports?.size)applySupports(ctx)
-      if(scene&&end&&ctx.gazeGoal&&(pose||ctx.tab==='Body'||ctx.s.pose!==ctx.pending.s.pose))aimAtTarget(ctx)
-      if(scene)ctx.draw(!!fit,measure&&!resetFit,adjust,bodyEditing,options.blendPreview)
+      if(plan.supports&&ctx.supports?.size)applySupports(ctx)
+      if(plan.aim&&ctx.gazeGoal)aimAtTarget(ctx)
+      if(scene)ctx.draw(!!fit,plan.solve,adjust,bodyEditing,options.blendPreview)
       else if(adjust)ctx.cachedBounds=ctx.rangeTable()
       // A slider release is another solve. Preserve its result even after
       // the last pin disappears so undo, reload and rigging see the same body.
@@ -315,19 +324,21 @@ const ctx={
       ctx.resumeDynamic=null
       if(ctx.assistant.enabled&&!ctx.assistant.openingProject(assistantSignal))ctx.assistant.leaveProject()
     }
-    if(newProject||ctx.s?.engine!==state.engine)ctx.inspector.select(null)
-    const continuing=ctx.motion.dynamic&&!ctx.motion.clothing&&restore&&state.engine==='epic'&&(!tab||tab==='Body')
-    const resume=ctx.motion.dynamic&&!ctx.motion.clothing&&!continuing&&!newProject?ctx.motion.time:null
-    if(!continuing)ctx.motion.stop(false)
+    const plan=callBlood('editor.mount',{engine:state.engine,tab:tab||'',page:sub||'',
+      previousTab:ctx.tab||'',previousPage:ctx.sub||'',restore:!!restore,keep:!!keep,
+      newProject:!!newProject,switched:ctx.s?.engine!==state.engine,stage:!!ctx.stage,
+      dynamic:!!ctx.motion.dynamic,clothing:!!ctx.motion.clothing})
+    if(plan.clearInspector)ctx.inspector.select(null)
+    const {changeEngine}=plan,resume=plan.resume?ctx.motion.time:null
+    if(!plan.continuing)ctx.motion.stop(false)
     ctx.clothing.clear()
     ctx.dynamics.clear()
-    const changeEngine=ctx.s?.engine!==state.engine||!ctx.stage
     // Viewpoints belong to saved files. Undoing a tweak or replacing a map
     // should leave the live camera where the artist put it.
     const importedCopy=!origin&&needsPrivateCopy(state)
     const viewpoint=state.viewpoint
     if(viewpoint){state={...state};delete state.viewpoint}
-    if(changeEngine||!restore){
+    if(plan.clearTools){
       ctx.balance=null
       ctx.precision=null
     }
@@ -364,15 +375,14 @@ const ctx={
     ctx.clothing.attach()
     ctx.stage.setOptics(state.camera)
     ctx.stage.setProjection(!!state.camera?.ortho)
-    if(!keep&&!restore||tab&&tab!=='Style'||sub&&sub!=='Textures')ctx.leaveTextureInspection(true)
+    if(plan.leaveTextures)ctx.leaveTextureInspection(true)
     await ctx.restoreAssets()
     ctx.origin=origin??resetPoint(state,ctx.saved.find(row=>row.id===id))
     if(importedCopy)ctx.origin.migration={}
     if(fresh)ctx.origin.fresh=true
-    ctx.tab=validTab(tab||ctx.tab,state)?tab||ctx.tab:'Body'
-    const list=pages(ctx)[ctx.tab]
-    ctx.sub=list.includes(sub)?sub:list.includes(ctx.sub)?ctx.sub:list[0]
-    if(ctx.tab==='Face'&&['Sculpt','Transform','Blend'].includes(ctx.sub))await Promise.all([ctx.body.head.enableCreator(),ctx.body.head.enablePicking()])
+    ctx.tab=plan.tab
+    ctx.sub=plan.page
+    if(plan.enablePicking)await Promise.all([ctx.body.head.enableCreator(),ctx.body.head.enablePicking()])
     if(ctx.s.engine!=='epic'&&ctx.collection!=='saved')ctx.collection='studio'
     if(!keep&&!restore&&!id){
       const type=ctx.library?.get(ctx.s.preset)?.kind
@@ -387,7 +397,7 @@ const ctx={
     }
     ctx.guides.hover(null,false)
     ctx.draw(fit||changeEngine,false,true)
-    if(isLab(ctx.tab))ctx.dynamics.enter()
+    if(plan.lab)ctx.dynamics.enter()
     ctx.dom.tabsUI();ctx.dom.library();ctx.panel(keep||restore);ctx.repaint()
     if(viewpoint){
       ctx.view.restore(viewpoint);ctx.updateView()
@@ -421,9 +431,11 @@ const ctx={
     }
   },
   travel(dir){
-    const from=dir<0?ctx.undo:ctx.redo,to=dir<0?ctx.redo:ctx.undo
-    if(!from.length||ctx.loading)return
-    return ctx.task(dir<0?'Undoing…':'Redoing…',async()=>{
+    if(ctx.loading)return
+    const step=timeline(dir<0?'undo':'redo')
+    if(!step)return
+    const from=step.backward?ctx.undo:ctx.redo,to=step.backward?ctx.redo:ctx.undo
+    return ctx.task(step.backward?'Undoing…':'Redoing…',async()=>{
       const next=from.at(-1)
       if(!ctx.clothing.confirmReplace(next.s.wardrobe))return
       const last=ctx.checkpoint()
@@ -657,9 +669,7 @@ const ctx={
     ctx.updateView()
   },
   featureCrop(){
-    if(ctx.tab==='Animation'&&ctx.sub==='Voice')return 'head'
-    if(ctx.tab==='Face'&&ctx.sub==='Features')return ctx.featureTool==='lashes'?'eyes':'mouth'
-    if(ctx.tab==='Hair'&&ctx.sub==='Brows & lashes')return 'eyes'
+    return callBlood('editor.feature',{tab:ctx.tab,page:ctx.sub,lashes:ctx.featureTool==='lashes'})||undefined
   },
   showDental(){
     const teeth=ctx.tab==='Style'&&ctx.sub==='Textures'&&ctx.textureTeeth===true
@@ -686,46 +696,37 @@ const ctx={
   },
   switchTab(id,preserve=false,sub){
     ctx.balance?.cancel()
-    if(!validTab(id,ctx.s))return
-    if(id!=='Feet'||sub==='Measure')ctx.footLift.cancel()
-    const lab=isLab(id),leaving=isLab(ctx.tab)
-    if(lab&&leaving)preserve=true
-    const resume=leaving&&id==='Body'?ctx.resumeDynamic:null
-    if(!lab)ctx.resumeDynamic=null
-    else if(!leaving)ctx.resumeDynamic=ctx.motion.dynamic&&!ctx.motion.clothing?ctx.motion.time:null
-    if(ctx.tab==='Animation'&&ctx.sub==='Voice'&&id!=='Animation')ctx.motion.stop()
-    if(ctx.motion.dynamic){
-      if(id!==(ctx.motion.clothing?'Clothing':'Body'))ctx.motion.stop()
-    }else if(!lab&&!(ctx.motion.feet&&id==='Feet'&&sub!=='Measure')&&(id!=='Pose'||ctx.tab==='Body'&&ctx.motion.active||leaving))ctx.motion.stop()
+    const plan=transition('tab',id,{preserve,sub,remembered:ctx.tabs[id]})
+    if(!plan.allowed)return
+    if(plan.cancelLift)ctx.footLift.cancel()
+    const resume=plan.resume?ctx.resumeDynamic:null
+    if(plan.resetTime)ctx.resumeDynamic=plan.rememberTime?ctx.motion.time:null
+    if(plan.stopVoice||plan.stopMotion)ctx.motion.stop()
     ctx.dom.showTool()
-    if(id!=='Face'&&ctx.tab==='Face'&&ctx.sub==='Features')ctx.teethVisible=true
+    if(plan.revealTeeth)ctx.teethVisible=true
     ctx.tabs[ctx.tab]=ctx.sub
-    // Following a control can cross tool tabs without replacing the
-    // reference photos being used to inspect that very control.
-    ctx.dom.preview.toolChanged(preserve)
-    ctx.tab=id;ctx.sub=sub||ctx.tabs[id]||pages(ctx)[id][0]
-    if(ctx.tab!=='Style'||ctx.sub!=='Textures')ctx.leaveTextureInspection()
-    if(leaving||lab)ctx.dynamics.enter()
+    ctx.dom.preview.toolChanged(plan.preserve)
+    ctx.tab=plan.tab;ctx.sub=plan.page
+    if(plan.leaveTextures)ctx.leaveTextureInspection()
+    if(plan.dynamics)ctx.dynamics.enter()
     ctx.adding=false;ctx.guides.hover(null)
     ctx.refreshDental();ctx.dom.tabsUI();ctx.panel();ctx.repaint();ctx.prepareSculpt()
     if(resume!=null)ctx.motion.startRoutine(resume)
-    // Adjusting the skin or studio lighting should keep the same framing
-    // as the fingers. Explicit camera and focus controls still reframe.
-    if(ctx.isolatedHands&&(id==='Hands'||id==='Style'))return
-    if(!preserve)ctx.focus(ctx.featureCrop()||(id==='Style'&&['Skin','Makeup'].includes(ctx.sub)?'head':cropFor(id)))
+    if(plan.focus)ctx.focus(plan.focus)
   },
   switchSub(id){
-    if(id==='Measure')ctx.footLift.cancel()
+    const plan=transition('page',id)
+    if(plan.cancelLift)ctx.footLift.cancel()
     ctx.balance?.cancel()
     ctx.dom.preview.toolChanged()
-    if(!ctx.motion.dynamic&&id!=='Motion'&&!isLab(ctx.tab)&&!(ctx.motion.feet&&ctx.tab==='Feet'&&id!=='Measure'))ctx.motion.stop()
-    if(ctx.tab==='Face'&&ctx.sub==='Features'&&id!=='Features')ctx.teethVisible=true
-    ctx.sub=id;ctx.tabs[ctx.tab]=id;if(isLab(ctx.tab))ctx.dynamics.enter();ctx.adding=false;ctx.guides.hover(null)
-    if(ctx.tab!=='Style'||ctx.sub!=='Textures')ctx.leaveTextureInspection()
+    if(plan.stopMotion)ctx.motion.stop()
+    if(plan.revealTeeth)ctx.teethVisible=true
+    ctx.sub=plan.page;ctx.tabs[ctx.tab]=plan.page
+    if(plan.dynamics)ctx.dynamics.enter()
+    ctx.adding=false;ctx.guides.hover(null)
+    if(plan.leaveTextures)ctx.leaveTextureInspection()
     ctx.refreshDental();ctx.panel();ctx.repaint();ctx.prepareSculpt()
-    if(ctx.featureCrop())return ctx.focus(ctx.featureCrop())
-    if(ctx.crop==='mouth'&&ctx.tab==='Face')ctx.focus('head')
-    if(ctx.tab==='Hair'||ctx.tab==='Style'&&!ctx.isolatedHands&&['Skin','Makeup'].includes(ctx.sub))ctx.focus('head')
+    if(plan.focus)ctx.focus(plan.focus)
   },
   selectJoint(id,end=null){
     if(id)ctx.motion.stop()
@@ -740,9 +741,8 @@ const ctx={
   },
   markerLimits(mark,field,i,sculpt=ctx.sub==='Sculpt'){
     const rot=field==='rotation'
-    if(ctx.s.head.symmetry&&mark.id===mark.mirror&&(!rot&&i===0||rot&&i!==0))return [0,0]
-    if(sculpt)return [-38,38]
-    if(ctx.s.head.bounds===false)return rot?[-90,90]:[-60,60]
+    const radius=engine.humanoit_marker_range(ctx.s.head.symmetry&&mark.id===mark.mirror,rot,i,sculpt,ctx.s.head.bounds!==false)
+    if(radius>=0)return [radius?-radius:0,radius]
     const l=ctx.body.head.transformInfo(ctx.s.head,mark.id)||mark.limits
     return rot?[l.minRotation[i],l.maxRotation[i]]:[l.min[i],l.max[i]]
   },

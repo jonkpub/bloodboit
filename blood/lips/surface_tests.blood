@@ -1,0 +1,355 @@
+// Port of tests/lips/surface.test.mjs with synthetic geometry
+namespace humanoit.lips
+
+priv fn line4(x0: f64, y0: f64, x1: f64, y1: f64, x2: f64, y2: f64, x3: f64, y3: f64) -> Vec<(f64, f64)> {
+    let out: Vec<(f64, f64)> = []
+    out.push((x0, y0))
+    out.push((x1, y1))
+    out.push((x2, y2))
+    out.push((x3, y3))
+    out
+}
+
+priv fn curve_y(line: [(f64, f64)], x: f64) -> f64 {
+    let j: u64 = 1
+    while j < line.len() {
+        let a = line[j - 1]
+        let c = line[j]
+        if x <= c.0 {
+            return a.1 + (c.1 - a.1) * (x - a.0) / (c.0 - a.0)
+        }
+        j += 1
+    }
+    0.0
+}
+
+priv fn synth_trace(open: bool) -> LipTrace {
+    let flat = line4(10.0, 38.0, 45.0, 44.0, 81.0, 50.0, 117.0, 56.0)
+    LipTrace {
+        upper: line4(10.0, 13.0, 45.0, 19.0, 81.0, 25.0, 117.0, 31.0),
+        inner_upper: if open { line4(10.0, 31.0, 45.0, 37.0, 81.0, 43.0, 117.0, 49.0) } else { flat.clone() },
+        inner_lower: if open { line4(10.0, 46.0, 45.0, 52.0, 81.0, 58.0, 117.0, 64.0) } else { flat.clone() },
+        lower: line4(10.0, 66.0, 45.0, 72.0, 81.0, 78.0, 117.0, 84.0)
+    }
+}
+
+priv fn synth(open: bool) -> (RgbaImage, LipTrace) {
+    let width: u64 = 128
+    let height: u64 = 96
+    let trace = synth_trace(open)
+    let data = Vec.filled<u8>(width * height * 4, 0)
+    let x: u64 = 0
+    while x < width {
+        let xf = x.to_f64()
+        let a = curve_y(trace.upper.view_of(), xf)
+        let b = curve_y(trace.inner_upper.view_of(), xf)
+        let c = curve_y(trace.inner_lower.view_of(), xf)
+        let d = curve_y(trace.lower.view_of(), xf)
+        let y: u64 = 0
+        while y < height {
+            let yf = y.to_f64()
+            let k = 4 * (x + y * width)
+            if yf <= a || yf >= d {
+                data[k] = 0
+                data[k + 1] = 255
+                data[k + 2] = 0
+            } else if yf < b {
+                data[k] = 152
+                data[k + 1] = 52
+                data[k + 2] = 72
+            } else if yf > c {
+                data[k] = 210
+                data[k + 1] = 128
+                data[k + 2] = 120
+            } else {
+                data[k] = 255
+                data[k + 1] = 255
+                data[k + 2] = 255
+            }
+            data[k + 3] = 255
+            y += 1
+        }
+        x += 1
+    }
+    (RgbaImage { width, height, data }, trace)
+}
+
+priv fn chart_offset(x: u64, y: u64) -> u64 {
+    4 * (512 * y + x)
+}
+
+test "surface: normalized strips omit skin and the sloping opening and use separate tint estimates" {
+    for opened in [true, false] {
+        let (image, trace) = synth(opened)
+        let result = unwrap_lips(image, trace)?
+        assert result.colors.len() == 2
+        assert result.colors[0] == (152.0, 52.0, 72.0)
+        assert result.colors[1] == (210.0, 128.0, 120.0)
+        let look = estimate_surface(result, 0.0)?
+        let unpacked = unpack_lip_map(look.lip_map ?? "")?
+        assert (look.lip_color ?? "") == "#983448"
+        assert (look.lip_lower_color ?? "") == "#d28078"
+        assert (look.lip_gloss ?? 0.0) == 22.0
+        assert unpacked.source == "photo"
+        assert unpacked.bytes.len() == 524288
+        let i: u64 = 0
+        while i < unpacked.bytes.len() {
+            let expected = if i % 4 == 3 { 0 } else { 128 }
+            assert unpacked.bytes[i] == expected
+            i += 1
+        }
+        let side: u64 = 0
+        while side < 2 {
+            let color = result.colors[side]
+            let expected: [u8; 4] = [color.0.to_u8(), color.1.to_u8(), color.2.to_u8(), 255]
+            let start = 4 * (side * 131072 / 2)
+            let end = 4 * ((side + 1) * 131072 / 2)
+            assert end <= result.chart.len()
+            let j = start
+            while j < end {
+                let c = (j - start) % 4
+                assert result.chart[j] == expected[c]
+                j += 1
+            }
+            side += 1
+        }
+    }
+}
+
+test "surface: a crease changes relief and a reflected highlight changes wetness without bleaching pigment" {
+    let (image, trace) = synth(true)
+    let result = unwrap_lips(image, trace)?
+    let y: u64 = 158
+    while y <= 214 {
+        let x: u64 = 271
+        while x <= 274 {
+            let k = chart_offset(x, y)
+            result.chart[k] = 158
+            result.chart[k + 1] = 95
+            result.chart[k + 2] = 93
+            x += 1
+        }
+        let sx: u64 = 207
+        while sx <= 213 {
+            let k = chart_offset(sx, y)
+            result.chart[k] = 255
+            result.chart[k + 1] = 244
+            result.chart[k + 2] = 233
+            sx += 1
+        }
+        y += 1
+    }
+    let look = estimate_surface(result, 0.0)?
+    let unpacked = unpack_lip_map(look.lip_map ?? "")?
+    let bytes = unpacked.bytes
+    assert bytes[chart_offset(272, 180)] < 90
+    let shine = chart_offset(210, 180)
+    assert bytes[shine + 3] > 120
+    assert bytes[shine + 2] < 128
+    assert bytes[shine + 1] == 128
+    assert (look.lip_lower_color ?? "") == "#d28078"
+    assert (look.lip_gloss ?? 0.0) == 29.0
+    let i: u64 = 0
+    while i < 131072 * 2 {
+        let expected = if i % 4 == 3 { 0 } else { 128 }
+        assert bytes[i] == expected
+        i += 1
+    }
+}
+
+test "surface: generated details affect relief only and bad data never replaces the local map" {
+    let (image, trace) = synth(true)
+    let result = unwrap_lips(image, trace)?
+    let look = estimate_surface(result, 0.0)?
+    let raw = (unpack_lip_map(look.lip_map ?? "")?).bytes
+    let count: u64 = 512 * 256
+    let rgba = Vec.filled<u8>(count * 4, 0)
+    let i: u64 = 0
+    while i < count {
+        let value = 128.0 + 23.0 * ((i % 512).to_f64() * 0.7 + 0.1 * (i / 512).to_f64()).sin()
+        let b = round_clamp_byte(value)
+        rgba[4 * i] = b
+        rgba[4 * i + 1] = b
+        rgba[4 * i + 2] = b
+        rgba[4 * i + 3] = 255
+        i += 1
+    }
+    let generated = add_generated_height(look, rgba)?
+    let generated_map = unpack_lip_map(generated.lip_map ?? "")?
+    assert generated_map.source == "generated"
+    let g = generated_map.bytes
+    assert unpack_lip_map(look.lip_map ?? "")?.source == "photo"
+    let changed: u64 = 0
+    i = 0
+    while i < g.len() {
+        if g[i] != raw[i] {
+            assert i % 4 == 0
+            changed += 1
+        }
+        i += 1
+    }
+    assert changed == 123323
+    assert g[chart_offset(42, 127)] == 128
+    assert g[chart_offset(42, 128)] == 128
+    assert g[chart_offset(256, 64)] == 112
+
+    let i2: u64 = 0
+    while i2 < count * 2 {
+        rgba[i2] = 128
+        i2 += 1
+    }
+    let a: u64 = 3
+    while a < count * 2 {
+        rgba[a] = 255
+        a += 4
+    }
+    let unusable = false
+    let _ = add_generated_height(look, rgba) catch {
+        SurfaceError.UnusableDetail => { unusable = true; look.clone() }
+        _ => ?
+    }
+    assert unusable
+
+    let r: u64 = 0
+    while r < count * 4 {
+        rgba[r] = 214
+        r += 4
+    }
+    let base_error = false
+    let _ = add_generated_height(look, rgba) catch {
+        SurfaceError.GeneratedBase => { base_error = true; look.clone() }
+        _ => ?
+    }
+    assert base_error
+    assert unpack_lip_map(look.lip_map ?? "")?.source == "photo"
+}
+
+test "surface: reject missing strips transparent images and inverted marks" {
+    let (image, trace) = synth(true)
+    let missing = false
+    let _ = unwrap_lips(image, LipTrace {
+        upper: trace.inner_upper.clone(),
+        inner_upper: trace.inner_upper.clone(),
+        inner_lower: trace.inner_lower.clone(),
+        lower: trace.lower.clone()
+    }) catch {
+        SurfaceError.VisibleSurface => { missing = true; Unwrapped { chart: [], colors: [] } }
+        _ => ?
+    }
+    assert missing
+
+    let reversed = LipTrace {
+        upper: [trace.upper[3], trace.upper[2], trace.upper[1], trace.upper[0]],
+        inner_upper: trace.inner_upper.clone(),
+        inner_lower: trace.inner_lower.clone(),
+        lower: trace.lower.clone()
+    }
+    let order_error = false
+    let _ = unwrap_lips(image, reversed) catch {
+        SurfaceError.LipOrder => { order_error = true; Unwrapped { chart: [], colors: [] } }
+        _ => ?
+    }
+    assert order_error
+
+    let transparent = RgbaImage { width: image.width, height: image.height, data: Vec.filled<u8>(image.data.len(), 0) }
+    let visible_error = false
+    let _ = unwrap_lips(transparent, trace) catch {
+        SurfaceError.VisibleSurface => { visible_error = true; Unwrapped { chart: [], colors: [] } }
+        _ => ?
+    }
+    assert visible_error
+}
+
+priv fn level_line(dy: f64) -> Vec<(f64, f64)> {
+    let out: Vec<(f64, f64)> = []
+    out.push((0.0, 0.0))
+    out.push((25.0, dy))
+    out.push((50.0, dy))
+    out.push((75.0, dy))
+    out.push((100.0, 0.0))
+    out
+}
+
+test "surface: exposure responds to gap and thickness independently of camera roll" {
+    let trace = LipTrace {
+        upper: level_line(-22.0),
+        inner_upper: level_line(0.0),
+        inner_lower: level_line(0.0),
+        lower: level_line(12.0)
+    }
+    assert surface_exposure(trace) == 0.0
+    trace.inner_upper = level_line(-12.0)
+    assert surface_exposure(trace) == 0.74
+    trace.inner_upper = level_line(0.0)
+    trace.lower = level_line(21.0)
+    let tilted = LipTrace {
+        upper: tilt_line(trace.upper.view_of()),
+        inner_upper: tilt_line(trace.inner_upper.view_of()),
+        inner_lower: tilt_line(trace.inner_lower.view_of()),
+        lower: tilt_line(trace.lower.view_of())
+    }
+    assert (surface_exposure(tilted) - 0.5).abs() < 1.0e-6
+    assert surface_exposure(trace) == surface_exposure(tilted)
+}
+
+priv fn tilt_line(line: [(f64, f64)]) -> Vec<(f64, f64)> {
+    let out: Vec<(f64, f64)> = []
+    for p in line {
+        out.push((400.0 + 4.0 * p.0 - 3.0 * p.1, 100.0 + 3.0 * p.0 + 4.0 * p.1))
+    }
+    out
+}
+
+test "surface: capture core crops, estimates and reports exposure adjusted relief" {
+    let (image, trace) = synth(true)
+    let direct = unwrap_lips(image, trace)?
+    let captured = capture_lips_core(image, trace, .None)?
+    assert captured.chart.len() == 524288
+    assert captured.look.lip_fine == .Some(52.0)
+    assert (captured.look.lip_color ?? "") == "#983448"
+    let i: u64 = 0
+    while i < captured.chart.len() {
+        assert captured.chart[i] == direct.chart[i]
+        i += 1
+    }
+    assert (surface_exposure(direct_trace_for_capture()) - 0.74).abs() < 1.0e-12
+}
+
+priv fn direct_trace_for_capture() -> LipTrace {
+    synth_trace(true)
+}
+
+test "surface: blend boundary validates url and aspect, then regenerates relief" {
+    let (image, trace) = synth(true)
+    let result = unwrap_lips(image, trace)?
+    let look = estimate_surface(result, 0.0)?
+    let count: u64 = 512 * 256
+    let rgba = Vec.filled<u8>(count * 4, 128)
+    let i: u64 = 0
+    while i < count {
+        let value = 100.0 + 28.0 * ((i % 512).to_f64() * 0.4).sin()
+        let b = round_clamp_byte(value)
+        rgba[4 * i] = b
+        rgba[4 * i + 1] = b
+        rgba[4 * i + 2] = b
+        rgba[4 * i + 3] = 255
+        i += 1
+    }
+    let blended = blend_generated(look, "data:image/png;base64,AAAA", 512, 256, rgba)?
+    assert unpack_lip_map(blended.lip_map ?? "")?.source == "generated"
+
+    let bad_url = false
+    let _ = blend_generated(look, "https://invalid.invalid", 512, 256, rgba) catch {
+        SurfaceError.GeneratedImage => { bad_url = true; look.clone() }
+        _ => ?
+    }
+    assert bad_url
+
+    let bad_ratio = false
+    let _ = blend_generated(look, "data:image/png;base64,AAAA", 512, 200, rgba) catch {
+        SurfaceError.TextureRatio => { bad_ratio = true; look.clone() }
+        _ => ?
+    }
+    assert bad_ratio
+    assert unpack_lip_map(look.lip_map ?? "")?.source == "photo"
+}

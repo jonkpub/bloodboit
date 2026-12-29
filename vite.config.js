@@ -1,3 +1,4 @@
+import {request} from './src/blood.js'
 import {editorPreload} from './services/editor-preload.mjs'
 import {localPackages} from './services/package-service.mjs'
 import {localCharacter} from './services/epic-local.mjs'
@@ -15,50 +16,52 @@ import {webAssets} from './services/web-assets.mjs'
 import {coffeeRoutes} from './deploy/coffee.mjs'
 import {defineConfig} from 'vite'
 import {fileURLToPath} from 'node:url'
-// Several studios launch Vite against the same package. A second optimizer
-// must never replace a running editor's lazy export and worker chunks.
-const portIndex=process.argv.indexOf('--port')
-const port=portIndex>=0?process.argv[portIndex+1]:process.argv.find(a=>a.startsWith('--port='))?.slice(7)
-const devPort=5848
-const cacheKey=/^\d{1,5}$/.test(port)?port:String(devPort)
+// Keep process-specific configuration on the host. Blood selects cache
+// names, the active services and the values distributed with the editor.
+const options={arguments:process.argv.slice(2),home:!!process.env.HUMANOIT_HOME}
 function coffeeServer(server){
   server.middlewares.use(coffeeRoutes())
 }
 export default defineConfig(async ({mode,command})=>{
-  const web=mode==='web'
-  const isolated=mode==='petite'
-  if(isolated&&command!=='serve')throw Error('A private profile is only available on the local development server')
-  let profile
-  if(command==='serve'&&mode==='character'){
+  const plan=profile=>request('workspace.build',{...options,mode,command,
+    profileOnly:!!profile?.profileOnly,student:!!profile?.student,nativeOnly:!!profile?.nativeOnly})
+  let build=plan(),profile
+  if(build.error)throw Error(build.error)
+  if(build.profile){
     const {loadProfile}=await import('./scripts/character-runtime/profile.mjs')
     profile=await loadProfile(undefined,{profileOnly:process.env.HUMANOIT_PROFILE_ONLY==='1'})
+    build=plan(profile)
   }
-  const plugins=isolated?[await (await import('./scripts/character-runtime/isolated.mjs')).localModelOnly(process.env.HUMANOIT_HOME)]:web?[webAssets(),editorPreload()]:profile?.profileOnly?[localCharacter(profile)]:
-    [localCharacter(profile),localPackages(profile),apiKeys,wizardService,projects,localMotion,hairService,clothService,lipService,voiceService]
-  if(command==='serve'&&(isolated||web)&&process.env.HUMANOIT_HOME){
-    const {libraryPreview}=await import('./services/library-preview.mjs')
-    if(web)plugins.push(await (await import('./scripts/character-runtime/isolated.mjs')).localModelOnly(process.env.HUMANOIT_HOME,true))
-    plugins.push(libraryPreview(process.env.HUMANOIT_HOME))
-    for(const plugin of plugins){
-      if(plugin.configureServer)plugin.configurePreviewServer=plugin.configureServer
-    }
+  const {web,port:devPort}=build
+  const services={
+    model:async()=>(await import('./scripts/character-runtime/isolated.mjs')).localModelOnly(process.env.HUMANOIT_HOME,web),
+    library:async()=>(await import('./services/library-preview.mjs')).libraryPreview(process.env.HUMANOIT_HOME),
+    assets:()=>webAssets(),preload:editorPreload,character:()=>localCharacter(profile),packages:()=>localPackages(profile),
+    keys:()=>apiKeys,wizard:()=>wizardService,projects:()=>projects,motion:()=>localMotion,
+    hair:()=>hairService,cloth:()=>clothService,lip:()=>lipService,voice:()=>voiceService
+  }
+  const plugins=[]
+  for(const name of build.plugins){
+    const plugin=await services[name]()
+    if(build.preview&&plugin.configureServer)plugin.configurePreviewServer=plugin.configureServer
+    plugins.push(plugin)
   }
   return {
     // A local assistant must use the bridge belonging to this dev checkout.
     // Never emit workstation paths in distributions.
-    define:{'import.meta.env.HUMANOIT_WEB_LIBRARY':web||isolated,
-      'import.meta.env.HUMANOIT_PROFILE_ONLY':web||isolated||!!profile?.profileOnly,
-      'import.meta.env.HUMANOIT_STUDENT':web||isolated||!!profile?.student,
-      'import.meta.env.HUMANOIT_NATIVE_TILES':web||isolated||!!profile?.nativeOnly,
-      __HUMANOIT_DEV_MCP__:JSON.stringify(!web&&command==='serve'?
+    define:{'import.meta.env.HUMANOIT_WEB_LIBRARY':build.library,
+      'import.meta.env.HUMANOIT_PROFILE_ONLY':build.profileOnly,
+      'import.meta.env.HUMANOIT_STUDENT':build.student,
+      'import.meta.env.HUMANOIT_NATIVE_TILES':build.nativeOnly,
+      __HUMANOIT_DEV_MCP__:JSON.stringify(build.bridge?
       {command:process.execPath,args:[fileURLToPath(new URL('./mcp/server.mjs',import.meta.url))]}:null)},
     // Resolve the original NixieFX ColorPicker imports within this project.
     resolve:{alias:{'@/editor':fileURLToPath(new URL('./src/app/nixie/vfx-editor/editor',import.meta.url)),
       '@/lib':fileURLToPath(new URL('./src/app/nixie/vfx-editor/lib',import.meta.url))}},
     esbuild:{jsx:'automatic'},
-    cacheDir:'node_modules/.vite-humanoit-'+cacheKey,
-    base:web?'/':'./',worker:{format:'es',plugins:()=>[previewVersionPlugin(web)]},
-    plugins:[previewVersionPlugin(web),...(command==='serve'?[motionPrompt]:[]),...plugins,...(!web?[webAssets(false)]:[]),
+    cacheDir:build.cache,
+    base:build.base,worker:{format:'es',plugins:()=>[previewVersionPlugin(web)]},
+    plugins:[previewVersionPlugin(web),...(build.prompt?[motionPrompt]:[]),...plugins,...(!web?[webAssets(false)]:[]),
       {name:'humanoit-coffee',configureServer:coffeeServer,configurePreviewServer:coffeeServer}],
     // Prebundle the lazy wizard’s development JSX runtime so the first open
     // cannot trigger a second Vite optimization and reload the active editor.
@@ -67,8 +70,8 @@ export default defineConfig(async ({mode,command})=>{
       watch:{ignored:['**/output/**','**/tmp/hair-research/**']},
       // Local model assets, portraits and research output are never editor resources.
       fs:{deny:['.env','.env.*','*.{crt,pem}','**/.git/**','**/tmp/hair-research/**']}},
-    preview:{host:'127.0.0.1',port:5848,strictPort:true},
-    build:{outDir:web?'output/web':'dist',copyPublicDir:false,target:'es2022',chunkSizeWarningLimit:800,
+    preview:{host:'127.0.0.1',port:devPort,strictPort:true},
+    build:{outDir:build.outDir,copyPublicDir:false,target:'es2022',chunkSizeWarningLimit:800,
       rollupOptions:web?{
         input:{main:'index.html',editor:'editor.html',pack:'src/platform/web/worker.js'},
         output:{entryFileNames:chunk=>chunk.name==='pack'?'pack-worker.js':'assets/[name]-[hash].js'}

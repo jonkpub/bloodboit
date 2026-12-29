@@ -1,0 +1,105 @@
+// Port of src/app/project-autosave.js. Time is supplied in milliseconds.
+// The host retains the AbortControllers, version handles and object identity.
+namespace humanoit.workspace
+
+pub const DEBOUNCE: u64 = 3_000
+pub const COOLDOWN: u64 = 10_000
+pub const MAX_DELAY: u64 = 20_000
+pub const RETRY: u64 = 500
+pub const HISTORY_LIMIT: u64 = 90
+
+@derive(std.Json, Eq, Copy)
+pub struct Schedule {
+    pub first: u64
+    pub due: u64
+}
+
+priv fn plus(time: u64, delay: u64) -> u64 {
+    if time > std.u64.MAX - delay { std.u64.MAX } else { time + delay }
+}
+
+pub fn schedule(now: u64, first: Option<u64>, last: Option<u64>) -> Schedule {
+    let start = first ?? now
+    let cooldown = if last is .Some(then) { plus(then, COOLDOWN) } else { 0 }
+    let due = std.num.min(plus(start, MAX_DELAY), std.num.max(plus(now, DEBOUNCE), cooldown))
+    Schedule { first: start, due }
+}
+
+pub fn advance(next: Schedule, now: u64) -> Schedule {
+    let due = std.num.min(plus(next.first, MAX_DELAY), std.num.max(next.due, plus(now, COOLDOWN)))
+    Schedule { first: next.first, due }
+}
+
+@derive(Eq, Copy)
+pub enum Decision {
+    Cancel
+    Retry { due: u64 }
+    Pack { sealed: bool }
+    Commit
+    Superseded
+}
+
+@derive(std.Json, Copy)
+pub struct State {
+    pub valid: bool
+    pub busy: bool
+    pub same: bool
+    pub now: u64
+    pub first: u64
+    pub packed: bool = false
+    pub current: bool = true
+    pub sealed: bool = false
+}
+
+pub fn decide(s: State) -> Decision {
+    if s.packed && !s.current && !s.sealed { return .Superseded }
+    if !s.valid { return .Cancel }
+    if s.busy { return .Retry(plus(s.now, RETRY)) }
+    if !s.same { return .Cancel }
+    if s.packed { return .Commit }
+    .Pack(s.now >= plus(s.first, MAX_DELAY))
+}
+
+@derive(std.Json)
+priv struct Response {
+    pub action: str
+    pub due: u64 = 0
+    pub sealed: bool = false
+}
+
+priv fn response(s: State) -> Response {
+    match decide(s) {
+        .Superseded => Response { action: "superseded" },
+        .Cancel => Response { action: "cancel" },
+        .Retry(time) => Response { action: "retry", due: time },
+        .Commit => Response { action: "commit" },
+        .Pack(sealed) => Response { action: "pack", sealed },
+    }
+}
+
+pub fn request(operation: str, input: [u8]) -> Option<str> {
+    let doc = std.json.Cursor.new(input)
+    workspace_request(operation, doc) ?? .None
+}
+
+priv fn workspace_request(operation: str, doc: std.json.Cursor) -> Option<str> fails { std.json.Bad } {
+    match operation {
+        "schedule" => {
+            let next = schedule(doc.field("now")?.as_u64()?, doc.opt_u64("first")?, doc.opt_u64("last")?)
+            .Some(std.json.encode(next))
+        },
+        "advance" => {
+            let next = Schedule { first: doc.field("first")?.as_u64()?, due: doc.field("due")?.as_u64()? }
+            .Some(std.json.encode(advance(next, doc.field("now")?.as_u64()?)))
+        },
+        "autosave" => .Some(std.json.encode(response(doc.decode<State>()?))),
+        "preference" => .Some(preference(doc.field("key")?.as_str()?, doc.field("value")?) ?? "null"),
+        "measurements" => .Some(std.json.encode(measurement_rows(doc.decode<Measurements>()?))),
+        "landmarks" => sample_request(doc)?,
+        "csv" => .Some(std.json.encode(measurements_csv(doc)?)),
+        "install_size" => .Some(std.json.encode(install_size(doc)?)),
+        "timeline" => timeline_request(doc)?,
+        "history_limit" => .Some(std.json.encode(HISTORY_LIMIT)),
+        _ => session_request(operation, doc)?,
+    }
+}

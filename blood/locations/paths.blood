@@ -1,0 +1,330 @@
+// Port of services/humanoit-home.mjs
+namespace humanoit.locations
+
+@derive(Eq, Copy, Show)
+pub enum Error { InvalidHome, InvalidProjects }
+
+pub fn error_text(e: Error) -> str {
+    match e {
+        .InvalidHome => "HUMANOIT_HOME requires an absolute path.",
+        .InvalidProjects => "HUMANOIT_PROJECTS requires an absolute path.",
+    }
+}
+
+// A local host can check the current directory and, if absent, the old
+// one. No filesystem, process environment or credentials enter this library.
+@derive(std.Json)
+pub struct Probe {
+    pub current: str
+    pub old: str
+}
+
+@derive(std.Json)
+pub struct Plan {
+    pub paths: HumanPaths
+    pub probes: Vec<Probe>
+}
+
+@derive(Eq, Copy)
+pub enum HostPlatform {
+    Darwin
+    Win32
+    Linux
+}
+
+@derive(std.Json)
+pub struct EnvVars {
+    pub humanoit_home: Option<str> = .None
+    pub humanoit_projects: Option<str> = .None
+    pub humanoit_epic_root: Option<str> = .None
+    pub humanoit_packages_root: Option<str> = .None
+    pub humanoit_import_root: Option<str> = .None
+    pub forma_nedo_home: Option<str> = .None
+    pub localappdata: Option<str> = .None
+    pub xdg_config_home: Option<str> = .None
+}
+
+@derive(std.Json)
+pub struct HumanPaths {
+    pub root: str
+    pub releases: str
+    pub tools: str
+    pub projects: str
+    pub settings: str
+    pub private_assets: str
+    pub epic: str
+    pub models: str
+    pub speech: str
+    pub motion: str
+    pub source_models: str
+    pub connections: str
+    pub hair_jobs: str
+    pub safe_hair: str
+    pub cloth: str
+    pub python: str
+    pub uv_cache: str
+    pub warp_cache: str
+    pub cloth_native: str
+    pub logs: str
+}
+
+@derive(std.Json)
+pub struct CompanionPaths {
+    pub pack: str
+    pub root: str
+    pub source: Option<str>
+}
+
+@derive(std.Json)
+pub struct CacheEnv {
+    pub humanoit_home: str
+    pub warp_cache_path: str
+    pub humanoit_cloth_cache: str
+}
+
+pub fn host_platform(name: str) -> HostPlatform {
+    match name {
+        "darwin" => .Darwin,
+        "win32" => .Win32,
+        _ => .Linux,
+    }
+}
+
+priv fn is_win_sep(b: u8) -> bool {
+    b == 47u8 || b == 92u8
+}
+
+/// Node path absoluteRoot: POSIX needs a leading slash; Windows needs a drive
+/// with a root separator or a UNC/device prefix with two separators.
+pub fn absolute_root(value: str, platform: HostPlatform) -> bool {
+    if platform != .Win32 { return value.starts_with("/") }
+    if value.len() < 2 { return false }
+    if is_win_sep(value.byte(0)) && is_win_sep(value.byte(1)) { return true }
+    if value.len() < 3 { return false }
+    let c = value.byte(0)
+    let letter = (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8)
+    letter && value.byte(1) == 58u8 && is_win_sep(value.byte(2))
+}
+
+priv fn flavor_of(platform: HostPlatform) -> std.path.PathFlavor {
+    if platform == .Win32 { .Windows } else { .Posix }
+}
+
+priv fn pjoin(platform: HostPlatform, base: str, child: str) -> str {
+    let flavor = flavor_of(platform)
+    std.path.normalize_in(flavor, std.path.join_in(flavor, base, child))
+}
+
+priv fn pjoin3(platform: HostPlatform, a: str, b: str, c: str) -> str {
+    pjoin(platform, pjoin(platform, a, b), c)
+}
+
+priv fn presolve(platform: HostPlatform, base: str, path: str) -> str {
+    resolve_lexical(flavor_of(platform), base, path)
+}
+
+priv fn at(platform: HostPlatform, root: str, child: str) -> str {
+    pjoin(platform, root, child)
+}
+
+priv fn prefer(
+    mut probes: Vec<Probe>,
+    explicit: bool,
+    current: str,
+    old: Option<str>,
+    exists: str -> bool,
+) -> str {
+    if explicit || old.is_none() { return current.clone() }
+    let old_value = match old {
+        .Some(v) => v.clone(),
+        .None => return current.clone(),
+    }
+    probes.push(Probe { current: current.clone(), old: old_value.clone() })
+    if !exists(current) && exists(old_value) { old_value } else { current.clone() }
+}
+
+priv fn non_empty(value: Option<str>) -> Option<str> {
+    match value {
+        .Some(v) if !v.is_empty() => .Some(v.clone()),
+        _ => .None,
+    }
+}
+
+/// Everything Companion installs or downloads lives under one data root:
+/// HUMANOIT_HOME when set, otherwise <home>/Humanoit. Personal projects and
+/// provider settings keep their own locations whatever HUMANOIT_HOME says.
+pub fn prepare(
+    env: EnvVars,
+    home: str,
+    platform: HostPlatform,
+    arch: str,
+    exists: str -> bool,
+) -> Plan fails { Error } {
+    let probes: Vec<Probe> = []
+    let env_home = non_empty(env.humanoit_home)
+    let env_projects = non_empty(env.humanoit_projects)
+    let env_epic = non_empty(env.humanoit_epic_root)
+    let env_packages = non_empty(env.humanoit_packages_root)
+    let env_nedo = non_empty(env.forma_nedo_home)
+    let local_app_data = non_empty(env.localappdata)
+    let xdg_config = non_empty(env.xdg_config_home)
+
+    if env_home is .Some(value) {
+        if !absolute_root(value, platform) { fail .InvalidHome }
+    }
+    if env_projects is .Some(value) {
+        if !absolute_root(value, platform) { fail .InvalidProjects }
+    }
+    let explicit_home = env_home.is_some()
+    let default_root = pjoin(platform, home, "Humanoit")
+    let root = match env_home {
+        .Some(value) => presolve(platform, default_root, value),
+        .None => presolve(platform, default_root, default_root),
+    }
+
+    let app_data: Option<str> = match platform {
+        .Darwin => .Some(pjoin(platform, pjoin3(platform, home, "Library", "Application Support"), "Humanoit")),
+        .Win32 => {
+            let local = match local_app_data.clone() {
+                .Some(value) => value,
+                .None => pjoin3(platform, home, "AppData", "Local"),
+            }
+            .Some(pjoin(platform, local, "Humanoit"))
+        }
+        .Linux => .None,
+    }
+
+    let private_assets = at(platform, root, "PrivateAssets")
+    let state = at(platform, private_assets, "Companion")
+    let releases = at(platform, root, "Companion")
+    let tools = at(platform, root, "Tools")
+    let projects = match env_projects {
+        .Some(value) => presolve(platform, pjoin3(platform, home, "Humanoit", "Projects"), value),
+        .None => pjoin3(platform, home, "Humanoit", "Projects"),
+    }
+    let settings = match app_data.clone() {
+        .Some(value) => value,
+        .None => {
+            let base = match xdg_config {
+                .Some(value) => value,
+                .None => pjoin(platform, home, ".config"),
+            }
+            pjoin(platform, base, "humanoit")
+        }
+    }
+    let epic = match env_epic {
+        .Some(value) => value,
+        .None => at(platform, private_assets, "Epic"),
+    }
+    let models = match env_packages {
+        .Some(value) => value,
+        .None => at(platform, private_assets, "Packages"),
+    }
+    let speech = at(platform, private_assets, "Speech")
+    let motion = at(platform, private_assets, "Motion")
+    let source_models = at(platform, private_assets, "Models")
+    let connections = at(platform, state, "connections.json")
+
+    let hair_current = at(platform, state, "hair-jobs")
+    let hair_old = pjoin3(platform, home, ".forma", "hair-jobs")
+    let hair_jobs = prefer(mut probes, explicit_home, hair_current, .Some(hair_old), exists)
+
+    let safe_current = pjoin3(platform, root, "Runtimes", "safe-hair")
+    let safe_old: Option<str> = match app_data.clone() {
+        .Some(value) => .Some(pjoin(platform, value, "safe-hair")),
+        .None => .None,
+    }
+    let safe_base = prefer(mut probes, explicit_home, safe_current, safe_old, exists)
+    let safe_hair = at(platform, safe_base, "v1-$arch")
+
+    let cloth_current = pjoin3(platform, root, "Runtimes", "cloth-bake")
+    let cloth_old = if platform == .Win32 && local_app_data.is_some() {
+        let local = match local_app_data.clone() {
+            .Some(value) => value,
+            .None => home,
+        }
+        pjoin3(platform, local, "Humanoit", "cloth-bake")
+    } else {
+        pjoin(platform, pjoin(platform, pjoin3(platform, home, ".local", "share"), "ultrahuman"), "cloth-bake")
+    }
+    let cloth = match env_nedo {
+        .Some(value) => presolve(platform, home, value),
+        .None => prefer(mut probes, explicit_home, cloth_current, .Some(cloth_old), exists),
+    }
+
+    let python = pjoin3(platform, root, "Runtimes", "python")
+    let uv_cache = pjoin3(platform, root, "Caches", "uv")
+    let warp_cache = pjoin3(platform, root, "Caches", "warp")
+    let cloth_native_current = pjoin3(platform, root, "Caches", "cloth-native")
+    let cloth_native_old = pjoin(platform, pjoin3(platform, home, ".cache", "forma"), "cloth")
+    let cloth_native = prefer(mut probes, explicit_home, cloth_native_current, .Some(cloth_native_old), exists)
+    let logs_old: Option<str> = if platform == .Darwin {
+        .Some(pjoin(platform, pjoin3(platform, home, "Library", "Logs"), "Humanoit"))
+    } else {
+        .None
+    }
+    let logs = prefer(mut probes, explicit_home, at(platform, root, "Logs"), logs_old, exists)
+
+    let paths = HumanPaths {
+        root,
+        releases,
+        tools,
+        projects,
+        settings,
+        private_assets,
+        epic,
+        models,
+        speech,
+        motion,
+        source_models,
+        connections,
+        hair_jobs,
+        safe_hair,
+        cloth,
+        python,
+        uv_cache,
+        warp_cache,
+        cloth_native,
+        logs,
+    }
+    Plan { paths, probes }
+}
+
+pub fn humanoit_paths(env: EnvVars, home: str, platform: HostPlatform, arch: str, exists: str -> bool)
+        -> HumanPaths fails { Error } {
+    let plan = prepare(env, home, platform, arch, exists)?
+    plan.paths
+}
+
+/// Companion's package store. Explicit developer mounts are read-only.
+pub fn companion_paths(
+    home: str,
+    env: EnvVars,
+    platform: HostPlatform,
+    arch: str,
+    exists: str -> bool,
+) -> CompanionPaths fails { Error } {
+    let paths = humanoit_paths(env, home, platform, arch, exists)?
+    let base = pjoin(platform, paths.private_assets, "Companion")
+    let root = match non_empty(env.humanoit_packages_root) {
+        .Some(value) => value,
+        .None => pjoin(platform, base, "Packages"),
+    }
+    if non_empty(env.humanoit_epic_root) is .Some(value) {
+        return CompanionPaths { pack: value, root, source: .None }
+    }
+    let pack = pjoin(platform, base, "Imported")
+    let source = match non_empty(env.humanoit_import_root) {
+        .Some(value) => value,
+        .None => pjoin(platform, paths.private_assets, "Epic"),
+    }
+    CompanionPaths { pack, root, source: .Some(source) }
+}
+
+pub fn cache_env(paths: HumanPaths) -> CacheEnv {
+    CacheEnv {
+        humanoit_home: paths.root.clone(),
+        warp_cache_path: paths.warp_cache.clone(),
+        humanoit_cloth_cache: paths.cloth_native.clone(),
+    }
+}

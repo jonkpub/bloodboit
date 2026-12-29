@@ -1,0 +1,264 @@
+// Port of src/hair-studio/strand-reduction.js tests
+namespace humanoit.hair
+
+priv fn sr_fixture(count: u64) -> StrandInput {
+    let path = Vec.filled<f32>(count * knots * 4, 0.0)
+    let info = Vec.filled<f32>(count * 4, 0.0)
+    let shape = Vec.filled<f32>(count * knots * 2, 0.0)
+    let roots = Vec.filled<f32>(count * 2, 0.016)
+    let choices = Vec.filled<u16>(count * knots, 0)
+    for i in 0..count {
+        roots[count + i] = 1.0
+        info[i * 4] = i.to_f32()
+        info[i * 4 + 1] = 0.95
+        info[i * 4 + 2] = 0.0
+        info[i * 4 + 3] = (0.004 * (knots - 1).to_f64()).to_f32()
+        for j in 0..knots {
+            let p = i * knots + j
+            path[p * 4] = (0.001 * std.f64.cos(j.to_f64() * 0.4) + i.to_f64() * 0.002).to_f32()
+            path[p * 4 + 1] = (1.55 - 0.004 * j.to_f64()).to_f32()
+            path[p * 4 + 2] = 0.04
+            path[p * 4 + 3] = (j.to_f64() * 0.004).to_f32()
+            shape[p * 2] = (0.75 * j.to_f64()).to_f32()
+            shape[p * 2 + 1] = 1.0
+            if j < knots - 1 {
+                choices[p] = 1u16 | (1u16 << 6)
+            }
+        }
+    }
+    let finish = Finish { tip_fullness: 0.5, root_fade: 0.0, root_feather: 0.015, radius: 0.00009 }
+    StrandInput {
+        path,
+        info,
+        shape: .Some(shape),
+        roots,
+        choices,
+        spans: count * 2 * (knots - 1),
+        finish,
+        body: .None,
+        rest: RestCache.new(false)
+    }
+}
+
+test "project strands matches reference samples and cache" {
+    let input = sr_fixture(2)
+    let axes = view_axes([0.0, 0.0, 1.0])
+    let s = project_strands(mut input, axes, .None)?
+    assert s.x.len() == 94
+    assert s.starts.view_of() == [0u32, 47, 94]
+    assert (s.extent - 91.0000991821289).abs() < 1e-9
+    let ex: [f64] = [1.7500001, 1.696813, 1.6118567, 1.443357]
+    let ey: [f64] = [69.9999161, 66.4995041, 63.0000076, 59.4985542]
+    let ez: [f64] = [52.5, 52.5, 52.5, 52.5]
+    let ew: [f64] = [0.3494799, 0.3494799, 0.3494799, 0.3494799]
+    let ea: [f64] = [0.0, 3.5000002, 7.0000005, 10.500001]
+    for i in 0..4 {
+        assert (s.x[i].to_f64() - ex[i]).abs() < 2e-5
+        assert (s.y[i].to_f64() - ey[i]).abs() < 2e-5
+        assert (s.z[i].to_f64() - ez[i]).abs() < 1e-5
+        assert (s.width[i].to_f64() - ew[i]).abs() < 1e-5
+        assert (s.arc[i].to_f64() - ea[i]).abs() < 1e-4
+    }
+    assert s.phase[0] == 0 && s.phase[1] == 6 && s.phase[2] == 12 && s.phase[3] == 18
+    assert s.phase[4] == 24 && s.phase[5] == 30 && s.phase[6] == 36 && s.phase[7] == 42
+}
+
+test "rest cache reproduces fresh projections and ignores delta cache" {
+    let plain = sr_fixture(2)
+    let cached = sr_fixture(2)
+    cached.rest = RestCache.new(true)
+    let views = [[0.0f64, 0.0, 1.0], [0.6, 0.2, 0.77], [0.0, 1.0, 0.0], [0.3, -0.5, 0.81]]
+    for dir in views {
+        let axes = view_axes(dir)
+        let a = project_strands(mut plain, axes, .None)?
+        let b = project_strands(mut cached, axes, .None)?
+        assert cached.rest.has_pixels
+        assert a.x.len() == b.x.len()
+        for i in 0..a.x.len() {
+            assert a.x[i] == b.x[i]
+            assert a.y[i] == b.y[i]
+            assert a.z[i] == b.z[i]
+            assert a.width[i] == b.width[i]
+            assert a.arc[i] == b.arc[i]
+            assert a.pigment[i] == b.pigment[i]
+            assert a.phase[i] == b.phase[i]
+        }
+        assert a.extent == b.extent
+        let delta = Vec.filled<f32>(2 * knots * 4, 0.0001)
+        let da = project_strands_with(mut plain, axes, .Some(delta), false, { (mut _p: [f64], _py: f64, _margin: f64) -> () => () })?
+        let db = project_strands_with(mut cached, axes, .Some(delta), false, { (mut _p: [f64], _py: f64, _margin: f64) -> () => () })?
+        for i in 0..da.x.len() {
+            assert da.x[i] == db.x[i]
+            assert da.y[i] == db.y[i]
+            assert da.z[i] == db.z[i]
+            assert da.width[i] == db.width[i]
+        }
+    }
+}
+
+test "skin boundary matches shape and taper reference projection" {
+    let input = sr_fixture(2)
+    let shape = Vec.filled<f32>(2 * knots * 2, 0.0)
+    for p in 0..2 * knots {
+        shape[2 * p] = ((p % knots).to_f64() * 0.93).to_f32()
+        shape[2 * p + 1] = (0.8 + 0.02 * (p % knots).to_f64()).to_f32()
+    }
+    input.shape = .Some(shape)
+    input.finish = Finish { tip_fullness: 0.7, root_fade: 0.002, root_feather: 0.015, radius: 0.00009, use_taper: true }
+    let axes = view_axes([0.6, 0.2, 0.77])
+    let s = project_strands_with(mut input, axes, .None, true, { (mut p: [f64], _py: f64, margin: f64) -> () =>
+        p[2] = p[2] + 0.001 + margin
+    })?
+    assert (s.extent - 97.66425323486328).abs() < 1e-9
+    assert s.starts.view_of() == [0u32, 47, 94]
+    let ex: [f64] = [-30.8887005, -32.6313934, -32.9555473]
+    let ew: [f64] = [0.0083875, 0.2830662, 0.2865735]
+    for i in 0..3 {
+        assert (s.x[i].to_f64() - ex[i]).abs() < 2e-5
+        assert (s.width[i].to_f64() - ew[i]).abs() < 1e-5
+        assert s.pigment[i] == 0.0
+    }
+    assert s.phase[0] == 0 && s.phase[1] == 6 && s.phase[2] == 12 && s.phase[3] == 18
+}
+
+test "displaced silhouette becomes visible while roots stay attached" {
+    let input = sr_fixture(2)
+    let front = view_axes([0.0, 0.0, 1.0])
+    let body = Body {
+        positions: [-0.2f32, 1.35, 0.07, 0.2, 1.35, 0.07, 0.0, 1.75, 0.07].to_vec(),
+        index: [0u32, 1, 2].to_vec()
+    }
+    let hidden = project_strands(mut input, front, .None)?
+    let hidden_w = visibility(hidden, .Some(body.clone()), front)
+    for v in hidden_w {
+        assert v == 0.0
+    }
+    let exposed = project_strands_with(mut input, front, .None, true, { (mut p: [f64], _py: f64, _margin: f64) -> () =>
+        p[2] = 0.09
+    })?
+    assert exposed.z[0] == hidden.z[0]
+    let shown = visibility(exposed, .Some(body), front)
+    let any = false
+    for v in shown {
+        if v > 0.0 { any = true }
+    }
+    assert any
+}
+
+test "reduce strands matches reference packing and centers" {
+    let input = sr_fixture(2)
+    let axes = view_axes([0.0, 0.0, 1.0])
+    let samples = project_strands(mut input, axes, .None)?
+    let weights = Vec.filled<f32>(samples.x.len(), 1.0)
+    let expected_flat: [u32] = [18, 4290379513, 1420, 65435, 2444, 65483, 3468, 4, 4492, 60,
+        5516, 107, 6534, 0, 7180, 136, 8204, 132, 9228, 108, 10258, 4293984382, 11660, 65523,
+        12684, 65468, 13714, 4294639352, 15372, 65400, 16396, 65406, 17426, 720680, 18834, 1376207,
+        20498, 1310857, 21894, 0, 22540, 57, 24594, 4290379513, 25996, 65435, 27020, 65483, 28044, 4,
+        29068, 60, 30092, 107, 31122, 4294902068, 32780, 132, 33810, 4294377701, 35218, 4293656644,
+        36882, 4293721992, 38284, 65423, 39308, 65396, 40332, 65392, 41362, 1113853, 43026, 1114003,
+        44434, 1114188, 46092, 93, 47116, 57]
+    let flat_opt = reduce_strands(samples, weights, 40, ReduceOptions {})?
+    let flat = match flat_opt {
+        .Some(plan) => plan,
+        .None => ReducedPlan { words: Vec.new(), centers: Vec.new(), ranges: Vec.new() }
+    }
+    assert flat.words.len() == 80
+    for i in 0..80 {
+        assert flat.words[i] == expected_flat[i]
+    }
+    assert flat.ranges[0] == 0 && flat.ranges[1] == 21 && flat.ranges[2] == 21 && flat.ranges[161] == 21 && flat.ranges[162] == 40 && flat.ranges[256] == 40
+    assert (flat.centers[0].to_f64() - 0.0009124).abs() < 1e-6
+    assert (flat.centers[1].to_f64() + 0.0630004).abs() < 1e-6
+    assert (flat.centers[2].to_f64() - 0.03).abs() < 1e-6
+    let expected_spatial_first: [u32] = [1073741842, 8388608, 1073743244, 3145728, 1073744268, 2097152,
+        1073745292, 0, 1073746316, 4292870144, 1073747340, 4291821568]
+    let spatial_opt = reduce_strands(samples, weights, 40, ReduceOptions { spatial: true })?
+    let spatial = match spatial_opt {
+        .Some(plan) => plan,
+        .None => ReducedPlan { words: Vec.new(), centers: Vec.new(), ranges: Vec.new() }
+    }
+    assert spatial.words.len() == 80
+    for i in 0..12 {
+        assert spatial.words[i] == expected_spatial_first[i]
+    }
+    assert spatial.ranges[1] == 21 && spatial.ranges[162] == 40 && spatial.ranges[256] == 40
+    let none = reduce_strands(samples, weights, 3, ReduceOptions {})?
+    assert none.is_none()
+}
+
+test "reduce strands covers every chord within budget for eight fibers" {
+    let input = sr_fixture(8)
+    let axes = view_axes([0.0, 0.0, 1.0])
+    let samples = project_strands(mut input, axes, .None)?
+    let weights = Vec.filled<f32>(samples.x.len(), 1.0)
+    for spatial in [false, true] {
+        let plan_opt = reduce_strands(samples, weights, 123, ReduceOptions { spatial })?
+        let plan = match plan_opt {
+            .Some(p) => p,
+            .None => ReducedPlan { words: Vec.new(), centers: Vec.new(), ranges: Vec.new() }
+        }
+        assert plan.words.len() == 246
+        assert plan.ranges[256] == 123
+        let lengths = Vec.filled<u16>(8, 0)
+        let w: u64 = 0
+        while w < plan.words.len() {
+            let code = plan.words[w]
+            let p = ((code & (spatial_bend - 1)) >> 10).to_u64()
+            let fiber = p / knots
+            let phase = ((code >> 6) & 15).to_u64()
+            let steps = (code & 63).to_u64()
+            assert (code & spatial_bend != 0) == spatial
+            assert phase < fractions && steps >= 1 && steps <= 63
+            assert lengths[fiber].to_u64() == (p % knots) * fractions + phase
+            lengths[fiber] += steps.to_u16()
+            w += 2
+        }
+        for f in 0..8 {
+            assert lengths[f].to_u64() == (knots - 1) * fractions
+        }
+    }
+    let bad = sr_fixture(2)
+    bad.spans += 1
+    let projected = try project_strands(mut bad, axes, .None)
+    assert projected.is_err()
+}
+
+test "fit helpers reject degenerate spans and reduce rejects overflow stride" {
+    let xs: [f32] = [0.0, 0.5, 1.0]
+    let ys: [f32] = [0.0, 0.1, 0.0]
+    assert fit_bend(xs, ys, 0, 1) == 0
+    assert fit_bend(xs, ys, 0, 2) == 0
+    let arch_x: [f32] = [0.0, 1.0]
+    let arch_y: [f32] = [0.0, 1.0]
+    let arch_z: [f32] = [0.0, 1.0]
+    assert fit_arch(arch_x, arch_y, arch_z, 0, 1) == 0
+    let samples = StrandSamples {
+        x: [0.0f32, 1.0].to_vec(),
+        y: [0.0f32, 1.0].to_vec(),
+        z: [0.0f32, 0.0].to_vec(),
+        width: [1.0f32, 1.0].to_vec(),
+        arc: [0.0f32, 1.0].to_vec(),
+        pigment: [0.5f32, 0.5].to_vec(),
+        phase: [0u16, 100].to_vec(),
+        starts: [0u32, 2].to_vec(),
+        extent: 1.0,
+        axes: view_axes([0.0, 0.0, 1.0])
+    }
+    let weights: [f32] = [1.0, 1.0]
+    let broken = try reduce_strands(samples, weights, 1, ReduceOptions {})
+    assert broken.is_err()
+}
+
+test "portrait moving and include view use monotonically increasing weights" {
+    let input = sr_fixture(2)
+    let view = portrait_spans(mut input, [0.0f64, 0.0, 1.0], 1.0)?
+    assert view.weights.len() == view.samples.x.len()
+    assert view.portrait.is_some()
+    let before = view.weights.clone()
+    include_view(mut input, mut view.weights, view.samples.axes.view_of(), .None, 1.0)?
+    for i in 0..view.weights.len() {
+        assert view.weights[i] >= before[i]
+    }
+    let moving = moving_spans(view)?
+    assert moving.is_some()
+}

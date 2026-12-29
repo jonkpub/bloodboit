@@ -1,0 +1,384 @@
+// Port of src/head/relax.js
+namespace humanoit.head
+
+pub struct RelaxOptions {
+    pub radius: f64 = 12.0
+    pub strength: f64 = 40.0
+    pub mirror: bool = false
+    pub mode: str = "Smooth"
+}
+
+@derive(Copy)
+priv struct RelaxRow {
+    id: u64
+    mask: f64
+    delta: Vec3
+    target: Vec3
+    value: Vec3
+}
+
+pub struct RelaxResult {
+    pub offsets: Map<u64, Vec3>
+    pub count: u64
+    pub peak_mm: f64
+}
+
+pub struct RelaxStroke {
+    n: u64
+    mesh: HeadMesh
+    head: StrokeHead
+    projection: Mat3
+    inverse: Mat3
+    weights: Vec<f64>
+    radius: f64
+    amount: f64
+    restore: bool
+    mirror: bool
+    source_positions: Vec<f64>
+    p: Vec<f64>
+    next: Vec<f64>
+    current: Map<u64, Vec3>
+    last_center: Option<u64>
+    last_rows: Vec<RelaxRow>
+}
+
+priv fn relax_truthy(w: f64) -> bool {
+    !(w == 0.0 || w.is_nan())
+}
+
+priv fn relax_topology(n: u64, triangles: [u32]) -> (Vec<u32>, Vec<u32>) {
+    let offsets = Vec.filled<u32>(n + 1, 0)
+    for v in triangles {
+        offsets[v.to_u64() + 1] += 2
+    }
+    for i in 1..n + 1 {
+        offsets[i] += offsets[i - 1]
+    }
+    let cursor = offsets.clone()
+    let neighbors = Vec.filled<u32>(triangles.len() * 2, 0)
+    let faces = triangles.len() / 3
+    for face in 0..faces {
+        let start = 3 * face
+        for corner in 0..3 {
+            let v = triangles[start + corner]
+            let at = cursor[v].to_u64()
+            neighbors[at] = triangles[start + (corner + 1) % 3]
+            neighbors[at + 1] = triangles[start + (corner + 2) % 3]
+            cursor[v] += 2
+        }
+    }
+    (offsets, neighbors)
+}
+
+priv fn relax_graph(triangles: [u32], n: u64) -> HeadMesh {
+    let faces: Vec<u32> = []
+    let i: u64 = 0
+    while i + 2 < triangles.len() {
+        let a = triangles[i].to_u64()
+        let b = triangles[i + 1].to_u64()
+        let c = triangles[i + 2].to_u64()
+        if a < n && b < n && c < n {
+            faces.push(triangles[i])
+            faces.push(triangles[i + 1])
+            faces.push(triangles[i + 2])
+        }
+        i += 3
+    }
+    let (offsets, neighbors) = relax_topology(n, faces.view_of())
+    let edges = hinges(offsets.view_of(), neighbors.view_of())
+    HeadMesh { n, faces, offsets, neighbors, edges }
+}
+
+priv fn relax_cross(p: [f64], i: u64, j: u64, k: u64) -> Vec3 {
+    let origin = Vec3.from_slice(p, 3 * i)
+    let b = Vec3.from_slice(p, 3 * j).sub(origin)
+    let c = Vec3.from_slice(p, 3 * k).sub(origin)
+    b.cross(c)
+}
+
+priv fn safe_step(rows: [RelaxRow], mesh: HeadMesh, before: [f64], after: [f64]) -> bool {
+    for ri in 0..rows.len() {
+        let id = rows[ri].id
+        let k = mesh.offsets[id].to_u64()
+        let end = mesh.offsets[id + 1].to_u64()
+        while k < end {
+            let j = mesh.neighbors[k].to_u64()
+            let l = mesh.neighbors[k + 1].to_u64()
+            let u = relax_cross(before, id, j, l)
+            let v = relax_cross(after, id, j, l)
+            if u.dot(v) < 0.55 * u.length_sq() {
+                return false
+            }
+            k += 2
+        }
+    }
+    true
+}
+
+priv fn round_offset(x: f64) -> f64 {
+    let r = js_round(x * 1e5) / 1e5
+    if r != r || r == 0.0 {
+        0.0
+    } else {
+        r
+    }
+}
+
+priv fn nonzero_js(v: Vec3) -> bool {
+    relax_truthy(v.x) || relax_truthy(v.y) || relax_truthy(v.z)
+}
+
+pub fn relax_stroke(
+    positions: [f64],
+    anchor: [f64],
+    triangles: [u32],
+    head: StrokeHead,
+    projection: Mat3,
+    pins: Set<u64>,
+    initial: Map<u64, Vec3>,
+    options: RelaxOptions,
+) -> RelaxStroke fails { Error } {
+    if !options.radius.is_finite() || options.radius < 2.0 || options.radius > 40.0
+        || !options.strength.is_finite() || options.strength < 1.0 || options.strength > 100.0
+        || !(options.mode == "Smooth" || options.mode == "Restore") {
+        fail Error { message: "Invalid smoothing brush." }
+    }
+    let n = positions.len() / 3
+    if n > head_vertices {
+        n = head_vertices
+    }
+    let mesh = relax_graph(triangles, n)
+    let det = projection.determinant()
+    if !det.is_finite() || det == 0.0 {
+        fail Error { message: "Cannot smooth this head projection." }
+    }
+    let inverse = projection.invert()
+    let weights = Vec.filled<f64>(n, 0.0)
+    for i in 0..n {
+        if head.can_detail(i) && !pins.contains(i) {
+            weights[i] = relax_weight(anchor, i).to_f32().to_f64()
+        }
+    }
+    let p = positions.to_vec()
+    RelaxStroke {
+        n,
+        mesh,
+        head: head.clone(),
+        projection,
+        inverse,
+        weights,
+        radius: options.radius,
+        amount: options.strength / 100.0,
+        restore: options.mode == "Restore",
+        mirror: options.mirror,
+        source_positions: positions.to_vec(),
+        next: p.clone(),
+        p,
+        current: initial.clone(),
+        last_center: .None,
+        last_rows: [],
+    }
+}
+
+pub fn RelaxStroke.can_dab(f: RelaxStroke, id: u64) -> bool {
+    id < f.n && f.weights[id] > 0.0 && f.mesh.offsets[id] < f.mesh.offsets[id + 1]
+}
+
+priv fn RelaxStroke.visit(
+    f: RelaxStroke,
+    seed: u64,
+    point: Option<Vec3>,
+    mut samples: Map<u64, f64>,
+) {
+    if !f.can_dab(seed) {
+        return
+    }
+    let seen = Vec.filled<u8>(f.n, 0)
+    let queue: Vec<u64> = []
+    queue.push(seed)
+    let j = 3 * seed
+    let x: f64 = 0.0
+    let y: f64 = 0.0
+    let z: f64 = 0.0
+    if point is .Some(p) {
+        x = p.x
+        y = p.y
+        z = p.z
+    } else {
+        x = f.source_positions[j]
+        y = f.source_positions[j + 1]
+        z = f.source_positions[j + 2]
+    }
+    seen[seed] = 1
+    let q: u64 = 0
+    while q < queue.len() {
+        let id = queue[q]
+        let i = 3 * id
+        let d = hypot3(
+            x - f.source_positions[i],
+            y - f.source_positions[i + 1],
+            z - f.source_positions[i + 2],
+        )
+        if !(d >= f.radius) {
+            let mask = smooth(f.radius, 0.17 * f.radius, d)
+            let old = samples.lookup(id) ?? 0.0
+            samples.insert(id, if old > mask { old } else { mask })
+            let k = f.mesh.offsets[id].to_u64()
+            let end = f.mesh.offsets[id + 1].to_u64()
+            while k < end {
+                let v = f.mesh.neighbors[k].to_u64()
+                if seen[v] == 0 && relax_truthy(f.weights[v]) {
+                    seen[v] = 1
+                    queue.push(v)
+                }
+                k += 1
+            }
+        }
+        q += 1
+    }
+}
+
+priv fn RelaxStroke.footprint(mut f: RelaxStroke, center: u64) -> Vec<RelaxRow> {
+    if f.last_center is .Some(last) && last == center {
+        return f.last_rows.clone()
+    }
+    let samples = Map.new<u64, f64>()
+    f.visit(center, .None, mut samples)
+    if f.mirror {
+        if mirrored_dab_target(f.head, center) is .Some(target) {
+            f.visit(target.0, target.1, mut samples)
+        }
+    }
+    let fair_rows: Vec<FairRow> = []
+    let keys = samples.keys_view()
+    for id in keys {
+        let gain = samples.lookup(id) ?? 0.0
+        let mask = if f.restore { gain } else { gain * f.weights[id] }
+        fair_rows.push(FairRow { id, mask, delta: Vec3.zero() })
+    }
+    if !f.restore {
+        fair_surface(f.p.view_of(), f.mesh, mut fair_rows, f.radius)
+    }
+    let rows: Vec<RelaxRow> = []
+    for row in fair_rows {
+        let base = f.current.lookup(row.id) ?? Vec3.zero()
+        let v = if f.restore {
+            base.scale(1.0 - row.mask)
+        } else {
+            base.add(row.delta.apply_matrix3(f.inverse))
+        }
+        rows.push(RelaxRow {
+            id: row.id,
+            mask: row.mask,
+            delta: row.delta,
+            target: v.clamp_length(0.0, max_relax_mm - 0.00001),
+            value: Vec3.zero(),
+        })
+    }
+    f.last_center = .Some(center)
+    f.last_rows = rows.clone()
+    rows
+}
+
+pub fn RelaxStroke.dab(
+    mut f: RelaxStroke,
+    center: u64,
+    passes: u64,
+) -> Option<RelaxResult> fails { Error } {
+    if passes < 1 || passes > 32 {
+        fail Error { message: "Invalid smoothing pass count." }
+    }
+    if !f.can_dab(center) {
+        return .None
+    }
+    let rows = f.footprint(center)
+    f.next = f.p.clone()
+    let offsets = f.current.clone()
+    let pass: u64 = 0
+    while pass < passes {
+        let accepted = false
+        let gain = f.amount
+        while gain >= f.amount / 16.0 {
+            let changed = false
+            for ri in 0..rows.len() {
+                let row = rows[ri]
+                let i = 3 * row.id
+                let old = offsets.lookup(row.id) ?? Vec3.zero()
+                let point = Vec3.from_slice(f.p.view_of(), i)
+                let raw_change = old.lerp(row.target, gain)
+                let rounded = Vec3.new(
+                    round_offset(raw_change.x),
+                    round_offset(raw_change.y),
+                    round_offset(raw_change.z),
+                )
+                let value = if f.restore && rounded.length() < 0.0001 {
+                    Vec3.zero()
+                } else {
+                    rounded
+                }
+                if !value.equals(old) {
+                    changed = true
+                }
+                rows[ri].value = value
+                let moved = value.sub(old).apply_matrix3(f.projection).add(point)
+                f.next[i] = moved.x
+                f.next[i + 1] = moved.y
+                f.next[i + 2] = moved.z
+            }
+            if !changed {
+                break
+            }
+            if !safe_step(rows.view_of(), f.mesh, f.source_positions.view_of(), f.next.view_of()) {
+                gain *= 0.5
+                continue
+            }
+            for ri in 0..rows.len() {
+                let row = rows[ri]
+                if nonzero_js(row.value) {
+                    offsets.insert(row.id, row.value)
+                } else {
+                    let _removed = offsets.remove(row.id)
+                }
+            }
+            f.p = f.next.clone()
+            accepted = true
+            break
+        }
+        if !accepted {
+            break
+        }
+        pass += 1
+    }
+    let count: u64 = 0
+    let peak_mm: f64 = 0.0
+    for ri in 0..rows.len() {
+        let id = rows[ri].id
+        let final_offset = offsets.lookup(id) ?? Vec3.zero()
+        let initial_offset = f.current.lookup(id) ?? Vec3.zero()
+        let mm = final_offset.sub(initial_offset).apply_matrix3(f.projection).length()
+        if mm > 0.0 {
+            count += 1
+            if mm > peak_mm {
+                peak_mm = mm
+            }
+        }
+    }
+    if count == 0 {
+        return .None
+    }
+    let sorted_keys: Vec<u64> = []
+    for key in offsets.keys_view() {
+        sorted_keys.push(key)
+    }
+    sorted_keys.sort()
+    let sorted = Map.new<u64, Vec3>()
+    for key in sorted_keys {
+        sorted.insert(key, offsets.lookup(key) ?? Vec3.zero())
+    }
+    f.current = sorted
+    .Some(RelaxResult { offsets: f.current.clone(), count, peak_mm })
+}
+
+pub fn RelaxStroke.dab_once(mut f: RelaxStroke, center: u64) -> Option<RelaxResult> fails { Error } {
+    f.dab(center, 1)?
+}

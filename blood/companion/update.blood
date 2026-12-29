@@ -1,0 +1,313 @@
+// Port of companion/update.mjs
+// Hosted downloads and module loading are typed interface boundaries; the core performs every
+// release, path, channel and digest check through the provided Digest interface.
+namespace humanoit.companion
+
+pub const PRODUCTION_ORIGIN: str = "https://humanoit.dev"
+pub const RELEASE_LIMIT: u64 = 20_000_000
+pub const MANIFEST_LIMIT: u64 = 8192
+pub const ORIGIN_FILE_LIMIT: u64 = 1024
+pub const MANAGED_PORT: u64 = 5868
+pub const MANAGED_MAX_CONNECTIONS: u64 = 48
+pub const MANAGED_HEADERS_TIMEOUT_MS: u64 = 10_000
+pub const MANAGED_REQUEST_TIMEOUT_MS: u64 = 60_000
+
+@derive(Copy, Eq, Show)
+pub enum UpdateError {
+    UnrecognizedRelease,
+    InvalidLocalFile,
+    ManifestUnavailable,
+    OversizedManifest,
+    ManifestInvalid,
+    ChannelChanged,
+    DownloadFailed { status: u64 },
+    DownloadChecksumMismatch,
+    MissingHostDependency,
+}
+
+pub fn update_error_message(e: UpdateError) -> str {
+    match e {
+        .UnrecognizedRelease => "Unrecognized Companion release.",
+        .InvalidLocalFile => "Invalid local release file.",
+        .ManifestUnavailable => "Companion manifest unavailable.",
+        .OversizedManifest => "Oversized Companion manifest.",
+        .ManifestInvalid => "Invalid Companion manifest.",
+        .ChannelChanged => "Companion channel changed.",
+        .DownloadFailed { status } => "Could not download Companion release (HTTP $status).",
+        .DownloadChecksumMismatch => "Size or SHA-256 verification failed.",
+        .MissingHostDependency => "HTTP release transport is not available on this host.",
+    }
+}
+
+pub struct HttpResponse {
+    pub status: u64
+    pub body: Vec<u8>
+}
+
+pub fn http_ok(r: HttpResponse) -> bool {
+    r.status >= 200 && r.status < 300
+}
+
+/// Typed network boundary matching fetch(url, {redirect: 'error'}) for the manifest and the
+/// verified archive downloader (fixed source, redirects limited to approved hosts).
+pub trait ReleaseTransport {
+    fn fetch_manifest(t: Self, url: str) -> HttpResponse fails { UpdateError }
+    fn fetch_archive(t: Self, url: str, expected_bytes: u64) -> HttpResponse fails { UpdateError }
+}
+
+@derive(Copy)
+pub struct MissingReleaseTransport {}
+
+impl ReleaseTransport for MissingReleaseTransport {
+    fn fetch_manifest(t: MissingReleaseTransport, url: str) -> HttpResponse fails { UpdateError } {
+        fail UpdateError.MissingHostDependency
+    }
+    fn fetch_archive(t: MissingReleaseTransport, url: str, expected_bytes: u64) -> HttpResponse fails { UpdateError } {
+        fail UpdateError.MissingHostDependency
+    }
+}
+
+/// Typed module loader boundary for activating a staged release directory.
+pub trait ServiceLoader {
+    fn load_service(l: Self, release_dir: str) -> () fails { UpdateError }
+}
+
+@derive(Copy)
+pub struct MissingServiceLoader {}
+
+impl ServiceLoader for MissingServiceLoader {
+    fn load_service(l: MissingServiceLoader, release_dir: str) -> () fails { UpdateError } {
+        fail UpdateError.MissingHostDependency
+    }
+}
+
+priv fn field_str(manifest: std.json.Value, key: str) -> Option<str> {
+    match manifest.get_view(key) {
+        .Some(v) => v.as_str(),
+        .None => .None,
+    }
+}
+
+priv fn field_f64(manifest: std.json.Value, key: str) -> Option<f64> {
+    match manifest.get_view(key) {
+        .Some(v) => v.as_f64(),
+        .None => .None,
+    }
+}
+
+pub fn release_item(manifest: std.json.Value, expected: str) -> ReleaseItem fails { UpdateError } {
+    let protocol = match field_f64(manifest, "protocol") {
+        .Some(v) => v,
+        .None => fail UpdateError.UnrecognizedRelease,
+    }
+    if protocol != 1.0 { fail UpdateError.UnrecognizedRelease }
+    let downloads = match manifest.get_view("downloads") {
+        .Some(v) => match v {
+            .List { items } => items,
+            _ => fail UpdateError.UnrecognizedRelease,
+        },
+        .None => fail UpdateError.UnrecognizedRelease,
+    }
+    if downloads.len() != 1 { fail UpdateError.UnrecognizedRelease }
+    let item = match downloads[0] {
+        .Object { .. } => downloads[0],
+        _ => fail UpdateError.UnrecognizedRelease,
+    }
+    let platform = match field_str(item, "platform") {
+        .Some(v) => v,
+        .None => fail UpdateError.UnrecognizedRelease,
+    }
+    let arch = match field_str(item, "arch") {
+        .Some(v) => v,
+        .None => fail UpdateError.UnrecognizedRelease,
+    }
+    if platform != "cli" || arch != "any" { fail UpdateError.UnrecognizedRelease }
+    let size_f = match field_f64(item, "size") {
+        .Some(v) => v,
+        .None => fail UpdateError.UnrecognizedRelease,
+    }
+    if !(size_f >= 1.0 && size_f <= RELEASE_LIMIT.to_f64()) { fail UpdateError.UnrecognizedRelease }
+    let size = size_f.to_u64()
+    if size.to_f64() != size_f || size < 1 || size > RELEASE_LIMIT { fail UpdateError.UnrecognizedRelease }
+    if !is_lower_hex64(expected) { fail UpdateError.UnrecognizedRelease }
+    let sha256 = match field_str(item, "sha256") {
+        .Some(v) => v,
+        .None => fail UpdateError.UnrecognizedRelease,
+    }
+    if sha256 != expected { fail UpdateError.UnrecognizedRelease }
+    let expected_file: str = "humanoit-companion-cli-"
+    expected_file.push(expected[0..16].clone())
+    expected_file.push(".zip")
+    let file = match field_str(item, "file") {
+        .Some(v) => v,
+        .None => fail UpdateError.UnrecognizedRelease,
+    }
+    if file != expected_file { fail UpdateError.UnrecognizedRelease }
+    let installer = match field_str(item, "installerSha256") {
+        .Some(v) => v,
+        .None => fail UpdateError.UnrecognizedRelease,
+    }
+    if !is_lower_hex64(installer) { fail UpdateError.UnrecognizedRelease }
+    ReleaseItem {
+        platform,
+        arch,
+        file,
+        size,
+        sha256,
+        installer_sha256: installer,
+    }
+}
+
+pub fn parse_manifest(bytes: [u8]) -> std.json.Value fails { UpdateError } {
+    try { std.json.Value.parse_bytes(bytes)? } catch { _ => fail UpdateError.ManifestInvalid }
+}
+
+pub fn release_item_bytes(bytes: [u8], expected: str) -> ReleaseItem fails { UpdateError } {
+    release_item(parse_manifest(bytes)?, expected)?
+}
+
+/// Reads a regular, canonical local file bounded to max bytes.
+pub fn local_file(path: str, max: u64) -> Vec<u8> needs { std.sys.Fs } fails { UpdateError, std.sys.IoError } {
+    let stat = std.sys.Fs.lstat(path)?
+    if stat.kind != std.sys.FileKind.File || stat.len > max { fail UpdateError.InvalidLocalFile }
+    let resolved = std.sys.Fs.resolve(path)?
+    if resolved != path { fail UpdateError.InvalidLocalFile }
+    std.sys.Fs.read(path)?
+}
+
+pub fn channel_for_release(release: str) -> str needs { std.sys.Fs } fails { UpdateError, std.sys.IoError } {
+    let path = join_rel(release, "companion/origin.json")
+    let stat = try { std.sys.Fs.lstat(path)? } catch { e => {
+        if e.kind == std.sys.IoKind.NotFound { return "local" }
+        fail e
+    }}
+    if stat.kind != std.sys.FileKind.File || stat.len > ORIGIN_FILE_LIMIT { fail UpdateError.InvalidLocalFile }
+    let resolved = std.sys.Fs.resolve(path)?
+    if resolved != path { fail UpdateError.InvalidLocalFile }
+    let bytes = std.sys.Fs.read(path)?
+    let value = parse_manifest(bytes)?
+    match field_str(value, "origin") {
+        .Some(origin) => if origin == PRODUCTION_ORIGIN { PRODUCTION_ORIGIN.clone() } else { "manual" },
+        .None => "manual",
+    }
+}
+
+priv fn production_url(path: str) -> str {
+    let out: str = PRODUCTION_ORIGIN.clone()
+    out.push(path)
+    out
+}
+
+pub fn prepare_release<D: Digest, T: ReleaseTransport>(root: str, channel: str, expected: str, crypto: D, transport: T) -> str needs { std.sys.Fs, std.sys.Random } fails { UpdateError, std.sys.IoError, UnpackError, std.os.Errno } {
+    if channel == PRODUCTION_ORIGIN {
+        let manifest_url = production_url("/companion/manifest.json")
+        let manifest_response = transport.fetch_manifest(manifest_url)?
+        if !http_ok(manifest_response) { fail UpdateError.ManifestUnavailable }
+        if manifest_response.body.len() > MANIFEST_LIMIT { fail UpdateError.OversizedManifest }
+        let manifest = parse_manifest(manifest_response.body)?
+        let item = release_item(manifest, expected)?
+        let archive_path: str = "/companion/"
+        archive_path.push(item.file)
+        let archive_url = production_url(archive_path)
+        let archive_response = transport.fetch_archive(archive_url, item.size)?
+        if !http_ok(archive_response) { fail UpdateError.DownloadFailed { status: archive_response.status } }
+        if archive_response.body.len() != item.size || crypto.sha256_hex(archive_response.body) != item.sha256 {
+            fail UpdateError.DownloadChecksumMismatch
+        }
+        unpack_release(root, item, archive_response.body, crypto)?
+    } else {
+        let local = std.path.join(root, ".local")
+        let manifest_bytes = local_file(std.path.join(local, "manifest.json"), MANIFEST_LIMIT)?
+        let manifest = parse_manifest(manifest_bytes)?
+        let item = release_item(manifest, expected)?
+        let archive_path = std.path.join(local, item.file)
+        let archive = local_file(archive_path, item.size)?
+        unpack_release(root, item, archive, crypto)?
+    }
+}
+
+pub struct ManagedServerState {
+    pub root: str
+    pub live_release: str
+    pub channel: str
+    pub grants: Pairing<StdDigest>
+    pub port: u64
+}
+
+pub struct PreparedUpdate {
+    pub previous_release: str
+    pub next_release: str
+}
+
+pub struct ActivationEvent {
+    pub previous_release: str
+    pub next_release: str
+    pub next_name: str
+    pub chdir: str
+    pub close_previous: bool
+    pub log: str
+}
+
+pub fn managed_channel_for(release: str) -> str needs { std.sys.Fs } fails { UpdateError, std.sys.IoError } {
+    channel_for_release(release)?
+}
+
+pub fn managed_server_state(release: str, channel: str, move grants: Pairing<StdDigest>, port: u64) -> ManagedServerState {
+    let root = dirname_in(.Posix, release)
+    let root_host = if std.os.windows() { dirname_in(.Windows, release) } else { root }
+    ManagedServerState {
+        root: root_host,
+        live_release: release.clone(),
+        channel: channel.clone(),
+        grants,
+        port,
+    }
+}
+
+pub fn managed_server_new(release: str, grant_file: str, port: u64) -> ManagedServerState needs { std.sys.Fs, std.sys.Stdio } fails { UpdateError, std.sys.IoError } {
+    let channel = channel_for_release(release)?
+    let grants = pairing(grant_file)
+    managed_server_state(release, channel, move grants, port)
+}
+
+pub fn managed_update_release(state: ManagedServerState) -> str {
+    basename_in(.Posix, state.live_release)
+}
+
+pub fn managed_update_channel(state: ManagedServerState) -> str {
+    state.channel.clone()
+}
+
+pub fn prepare_managed_update<D: Digest, T: ReleaseTransport, L: ServiceLoader>(
+    state: ManagedServerState,
+    expected: str,
+    crypto: D,
+    transport: T,
+    loader: L,
+) -> PreparedUpdate needs { std.sys.Fs, std.sys.Random } fails { UpdateError, std.sys.IoError, UnpackError, std.os.Errno } {
+    let next = prepare_release(state.root.clone(), state.channel.clone(), expected, crypto, transport)?
+    let next_channel = channel_for_release(next)?
+    if next_channel != state.channel { fail UpdateError.ChannelChanged }
+    // A failed import leaves the old handler in place: load before publishing activation.
+    loader.load_service(next.clone())?
+    PreparedUpdate { previous_release: state.live_release.clone(), next_release: next }
+}
+
+pub fn activate_prepared(mut state: ManagedServerState, prepared: PreparedUpdate) -> ActivationEvent {
+    let next_name = basename_in(.Posix, prepared.next_release)
+    let log: str = "Humanoit Companion updated to "
+    log.push(next_name)
+    state.live_release = prepared.next_release.clone()
+    ActivationEvent {
+        previous_release: prepared.previous_release.clone(),
+        next_release: prepared.next_release.clone(),
+        next_name,
+        chdir: prepared.next_release.clone(),
+        close_previous: true,
+        log,
+    }
+}
+
+pub fn close_managed_server(mut state: ManagedServerState) {
+    state.grants.clear()
+}

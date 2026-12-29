@@ -1,0 +1,308 @@
+// Port of src/head/smoothing.js tests and synthetic edge cases.
+namespace humanoit.head
+
+priv fn smoothing_f32(v: f64) -> f64 {
+    v.to_f32().to_f64()
+}
+
+priv struct SmoothFixture {
+    filter: SmoothingFilter
+    anchor: Vec<f64>
+    center: u64
+    index: u64
+    delta: Vec<f64>
+}
+
+priv fn smoothing_fixture() -> SmoothFixture {
+    let mask = Vec.filled<f64>(head_vertices, 0.0)
+    let anchor = Vec.filled<f64>(3 * head_vertices, 0.0)
+    let faces: Vec<u32> = []
+    let size: u64 = 25
+    let n = size * size
+    for i in 0..n {
+        let x = i % size
+        let y = i / size
+        mask[i] = 1.0
+        let k = 3 * i
+        anchor[k] = smoothing_f32(0.03 + 0.001 * x.to_f64())
+        anchor[k + 1] = smoothing_f32(1.544 + 0.001 * y.to_f64())
+        anchor[k + 2] = smoothing_f32(0.1)
+        if x != 0 && y != 0 {
+            faces.push((i - size - 1).to_u32())
+            faces.push((i - size).to_u32())
+            faces.push(i.to_u32())
+            faces.push((i - 1 - size).to_u32())
+            faces.push(i.to_u32())
+            faces.push((i - 1).to_u32())
+        }
+    }
+    let fit: [f64] = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0]
+    let filter = smoothing_layer(fit, mask.view_of(), anchor.view_of(), faces.view_of())
+    let center = (n - 1) / 2
+    let index = 3 * (join_vertices + center) + 2
+    let delta = Vec.filled<f64>(3 * (head_vertices + join_vertices), 0.0)
+    delta[index] = 0.1
+    SmoothFixture { filter, anchor, center, index, delta }
+}
+
+priv fn smoothing_close_to(a: f64, b: f64, eps: f64) -> bool {
+    (a - b).abs() <= eps
+}
+
+priv fn check_error_layer(layer: LayerInput, local: LocalInput) -> bool {
+    let failed = false
+    check_smoothing(layer, local) catch {
+        Error { message } => {
+            if message == "Invalid face smoothing layer" {
+                failed = true
+            }
+        }
+    }
+    failed
+}
+
+test "smoothing: damps a bump without accumulating or moving pins or joints" {
+    let fx = smoothing_fixture()
+    let pins = Set.new<u64>()
+    let field = SmoothingField {}
+    fx.delta[0] = 3.0
+    let plain = fx.filter.apply(fx.delta.view_of(), .None, pins, mut field, .None)?
+    assert plain.view_of() == fx.delta.view_of()
+    let full = fx.filter.apply(fx.delta.view_of(), .Some(SmoothingLayer { cheeks: .Some(100.0) }), pins, mut field, .None)?
+    for x in full.view_of() {
+        assert x.is_finite()
+    }
+    assert smoothing_close_to(full[fx.index], 0.0014956227583780846, 1e-12)
+    assert smoothing_close_to(full[fx.index - 3], 0.0014767188599904557, 1e-12)
+    assert smoothing_close_to(full[fx.index - 2], 2.5954577154152504e-9, 1e-12)
+    assert smoothing_close_to(full[fx.index - 1], -2.13635757972952e-9, 1e-12)
+    assert smoothing_close_to(full[fx.index + 1], 0.0006261382581598696, 1e-12)
+    assert smoothing_close_to(full[fx.index + 2], -0.0003133681582767167, 1e-12)
+    assert full[0] == 3.0
+    let field2 = SmoothingField {}
+    let half = fx.filter.apply(fx.delta.view_of(), .Some(SmoothingLayer { cheeks: .Some(50.0) }), pins, mut field2, .None)?
+    assert half[fx.index] > full[fx.index] && half[fx.index] < fx.delta[fx.index]
+    assert smoothing_close_to(half[fx.index], 0.023506387628788164, 1e-12)
+    let field3 = SmoothingField {}
+    let again = fx.filter.apply(fx.delta.view_of(), .Some(SmoothingLayer { cheeks: .Some(100.0) }), pins, mut field3, .None)?
+    assert again.view_of() == full.view_of()
+    let pin_center = Set.new<u64>()
+    pin_center.insert(fx.center)
+    let field4 = SmoothingField {}
+    let pinned = fx.filter.apply(fx.delta.view_of(), .Some(SmoothingLayer { cheeks: .Some(100.0) }), pin_center, mut field4, .None)?
+    assert pinned[fx.index] == 0.1
+    let field5 = SmoothingField {}
+    let no_change = fx.filter.apply(fx.delta.view_of(), .Some(SmoothingLayer { chin: .Some(100.0), forehead: .Some(100.0) }), pins, mut field5, .None)?
+    assert no_change.view_of() == fx.delta.view_of()
+    let field6 = SmoothingField {}
+    let none = fx.filter.apply(fx.delta.view_of(), .Some(SmoothingLayer { cheeks: .Some(0.0) }), pins, mut field6, .None)?
+    assert none.view_of() == fx.delta.view_of()
+    assert fx.delta[fx.index] == 0.1
+}
+
+test "smoothing: previews carry the displayed field and release solves the final surface" {
+    let fx = smoothing_fixture()
+    let pins = Set.new<u64>()
+    let field = SmoothingField {}
+    let layer = SmoothingLayer { cheeks: .Some(100.0) }
+    let start = fx.filter.apply(fx.delta.view_of(), .Some(layer.clone()), pins, mut field, .None)?
+    let moved = fx.delta.clone()
+    moved[fx.index] += 0.04
+    let preview = fx.filter.apply(moved.view_of(), .Some(layer.clone()), pins, mut field, .None)?
+    assert smoothing_close_to(preview[fx.index] - start[fx.index] - 0.04, 0.0, 1e-9)
+    let pin_center = Set.new<u64>()
+    pin_center.insert(fx.center)
+    let pinned = fx.filter.apply(moved.view_of(), .Some(layer.clone()), pin_center, mut field, .None)?
+    assert pinned[fx.index] == moved[fx.index]
+    let fx2 = smoothing_fixture()
+    let field2 = SmoothingField {}
+    let committed = fx2.filter.apply(moved.view_of(), .Some(layer.clone()), pins, mut field2, .None)?
+    let field3 = SmoothingField {}
+    let committed2 = fx2.filter.apply(moved.view_of(), .Some(layer.clone()), pins, mut field3, .None)?
+    assert committed.view_of() == committed2.view_of()
+    let _field4 = SmoothingField {}
+    let fresh = fx.filter.apply_fresh(moved.view_of(), .Some(layer.clone()), pins, .None)?
+    assert fresh.view_of() == committed.view_of()
+    let carried = fx.filter.apply(moved.view_of(), .Some(layer.clone()), pins, mut field, .None)?
+    assert carried.view_of() == preview.view_of()
+}
+
+test "smoothing: mirrored strokes have bounded falloff and do not build up" {
+    let fx = smoothing_fixture()
+    let anchor = fx.anchor.clone()
+    let other: u64 = 700
+    let k = 3 * other
+    anchor[k] = smoothing_f32(-0.042)
+    anchor[k + 1] = smoothing_f32(1.556)
+    anchor[k + 2] = smoothing_f32(0.1)
+    let detail = Vec.filled<u8>(head_vertices, 0)
+    for i in 0..=other {
+        detail[i] = 1
+    }
+    let mirror_map = Vec.filled<u32>(head_vertices, other.to_u32())
+    let head = StrokeHead { detail, mirror: MirrorSource.Legacy(mirror_map) }
+    let options = StrokeOptions { mirror: true, radius: 8.0, strength: 40.0, mode: "Erase" }
+    let stroke = smoothing_stroke(anchor.view_of(), head, .Some(SmoothingLayer { cheeks: .Some(100.0) }), options)
+    let paint = stroke.dab(fx.center)
+    if paint is .Some(p) {
+        assert p.lookup(other) == .Some(-40.0)
+        assert p.lookup(fx.center) == .Some(-40.0)
+        let spread = p.lookup(fx.center + 4) ?? 0.0
+        assert spread < 0.0 && spread > -40.0
+        assert p.lookup(fx.center + 9) is .None
+        assert smoothing_close_to(spread, -20.0, 1e-12)
+    }
+    let again = stroke.dab(fx.center)
+    assert again is .None
+    let paint_map = paint ?? Map.new<u64, f64>()
+    let restore_options = StrokeOptions { mirror: false, radius: 8.0, strength: 40.0, mode: "Paint" }
+    let restore = smoothing_stroke(anchor.view_of(), head, .Some(SmoothingLayer { cheeks: .Some(100.0), paint: .Some(paint_map) }), restore_options)
+    let next = restore.dab(fx.center)
+    if next is .Some(m) {
+        assert m.lookup(fx.center) is .None
+        assert m.lookup(other) == .Some(-40.0)
+        let keys = m.keys_view()
+        assert keys.len() >= 1
+        let textpaint = Map.new<str, f64>()
+        for key in keys {
+            textpaint.insert("${key}", m.lookup(key) ?? 0.0)
+        }
+        assert !check_error_layer(LayerInput.Value(RawSmoothingLayer { paint: .Some(textpaint) }), LocalInput.Undefined)
+    } else {
+        assert false
+    }
+}
+
+test "smoothing: zones exclude eyes, lip border, nose and neck" {
+    let points: [[f64; 3]; 4] = [[0.03, 1.6, 0.11], [0.02, 1.54, 0.1], [0.0, 1.57, 0.12], [0.035, 1.46, 0.0]]
+    for xyz in points {
+        assert smooth_zone(xyz, 0) is .None
+    }
+    let chin = smooth_zone([0.0, 1.505, 0.1], 0)
+    if chin is .Some(c) {
+        assert c.chin > 0.0 && !c.forehead
+    } else {
+        assert false
+    }
+    let forehead = smooth_zone([0.0, 1.66, 0.1], 0)
+    if forehead is .Some(f) {
+        assert f.forehead
+    } else {
+        assert false
+    }
+    let center = smoothing_fixture()
+    let zone = smooth_zone(center.anchor.view_of(), center.center)
+    if zone is .Some(z) {
+        assert z.mask == 1.0 && z.chin == 0.0
+    } else {
+        assert false
+    }
+    assert relax_weight([0.032, 1.608, 0.1], 0) == 0.0
+    assert relax_weight([0.024, 1.535, 0.115], 0) == 0.0
+    assert relax_weight([0.04, 1.47, 0.04], 0) == 0.0
+    assert relax_weight(center.anchor.view_of(), 700) == 0.0
+}
+
+test "smoothing: marker pins respect ids, names and symmetry" {
+    let left = Marker { id: "left", vertex: 1, mirror: "right" }
+    let right = Marker { id: "right", vertex: 2, mirror: "left" }
+    let markers: [Marker] = [left, right]
+    let p1 = smoothing_pins(markers, PinSettings { pins: ["left"] })
+    assert p1.contains(1) && p1.contains(2) && p1.len() == 2
+    let p2 = smoothing_pins(markers, PinSettings { pins: ["1"], symmetry: false })
+    assert p2.contains(1) && !p2.contains(2) && p2.len() == 1
+    let p3 = smoothing_pins(markers, PinSettings {
+        precision_strength: .Some(1.0),
+        precision_points: [(77u64, Vec3.zero()), (78u64, Vec3.new(1.0, 0.0, 0.0))],
+    })
+    assert p3.contains(77) && !p3.contains(78)
+    let p4 = smoothing_pins(markers, PinSettings {
+        precision_strength: .Some(0.0),
+        precision_points: [(77u64, Vec3.zero())],
+    })
+    assert !p4.contains(77)
+}
+
+test "smoothing: validation rejects invalid layers and brush local offsets" {
+    assert !check_error_layer(LayerInput.Undefined, LocalInput.Undefined)
+    assert !check_error_layer(LayerInput.Value(RawSmoothingLayer {
+        chin: .Some(68.0), cheeks: .Some(100.0),
+        paint: .Some(single_paint("0", -25.0)),
+    }), LocalInput.Undefined)
+    assert check_error_layer(LayerInput.Malformed, LocalInput.Undefined)
+    assert check_error_layer(LayerInput.Value(RawSmoothingLayer { unknown_keys: ["nose"] }), LocalInput.Undefined)
+    assert check_error_layer(LayerInput.Value(RawSmoothingLayer { chin: .Some(-1.0) }), LocalInput.Undefined)
+    assert check_error_layer(LayerInput.Value(RawSmoothingLayer { forehead: .Some(101.0) }), LocalInput.Undefined)
+    assert check_error_layer(LayerInput.Value(RawSmoothingLayer { paint_malformed: true }), LocalInput.Undefined)
+    assert check_error_layer(LayerInput.Value(RawSmoothingLayer { paint: .Some(single_paint("1", std.f64.INFINITY)) }), LocalInput.Undefined)
+    assert check_error_layer(LayerInput.Value(RawSmoothingLayer { paint: .Some(single_paint("24049", 10.0)) }), LocalInput.Undefined)
+    assert check_error_layer(LayerInput.Value(RawSmoothingLayer { paint: .Some(single_paint("3.5", 20.0)) }), LocalInput.Undefined)
+    assert check_error_layer(LayerInput.Undefined, LocalInput.Malformed)
+    let bad_key = Map.new<str, Vec<f64>>()
+    bad_key.insert("01", [1.0, 0.0, 0.0])
+    assert check_error_layer(LayerInput.Undefined, LocalInput.Value(bad_key))
+    let bad_len = Map.new<str, Vec<f64>>()
+    bad_len.insert("1", [1.0, 2.0])
+    assert check_error_layer(LayerInput.Undefined, LocalInput.Value(bad_len))
+    let bad_nan = Map.new<str, Vec<f64>>()
+    bad_nan.insert("1", [0.0, std.f64.NAN, 0.0])
+    assert check_error_layer(LayerInput.Undefined, LocalInput.Value(bad_nan))
+    let bad_far = Map.new<str, Vec<f64>>()
+    bad_far.insert("1", [2.0, 2.0, 2.0])
+    assert check_error_layer(LayerInput.Undefined, LocalInput.Value(bad_far))
+    let good = Map.new<str, Vec<f64>>()
+    good.insert("1", [0.1, -0.2, 0.3])
+    assert !check_error_layer(LayerInput.Undefined, LocalInput.Value(good))
+}
+
+priv fn single_paint(key: str, value: f64) -> Map<str, f64> {
+    let m = Map.new<str, f64>()
+    m.insert(key.clone(), value)
+    m
+}
+
+test "smoothing: surface computes normals and areas and skips out of range faces" {
+    let p: [f64] = [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 5.0, 5.0, 5.0]
+    let data = surface(p, [0u32, 1, 2, 0, 1, 99])
+    assert data.n.len() == 12
+    assert data.area.len() == head_vertices
+    assert data.n[0] == 0.0 && data.n[1] == 0.0 && data.n[2] == 1.0
+    assert data.area[0] == 1.0 && data.area[1] == 1.0 && data.area[2] == 1.0
+    assert data.n[9] == 0.0 && data.area[3] == 0.0
+}
+
+test "smoothing: local offsets apply after regional smoothing and validate keys" {
+    let fx = smoothing_fixture()
+    let pins = Set.new<u64>()
+    let field = SmoothingField {}
+    let layer = SmoothingLayer { cheeks: .Some(70.0) }
+    let before = fx.filter.apply(fx.delta.view_of(), .Some(layer.clone()), pins, mut field, .None)?
+    let local = Map.new<str, Vec<f64>>()
+    local.insert("${fx.center}", [0.23, 0.46, -0.69])
+    let field2 = SmoothingField {}
+    let after = fx.filter.apply(fx.delta.view_of(), .Some(layer.clone()), pins, mut field2, .Some(local))?
+    let k = 3 * (join_vertices + fx.center)
+    assert smoothing_close_to(after[k] - before[k], 0.023, 1e-12)
+    assert smoothing_close_to(after[k + 1] - before[k + 1], 0.046, 1e-12)
+    assert smoothing_close_to(after[k + 2] - before[k + 2], -0.069, 1e-12)
+    let pin_center = Set.new<u64>()
+    pin_center.insert(fx.center)
+    let local2 = Map.new<str, Vec<f64>>()
+    local2.insert("${fx.center}", [0.23, 0.46, -0.69])
+    let field3 = SmoothingField {}
+    let pinned = fx.filter.apply(fx.delta.view_of(), .Some(layer.clone()), pin_center, mut field3, .Some(local2))?
+    assert pinned[fx.index] == fx.delta[fx.index]
+    let bad = Map.new<str, Vec<f64>>()
+    bad.insert("${head_vertices}", [0.0, 0.0, 0.0])
+    let field4 = SmoothingField {}
+    let failed = false
+    let _ = fx.filter.apply(fx.delta.view_of(), .Some(layer), pins, mut field4, .Some(bad)) catch {
+        Error { message } => {
+            if message == "Invalid face smoothing layer" {
+                failed = true
+            }
+            Vec.filled<f64>(1, 0.0)
+        }
+    }
+    assert failed
+}

@@ -1,0 +1,698 @@
+// Port of src/hair-studio/strand-reduction.js
+namespace humanoit.hair
+
+@derive(Copy)
+pub enum StrandError {
+    InvalidSubdivisionCount
+    InvalidStrandInterval
+}
+
+@derive(Copy)
+pub struct Finish {
+    pub tip_fullness: f64
+    pub root_fade: f64
+    pub root_feather: f64
+    pub radius: f64
+    pub use_taper: bool = false
+}
+
+pub struct RestCache {
+    pub enabled: bool
+    pub has_pixels: bool
+    pub px: Vec<f64>
+    pub py: Vec<f64>
+    pub pz: Vec<f64>
+    pub width: Vec<f32>
+    pub arc: Vec<f32>
+    pub pigment: Vec<f32>
+    pub phase: Vec<u16>
+    pub starts: Vec<u32>
+}
+
+pub fn RestCache.new(enabled: bool) -> RestCache {
+    RestCache {
+        enabled,
+        has_pixels: false,
+        px: Vec.new(),
+        py: Vec.new(),
+        pz: Vec.new(),
+        width: Vec.new(),
+        arc: Vec.new(),
+        pigment: Vec.new(),
+        phase: Vec.new(),
+        starts: Vec.new()
+    }
+}
+
+pub struct StrandInput {
+    pub path: Vec<f32>
+    pub info: Vec<f32>
+    pub shape: Option<Vec<f32>>
+    pub roots: Vec<f32>
+    pub choices: Vec<u16>
+    pub spans: u64
+    pub finish: Finish
+    pub body: Option<Body>
+    pub rest: RestCache
+}
+
+@derive(Copy)
+pub struct ReduceOptions {
+    pub threshold: f64 = 0.047
+    pub guard: u64 = 0
+    pub bias: f64 = 0.74
+    pub spatial: bool = false
+}
+
+pub struct ReducedPlan {
+    pub words: Vec<u32>
+    pub centers: Vec<f32>
+    pub ranges: Vec<u32>
+}
+
+pub struct PortraitSpans {
+    pub samples: StrandSamples
+    pub weights: Vec<f32>
+    pub portrait: Option<ReducedPlan>
+    pub scale: f64
+}
+
+priv fn sr_clamp01(t: f64) -> f64 {
+    if t < 0.0 { 0.0 } else if t > 1.0 { 1.0 } else { t }
+}
+
+priv fn sr_fract(t: f64) -> f64 {
+    t - t.floor()
+}
+
+priv fn sr_smooth(t: f64) -> f64 {
+    let f = sr_clamp01(t)
+    f * f * (3.0 - 2.0 * f)
+}
+
+priv fn sr_min(a: f64, b: f64) -> f64 {
+    if a < b { a } else if b < a { b } else if a == b { a } else { std.f64.NAN }
+}
+
+priv fn sr_max(a: f64, b: f64) -> f64 {
+    if a > b { a } else if b > a { b } else if a == b { a } else { std.f64.NAN }
+}
+
+priv fn sr_js_round(x: f64) -> f64 {
+    (x + 0.5).floor()
+}
+
+priv fn sr_nonzero(v: f64) -> f64 {
+    if v != 0.0 && !v.is_nan() { v } else { 1.0 }
+}
+
+/// Reconstruct the same Hermite samples and tapers as sampleFiber. Keep
+/// sample order along each fiber so that a merged interval can cross knots
+/// without ever crossing a tip. No draw decision changes a source knot.
+pub fn project_strands(mut input: StrandInput, axes: [f64], delta: Option<[f32]>) -> StrandSamples fails { StrandError } {
+    project_strands_with(mut input, axes, delta, false, { (mut _p: [f64], _py: f64, _margin: f64) -> () => () })?
+}
+
+/// Typed skin boundary: when apply_skin is true the callback receives the
+/// sample point (in place), its height before the portrait offset, and the
+/// fitted skin margin. It applies surface and skin projection in that order.
+pub fn project_strands_with(mut input: StrandInput, axes: [f64], delta: Option<[f32]>, apply_skin: bool, skin: (mut [f64], f64, f64) -> ()) -> StrandSamples fails { StrandError } {
+    let path = input.path.view_of()
+    let info = input.info.view_of()
+    let roots = input.roots.view_of()
+    let choices = input.choices.view_of()
+    let count = choices.len() / knots
+    let total = input.spans + count
+    let scale = pixels_per_metre
+    let ux = axes[0]
+    let uy = axes[1]
+    let uz = axes[2]
+    let vx = axes[3]
+    let vy = axes[4]
+    let vz = axes[5]
+    let wx = axes[6]
+    let wy = axes[7]
+    let wz = axes[8]
+    let use_cache = delta.is_none() && input.rest.enabled
+    if use_cache && input.rest.has_pixels {
+        let x = Vec.filled<f32>(total, 0.0)
+        let y = Vec.filled<f32>(total, 0.0)
+        let z = Vec.filled<f32>(total, 0.0)
+        let extent: f64 = 0.0
+        for i in 0..total {
+            let px = input.rest.px[i]
+            let py = input.rest.py[i]
+            let pz = input.rest.pz[i]
+            x[i] = ((ux * px + uy * py + uz * pz) * scale).to_f32()
+            y[i] = ((vx * px + vy * py + vz * pz) * scale).to_f32()
+            z[i] = ((wx * px + wy * py + wz * pz) * scale).to_f32()
+            let ax = x[i].to_f64().abs()
+            let ay = y[i].to_f64().abs()
+            if ax > extent { extent = ax }
+            if ay > extent { extent = ay }
+        }
+        return StrandSamples {
+            x,
+            y,
+            z,
+            width: input.rest.width.clone(),
+            arc: input.rest.arc.clone(),
+            pigment: input.rest.pigment.clone(),
+            phase: input.rest.phase.clone(),
+            starts: input.rest.starts.clone(),
+            extent,
+            axes: axes.to_vec()
+        }
+    }
+    let rest_enabled = use_cache
+    let rest_px = Vec.filled<f64>(total, 0.0)
+    let rest_py = Vec.filled<f64>(total, 0.0)
+    let rest_pz = Vec.filled<f64>(total, 0.0)
+    let x = Vec.filled<f32>(total, 0.0)
+    let y = Vec.filled<f32>(total, 0.0)
+    let z = Vec.filled<f32>(total, 0.0)
+    let width = Vec.filled<f32>(total, 0.0)
+    let arc = Vec.filled<f32>(total, 0.0)
+    let pigment = Vec.filled<f32>(total, 0.0)
+    let phase = Vec.filled<u16>(total, 0)
+    let starts = Vec.filled<u32>(count + 1, 0)
+    let index: u64 = 0
+    let extent: f64 = 0.0
+    let finish = input.finish
+    let tip_fullness = finish.tip_fullness
+    let root_fade = finish.root_fade
+    let root_feather = finish.root_feather
+    let radius_scale = finish.radius
+    let use_taper = finish.use_taper
+    let roots_half = roots.len() / 2
+    for i in 0..count {
+        let guide_f = info[i * 4].to_f64()
+        let shade = info[i * 4 + 1].to_f64()
+        let signed_len = info[i * 4 + 3].to_f64()
+        let len = signed_len.abs()
+        let group = sr_fract(guide_f * 0.381966 + 0.43)
+        let seed = sr_fract(shade * 57.31)
+        let soft = 0.12 + 0.325 * group.sqrt() + 0.07 * (seed - 0.5)
+        let full = 0.055 + 0.34 * group * group + 0.068 * (seed - 0.5)
+        let taper = sr_max(1e-7, len * (soft + (full - soft) * tip_fullness))
+        let fade = sr_max(1e-7, sr_min(0.021, 0.082 * len))
+        let entry = sr_min(0.22 * len, root_fade * (0.83 + 0.34 * sr_fract(shade * 13.17)))
+        let taper_factor = if signed_len < 0.0 { if use_taper { 1.52 } else { 0.15 } } else { 1.0 }
+        let strength = taper_factor * (0.74 + 0.52 * sr_fract(17.59 * shade))
+        let guide_i = guide_f.to_i64().to_u64()
+        let diameter = roots[roots_half + guide_i].to_f64() * 2.0 * radius_scale * scale
+        let root = roots[guide_i].to_f64()
+        let feather = sr_max(0.001, root_feather)
+        starts[i] = index.to_u32()
+        for j in 0..knots - 1 {
+            let p = i * knots + j
+            let a = p * 4
+            let b = a + 4
+            let prev = if j != 0 { a - 4 } else { a }
+            let next = if j == knots - 2 { b } else { b + 4 }
+            let dx = path[b].to_f64() - path[a].to_f64()
+            let dy = path[b + 1].to_f64() - path[a + 1].to_f64()
+            let dz = path[b + 2].to_f64() - path[a + 2].to_f64()
+            let ab = path[b + 3].to_f64() - path[a + 3].to_f64()
+            let lx = path[b].to_f64() - path[prev].to_f64()
+            let ly = path[b + 1].to_f64() - path[prev + 1].to_f64()
+            let lz = path[b + 2].to_f64() - path[prev + 2].to_f64()
+            let rx = path[next].to_f64() - path[a].to_f64()
+            let ry = path[next + 1].to_f64() - path[a + 1].to_f64()
+            let rz = path[next + 2].to_f64() - path[a + 2].to_f64()
+            let left = ab / sr_nonzero((lx * lx + ly * ly + lz * lz).sqrt())
+            let right = ab / sr_nonzero((rx * rx + ry * ry + rz * rz).sqrt())
+            let ax = lx * left - dx
+            let ay = ly * left - dy
+            let az = lz * left - dz
+            let bx = dx - rx * right - ax
+            let by = dy - ry * right - ay
+            let bz = dz - rz * right - az
+            let mask: u32 = choices[p].to_u32() | (if j == knots - 2 { 1u32 << 12 } else { 0 })
+            while mask != 0 {
+                let k_bit = mask.trailing_zeros().to_u64()
+                let t = k_bit.to_f64() / fractions.to_f64()
+                let f = t * (1.0 - t)
+                mask &= mask - 1
+                let px = path[a].to_f64() + t * dx + f * (ax + t * bx)
+                let py = path[a + 1].to_f64() + t * dy + f * (ay + t * by)
+                let pz = path[a + 2].to_f64() + t * dz + f * (az + t * bz)
+                if delta is .Some(d) {
+                    let time: f64 = if input.shape is .Some(shape) {
+                        shape[p * 2].to_f64() + t * (shape[p * 2 + 2].to_f64() - shape[p * 2].to_f64())
+                    } else {
+                        j.to_f64() + t
+                    }
+                    let trunc_time = time.to_i64()
+                    let q_raw = if trunc_time < 0 { 0 } else { trunc_time.to_u64() }
+                    let q = if q_raw < knots - 2 { q_raw } else { knots - 2 }
+                    let s = time - q.to_f64()
+                    let id = (guide_i * knots + q) * 4
+                    px += d[id].to_f64() + s * (d[id + 4].to_f64() - d[id].to_f64())
+                    py += d[id + 1].to_f64() + s * (d[id + 5].to_f64() - d[id + 1].to_f64())
+                    pz += d[id + 2].to_f64() + s * (d[id + 6].to_f64() - d[id + 2].to_f64())
+                }
+                let distance = path[a + 3].to_f64() + t * ab
+                let remaining = len - distance
+                let profile: f64 = if input.shape is .Some(shape) {
+                    shape[p * 2 + 1].to_f64() + t * (shape[p * 2 + 3].to_f64() - shape[p * 2 + 1].to_f64())
+                } else {
+                    1.0
+                }
+                let radius = strength * profile * (0.05 + 0.95 * sr_smooth(remaining / taper))
+                let jt = j.to_f64() + t
+                if apply_skin && jt > 0.0 {
+                    let margin_base = 0.00055 + 0.00225 * sr_smooth(jt / 4.0)
+                    let margin = if use_taper {
+                        margin_base * sr_min(1.0, radius)
+                    } else {
+                        margin_base
+                    }
+                    let point = [px, py, pz]
+                    skin(mut point, py, margin)
+                    px = point[0]
+                    py = point[1]
+                    pz = point[2]
+                }
+                py -= 1.51
+                pz -= 0.01
+                if rest_enabled {
+                    rest_px[index] = px
+                    rest_py[index] = py
+                    rest_pz[index] = pz
+                }
+                x[index] = ((ux * px + uy * py + uz * pz) * scale).to_f32()
+                y[index] = ((vx * px + vy * py + vz * pz) * scale).to_f32()
+                z[index] = ((wx * px + wy * py + wz * pz) * scale).to_f32()
+                let ax_abs = x[index].to_f64().abs()
+                let ay_abs = y[index].to_f64().abs()
+                if ax_abs > extent { extent = ax_abs }
+                if ay_abs > extent { extent = ay_abs }
+                let base_alpha = sr_smooth(remaining / fade)
+                let root_alpha = if entry > 0.0 { 0.03 + 0.97 * sr_smooth(distance / entry) } else { 1.0 }
+                let alpha = base_alpha * root_alpha
+                width[index] = (diameter * radius * alpha).to_f32()
+                phase[index] = (j * fractions + k_bit).to_u16()
+                arc[index] = (distance * scale).to_f32()
+                pigment[index] = sr_smooth(0.5 + (distance - root) / feather).to_f32()
+                index += 1
+            }
+        }
+    }
+    if index != total {
+        fail .InvalidSubdivisionCount
+    }
+    starts[count] = index.to_u32()
+    if rest_enabled {
+        input.rest.px = rest_px
+        input.rest.py = rest_py
+        input.rest.pz = rest_pz
+        input.rest.width = width.clone()
+        input.rest.arc = arc.clone()
+        input.rest.pigment = pigment.clone()
+        input.rest.phase = phase.clone()
+        input.rest.starts = starts.clone()
+        input.rest.has_pixels = true
+    }
+    StrandSamples { x, y, z, width, arc, pigment, phase, starts, extent, axes: axes.to_vec() }
+}
+
+/// Fit a signed lateral curve with zero displacement at both ends. Two
+/// regularized least-squares coefficients preserve arches and S bends.
+pub fn fit_bend(x: [f32], y: [f32], lo: u64, hi: u64) -> u32 {
+    if hi == lo + 1 {
+        return 0
+    }
+    let dx = x[hi].to_f64() - x[lo].to_f64()
+    let dy = y[hi].to_f64() - y[lo].to_f64()
+    let length = (dx * dx + dy * dy).sqrt()
+    if length < 1.5 {
+        return 0
+    }
+    let nx = dy / length
+    let ny = -dx / length
+    let aa: f64 = 0.012
+    let ab: f64 = 0.0
+    let bb: f64 = 0.12
+    let ar: f64 = 0.0
+    let br: f64 = 0.0
+    for j in lo + 1..hi {
+        let u = x[j].to_f64() - x[lo].to_f64()
+        let v = y[j].to_f64() - y[lo].to_f64()
+        let t = (u * dx + v * dy) / (length * length)
+        if t <= 0.0 || t >= 1.0 {
+            continue
+        }
+        let a = 4.0 * t * (1.0 - t)
+        let b = (2.0 * t - 1.0) * a
+        let r = u * nx + v * ny
+        aa += a * a
+        ab += a * b
+        bb += b * b
+        ar += a * r
+        br += b * r
+    }
+    let det = aa * bb - ab * ab
+    let m = (bb * ar - ab * br) / det
+    let n = (aa * br - ab * ar) / det
+    let denom = sr_nonzero(m.abs() + 0.385 * n.abs())
+    let gain = sr_min(1.0, sr_min(3.5, length * 0.23) / denom)
+    let pack_m = sr_pack_bend(m, gain)
+    let pack_n = sr_pack_bend(n, gain)
+    pack_m | (pack_n << 16)
+}
+
+priv fn sr_pack_bend(v: f64, gain: f64) -> u32 {
+    let clamped = sr_max(-1.0, sr_min(1.0, v * gain / 8.0))
+    let rounded = sr_js_round(clamped * 32767.0).to_i64()
+    (rounded & 65535).to_u32()
+}
+
+/// While the head turns, reproject a 3D arch instead of dragging the last
+/// screen-space correction around the head. A single vector fits in a word.
+pub fn fit_arch(x: [f32], y: [f32], z: [f32], lo: u64, hi: u64) -> u32 {
+    if hi == lo + 1 {
+        return 0
+    }
+    let dx = x[hi].to_f64() - x[lo].to_f64()
+    let dy = y[hi].to_f64() - y[lo].to_f64()
+    let dz = z[hi].to_f64() - z[lo].to_f64()
+    let square = dx * dx + dy * dy + dz * dz
+    if square < 2.25 {
+        return 0
+    }
+    let a: f64 = 0.0
+    let b: f64 = 0.0
+    let c: f64 = 0.0
+    let denom: f64 = 0.012
+    for j in lo + 1..hi {
+        let u = x[j].to_f64() - x[lo].to_f64()
+        let v = y[j].to_f64() - y[lo].to_f64()
+        let w = z[j].to_f64() - z[lo].to_f64()
+        let t = (u * dx + v * dy + w * dz) / square
+        if t <= 0.0 || t >= 1.0 {
+            continue
+        }
+        let k = 4.0 * t * (1.0 - t)
+        a += k * (u - dx * t)
+        b += k * (v - dy * t)
+        c += k * (w - dz * t)
+        denom += k * k
+    }
+    let root = (a * a + b * b + c * c).sqrt()
+    let root_denom = if root != 0.0 && !root.is_nan() { root } else { 1.0 }
+    let tol = sr_min(3.5, square.sqrt() * 0.23) / root_denom
+    let inv_denom = 1.0 / denom
+    let factor = 511.0 / 4.0 * sr_min(inv_denom, tol)
+    let au = sr_js_round(a * factor).to_i64().to_u32()
+    let bu = sr_js_round(b * factor).to_i64().to_u32()
+    let cu = sr_js_round(c * factor).to_i64().to_u32()
+    (au << 20) | ((bu & 1023) << 10) | (cu & 1023)
+}
+
+/// Allocate the next subdivision where losing it would be most visible.
+/// Stop at a parent's score so the selected cuts always form a valid tree.
+pub fn reduce_strands(samples: StrandSamples, weights: [f32], budget: u64, opts: ReduceOptions) -> Option<ReducedPlan> fails { StrandError } {
+    let x = samples.x
+    let y = samples.y
+    let z = samples.z
+    let width = samples.width
+    let arc = samples.arc
+    let pigment = samples.pigment
+    let phase = samples.phase
+    let starts = samples.starts
+    let axes = samples.axes
+    let threshold = opts.threshold
+    let guard = opts.guard
+    let bias = opts.bias
+    let spatial = opts.spatial
+    let costs = Vec.filled<f32>(x.len(), 0.0)
+    let runs = Vec.new<u32>()
+    let required: u64 = 0
+    let ranges = Vec.filled<u32>(groups + 1, 0)
+    for bucket in 0..groups {
+        ranges[bucket] = runs.len().to_u32()
+        let i = first_fiber(bucket)
+        while i + 1 < starts.len() {
+            let start = starts[i].to_u64()
+            let end = starts[i + 1].to_u64() - 1
+            let a_exists = false
+            let a: u64 = 0
+            let b: u64 = 0
+            let j = start
+            while j < end {
+                if weights[j].to_f64() >= threshold {
+                    let left = if j >= guard {
+                        let candidate = j - guard
+                        if candidate > start { candidate } else { start }
+                    } else {
+                        start
+                    }
+                    if a_exists && b + 1 < left {
+                        runs.push(i.to_u32())
+                        runs.push(a.to_u32())
+                        runs.push(b.to_u32())
+                        a_exists = false
+                    }
+                    if !a_exists {
+                        a = left
+                        a_exists = true
+                    }
+                    let upper = j + 1 + guard
+                    b = if upper < end { upper } else { end }
+                }
+                j += 1
+            }
+            if a_exists {
+                runs.push(i.to_u32())
+                runs.push(a.to_u32())
+                runs.push(b.to_u32())
+            }
+            i += groups
+        }
+    }
+    ranges[groups] = runs.len().to_u32()
+    let stack = Vec.new<(u64, u64, f64)>()
+    for idx in 0..runs.len() / 3 {
+        let t = idx * 3
+        stack.push((runs[t + 1].to_u64(), runs[t + 2].to_u64(), std.f64.INFINITY))
+        while stack.len() > 0 {
+            let (lo, hi, parent) = stack.pop() ?? (0, 0, 0.0)
+            if hi <= lo + 1 {
+                continue
+            }
+            let dx = x[hi].to_f64() - x[lo].to_f64()
+            let dy = y[hi].to_f64() - y[lo].to_f64()
+            let dz = z[hi].to_f64() - z[lo].to_f64()
+            let length = arc[hi].to_f64() - arc[lo].to_f64()
+            let da = pigment[hi].to_f64() - pigment[lo].to_f64()
+            let dw = width[hi].to_f64() - width[lo].to_f64()
+            let spatial_sq: f64 = 0.0
+            if spatial { spatial_sq = dz * dz }
+            let inverse = 1.0 / (dx * dx + dy * dy + spatial_sq + 0.00001)
+            let denom = 1.0 / sr_nonzero(length)
+            let best: f64 = -1.0
+            let at = lo + 1
+            for j in lo + 1..hi {
+                let px = x[j].to_f64() - x[lo].to_f64()
+                let py = y[j].to_f64() - y[lo].to_f64()
+                let pz_term: f64 = 0.0
+                if spatial { pz_term = (z[j].to_f64() - z[lo].to_f64()) * dz }
+                let t = sr_clamp01((px * dx + py * dy + pz_term) * inverse)
+                let u = px - dx * t
+                let v = py - dy * t
+                let w = z[j].to_f64() - z[lo].to_f64() - dz * t
+                let wscale = if spatial { 1.0 } else { 0.003 }
+                let distance = (u * u + v * v + wscale * w * w).sqrt()
+                let feature = 1.45 * (pigment[j].to_f64() - pigment[lo].to_f64() - da * t).abs() +
+                    2.2 * (width[j].to_f64() - width[lo].to_f64() - dw * t).abs()
+                let f = (arc[j].to_f64() - arc[lo].to_f64()) * denom
+                let spacing = 0.84 * (0.00012 * length * length + 0.007 * length) * 4.0 * f * (1.0 - f)
+                let lift = 1.0 + 0.37 * sr_clamp01((y[j].to_f64() - 156.0) / 140.0)
+                let weight_here = sr_max(weights[j - 1].to_f64(), weights[j].to_f64())
+                let cost = (distance + feature + spacing) * std.f64.pow(0.001 + weight_here, bias) * lift
+                if cost > best {
+                    best = cost
+                    at = j
+                }
+            }
+            if phase[hi].to_i64() - phase[lo].to_i64() > 63 {
+                best = 1e9
+                required += 1
+            }
+            let capped = sr_min(parent * 0.99999, best)
+            let stored = capped.to_f32()
+            costs[at] = stored
+            let next_parent = stored.to_f64()
+            stack.push((lo, at, next_parent))
+            stack.push((at, hi, next_parent))
+        }
+    }
+    let run_count = if runs.len() == 0 { 0i64 } else { (runs.len() / 3).to_i64() }
+    let quota = budget.to_i64() - run_count
+    if run_count == 0 || quota < required.to_i64() {
+        return .None
+    }
+    let sorted = Vec.filled<f32>(costs.len(), 0.0)
+    let count: u64 = 0
+    for i in 0..costs.len() {
+        if costs[i].to_f64() > 0.0 {
+            sorted[count] = costs[i]
+            count += 1
+        }
+    }
+    let cut: f64 = if quota > 0 {
+        if count > 0 {
+            let k_raw = count.to_i64() - quota
+            let k: u64 = if k_raw < 0 { 0 } else { k_raw.to_u64() }
+            sr_select(mut sorted, count, k).to_f64()
+        } else {
+            0.0
+        }
+    } else {
+        std.f64.INFINITY
+    }
+    let ties: i64 = quota
+    for i in 0..count {
+        if sorted[i].to_f64() > cut {
+            ties -= 1
+        }
+    }
+    let words = Vec.filled<u32>(budget * 2, 0)
+    let centers = Vec.filled<f32>(budget * 3, 0.0)
+    let size: u64 = 0
+    let t: u64 = 0
+    for bucket in 0..groups {
+        ranges[bucket] = size.to_u32()
+        let bound = ranges[bucket + 1].to_u64()
+        while t < bound {
+            let i_t = runs[t].to_u64()
+            let a = runs[t + 1].to_u64()
+            let b = runs[t + 2].to_u64()
+            let left = a
+            let j = a + 1
+            while j <= b {
+                let skip = false
+                if j != b {
+                    let cj = costs[j].to_f64()
+                    if cj < cut {
+                        skip = true
+                    } else if cj == cut {
+                        let before = ties
+                        ties -= 1
+                        if before <= 0 {
+                            skip = true
+                        }
+                    }
+                }
+                if !skip {
+                    let q = phase[left].to_u64()
+                    let knot = i_t * knots + q / fractions
+                    let steps_raw = phase[j].to_i64() - q.to_i64()
+                    if steps_raw > 63 || steps_raw <= 0 || size >= budget {
+                        fail .InvalidStrandInterval
+                    }
+                    let steps = steps_raw.to_u64()
+                    let first_word: u32 = (if spatial { spatial_bend } else { 0 }) |
+                        (knot.to_u32() << 10) |
+                        ((q % fractions).to_u32() << 6) |
+                        steps.to_u32()
+                    words[size * 2] = first_word
+                    words[size * 2 + 1] = if spatial {
+                        fit_arch(x, y, z, left, j)
+                    } else {
+                        fit_bend(x, y, left, j)
+                    }
+                    let u = (x[left].to_f64() + x[j].to_f64()) / (2.0 * pixels_per_metre)
+                    let v = (y[left].to_f64() + y[j].to_f64()) / (2.0 * pixels_per_metre)
+                    let w = (z[left].to_f64() + z[j].to_f64()) / (2.0 * pixels_per_metre)
+                    centers[3 * size] = (axes[0] * u + axes[3] * v + axes[6] * w).to_f32()
+                    centers[3 * size + 1] = (axes[1] * u + axes[4] * v + axes[7] * w - 0.1).to_f32()
+                    centers[3 * size + 2] = (axes[2] * u + axes[5] * v + axes[8] * w).to_f32()
+                    size += 1
+                    left = j
+                }
+                j += 1
+            }
+            t += 3
+        }
+    }
+    ranges[groups] = size.to_u32()
+    if size == 0 {
+        return .None
+    }
+    let words_out = words.slice(0, size * 2)
+    let centers_out = centers.slice(0, size * 3)
+    .Some(ReducedPlan { words: words_out, centers: centers_out, ranges })
+}
+
+priv fn sr_select(mut a: [f32], length: u64, k: u64) -> f32 {
+    let lo: i64 = 0
+    let hi: i64 = length.to_i64() - 1
+    let result: f32 = 0.0
+    while lo < hi {
+        let xv = a[lo.to_u64()].to_f64()
+        let yv = a[((lo + hi) >> 1).to_u64()].to_f64()
+        let zv = a[hi.to_u64()].to_f64()
+        let pivot = if xv < yv {
+            if yv < zv { yv } else if xv < zv { zv } else { xv }
+        } else {
+            if xv < zv { xv } else if yv < zv { zv } else { yv }
+        }
+        let lt = lo
+        let gt = hi
+        let i = lo
+        while i <= gt {
+            let v = a[i.to_u64()].to_f64()
+            if v < pivot {
+                let old = a[lt.to_u64()]
+                a[i.to_u64()] = old
+                a[lt.to_u64()] = v.to_f32()
+                lt += 1
+                i += 1
+            } else if v > pivot {
+                let old = a[gt.to_u64()]
+                a[i.to_u64()] = old
+                a[gt.to_u64()] = v.to_f32()
+                gt -= 1
+            } else {
+                i += 1
+            }
+        }
+        if k.to_i64() < lt {
+            hi = lt - 1
+        } else if k.to_i64() > gt {
+            lo = gt + 1
+        } else {
+            result = pivot.to_f32()
+            return result
+        }
+    }
+    a[lo.to_u64()]
+}
+
+pub fn portrait_spans(mut input: StrandInput, direction: [f64], scale: f64) -> PortraitSpans fails { StrandError } {
+    let axes = view_axes(direction)
+    let samples = project_strands(mut input, axes, .None)?
+    let weights = visibility_with_grid(samples, input.body, axes, 1.3 / scale.sqrt())
+    let portrait = reduce_strands(samples, weights, span_budget(scale, false), ReduceOptions {})?
+    PortraitSpans { samples, weights, portrait, scale }
+}
+
+/// Preserve newly exposed ends and the opposite side of a moving lock.
+/// Only the visibility changes here. Positions always follow the live rig.
+pub fn include_view(mut input: StrandInput, mut weights: [f32], axes: [f64], delta: Option<[f32]>, scale: f64) -> () fails { StrandError } {
+    let projected = project_strands(mut input, axes, delta)?
+    let extra = visibility_with_grid(projected, input.body, axes, 2.5 / scale.sqrt())
+    for j in 0..weights.len() {
+        let value = 0.72 * extra[j].to_f64()
+        let current = weights[j].to_f64()
+        if value > current {
+            weights[j] = value.to_f32()
+        }
+    }
+}
+
+pub fn moving_spans(view: PortraitSpans) -> Option<ReducedPlan> fails { StrandError } {
+    reduce_strands(view.samples, view.weights, span_budget(view.scale, true), ReduceOptions { threshold: 0.063, bias: 0.83 })?
+}

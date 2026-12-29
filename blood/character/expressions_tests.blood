@@ -1,0 +1,185 @@
+// Port of src/character/expressions.js tests
+namespace humanoit.character
+
+priv fn expr_test_row(id: f64, amount: f64) -> Vec<f64> {
+    let row = Vec.with_capacity<f64>(2)
+    row.push(id)
+    row.push(amount)
+    row
+}
+
+priv fn expr_test_rows_single(id: f64, amount: f64) -> Vec<Vec<f64>> {
+    let rows = Vec.with_capacity<Vec<f64>>(1)
+    rows.push(expr_test_row(id, amount))
+    rows
+}
+
+priv fn expr_test_actions_single(id: f64, amount: f64) -> Vec<ExpressionAction> {
+    let names = expression_names()
+    let actions = Vec.with_capacity<ExpressionAction>(names.len())
+    for name in move names {
+        actions.push(ExpressionAction { name: name, rows: expr_test_rows_single(id, amount) })
+    }
+    actions
+}
+
+priv fn expr_test_replace(actions: Vec<ExpressionAction>, name: str,
+                          rows: Vec<Vec<f64>>) -> Vec<ExpressionAction> {
+    let out = Vec.with_capacity<ExpressionAction>(actions.len())
+    for action in actions.view_of() {
+        if action.name == name {
+            out.push(ExpressionAction { name: name.clone(), rows: rows.clone() })
+        } else {
+            out.push(action.clone())
+        }
+    }
+    out
+}
+
+priv fn expr_test_error(controls: [str], actions: [ExpressionAction]) -> str {
+    match try bind_expressions(controls, actions) {
+        .Ok(_) => "ok",
+        .Err(err) => err.message,
+    }
+}
+
+test "expressions: fixed 51-channel order and channel calibration" {
+    let names = expression_names()
+    assert names.len() == 51
+    assert names[0] == "eyeBlinkLeft"
+    assert names[7] == "eyeBlinkRight"
+    assert names[17] == "jawOpen"
+    assert names[50] == "tongueOut"
+    let unique = Set.new<str>()
+    for name in names.view_of() {
+        assert unique.insert(name.clone())
+    }
+    assert unique.len() == 51
+    let actions = expr_test_actions_single(0.0, 12500.0)
+    match try bind_expressions(["synthetic"], actions) {
+        .Ok(result) => {
+            assert result.len() == 51
+            assert result[0].name == names[0]
+            assert result[7].name == names[7]
+            assert result[17].name == names[17]
+            assert result[50].name == names[50]
+            for i in 0..result.len() {
+                assert result[i].name == names[i]
+                assert result[i].channels.len() == 1
+                assert result[i].channels[0].name == "synthetic"
+                assert result[i].channels[0].amount == 0.125
+                assert result[i].channels[0].amount.is_finite()
+                assert result[i].channels[0].amount > 0.0
+                assert result[i].channels[0].amount <= 1.0
+            }
+        }
+        .Err(_) => assert false,
+    }
+}
+
+test "expressions: channel rows preserve insertion order and bounds" {
+    let actions = expr_test_actions_single(0.0, 12500.0)
+    let rows = Vec.with_capacity<Vec<f64>>(3)
+    rows.push(expr_test_row(2.0, 100000.0))
+    rows.push(expr_test_row(0.0, 1.0))
+    rows.push(expr_test_row(1.0, 50000.0))
+    let actions2 = expr_test_replace(actions, "eyeBlinkLeft", rows)
+    match try bind_expressions(["a", "b", "c"], actions2) {
+        .Ok(result) => {
+            let ch = result[0].channels
+            assert ch.len() == 3
+            assert ch[0].name == "c" && ch[0].amount == 1.0
+            assert ch[1].name == "a" && ch[1].amount == 1.0 / 100000.0
+            assert ch[2].name == "b" && ch[2].amount == 0.5
+        }
+        .Err(_) => assert false,
+    }
+}
+
+test "expressions: action key order does not change the fixed output order" {
+    let names = expression_names()
+    let actions = Vec.with_capacity<ExpressionAction>(names.len())
+    let idx = names.len()
+    while idx > 0 {
+        idx -= 1
+        actions.push(ExpressionAction {
+            name: names[idx].clone(), rows: expr_test_rows_single(0.0, 12500.0)
+        })
+    }
+    match try bind_expressions(["synthetic"], actions) {
+        .Ok(result) => {
+            assert result.len() == 51
+            assert result[0].name == "eyeBlinkLeft"
+            assert result[17].name == "jawOpen"
+            assert result[50].name == "tongueOut"
+        }
+        .Err(_) => assert false,
+    }
+}
+
+test "expressions: calibration completeness and missing or empty actions" {
+    assert expr_test_error(["synthetic"], []) == "Incomplete expression calibration."
+    let fifty = expr_test_actions_single(0.0, 12500.0)
+    let _removed = fifty.pop() ?? ExpressionAction { name: "", rows: Vec.new<Vec<f64>>() }
+    assert expr_test_error(["synthetic"], fifty) == "Incomplete expression calibration."
+    let fifty_two = expr_test_actions_single(0.0, 12500.0)
+    fifty_two.push(ExpressionAction { name: "extra", rows: expr_test_rows_single(0.0, 1.0) })
+    assert expr_test_error(["synthetic"], fifty_two) == "Incomplete expression calibration."
+
+    let renamed = expr_test_actions_single(0.0, 12500.0)
+    let renamed = expr_test_replace(renamed, "jawOpen", expr_test_rows_single(0.0, 12500.0))
+    // Replace the action name while keeping 51 own keys.
+    let bad_keys = Vec.with_capacity<ExpressionAction>(renamed.len())
+    for action in renamed.view_of() {
+        if action.name == "jawOpen" {
+            bad_keys.push(ExpressionAction { name: "notJawOpen", rows: action.rows.clone() })
+        } else {
+            bad_keys.push(action.clone())
+        }
+    }
+    assert expr_test_error(["synthetic"], bad_keys) == "Invalid expression jawOpen"
+
+    let empty_rows = expr_test_actions_single(0.0, 12500.0)
+    let empty_rows = expr_test_replace(empty_rows, "eyeBlinkLeft", Vec.new<Vec<f64>>())
+    assert expr_test_error(["synthetic"], empty_rows) == "Invalid expression eyeBlinkLeft"
+}
+
+test "expressions: invalid ids, amounts, duplicates and row lengths" {
+    let base = expr_test_actions_single(0.0, 12500.0)
+    let out_of_range = expr_test_replace(base, "jawOpen", expr_test_rows_single(1.0, 5.0))
+    assert expr_test_error(["synthetic"], out_of_range) == "Invalid expression input."
+    let too_many_rows = expr_test_replace(base, "jawOpen",
+        [expr_test_row(0.0, 1.0), expr_test_row(0.0, 2.0)])
+    assert expr_test_error(["synthetic"], too_many_rows) == "Invalid expression jawOpen"
+    let duplicate = expr_test_replace(base, "jawOpen",
+        [expr_test_row(0.0, 1.0), expr_test_row(0.0, 2.0)])
+    assert expr_test_error(["a", "b"], duplicate) == "Invalid expression input."
+    let duplicate_names = expr_test_replace(base, "jawOpen",
+        [expr_test_row(0.0, 1.0), expr_test_row(1.0, 2.0)])
+    assert expr_test_error(["dup", "dup"], duplicate_names) == "Invalid expression input."
+
+    let long_row = Vec.with_capacity<f64>(3)
+    long_row.push(0.0)
+    long_row.push(1.0)
+    long_row.push(2.0)
+    let extra_rows = Vec.new<Vec<f64>>()
+    extra_rows.push(long_row)
+    assert expr_test_error(["a", "b"], expr_test_replace(base, "jawOpen", extra_rows)) == "Invalid expression input."
+    let short_row = Vec.with_capacity<f64>(1)
+    short_row.push(0.0)
+    let short_rows = Vec.new<Vec<f64>>()
+    short_rows.push(short_row)
+    assert expr_test_error(["a", "b"], expr_test_replace(base, "jawOpen", short_rows)) == "Invalid expression input."
+
+    let nan = 0.0 / 0.0
+    let bad_ids: [f64] = [-1.0, 0.5, 2.0, nan, 1.0 / 0.0]
+    for id in bad_ids {
+        let bad = expr_test_replace(base, "jawOpen", expr_test_rows_single(id, 1.0))
+        assert expr_test_error(["a", "b"], bad) == "Invalid expression input."
+    }
+    let bad_amounts: [f64] = [0.0, 100001.0, 1.5, -1.0, nan, 1.0 / 0.0]
+    for amount in bad_amounts {
+        let bad = expr_test_replace(base, "jawOpen", expr_test_rows_single(0.0, amount))
+        assert expr_test_error(["a", "b"], bad) == "Invalid expression input."
+    }
+}

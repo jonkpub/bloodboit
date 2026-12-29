@@ -1,0 +1,212 @@
+// Port of src/head/fairing.js
+namespace humanoit.head
+
+pub struct HeadMesh {
+    pub n: u64
+    pub faces: Vec<u32>
+    pub offsets: Vec<u32>
+    pub neighbors: Vec<u32>
+    pub edges: Vec<u32>
+}
+
+@derive(Copy)
+pub struct FairRow {
+    pub id: u64
+    pub mask: f64
+    pub delta: Vec3
+}
+
+/// For each interior edge i-j, k and l are its opposite corners. The two
+/// triangles form a hinge. Include the hinges along the brush boundary so
+/// the surface also meets the surrounding, stationary skin smoothly.
+pub fn hinges(offsets: [u32], neighbors: [u32]) -> Vec<u32> {
+    let edges: Vec<u32> = []
+    let count = offsets.len()
+    let i: u64 = 0
+    while i + 1 < count {
+        let start = offsets[i].to_u64()
+        let end = offsets[i + 1].to_u64()
+        let a = start
+        while a < end {
+            let j = neighbors[a].to_u64()
+            if j > i {
+                let b = start
+                while b < end {
+                    if b + 1 < neighbors.len() && neighbors[b + 1].to_u64() == j {
+                        edges.push(i.to_u32())
+                        edges.push(j.to_u32())
+                        edges.push(neighbors[a + 1])
+                        edges.push(neighbors[b])
+                        break
+                    }
+                    b += 2
+                }
+            }
+            a += 2
+        }
+        i += 1
+    }
+    edges
+}
+
+priv fn fair_solve(
+    mass: [f64],
+    diagonal: [f64],
+    mut r: Vec<f64>,
+    ids: [u64],
+    w: [f64],
+) -> Vec<f64> {
+    let n = r.len()
+    let x = Vec.filled<f64>(n, 0.0)
+    let d = Vec.filled<f64>(n, 0.0)
+    let q = Vec.filled<f64>(n, 0.0)
+    let energy: f64 = 0.0
+    for i in 1..n {
+        d[i] = r[i] / diagonal[i]
+        energy += r[i] * d[i]
+    }
+    let scaled = energy * 1e-10
+    let tolerance = if scaled > 1e-18 { scaled } else { 1e-18 }
+    let step: u64 = 0
+    while step < 180 && energy > tolerance {
+        for i in 1..n {
+            q[i] = d[i] * mass[i]
+        }
+        let t: u64 = 0
+        while t < ids.len() {
+            let a = ids[t]
+            let b = ids[t + 1]
+            let c = ids[t + 2]
+            let e = ids[t + 3]
+            let u = w[t]
+            let v = w[t + 1]
+            let s = w[t + 2]
+            let z = w[t + 3]
+            let f = u * d[a] + v * d[b] + s * d[c] + z * d[e]
+            q[a] += f * u
+            q[b] += f * v
+            q[c] += f * s
+            q[e] += f * z
+            t += 4
+        }
+        let dot: f64 = 0.0
+        for i in 1..n {
+            dot += d[i] * q[i]
+        }
+        if !(dot > 0.0) {
+            break
+        }
+        let alpha = energy / dot
+        let next: f64 = 0.0
+        for i in 1..n {
+            x[i] += alpha * d[i]
+            r[i] -= alpha * q[i]
+            next += r[i] * r[i] / diagonal[i]
+        }
+        let beta = next / energy
+        for i in 1..n {
+            d[i] = r[i] / diagonal[i] + beta * d[i]
+        }
+        energy = next
+        step += 1
+    }
+    x
+}
+
+/// One unknown per vertex, along its own surface normal in physical mm.
+/// This avoids sliding vertices across the face or averaging through a lip.
+/// Fit the whole patch together so tapering off towards a pin, crease or
+/// brush edge does not stamp the outline of that constraint into the skin.
+pub fn fair_surface(p: [f64], mesh: HeadMesh, mut rows: Vec<FairRow>, radius: f64) {
+    let data = surface(p, mesh.faces.view_of())
+    let normals = data.n
+    let area = data.area
+    let size = rows.len() + 1
+    let index = Vec.filled<u32>(mesh.n, 0)
+    let mass = Vec.filled<f64>(size, 0.0)
+    let diagonal = Vec.filled<f64>(size, 0.0)
+    let r = Vec.filled<f64>(size, 0.0)
+    let mask = Vec.filled<f64>(mesh.n, 0.0)
+    let capped = if 0.32 * radius < 4.8 { 0.32 * radius } else { 4.8 }
+    let scale = capped * capped * capped * capped
+    for i in 0..rows.len() {
+        let row = rows[i]
+        let id = row.id
+        index[id] = (i + 1).to_u32()
+        mask[id] = row.mask
+        let masked = if row.mask * row.mask > 1e-12 { row.mask * row.mask } else { 1e-12 }
+        let value = area[id] / (6.0 * scale * masked)
+        let m = if value > 1e-9 { value } else { 1e-9 }
+        mass[i + 1] = m
+        diagonal[i + 1] = m
+    }
+    let ids: Vec<u64> = []
+    let w: Vec<f64> = []
+    let edges = mesh.edges.view_of()
+    let t: u64 = 0
+    while t < edges.len() {
+        let i = edges[t].to_u64()
+        let j = edges[t + 1].to_u64()
+        let k = edges[t + 2].to_u64()
+        let l = edges[t + 3].to_u64()
+        if index[i] != 0 || index[j] != 0 || index[k] != 0 || index[l] != 0 {
+            let origin = Vec3.from_slice(p, 3 * i)
+            let e = Vec3.from_slice(p, 3 * j).sub(origin)
+            let a = Vec3.from_slice(p, 3 * k).sub(origin)
+            let b = Vec3.from_slice(p, 3 * l).sub(origin)
+            let length2 = e.length_sq()
+            if length2 >= 1e-12 {
+                let u = a.dot(e) / length2
+                let v = b.dot(e) / length2
+                a = a.add_scaled(e, -u)
+                b = b.add_scaled(e, -v)
+                let ha = a.length()
+                let hb = b.length()
+                let min_h = if ha < hb { ha } else { hb }
+                if min_h >= 1e-6 {
+                    a = a.divide_scalar(ha)
+                    b = b.divide_scalar(hb)
+                    let mid = a.sub(b).cross(e).normalize()
+                    let bend = a.add(b).dot(mid)
+                    let soft = smooth(1.05, 0.32, bend.abs())
+                    if soft > 0.0 {
+                        let weight = (2.0 * e.length() / (ha + hb) * soft).sqrt()
+                        let target = weight * bend * soft * 0.25 * (mask[i] + mask[j] + mask[k] + mask[l])
+                        fair_coefficient(normals, index, mut diagonal, mut r, mut ids, mut w, mid, i, weight * ((u - 1.0) / ha + (v - 1.0) / hb), target)
+                        fair_coefficient(normals, index, mut diagonal, mut r, mut ids, mut w, mid, j, -weight * (u / ha + v / hb), target)
+                        fair_coefficient(normals, index, mut diagonal, mut r, mut ids, mut w, mid, k, weight / ha, target)
+                        fair_coefficient(normals, index, mut diagonal, mut r, mut ids, mut w, mid, l, weight / hb, target)
+                    }
+                }
+            }
+        }
+        t += 4
+    }
+    let result = fair_solve(mass, diagonal, mut r, ids, w)
+    for i in 0..rows.len() {
+        let row = rows[i]
+        let distance = 0.65 * (result[i + 1] / 0.65).tanh()
+        let normal = Vec3.from_slice(normals, 3 * row.id)
+        rows[i].delta = normal.scale(distance)
+    }
+}
+
+priv fn fair_coefficient(
+    normals: [f64],
+    index: [u32],
+    mut diagonal: [f64],
+    mut r: [f64],
+    mut ids: Vec<u64>,
+    mut w: Vec<f64>,
+    mid: Vec3,
+    id: u64,
+    value: f64,
+    target: f64,
+) {
+    let ix = index[id].to_u64()
+    let g = value * Vec3.from_slice(normals, 3 * id).dot(mid)
+    diagonal[ix] += g * g
+    r[ix] -= g * target
+    ids.push(ix)
+    w.push(g)
+}

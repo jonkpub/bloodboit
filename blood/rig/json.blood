@@ -1,0 +1,351 @@
+// Port of JSON helpers used by src/rig/sparse.js
+namespace humanoit.rig
+
+pub struct JsonField {
+    pub key: str
+    pub value: Json
+}
+
+pub enum Json {
+    Null,
+    Bool(bool),
+    Number(str),
+    Str(str),
+    Array(Vec<Json>),
+    Object(Vec<JsonField>),
+}
+
+
+pub fn json_clone(move j: Json) -> Json {
+    match move j {
+        .Null => .Null,
+        .Bool(b) => .Bool(b),
+        .Number(t) => .Number(move t),
+        .Str(s) => .Str(move s),
+        .Array(xs) => {
+            let out: Vec<Json> = []
+            for x in move xs { out.push(json_clone(move x)) }
+            .Array(move out)
+        }
+        .Object(fs) => {
+            let out: Vec<JsonField> = []
+            for f in move fs {
+                out.push(JsonField { key: move f.key, value: json_clone(move f.value) })
+            }
+            .Object(move out)
+        }
+    }
+}
+
+priv fn json_parse_cursor(mut c: std.json.Cursor) -> Json fails { std.json.Bad } {
+    match c.kind()? {
+        .Null => {
+            c.as_null()?
+            .Null
+        }
+        .Bool => .Bool(c.as_bool()?),
+        .Number => .Number(std.text.from_utf8_lossy(c.raw()?)),
+        .Str => .Str(c.as_str()?),
+        .Array => {
+            let items: Vec<Json> = []
+            loop {
+                let next = c.next_elem()?
+                if next is .Some(e0) {
+                    let e = e0
+                    items.push(json_parse_cursor(mut e)?)
+                } else {
+                    break
+                }
+            }
+            .Array(move items)
+        }
+        .Object => {
+            let fields: Vec<JsonField> = []
+            loop {
+                let next = c.next_field()?
+                if next is .Some(f) {
+                    let key = f.key_str()?
+                    let fc = f.value
+                    fields.push(JsonField { key, value: json_parse_cursor(mut fc)? })
+                } else {
+                    break
+                }
+            }
+            .Object(move fields)
+        }
+    }
+}
+
+priv fn json_escape(mut out: str, s: str) {
+    out.push("\"")
+    for c in s.chars() {
+        if c == '"' {
+            out.push("\\\"")
+        } else if c == '\\' {
+            out.push("\\\\")
+        } else if c == '\n' {
+            out.push("\\n")
+        } else if c == '\r' {
+            out.push("\\r")
+        } else if c == '\t' {
+            out.push("\\t")
+        } else if c == 0x08 {
+            out.push("\\b")
+        } else if c == 0x0c {
+            out.push("\\f")
+        } else if c < 0x20 {
+            let hex = "0123456789abcdef"
+            out.push("\\u00")
+            out.push(hex[(c >> 4).to_u64()..(c >> 4).to_u64() + 1])
+            out.push(hex[(c & 15).to_u64()..(c & 15).to_u64() + 1])
+        } else {
+            std.text.push_scalar(mut out, c)
+        }
+    }
+    out.push("\"")
+}
+
+priv fn json_write(mut out: str, j: Json) {
+    match j {
+        .Null => out.push("null"),
+        .Bool(b) => out.push(if b { "true" } else { "false" }),
+        .Number(t) => out.push(t),
+        .Str(s) => json_escape(mut out, s),
+        .Array(items) => {
+            out.push("[")
+            for i in 0..items.len() {
+                if i > 0 { out.push(",") }
+                json_write(mut out, items[i])
+            }
+            out.push("]")
+        }
+        .Object(fields) => {
+            out.push("{")
+            for i in 0..fields.len() {
+                if i > 0 { out.push(",") }
+                json_escape(mut out, fields[i].key)
+                out.push(":")
+                json_write(mut out, fields[i].value)
+            }
+            out.push("}")
+        }
+    }
+}
+
+pub fn json_parse_bytes(data: [u8]) -> Json fails { RigError } {
+    let cursor = std.json.Cursor.new(data)
+    try {
+        json_parse_cursor(mut cursor)?
+    } catch {
+        std.json.Bad { .. } => fail RigError { message: "Invalid JSON input." }
+    }
+}
+
+pub fn json_encode(j: Json) -> str {
+    let out = ""
+    json_write(mut out, j)
+    out
+}
+
+pub fn json_object_get(j: Json, key: str) -> Option<Json> {
+    match j {
+        .Object(fields) => {
+            for f in fields {
+                if f.key == key { return .Some(f.value.clone()) }
+            }
+            .None
+        }
+        _ => .None,
+    }
+}
+
+pub fn json_array_get(j: Json, index: u64) -> Option<Json> {
+    match j {
+        .Array(items) => {
+            if index < items.len() { .Some(items[index].clone()) } else { .None }
+        }
+        _ => .None,
+    }
+}
+
+pub fn json_array_len(j: Json) -> Option<u64> {
+    match j {
+        .Array(items) => .Some(items.len()),
+        _ => .None,
+    }
+}
+
+pub fn json_as_u64(j: Json) -> Option<u64> {
+    match j {
+        .Number(text) => try {
+            .Some(std.num.parse_u64(text)?)
+        } catch {
+            std.Malformed { .. } => .None,
+            std.Overflow { .. } => .None,
+        }
+        _ => .None,
+    }
+}
+
+priv fn json_obj_set(move j: Json, key: str, value: Json) -> Json {
+    match move j {
+        .Object(fields) => {
+            let out: Vec<JsonField> = []
+            let found = false
+            for f in fields {
+                if !found && f.key == key {
+                    out.push(JsonField { key: key.clone(), value: value.clone() })
+                    found = true
+                } else {
+                    out.push(f.clone())
+                }
+            }
+            if !found {
+                out.push(JsonField { key: key.clone(), value: value.clone() })
+            }
+            .Object(move out)
+        }
+        other => other,
+    }
+}
+
+priv fn json_obj_remove(move j: Json, key: str) -> Json {
+    match move j {
+        .Object(fields) => {
+            let out: Vec<JsonField> = []
+            for f in fields {
+                if f.key != key { out.push(f.clone()) }
+            }
+            .Object(move out)
+        }
+        other => other,
+    }
+}
+
+priv fn json_array_set(move j: Json, index: u64, value: Json) -> Json {
+    match move j {
+        .Array(items) => {
+            let out: Vec<Json> = []
+            let i: u64 = 0
+            for x in move items {
+                if i == index {
+                    out.push(value.clone())
+                } else {
+                    out.push(move x)
+                }
+                i += 1
+            }
+            .Array(move out)
+        }
+        other => other,
+    }
+}
+
+priv fn json_array_push(move j: Json, move value: Json) -> Json {
+    match move j {
+        .Array(items) => {
+            let items = items
+            items.push(move value)
+            .Array(move items)
+        }
+        other => other,
+    }
+}
+
+pub fn json_num_u64(n: u64) -> Json {
+    let s = ""
+    s.push_u64(n)
+    .Number(s)
+}
+
+priv fn json_obj_u64(j: Json, key: str) -> Option<u64> {
+    if json_object_get(j, key) is .Some(v) {
+        json_as_u64(v)
+    } else {
+        .None
+    }
+}
+
+priv fn json_obj_str(j: Json, key: str) -> Option<str> {
+    if json_object_get(j, key) is .Some(v) {
+        match v {
+            .Str(s) => .Some(s),
+            _ => .None,
+        }
+    } else {
+        .None
+    }
+}
+
+priv fn json_obj_has(j: Json, key: str) -> bool {
+    match j {
+        .Object(fields) => {
+            for f in fields { if f.key == key { return true } }
+            false
+        }
+        _ => false,
+    }
+}
+
+priv fn json_obj_has_nonnull(j: Json, key: str) -> bool {
+    if json_object_get(j, key) is .Some(v) {
+        match v {
+            .Null => false,
+            _ => true,
+        }
+    } else {
+        false
+    }
+}
+
+priv fn json_string_eq(j: Json, want: str) -> bool {
+    match j {
+        .Str(s) => s == want,
+        _ => false,
+    }
+}
+
+priv fn json_array_items(move j: Json) -> Option<Vec<Json>> {
+    match j {
+        .Array(items) => .Some(move items),
+        _ => .None,
+    }
+}
+
+priv fn json_get_array_field(j: Json, key: str) -> Option<Vec<Json>> {
+    if json_object_get(j, key) is .Some(v) {
+        json_array_items(move v)
+    } else {
+        .None
+    }
+}
+
+priv fn json_set_array_field(move j: Json, key: str, items: Vec<Json>) -> Json {
+    json_obj_set(move j, key, .Array(items.clone()))
+}
+
+priv fn json_number_raw(j: Json) -> str {
+    match j {
+        .Number(t) => t.clone(),
+        _ => "",
+    }
+}
+
+priv fn json_field_number_raw(j: Json, key: str) -> str {
+    if json_object_get(j, key) is .Some(v) {
+        json_number_raw(v)
+    } else {
+        ""
+    }
+}
+
+priv fn json_first_number_raw(j: Json) -> str {
+    if json_array_len(j) is .Some(n) {
+        if n > 0 {
+            if json_array_get(j, 0) is .Some(v) {
+                return json_number_raw(v)
+            }
+        }
+    }
+    ""
+}

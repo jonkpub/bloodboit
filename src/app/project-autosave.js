@@ -1,3 +1,5 @@
+import {request} from '../blood.js'
+
 // Normal compression is superseded by a newer edit. At the maximum delay
 // freeze one requested snapshot and let new requests start the next batch.
 export function projectAutosave(ctx,store,recovery,fingerprint,pack,commit,same=Object.is){
@@ -33,9 +35,8 @@ export function projectAutosave(ctx,store,recovery,fingerprint,pack,commit,same=
     ticket.signature=fingerprint(ctx.s)
     await recovery.ensure(ticket.signature)
     if(!valid(ticket)||busy())throw Error('Working file changed.')
-    const now=Date.now()
-    ticket.first=pending!==sealed&&pending?.origin===origin?pending.first:now
-    ticket.due=Math.min(ticket.first+20000,Math.max(now+3000,(last.get(origin)??-Infinity)+10000))
+    const first=pending!==sealed&&pending?.origin===origin?pending.first:undefined
+    Object.assign(ticket,request('workspace.schedule',{now:Date.now(),first,last:last.get(origin)}))
     if(pending!==sealed)pending?.abort.abort()
     pending=ticket
     schedule()
@@ -45,23 +46,29 @@ export function projectAutosave(ctx,store,recovery,fingerprint,pack,commit,same=
     clearTimeout(timer)
     if(pending&&!running)timer=setTimeout(run,Math.max(0,pending.due-Date.now()))
   }
+  // Handles and AbortSignals stay in the browser. Blood decides the
+  // transition before packing and again after that asynchronous boundary.
+  function decide(ticket,packed){
+    const current=pending===ticket,kept=sealed===ticket
+    const live=(current||kept)&&valid(ticket)&&(!packed||pending&&valid(pending)&&pending.origin===ticket.origin)
+    const blocked=!!live&&!!busy()
+    const matching=!!live&&!blocked&&same((packed?pending:ticket).signature,fingerprint(ctx.s))
+    const step=request('workspace.autosave',{valid:!!live,busy:blocked,same:!!matching,
+      now:Date.now(),first:ticket.first,packed,current,sealed:kept})
+    if(step.action==='cancel')cancel()
+    if(step.action==='retry')pending.due=step.due
+    if(step.sealed)sealed=ticket
+    return step.action
+  }
   async function run(){
     const ticket=pending
     if(!ticket)return
     running=true
     try{
-      if(!valid(ticket))return cancel()
-      if(busy()){ticket.due=Date.now()+500;return}
-      if(!same(ticket.signature,fingerprint(ctx.s)))return cancel()
-      if(Date.now()>=ticket.first+20000)sealed=ticket
+      if(decide(ticket,false)!=='pack')return
       const snapshot=ctx.snapshot(true)
       const bytes=await pack(snapshot)
-      if(pending!==ticket&&sealed!==ticket)return
-      if(!valid(ticket)||!valid(pending)||pending.origin!==ticket.origin)return cancel()
-      if(busy()){pending.due=Date.now()+500;return}
-      // A later acknowledged edit has its own recovery record. Never commit
-      // across an unrelated change (e.g. Undo with no corresponding request).
-      if(!same(pending.signature,fingerprint(ctx.s)))return cancel()
+      if(decide(ticket,true)!=='commit')return
       await commit(ticket,snapshot,bytes)
       if(pending===ticket)completed(ticket.origin)
       else if(sealed===ticket&&pending){
@@ -70,7 +77,7 @@ export function projectAutosave(ctx,store,recovery,fingerprint,pack,commit,same=
         const now=Date.now()
         last.set(ticket.origin,now)
         pending.version=ticket.origin.version
-        pending.due=Math.min(pending.first+20000,Math.max(pending.due,now+10000))
+        pending.due=request('workspace.advance',{first:pending.first,due:pending.due,now}).due
       }
     }catch(error){
       if(pending===ticket||sealed===ticket){

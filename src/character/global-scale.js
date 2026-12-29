@@ -1,12 +1,14 @@
-// Keep the solver, saved targets and native rig in their original units.
-export const globalSize={label:'Global size',unit:'×',min:.1,max:10,step:.01}
+import {engine} from '../blood.js'
+import {metadata} from './engine.js'
 
+export const globalSize=metadata.size
 export function globalScale(state){
   const x=state?.globalScale
-  return Number.isFinite(x)?Math.min(globalSize.max,Math.max(globalSize.min,x)):1
+  return engine.humanoit_character_scale(typeof x==='number'?x:NaN)
 }
 
 export function fittedHeight(model){
-  // Momentum keys controls by name. Epic stores height at index zero.
-  return model.values?.height??model.values?.[0]
+  const {values}=model
+  const height=engine.humanoit_character_height(values?.height??NaN,values?.[0]??NaN)
+  return Number.isNaN(height)?values?.height??values?.[0]:height
 }

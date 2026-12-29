@@ -1,37 +1,56 @@
-<h1 align="center">Humanoit</h1>
+<h1 align="center">Bloodboit</h1>
 
-<p align="center">Shape, dress and animate 3D characters in your browser.</p>
+<p align="center">A Blood port of Humanoit, the open-source 3D character editor.</p>
+
+<p align="center">
+  <a href="docs/blood.md">Blood engine and CLI</a> ·
+  <a href="#run-locally">Run the editor</a> ·
+  <a href="docs/editor.md">Editor guide</a> ·
+  <a href="CONTRIBUTING.md">Contribute</a>
+</p>
+
+[![Code license MIT](https://img.shields.io/badge/code-MIT-388160?style=flat-square)](LICENSE)
+[![Blood 0.0.25](https://img.shields.io/badge/Blood-0.0.25-9b2743?style=flat-square)](docs/blood.md#build)
+[![Node.js 22.12 or newer](https://img.shields.io/badge/Node.js-22.12%2B-567846?style=flat-square)](#run-locally)
+[![Desktop Chrome and Edge](https://img.shields.io/badge/desktop-Chrome_%C2%B7_Edge-496eaa?style=flat-square)](#run-locally)
+
+**Status: partial port.** This fork starts from [Humanoit 1.4.0](https://github.com/azakhary/humanoit).
+The editor runs Blood code through WebAssembly. A native executable uses the same libraries to work with `.humanoit` projects offline.
+
+| What you can use | Where it runs |
+| --- | --- |
+| Create, inspect and edit projects, change a pose, undo edits and validate GLB files | [Native CLI](docs/blood.md#work-with-local-files) |
+| Load and save project archives, recover drafts, manage history and preview edits | [Browser editor](src/app/) with the [Blood engine](blood/) |
+| Apply character controls, morph shapes, calculate skin weights, read DNA and rig data, and run measurement, skirt and lip tools | [WebAssembly bindings](blood/wasm/) |
+| Render with Three.js, interact with browser storage, connect to Companion and use MCP | Existing JavaScript hosts, with parts of their logic in Blood |
+
+The [porting guide](docs/blood.md#code-map) distinguishes live integrations from libraries still being connected. Full feature parity remains unverified. Character packages are installed separately.
+
+## Try the native CLI
+
+With [Blood 0.0.25 and Clang](docs/blood.md#build), run these commands from a fresh checkout. The example needs no browser, Node.js or character download.
+
+```sh
+blood pkg fetch
+blood --frozen build humanoit.cli.main -o output/humanoit
+output/humanoit new before.humanoit neutral 'First study'
+output/humanoit edit before.humanoit after.humanoit --age 45 --rotate head 0 10 0
+output/humanoit inspect after.humanoit
+```
+
+The CLI creates a new file for each write and refuses to overwrite existing projects. See the [command examples](docs/blood.md#work-with-local-files) for measurements, JSON and joint edits.
+
+## The editor
 
 [![A character’s eyes follow the cursor in Humanoit’s eye motion editor](docs/images/eye-motion.webp)][demo]
 
-<div align="center">
+[Watch the original Humanoit demo (1:16)][demo] · [Upstream hosted editor](https://humanoit.dev/) · [Support the original creator](https://humanoit.dev/donate)
 
-**[▶ Watch the full demo (1:16)][demo]** · [Open the editor](https://humanoit.dev/)
+The demo, hosted editor and translated guides describe upstream Humanoit. To try the Blood port, [build this checkout](#run-locally).
 
-[![Code license MIT](https://img.shields.io/badge/code-MIT-388160?style=flat-square)](LICENSE)
-[![Editor built with Three.js](https://img.shields.io/badge/editor-Three.js-c47352?style=flat-square)](#your-first-character)
-[![Desktop Chrome and Edge](https://img.shields.io/badge/desktop-Chrome_%C2%B7_Edge-496eaa?style=flat-square)](#run-locally)
-[![Node.js 22.12 or newer](https://img.shields.io/badge/Node.js-22.12%2B-567846?style=flat-square)](#run-locally)
-[![GLB and OBJ export](https://img.shields.io/badge/export-GLB_%C2%B7_OBJ-82609d?style=flat-square)](#save-and-export)
-
-## Support Humanoit
-
-<a href="https://github.com/azakhary"><img src="https://avatars.githubusercontent.com/u/2115888?v=4&amp;s=240" width="120" height="120" alt="Avetis Zakharyan"></a>
-
-**Hi, I’m Avetis. I built Humanoit myself.**
-
-If it helps you, you can buy me a coffee to help cover server and token costs.<br>
-It would mean a lot to me!
-
-### [☕ Buy me a coffee](https://humanoit.dev/donate)
-
-[Run locally](#run-locally) · [Deutsch](docs/de.md) · [简体中文](docs/zh-CN.md) · [Türkçe](docs/tr.md) · [Bahasa Indonesia](docs/id.md) · [First character](#your-first-character) · [Editor guide](docs/editor.md) · [Export](#save-and-export) · [Contribute](CONTRIBUTING.md)
-
-</div>
+[Deutsch](docs/de.md) · [简体中文](docs/zh-CN.md) · [Türkçe](docs/tr.md) · [Bahasa Indonesia](docs/id.md) · [First character](#your-first-character) · [Export](#save-and-export)
 
 [demo]: https://video.twimg.com/amplify_video/2133211746189922305/vid/avc1/1920x1080/_6E1hlqokYXMovEn.mp4
-
-## Three creative workflows. One browser tab.
 
 Think of the body and face controls in **MetaHuman Creator**, the strand grooming tools in **Ornatrix** and the pattern-based clothing design in **Marvelous Designer**. Humanoit brings these workflows together in one open-source 3D editor.
 
@@ -50,10 +69,20 @@ The local browser preview opens Petite in desktop Chrome or Edge without Compani
 
 ## Run locally
 
-Use **Node.js 22.12 or newer**. This preview needs a private asset directory. From the repository root, run
+Use **Node.js 22.12 or newer**, [Blood 0.0.25, Clang and `wasm-ld`](docs/blood.md#build).
+To build the browser editor and run the public tests without downloading a character:
 
 ```sh
 npm ci
+blood pkg fetch
+npm run build:blood
+npm run test:public
+npm run build
+```
+
+For the full character preview, continue with:
+
+```sh
 npm run setup:local
 npm run dev
 ```
@@ -117,14 +146,14 @@ See the [editor guide](docs/editor.md) for shortcuts, cloth previews, texture ma
 
 ## Development
 
-- **Test without character files** with `npm run test:public`. Run `npm test` for the full suite with local packages.
+- **Check the port.** Run `blood --frozen test --all-reaching --engine native` and `npm run test:public` after building. Run `npm test` for the full suite with local packages.
 - **Explore the code** in the [editor](src/app/), [hair tools](src/hair-studio/), [clothing tools](src/clothing/), [Companion](companion/) and [package catalog](services/package-catalog.mjs).
 - **Find or move local files.** Everything Companion installs or downloads stays in `~/Humanoit`, or in `HUMANOIT_HOME` if set. Projects and provider keys keep their own locations. See [where Companion keeps files](docs/companion.md#where-companion-keeps-files).
 - **Host the editor or connect an assistant** using the [browser and MCP guide](docs/browser-and-mcp.md). The [Companion guide](docs/companion.md) covers native tools and hardware support.
-- **Report a bug or send a change** using the [contribution guide](CONTRIBUTING.md). Please [report security issues privately](SECURITY.md).
+- **Contribute to this fork** using the [contribution guide](CONTRIBUTING.md). Please [report security issues privately](SECURITY.md).
 
 ## License and credits
 
-Created and maintained by [Avetis Zakharyan](AUTHORS). Humanoit’s original code, documentation and three Soft Porcelain v1 texture maps use the [MIT License](LICENSE). Keep the copyright and permission notices in copies or substantial portions of the software or maps. A visible credit such as “Based on Humanoit by Avetis Zakharyan” is welcome and optional.
+Based on Humanoit by [Avetis Zakharyan and contributors](AUTHORS). Humanoit’s original code, documentation and three Soft Porcelain v1 texture maps use the [MIT License](LICENSE). Keep the copyright and permission notices in copies or substantial portions of the software or maps. A visible credit such as “Based on Humanoit by Avetis Zakharyan” is welcome and optional.
 
 [Third-party components and assets](LICENSES.md) have their own terms. The editor lists them under **About Humanoit → Licenses and credits**.

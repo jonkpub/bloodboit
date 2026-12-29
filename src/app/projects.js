@@ -1,3 +1,4 @@
+import {request} from '../blood.js'
 import {launcher,saveAs,unsavedChanges} from './nixie/project-dialogs.js'
 import {bundle,readProject,needsPrivateCopy,listProjects,rememberSavedProject,normalizeProject,saveOutfit,forkProjectHistory} from './storage.js'
 import {savedEngine} from './studio-presets.js'
@@ -57,14 +58,10 @@ export function projectWorkspace(ctx){
     recovery.discard(ctx.origin)
   }
   function workspace(){
-    const {file,version,updated,folderId,fresh=false}=ctx.origin
+    const {file,version,updated,folderId,fresh=false,study}=ctx.origin
     const {engine,preset}=ctx.s
-    // Only restore the generated title. A rename is an unsaved edit, and an
-    // imported file's name must never be applied to a reconstructed preset.
-    const name=fresh?ctx.origin.state.name:undefined
-    const draft={draft:true,engine,preset,fresh,name}
-    if(['footsie','face-fidelity'].includes(ctx.origin.study))draft.study=ctx.origin.study
-    return file?{file,version,updated,engine,folderId}:ctx.saveId?{id:ctx.saveId}:draft
+    return request('workspace.selection',{file,version,updated,folderId,engine,preset,fresh,study,
+      id:ctx.saveId,browser:!!ctx.saveId,name:fresh?ctx.origin.state.name:undefined})
   }
   function remember(){
     recordVisit(ctx.origin)
@@ -154,20 +151,15 @@ export function projectWorkspace(ctx){
   }
   // MCP uses the same thumbnail, history and conflict checks as Save As.
   // Never turn a stale or missing target into an implicit overwrite.
-  async function saveProject(name,signal){
-    if(ctx.loading||ctx.hairPreview)throw Error('Finish the current edit before saving.')
+  function saveProject(name,signal){return saveTo(name,signal,false)}
+  function checkpoint(name,signal){return saveTo(name,signal,true)}
+  async function saveTo(name,signal,checkpoint){
     const {file,version,folderId}=ctx.origin
-    if(name)return write(name+'.humanoit',null,name,projectStore.id,signal)
-    if(!file?.endsWith('.humanoit')||!version||folderId!==projectStore.id)
-      throw Error('Choose a new project name to save a copy.')
-    return write(file,version,undefined,folderId,signal)
-  }
-
-  function checkpoint(name,signal){
-    const {file,version,folderId}=ctx.origin
-    if(ctx.loading||ctx.hairPreview||!file?.endsWith('.humanoit')||!version||folderId!==projectStore.id)
-      throw Error('Choose a working project first.')
-    return write(name+'.humanoit',null,name,folderId,signal,true)
+    const dest=request('workspace.destination',{name:name||'',file:file||'',versioned:!!version,
+      sameFolder:folderId===projectStore.id,busy:!!(ctx.loading||ctx.hairPreview),checkpoint})
+    if(dest.error)throw Error(dest.error)
+    return dest.create?write(dest.file,null,name,projectStore.id,signal,checkpoint)
+      :write(dest.file,version,undefined,folderId,signal)
   }
 
   async function save(asNew=false){

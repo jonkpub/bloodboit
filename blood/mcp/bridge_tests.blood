@@ -1,0 +1,524 @@
+// Tests for mcp/bridge.mjs validation, routing, timers, suspension and discovery.
+namespace humanoit.mcp
+
+const ORIGIN: str = "http://127.0.0.1:5850"
+const CODE_A: str = "6f1c5a8e-2d6f-4a0c-9e4b-0d0f3a2e1b7c"
+const NONCE_A: str = "11111111-2222-4333-8444-555555555555"
+const NONCE_B: str = "22222222-3333-4444-8555-666666666666"
+const NONCE_C: str = "33333333-4444-4555-8666-777777777777"
+const REQ_1: str = "aaaaaaaa-1111-4222-8333-bbbbbbbbbbbb"
+const REQ_2: str = "aaaaaaaa-1111-4222-8333-cccccccccccc"
+const REQ_3: str = "aaaaaaaa-1111-4222-8333-dddddddddddd"
+const CATALOG_ID: str = "eeeeeeee-1111-4222-8333-ffffffffffff"
+
+struct ConnectOutcome {
+    conn: u64
+    signature: str
+    proof_effects: Vec<BridgeEffect>
+}
+
+priv fn new_state() -> BridgeState fails { McpError } {
+    bridge_new(ORIGIN, 5867, default_tool_table())?
+}
+
+priv fn send_texts(effects: Vec<BridgeEffect>) -> Vec<str> {
+    let out = Vec.new<str>()
+    for i in 0..effects.len() {
+        match effects[i] {
+            .SendText { text, .. } => out.push(text.clone()),
+            _ => (),
+        }
+    }
+    out
+}
+
+priv fn has_close(effects: Vec<BridgeEffect>) -> bool {
+    for i in 0..effects.len() {
+        if effects[i] is .CloseListener { return true }
+    }
+    false
+}
+
+priv fn has_open(effects: Vec<BridgeEffect>) -> bool {
+    for i in 0..effects.len() {
+        if effects[i] is .OpenListener { return true }
+    }
+    false
+}
+
+priv fn has_terminate(effects: Vec<BridgeEffect>) -> bool {
+    for i in 0..effects.len() {
+        if effects[i] is .TerminateSocket { return true }
+    }
+    false
+}
+
+priv fn has_pair_resolved(effects: Vec<BridgeEffect>) -> bool {
+    for i in 0..effects.len() {
+        if effects[i] is .PairResolved { return true }
+    }
+    false
+}
+
+priv fn has_save(effects: Vec<BridgeEffect>) -> bool {
+    for i in 0..effects.len() {
+        if effects[i] is .SavePairing { return true }
+    }
+    false
+}
+
+priv fn save_key(effects: Vec<BridgeEffect>) -> Option<str> {
+    for i in 0..effects.len() {
+        match effects[i] {
+            .SavePairing { key, .. } => return .Some(key.clone()),
+            _ => (),
+        }
+    }
+    .None
+}
+
+priv fn revoke_key(effects: Vec<BridgeEffect>) -> Option<str> {
+    for i in 0..effects.len() {
+        match effects[i] {
+            .RevokePairing { key } => return .Some(key.clone()),
+            _ => (),
+        }
+    }
+    .None
+}
+
+priv fn has_discovery_notify(effects: Vec<BridgeEffect>) -> bool {
+    for i in 0..effects.len() {
+        if effects[i] is .DiscoveryNotify { return true }
+    }
+    false
+}
+
+priv fn has_discovery_ready(effects: Vec<BridgeEffect>) -> bool {
+    for i in 0..effects.len() {
+        if effects[i] is .DiscoveryReady { return true }
+    }
+    false
+}
+
+priv fn pair_rejected_message(effects: Vec<BridgeEffect>) -> Option<str> {
+    for i in 0..effects.len() {
+        match effects[i] {
+            .PairRejected { message } => return .Some(message.clone()),
+            _ => (),
+        }
+    }
+    .None
+}
+
+priv fn rejected_message(effects: Vec<BridgeEffect>) -> Option<str> {
+    for i in 0..effects.len() {
+        match effects[i] {
+            .CallRejected { message, .. } => return .Some(message.clone()),
+            _ => (),
+        }
+    }
+    .None
+}
+
+priv fn resolved_json(effects: Vec<BridgeEffect>) -> Option<str> {
+    for i in 0..effects.len() {
+        match effects[i] {
+            .CallResolved { result_json, .. } => return .Some(result_json.clone()),
+            _ => (),
+        }
+    }
+    .None
+}
+
+priv fn progress_message(effects: Vec<BridgeEffect>) -> Option<str> {
+    for i in 0..effects.len() {
+        match effects[i] {
+            .CallProgress { message, .. } => return .Some(message.clone()),
+            _ => (),
+        }
+    }
+    .None
+}
+
+priv fn hello_text(nonce: str) -> str {
+    let out = Vec.new<(str, std.json.Value)>()
+    out.push(("nonce", std.json.Value.Str(nonce.clone())))
+    std.json.Value.encode(json_object_from(out))
+}
+
+priv fn proof_text(signature: str) -> str {
+    let out = Vec.new<(str, std.json.Value)>()
+    out.push(("signature", std.json.Value.Str(signature.clone())))
+    std.json.Value.encode(json_object_from(out))
+}
+
+priv fn result_reply(id: str, result_json: str) -> str {
+    let value = json_value_parse(result_json) ?? std.json.Value.Null
+    let out = Vec.new<(str, std.json.Value)>()
+    out.push(("id", std.json.Value.Str(id.clone())))
+    out.push(("result", value))
+    std.json.Value.encode(json_object_from(out))
+}
+
+priv fn progress_reply(id: str, message: str) -> str {
+    let out = Vec.new<(str, std.json.Value)>()
+    out.push(("id", std.json.Value.Str(id.clone())))
+    out.push(("progress", std.json.Value.Str(message.clone())))
+    std.json.Value.encode(json_object_from(out))
+}
+
+priv fn error_reply(id: str, message: str) -> str {
+    let out = Vec.new<(str, std.json.Value)>()
+    out.push(("id", std.json.Value.Str(id.clone())))
+    out.push(("error", std.json.Value.Str(message.clone())))
+    std.json.Value.encode(json_object_from(out))
+}
+
+priv fn connect_bridge(mut state: BridgeState, key: str, nonce: str, catalog_id: str, now: u64) -> ConnectOutcome {
+    let conn = bridge_accept_connection(mut state, now) ?? 0
+    let hello = hello_text(nonce)
+    let effects = bridge_on_message(mut state, conn, false, hello.len(), hello, now, catalog_id)
+    let texts = send_texts(effects)
+    let signature = if texts.len() > 0 {
+        let value = json_value_parse(texts[0].clone()) ?? std.json.Value.Null
+        (json_field(value, "signature") ?? std.json.Value.Null).as_str() ?? ""
+    } else { "" }
+    let proof = proof_text(sign(key, nonce, "editor"))
+    let proof_effects = bridge_on_message(mut state, conn, false, proof.len(), proof, now, catalog_id)
+    ConnectOutcome { conn, signature, proof_effects }
+}
+
+priv fn args_json(text: str) -> std.json.Value {
+    json_value_parse(text) ?? std.json.Value.Null
+}
+
+priv fn call_error_text(state: BridgeState, name: str, args: std.json.Value, now: u64) -> Option<str> {
+    let probe = state.clone()
+    try {
+        let _ = bridge_call_start(mut probe, name, args, REQ_1, now, false)?
+        .None
+    } catch {
+        McpError { message } => .Some(message)
+    }
+}
+
+test "bridge validates origin and one-time proof without reflecting the bridge challenge" {
+    let rejected = try {
+        let _ = bridge_new("http://example.org", 5867, default_tool_table())?
+        false
+    } catch {
+        McpError { .. } => true
+    }
+    assert rejected
+    let state = new_state()?
+    assert state.origin == ORIGIN
+    let effects = bridge_pair_start(mut state, CODE_A, false, 5867, .Start, 1000)?
+    assert has_open(effects)
+    assert bridge_verify_connection(state, ORIGIN, "127.0.0.1:5867", ENDPOINT, 0)
+    assert !bridge_verify_connection(state, "https://evil.example", "127.0.0.1:5867", ENDPOINT, 0)
+    assert !bridge_verify_connection(state, ORIGIN, "127.0.0.1:5868", ENDPOINT, 0)
+    assert !bridge_verify_connection(state, ORIGIN, "127.0.0.1:5867", "/wrong", 0)
+    assert !bridge_verify_connection(state, ORIGIN, "127.0.0.1:5867", ENDPOINT, 1)
+    let conn = bridge_accept_connection(mut state, 1000) ?? 0
+    assert conn == 1
+    assert !bridge_verify_connection(state, ORIGIN, "127.0.0.1:5867", ENDPOINT, 1)
+    let hello = hello_text(NONCE_A)
+    let hello_effects = bridge_on_message(mut state, conn, false, hello.len(), hello, 1000, CATALOG_ID)
+    let texts = send_texts(hello_effects)
+    assert texts.len() == 1
+    let challenge = json_value_parse(texts[0].clone()) ?? std.json.Value.Null
+    let signature = (json_field(challenge, "signature") ?? std.json.Value.Null).as_str() ?? ""
+    assert signature == sign(CODE_A, NONCE_A, "bridge")
+    // Reflecting the bridge challenge cannot authenticate an editor.
+    let reflected = bridge_on_message(mut state, conn, false, texts[0].len(), texts[0].clone(), 1000, CATALOG_ID)
+    assert has_close(reflected)
+    assert !state.listening
+    assert call_error_text(state, "humanoit_inspect", args_json("{}"), 1001) == .Some("Enable MCP in Humanoit and call humanoit_pair first.")
+}
+
+test "bridge routes calls, preserves packet order and validates progress and output" {
+    let state = new_state()?
+    let _ = bridge_pair_start(mut state, CODE_A, false, 5867, .Start, 1000)?
+    let outcome = connect_bridge(mut state, CODE_A, NONCE_A, CATALOG_ID, 1000)
+    assert outcome.conn == 1
+    assert outcome.signature == sign(CODE_A, NONCE_A, "bridge")
+    assert has_pair_resolved(outcome.proof_effects)
+    let capture_args = args_json(r#"{"focus":"eyes"}"#)
+    let started = bridge_call_start(mut state, "humanoit_capture", capture_args, REQ_1, 1100, false)?
+    let texts = send_texts(started.effects)
+    assert texts.len() == 1
+    let packet = json_value_parse(texts[0].clone()) ?? std.json.Value.Null
+    assert (json_field(packet, "id") ?? std.json.Value.Null).as_str() == .Some(REQ_1)
+    assert (json_field(packet, "name") ?? std.json.Value.Null).as_str() == .Some("humanoit_capture")
+    assert (json_field(packet, "api") ?? std.json.Value.Null).as_u64() == .Some(2)
+    let args = json_field(packet, "args") ?? std.json.Value.Null
+    assert (json_field(args, "angle") ?? std.json.Value.Null).as_str() == .Some("front")
+    assert (json_field(args, "focus") ?? std.json.Value.Null).as_str() == .Some("eyes")
+    assert (json_field(args, "side") ?? std.json.Value.Null).as_str() == .Some("both")
+    assert (json_field(args, "width") ?? std.json.Value.Null).as_u64() == .Some(1024)
+    assert (json_field(args, "height") ?? std.json.Value.Null).as_u64() == .Some(1024)
+    assert call_error_text(state, "humanoit_inspect", args_json("{}"), 1101) == .Some("Wait for the previous editor command.")
+    let progress = progress_reply(REQ_1, "Rendering")
+    let pid = if state.pending is .Some(pending) { pending.id.clone() } else { "" }
+    assert pid == REQ_1
+    assert reply_parse(json_value_parse(progress) ?? std.json.Value.Null) is .Some(_)
+    assert state.has_peer
+    let progress_effects = bridge_on_message(mut state, outcome.conn, false, progress.len(), progress, 1200, CATALOG_ID)
+    assert progress_effects.len() == 1
+    assert progress_message(progress_effects) == .Some("Rendering")
+    let result_text = r#"{"angle":"front","focus":"eyes","side":"both","width":1024,"height":1024,"image":{"mimeType":"image/png","data":"AAAA"}}"#
+    let reply = result_reply(REQ_1, result_text)
+    let resolved = bridge_on_message(mut state, outcome.conn, false, reply.len(), reply, 1300, CATALOG_ID)
+    let json = resolved_json(resolved) ?? ""
+    assert json.contains("\"image\":{\"mimeType\":\"image/png\",\"data\":\"AAAA\"}")
+
+    let wrong_start = bridge_call_start(mut state, "humanoit_measurements", args_json("{}"), REQ_2, 1400, false)?
+    assert send_texts(wrong_start.effects).len() == 1
+    let wrong_result = result_reply(REQ_2, result_text)
+    let wrong = bridge_on_message(mut state, outcome.conn, false, wrong_result.len(), wrong_result, 1450, CATALOG_ID)
+    assert rejected_message(wrong) == .Some(INVALID_RESULT.clone())
+    assert state.has_peer && state.listening
+    let next = bridge_call_start(mut state, "humanoit_inspect", args_json("{}"), REQ_3, 1500, false)?
+    assert send_texts(next.effects).len() == 1
+    let state_result = r#"{"access":"inspect","panel":"Body","engine":"epic","busy":false,"hairColor":null,"garments":[]}"#
+    let next_reply = result_reply(REQ_3, state_result)
+    let ok = bridge_on_message(mut state, outcome.conn, false, next_reply.len(), next_reply, 1550, CATALOG_ID)
+    assert resolved_json(ok) == .Some(state_result.clone())
+    assert call_error_text(state, "constructor", args_json("{}"), 1600) == .Some("Unknown editor command.")
+    assert call_error_text(state, "humanoit_open_panel", args_json(r#"{"panel":"Settings"}"#), 1600) == .Some("Invalid editor arguments.")
+    assert call_error_text(state, "humanoit_set_hair_color", args_json(r#"{"color":"red"}"#), 1600) == .Some("Invalid editor arguments.")
+}
+
+test "bridge expires pairing, suspended connections, waiting reads and sent commands" {
+    let state = new_state()?
+    let _ = bridge_pair_start(mut state, CODE_A, false, 5867, .Start, 1000)?
+    let before = bridge_tick(mut state, 20999)
+    assert before.len() == 0 && state.listening
+    let timeout = bridge_tick(mut state, 21000)
+    assert has_close(timeout)
+    assert pair_rejected_message(timeout) == .Some("Pairing timed out. Enable MCP in the editor and check the origin and local network permission.")
+    assert !state.listening
+
+    let state = new_state()?
+    let _ = bridge_pair_start(mut state, CODE_A, false, 5867, .Start, 1000)?
+    let outcome = connect_bridge(mut state, CODE_A, NONCE_A, CATALOG_ID, 1000)
+    let closed = bridge_on_socket_close(mut state, outcome.conn, 4001, 1100)
+    assert closed.len() == 0 && state.suspended && state.listening
+    let waiting_conn = bridge_accept_connection(mut state, 5000) ?? 0
+    assert waiting_conn == 2
+    assert bridge_tick(mut state, 14999).len() == 0
+    let expired_conn = bridge_tick(mut state, 15000)
+    assert has_terminate(expired_conn)
+    assert state.conn is .None && state.suspended && state.listening
+
+    let _ = bridge_on_socket_close(mut state, outcome.conn, 4001, 1600)
+    let waiting = bridge_call_start(mut state, "humanoit_inspect", args_json("{}"), REQ_1, 20000, false)?
+    assert progress_message(waiting.effects) == .Some("Waiting for the editor to reconnect…")
+    let pending_unsent = if state.pending is .Some(pending) { !pending.sent } else { false }
+    assert pending_unsent
+    assert bridge_tick(mut state, 79999).len() == 0
+    let wait_timeout = bridge_tick(mut state, 80000)
+    assert rejected_message(wait_timeout) == .Some(WAIT_TIMED_OUT.clone())
+    assert state.pending is .None && state.listening
+
+    // A fresh read on an active connection times out after 12 seconds; progress refreshes it.
+    let state = new_state()?
+    let _ = bridge_pair_start(mut state, CODE_A, false, 5867, .Start, 1000)?
+    let outcome = connect_bridge(mut state, CODE_A, NONCE_A, CATALOG_ID, 1000)
+    let _ = bridge_call_start(mut state, "humanoit_inspect", args_json("{}"), REQ_1, 1000, false)?
+    assert bridge_tick(mut state, 12999).len() == 0
+    let progress = progress_reply(REQ_1, "Still working")
+    let _ = bridge_on_message(mut state, outcome.conn, false, progress.len(), progress, 12000, CATALOG_ID)
+    assert bridge_tick(mut state, 23999).len() == 0
+    let timeout = bridge_tick(mut state, 24000)
+    assert has_terminate(timeout)
+    assert rejected_message(timeout) == .Some(COMMAND_TIMED_OUT.clone())
+    assert state.pending is .None
+    let suspended = bridge_on_socket_close(mut state, outcome.conn, 1006, 24001)
+    assert suspended.len() == 0 && state.suspended
+}
+
+test "bridge cancels waiting and sent calls and drains aborted reads" {
+    let state = new_state()?
+    let _ = bridge_pair_start(mut state, CODE_A, false, 5867, .Start, 1000)?
+    let outcome = connect_bridge(mut state, CODE_A, NONCE_A, CATALOG_ID, 1000)
+    let _ = bridge_call_start(mut state, "humanoit_inspect", args_json("{}"), REQ_1, 1100, false)?
+    let cancelled = bridge_call_cancel(mut state)
+    assert rejected_message(cancelled) == .Some(COMMAND_CANCELLED.clone())
+    assert state.pending is .Some(_)
+    assert call_error_text(state, "humanoit_inspect", args_json("{}"), 1200) == .Some("Wait for the previous editor command.")
+    let drain = result_reply(REQ_1, r#"{"access":"inspect","panel":"Body","engine":"epic","busy":false,"hairColor":null,"garments":[]}"#)
+    let drained = bridge_on_message(mut state, outcome.conn, false, drain.len(), drain, 1300, CATALOG_ID)
+    assert drained.len() == 0
+    assert state.pending is .None && state.has_peer
+    let _ = bridge_call_start(mut state, "humanoit_inspect", args_json("{}"), REQ_2, 1400, false)?
+    let blocked = try {
+        let _ = bridge_call_start(mut state, "humanoit_open_panel", args_json(r#"{"panel":"Hair"}"#), REQ_3, 1450, false)?
+        false
+    } catch {
+        McpError { message } => message == "Wait for the previous editor command."
+    }
+    assert blocked
+    let inspect_reply = result_reply(REQ_2, r#"{"access":"inspect","panel":"Body","engine":"epic","busy":false,"hairColor":null,"garments":[]}"#)
+    let _ = bridge_on_message(mut state, outcome.conn, false, inspect_reply.len(), inspect_reply, 1550, CATALOG_ID)
+    let _ = bridge_call_start(mut state, "humanoit_open_panel", args_json(r#"{"panel":"Hair"}"#), REQ_3, 1600, false)?
+    let cancel_write = bridge_call_cancel(mut state)
+    assert has_terminate(cancel_write)
+    assert rejected_message(cancel_write) == .Some(COMMAND_CANCELLED.clone())
+    assert state.pending is .None
+
+    let state = new_state()?
+    let _ = bridge_pair_start(mut state, CODE_A, false, 5867, .Start, 1000)?
+    let outcome = connect_bridge(mut state, CODE_A, NONCE_A, CATALOG_ID, 1000)
+    let _ = bridge_on_socket_close(mut state, outcome.conn, 4001, 1100)
+    let _ = bridge_call_start(mut state, "humanoit_inspect", args_json("{}"), REQ_1, 1200, false)?
+    let cancel_waiting = bridge_call_cancel(mut state)
+    assert !has_terminate(cancel_waiting)
+    assert rejected_message(cancel_waiting) == .Some(COMMAND_CANCELLED.clone())
+    assert state.pending is .None && state.suspended && state.listening
+    assert call_error_text(state, "humanoit_open_panel", args_json(r#"{"panel":"Hair"}"#), 1300) == .Some(DISCONNECTED_WRITE.clone())
+    let aborted = try {
+        let _ = bridge_call_start(mut state, "humanoit_open_panel", args_json(r#"{"panel":"Hair"}"#), REQ_2, 1400, true)?
+        false
+    } catch {
+        McpError { message } => message == DISCONNECTED_WRITE
+    }
+    assert aborted
+}
+
+test "bridge suspends on transport loss, rotates secrets, replaces suspended pairs and revokes on 1000" {
+    let state = new_state()?
+    let _ = bridge_pair_start(mut state, CODE_A, false, 5867, .Start, 1000)?
+    let outcome = connect_bridge(mut state, CODE_A, NONCE_A, CATALOG_ID, 1000)
+    let _ = bridge_call_start(mut state, "humanoit_open_panel", args_json(r#"{"panel":"Hair"}"#), REQ_1, 1100, false)?
+    let dropped = bridge_on_socket_close(mut state, outcome.conn, 4001, 1200)
+    assert rejected_message(dropped) == .Some(WIRE_DISCONNECTED.clone())
+    assert state.suspended && !state.has_peer
+    assert call_error_text(state, "humanoit_open_panel", args_json(r#"{"panel":"Body"}"#), 1300) == .Some(DISCONNECTED_WRITE.clone())
+    let read = bridge_call_start(mut state, "humanoit_inspect", args_json("{}"), REQ_2, 1400, false)?
+    assert progress_message(read.effects) == .Some("Waiting for the editor to reconnect…")
+
+    // Stale nonce is rejected without closing the suspended listener.
+    let stale_conn = bridge_accept_connection(mut state, 1500) ?? 0
+    let stale_hello = hello_text(NONCE_A)
+    let stale = bridge_on_message(mut state, stale_conn, false, stale_hello.len(), stale_hello, 1500, CATALOG_ID)
+    assert has_terminate(stale) && !has_close(stale)
+    assert state.conn is .None && state.listening && state.suspended
+
+    // The reconnect must use the rotated secret from the previous proof.
+    let rotated = sign(CODE_A, NONCE_A, "wizard-reload")
+    let reopened = connect_bridge(mut state, rotated, NONCE_B, CATALOG_ID, 2000)
+    assert reopened.signature == sign(rotated, NONCE_B, "bridge")
+    assert has_pair_resolved(reopened.proof_effects) == false
+    let sent_texts = send_texts(reopened.proof_effects)
+    assert sent_texts.len() == 1
+    let packet = json_value_parse(sent_texts[0].clone()) ?? std.json.Value.Null
+    assert (json_field(packet, "id") ?? std.json.Value.Null).as_str() == .Some(REQ_2)
+    assert (json_field(packet, "name") ?? std.json.Value.Null).as_str() == .Some("humanoit_inspect")
+    assert !state.suspended && state.has_peer
+    let reply = result_reply(REQ_2, r#"{"access":"inspect","panel":"Body","engine":"epic","busy":false,"hairColor":null,"garments":[]}"#)
+    let resolved = bridge_on_message(mut state, reopened.conn, false, reply.len(), reply, 2100, CATALOG_ID)
+    assert resolved_json(resolved) == .Some(r#"{"access":"inspect","panel":"Body","engine":"epic","busy":false,"hairColor":null,"garments":[]}"#)
+
+    // A fresh pairing replaces the suspended listener and its pending read.
+    let _ = bridge_on_socket_close(mut state, reopened.conn, 4001, 2200)
+    let waiting = bridge_call_start(mut state, "humanoit_inspect", args_json("{}"), REQ_3, 2300, false)?
+    assert progress_message(waiting.effects) is .Some(_)
+    let old_conn = bridge_accept_connection(mut state, 2400) ?? 0
+    let _ = old_conn
+    let replaced = bridge_pair_start(mut state, CODE_A, false, 5867, .Start, 2500)?
+    assert has_open(replaced)
+    assert rejected_message(replaced) == .Some("A new pairing replaced the suspended editor.")
+    assert state.pending is .None && state.suspended == false && state.listening
+    let already = try {
+        let _ = bridge_pair_start(mut state, CODE_A, false, 5867, .Start, 2600)?
+        false
+    } catch {
+        McpError { message } => message == "A session is already connected or waiting for this MCP client."
+    }
+    assert already
+
+    // Status 1000 revokes the saved key and ends the pairing; other statuses close the link.
+    let fresh = connect_bridge(mut state, CODE_A, NONCE_C, CATALOG_ID, 2700)
+    let store = paired_editor_new(PairedEditorSpec { server_path: "/srv/server.mjs", origin: ORIGIN, client: "profile", dir: "/fixture/unused" })
+    state.store = .Some(store)
+    let _ = bridge_on_save_result(mut state, true)
+    let ended = bridge_on_socket_close(mut state, fresh.conn, 1000, 2800)
+    assert revoke_key(ended) == .Some(sign(CODE_A, NONCE_C, "wizard-reload"))
+    assert has_close(ended)
+    assert state.unavailable == .Some(EDITOR_ENDED.clone())
+    assert call_error_text(state, "humanoit_inspect", args_json("{}"), 2900) == .Some(EDITOR_ENDED.clone())
+
+    let state = new_state()?
+    let _ = bridge_pair_start(mut state, CODE_A, false, 5867, .Start, 1000)?
+    let outcome = connect_bridge(mut state, CODE_A, NONCE_A, CATALOG_ID, 1000)
+    let _ = bridge_call_start(mut state, "humanoit_inspect", args_json("{}"), REQ_1, 1100, false)?
+    let bad_status = bridge_on_socket_close(mut state, outcome.conn, 1002, 1200)
+    assert has_close(bad_status)
+    assert rejected_message(bad_status) == .Some(DEFAULT_CLOSE_REASON.clone())
+    assert !state.listening
+}
+
+test "bridge restore, listener errors, save warning and discovery catalog routing" {
+    let state = new_state()?
+    let store = paired_editor_new(PairedEditorSpec { server_path: "/srv/server.mjs", origin: ORIGIN, client: "profile", dir: "/fixture/unused" })
+    let none = bridge_restore(mut state, store, .None, 1000)
+    assert none.len() == 0
+    assert state.unavailable == .Some(NO_SAVED_PAIRING.clone())
+    assert call_error_text(state, "humanoit_inspect", args_json("{}"), 1100) == .Some(NO_SAVED_PAIRING.clone())
+    let saved = PairedRecord { port: 15867, key: CODE_A.clone() }
+    let resumed = bridge_restore(mut state, store, .Some(saved), 1200)
+    assert has_open(resumed) && has_pair_resolved(resumed)
+    assert state.listening && state.suspended && state.listen_port == 15867
+    assert !bridge_verify_connection(state, ORIGIN, "127.0.0.1:5867", ENDPOINT, 0)
+    assert bridge_verify_connection(state, ORIGIN, "127.0.0.1:15867", ENDPOINT, 0)
+    let busy = bridge_listener_error(mut state, ListenerError.AddrInUse)
+    assert has_close(busy)
+    assert state.unavailable == .Some("MCP port 15867 is already in use. Use the existing assistant process or close the duplicate before restarting with the same configuration. Keep the saved pairing.")
+    assert call_error_text(state, "humanoit_inspect", args_json("{}"), 1400) == .Some("MCP port 15867 is already in use. Use the existing assistant process or close the duplicate before restarting with the same configuration. Keep the saved pairing.")
+
+    let state = new_state()?
+    let _ = bridge_pair_start(mut state, CODE_A, false, 5867, .Start, 1000)?
+    let other = bridge_listener_error(mut state, ListenerError.Other)
+    assert has_close(other) && state.unavailable == .Some("Cannot start the local bridge. Check the loopback port.")
+
+    // Save failure keeps the link live but reports session-only pairing.
+    let state = new_state()?
+    state.store = .Some(store)
+    let _ = bridge_pair_start(mut state, CODE_A, false, 5867, .Start, 1000)?
+    let outcome = connect_bridge(mut state, CODE_A, NONCE_A, CATALOG_ID, 1000)
+    assert has_save(outcome.proof_effects)
+    assert save_key(outcome.proof_effects) == .Some(sign(CODE_A, NONCE_A, "wizard-reload"))
+    assert !has_pair_resolved(outcome.proof_effects)
+    let saved_effects = bridge_on_save_result(mut state, false)
+    assert has_pair_resolved(saved_effects)
+    assert state.session_only
+
+    // Discovery validates the tab catalog and switches live tool bindings.
+    let fallback = Vec.new<CatalogTool>()
+    let schema = json_value_parse(r#"{"type":"object","required":["x"]}"#) ?? std.json.Value.Null
+    fallback.push(CatalogTool { name: "humanoit_inspect", description: "Inspect", input_schema: schema.clone(), output_schema: schema.clone(), read_only: false, destructive: false, open_world: false })
+    let state = bridge_new_with_discovery(ORIGIN, 5867, default_tool_table(), fallback)?
+    let _ = bridge_pair_start(mut state, CODE_A, false, 5867, .Start, 1000)?
+    let outcome = connect_bridge(mut state, CODE_A, NONCE_A, CATALOG_ID, 1000)
+    let proof_texts = send_texts(outcome.proof_effects)
+    assert proof_texts.len() == 1
+    assert proof_texts[0] == bridge_catalog_request(CATALOG_ID)
+    assert discovery_ready(state.discovery)
+    let catalog_reply = result_reply(CATALOG_ID, r##"{"version":1,"tools":[{"name":"humanoit_inspect","description":"Inspect","inputSchema":{"type":"object","required":["x"]},"outputSchema":{"type":"object","required":["x"]},"annotations":{"readOnlyHint":false,"destructiveHint":false,"openWorldHint":false}},{"name":"humanoit_new_editor_action","description":"New","inputSchema":{"type":"object"},"outputSchema":{"type":"object"},"annotations":{"readOnlyHint":true,"destructiveHint":false,"openWorldHint":false}}],"guides":{"wizard":"Current editor instructions"},"hairBrief":"Current prompt"}"##)
+    let catalog_effects = bridge_on_message(mut state, outcome.conn, false, catalog_reply.len(), catalog_reply, 1200, CATALOG_ID)
+    assert has_discovery_notify(catalog_effects) && has_discovery_ready(catalog_effects)
+    assert !discovery_ready(state.discovery) && discovery_live(state.discovery)
+    assert call_error_text(state, "humanoit_capture", args_json("{}"), 1300) == .Some("Unknown editor command.")
+    let new_call = bridge_call_start(mut state, "humanoit_new_editor_action", args_json(r#"{"count":2}"#), REQ_1, 1400, false)?
+    let new_texts = send_texts(new_call.effects)
+    let packet = json_value_parse(new_texts[0].clone()) ?? std.json.Value.Null
+    assert (json_field(packet, "name") ?? std.json.Value.Null).as_str() == .Some("humanoit_new_editor_action")
+    let result = result_reply(REQ_1, r#"{"ok":true}"#)
+    let ok = bridge_on_message(mut state, outcome.conn, false, result.len(), result, 1500, CATALOG_ID)
+    assert resolved_json(ok) == .Some(r#"{"ok":true}"#)
+    let large = "x".repeat(70000)
+    let tool_args = args_json("{\"payload\":\"${large}\"}")
+    assert call_error_text(state, "humanoit_new_editor_action", tool_args, 1600) == .Some("Too many arguments. Request a smaller batch.")
+}

@@ -1,0 +1,797 @@
+// Port of src/head/smoothing.js
+namespace humanoit.head
+pub const head_vertices: u64 = 24049
+pub const join_vertices: u64 = 870
+pub const teeth_vertices: u64 = 4246
+pub const eye_vertices: u64 = 770
+pub const lash_vertices: u64 = 2144
+pub const left_offset: u64 = head_vertices + teeth_vertices
+pub const right_offset: u64 = left_offset + eye_vertices
+pub const lids_offset: u64 = right_offset + eye_vertices
+pub const joint_origin: u64 = 3 * join_vertices
+pub const smooth_regions: [str; 3] = ["cheeks", "chin", "forehead"]
+pub const max_relax_mm: f64 = 3.0
+pub struct SurfaceData {
+    pub n: Vec<f64>
+    pub area: Vec<f64>
+}
+@derive(Copy)
+pub struct SmoothZone {
+    pub mask: f64
+    pub forehead: bool
+    pub chin: f64
+}
+@derive(Copy)
+pub struct SmoothingRow {
+    pub id: u64
+    pub mask: f64
+    pub forehead: bool
+    pub chin: f64
+}
+pub struct SmoothingLayer {
+    pub cheeks: Option<f64> = .None
+    pub chin: Option<f64> = .None
+    pub forehead: Option<f64> = .None
+    pub paint: Option<Map<u64, f64>> = .None
+}
+pub struct RawSmoothingLayer {
+    pub cheeks: Option<f64> = .None
+    pub chin: Option<f64> = .None
+    pub forehead: Option<f64> = .None
+    pub paint: Option<Map<str, f64>> = .None
+    pub paint_malformed: bool = false
+    pub unknown_keys: Vec<str> = []
+}
+pub enum LayerInput {
+    Undefined
+    Malformed
+    Value(RawSmoothingLayer)
+}
+pub enum LocalInput {
+    Undefined
+    Malformed
+    Value(Map<str, Vec<f64>>)
+}
+pub struct SmoothingField {
+    pub levels: Option<Vec<Vec<f64>>> = .None
+}
+pub struct SmoothingFilter {
+    fit: Vec<f64>
+    mask: Vec<f64>
+    anchor: Vec<f64>
+    triangles: Vec<u32>
+    inverse: Mat3
+    rows: Vec<SmoothingRow>
+    source: Option<Vec<f64>>
+    levels: Option<Vec<Vec<f64>>>
+}
+pub struct Marker {
+    pub id: str
+    pub vertex: u64
+    pub mirror: str = ""
+}
+pub struct PinSettings {
+    pub pins: Vec<str> = []
+    pub symmetry: bool = true
+    pub precision_strength: Option<f64> = .None
+    pub precision_points: Vec<(u64, Vec3)> = []
+}
+pub struct StrokeOptions {
+    pub mirror: bool
+    pub radius: f64
+    pub strength: f64
+    pub mode: str
+}
+pub struct SmoothingStroke {
+    anchor: Vec<f64>
+    head: StrokeHead
+    forehead: f64
+    cheeks: f64
+    chin: f64
+    source_paint: Map<u64, f64>
+    paint: Map<u64, f64>
+    peak: Map<u64, f64>
+    size: f64
+    strength: f64
+    sign: f64
+    mirror: bool
+}
+pub fn clamp(value: f64, lo: f64, hi: f64) -> f64 {
+    clamp_number(value, lo, hi)
+}
+
+pub fn smooth(a: f64, b: f64, x: f64) -> f64 {
+    let t = clamp((x - a) / (b - a), 0.0, 1.0)
+    t * t * (3.0 - 2.0 * t)
+}
+
+priv fn js_number_or_zero(v: f64) -> f64 {
+    if v.is_nan() || v == 0.0 {
+        0.0
+    } else {
+        v
+    }
+}
+
+pub fn percent_value(v: Option<f64>) -> f64 {
+    let n = match v {
+        .Some(x) => js_number_or_zero(x),
+        .None => 0.0,
+    }
+    clamp_number(n, 0.0, 100.0)
+}
+
+priv fn percent(v: f64) -> f64 {
+    clamp_number(js_number_or_zero(v), 0.0, 100.0)
+}
+
+pub fn js_round(x: f64) -> f64 {
+    if x != x || x == std.f64.INFINITY || x == std.f64.NEG_INFINITY || x == 0.0 {
+        x
+    } else {
+        (x + 0.5).floor()
+    }
+}
+
+pub fn smooth_zone(anchor: [f64], i: u64) -> Option<SmoothZone> {
+    let j = 3 * i
+    let x = anchor[j].abs() * 1000.0
+    let y = anchor[j + 1] * 1000.0 - 1600.0
+    let z = anchor[j + 2] * 1000.0
+    let forehead = smooth(29.0, 49.0, y) * smooth(113.0, 80.0, y) * smooth(65.0, 42.0, x) * smooth(60.0, 88.0, z)
+    if forehead > 0.0 {
+        return .Some(SmoothZone { mask: forehead, forehead: true, chin: 0.0 })
+    }
+    let cheek = smooth(20.0, 32.0, x) * smooth(65.0, 53.0, x) * smooth(-7.0, -22.0, y) * smooth(-110.0, -93.0, y)
+    let chin = smooth(-78.0, -89.0, y) * smooth(-111.0, -101.0, y) * smooth(46.0, 34.0, x)
+    let mx = x / 31.0
+    let my = (y + 63.0) / 18.0
+    let mouth = (mx.pow(4.0) + my.pow(4.0)).pow(0.25)
+    let big = if cheek > chin { cheek } else { chin }
+    let mask = big * smooth(52.0, 78.0, z) * smooth(0.99, 1.25, mouth)
+    if mask > 0.0 {
+        .Some(SmoothZone {
+            mask,
+            forehead: false,
+            chin: smooth(40.0, 21.0, x) * smooth(-65.0, -82.0, y),
+        })
+    } else {
+        .None
+    }
+}
+
+pub fn relax_weight(anchor: [f64], id: u64) -> f64 {
+    for fid in frame_vertices {
+        if fid.to_u64() == id {
+            return 0.0
+        }
+    }
+    let j = 3 * id
+    let x = anchor[j].abs() * 1000.0
+    let y = anchor[j + 1] * 1000.0 - 1600.0
+    let z = anchor[j + 2] * 1000.0
+    let throat = smooth(12.0, 64.0, z)
+    let neck = smooth(-58.0 - 60.0 * throat, -45.0 - 60.0 * throat, y)
+    if !(neck > 0.0) {
+        return 0.0
+    }
+    if z < 58.0 {
+        return neck
+    }
+    let eye = hypot2((x - 32.0) / 18.5, (y - 8.0) / 9.5)
+    let seam = (y + 63.2 + 1.75 * smooth(7.0, 25.0, x)).abs()
+    let dx = x - 25.5
+    let ds = seam - 2.5
+    let lip = hypot2(if dx > 0.0 { dx } else { 0.0 }, if ds > 0.0 { ds } else { 0.0 })
+    let inside = smooth(96.0, 110.0, z + 0.021 * x * x)
+    let m1 = smooth(0.55, 5.8, lip) * inside
+    let m2 = smooth(26.0, 32.0, x)
+    let m3 = smooth(11.0, 17.0, seam)
+    let mouth = if m1 > m2 {
+        if m1 > m3 { m1 } else { m3 }
+    } else if m2 > m3 {
+        m2
+    } else {
+        m3
+    }
+    neck * smooth(1.0, 1.35, eye) * mouth
+}
+
+pub fn valid_smoothing_id(key: str) -> bool {
+    match parse_canonical_id(key) {
+        .Some(id) => id < head_vertices,
+        .None => false,
+    }
+}
+
+pub fn valid_offset(v: [f64]) -> bool {
+    if v.len() != 3 || !v[0].is_finite() || !v[1].is_finite() || !v[2].is_finite() {
+        return false
+    }
+    hypot3(v[0], v[1], v[2]) <= max_relax_mm
+}
+
+pub fn check_smoothing(layer: LayerInput, local: LocalInput) -> () fails { Error } {
+    if local is .Malformed {
+        fail Error { message: "Invalid face smoothing layer" }
+    }
+    if local is .Value(entries) {
+        let keys = entries.keys_view()
+        for key in keys {
+            let value = entries.lookup(key) ?? []
+            if !valid_smoothing_id(key) || !valid_offset(value.view_of()) {
+                fail Error { message: "Invalid face smoothing layer" }
+            }
+        }
+    }
+    if layer is .Malformed {
+        fail Error { message: "Invalid face smoothing layer" }
+    }
+    if layer is .Value(raw) {
+        if raw.unknown_keys.len() > 0 || raw.paint_malformed {
+            fail Error { message: "Invalid face smoothing layer" }
+        }
+        for field in [raw.forehead, raw.cheeks, raw.chin] {
+            if field is .Some(value) {
+                if !value.is_finite() || percent(value) != value {
+                    fail Error { message: "Invalid face smoothing layer" }
+                }
+            }
+        }
+        if raw.paint is .Some(paint) {
+            let keys = paint.keys_view()
+            for key in keys {
+                let value = paint.lookup(key) ?? 0.0
+                if !valid_smoothing_id(key) || !value.is_finite() || value.abs() > 100.0 {
+                    fail Error { message: "Invalid face smoothing layer" }
+                }
+            }
+        }
+    }
+}
+
+pub fn surface(p: [f64], triangles: [u32]) -> SurfaceData {
+    let n = Vec.filled<f64>(p.len(), 0.0)
+    let area = Vec.filled<f64>(head_vertices, 0.0)
+    let f: u64 = 0
+    while f + 2 < triangles.len() {
+        let i = 3 * triangles[f].to_u64()
+        let j = 3 * triangles[f + 1].to_u64()
+        let k = 3 * triangles[f + 2].to_u64()
+        let longest = if i > j {
+            if i > k { i } else { k }
+        } else if j > k {
+            j
+        } else {
+            k
+        }
+        if longest < p.len() {
+            let x = p[j] - p[i]
+            let y = p[j + 1] - p[i + 1]
+            let z = p[j + 2] - p[i + 2]
+            let u = p[k] - p[i]
+            let v = p[k + 1] - p[i + 1]
+            let w = p[k + 2] - p[i + 2]
+            let a = y * w - z * v
+            let b = z * u - x * w
+            let c = x * v - y * u
+            let size = (a * a + b * b + c * c).sqrt()
+            for h in f..f + 3 {
+                let id = triangles[h].to_u64()
+                let t = 3 * id
+                area[id] += size
+                n[t] += a
+                n[t + 1] += b
+                n[t + 2] += c
+            }
+        }
+        f += 3
+    }
+    let i: u64 = 0
+    while i < n.len() {
+        let length = hypot3(n[i], n[i + 1], n[i + 2])
+        let d = if length == 0.0 || length != length { 1.0 } else { length }
+        n[i] /= d
+        n[i + 1] /= d
+        n[i + 2] /= d
+        i += 3
+    }
+    SurfaceData { n, area }
+}
+
+priv fn intercept(mut a: [f64]) -> f64 {
+    for i in 0..6 {
+        let row = i * 7
+        a[row + i] += 1e-8
+        for k in 0..i {
+            a[row + k] = a[7 * k + i]
+        }
+    }
+    for k in 0..6 {
+        let pivot = k
+        for i in k + 1..6 {
+            if a[i * 7 + k].abs() > a[pivot * 7 + k].abs() {
+                pivot = i
+            }
+        }
+        if pivot != k {
+            for j in k..7 {
+                let tmp = a[7 * k + j]
+                a[7 * k + j] = a[7 * pivot + j]
+                a[7 * pivot + j] = tmp
+            }
+        }
+        for i in k + 1..6 {
+            let f = a[i * 7 + k] / a[k * 7 + k]
+            for j in k + 1..7 {
+                a[i * 7 + j] -= f * a[k * 7 + j]
+            }
+        }
+    }
+    for kk in 0..6 {
+        let k = 5 - kk
+        for j in k + 1..6 {
+            a[k * 7 + 6] -= a[k * 7 + j] * a[j * 7 + 6]
+        }
+        a[k * 7 + 6] /= a[k * 7 + k]
+    }
+    a[6]
+}
+
+priv fn pass_cell(p: [f64], j: u64, radius: f64) -> i64 {
+    let x = (p[j] / radius).floor().to_i64()
+    let y = (p[j + 1] / radius).floor().to_i64()
+    let z = (p[j + 2] / radius).floor().to_i64()
+    x + 256 * y + 65536 * z
+}
+
+priv fn pass(p: [f64], triangles: [u32], rows: [SmoothingRow], sigma: f64) -> Vec<f64> {
+    let data = surface(p, triangles)
+    let normals = data.n
+    let area = data.area
+    let out = p.to_vec()
+    let a = Vec.filled<f64>(42, 0.0)
+    let radius = 2.9 * sigma
+    let buckets = Map.new<i64, Vec<u64>>()
+    let j: u64 = 0
+    while j < p.len() {
+        let key = pass_cell(p, j, radius)
+        if buckets.lookup(key) is .Some(list) {
+            list.push(j)
+            buckets.insert(key, list)
+        } else {
+            let list: Vec<u64> = []
+            list.push(j)
+            buckets.insert(key, list)
+        }
+        j += 3
+    }
+    let offs: [i64; 3] = [-1, 0, 1]
+    let offsets: Vec<i64> = []
+    for di in offs {
+        for dj in offs {
+            for dk in offs {
+                offsets.push(di + 256 * dj + 65536 * dk)
+            }
+        }
+    }
+    for ri in 0..rows.len() {
+        let row = rows[ri]
+        let id = row.id
+        let i = 3 * id
+        let nx = normals[i]
+        let ny = normals[i + 1]
+        let nz = normals[i + 2]
+        let mask = row.mask * smooth(0.04, 0.38, nz)
+        if mask > 0.0 {
+            let inv = 1.0 / hypot2(nx, nz)
+            let ux = -nz * inv
+            let uz = nx * inv
+            let key = pass_cell(p, i, radius)
+            for q in 0..42 {
+                a[q] = 0.0
+            }
+            for offset in offsets {
+                if buckets.get_view(key + offset) is .Some(bucket) {
+                    for jj in bucket.view_of() {
+                        let j2 = jj
+                        let x = p[j2] - p[i]
+                        let y = p[j2 + 1] - p[i + 1]
+                        let z = p[j2 + 2] - p[i + 2]
+                        let r2 = x * x + y * y + z * z
+                        if !(r2 > radius * radius) {
+                            let alignment = nx * normals[j2] + ny * normals[j2 + 1] + nz * normals[j2 + 2]
+                            if !(alignment <= 0.35) {
+                                let w = area[j2 / 3] * (-0.5 * r2 / (sigma * sigma)).exp() * smooth(0.35, 0.8, alignment)
+                                let u = (ux * x + uz * z) / sigma
+                                let v = (ny * uz * x + (nz * ux - nx * uz) * y - ny * ux * z) / sigma
+                                let uu = u * u
+                                let uv = u * v
+                                let vv = v * v
+                                let h = nx * x + ny * y + nz * z
+                                let wu = w * u
+                                let wv = w * v
+                                let wuu = w * uu
+                                let wuv = w * uv
+                                let wvv = w * vv
+                                a[0] += w
+                                a[1] += wu
+                                a[2] += wv
+                                a[3] += wuu
+                                a[4] += wuv
+                                a[5] += wvv
+                                a[6] += w * h
+                                a[8] += wu * u
+                                a[9] += wu * v
+                                a[10] += wu * uu
+                                a[11] += wu * uv
+                                a[12] += wu * vv
+                                a[13] += wu * h
+                                a[16] += wv * v
+                                a[17] += wv * uu
+                                a[18] += wv * uv
+                                a[19] += wv * vv
+                                a[20] += wv * h
+                                a[24] += wuu * uu
+                                a[25] += wuu * uv
+                                a[26] += wuu * vv
+                                a[27] += wuu * h
+                                a[32] += wuv * uv
+                                a[33] += wuv * vv
+                                a[34] += wuv * h
+                                a[40] += wvv * vv
+                                a[41] += wvv * h
+                            }
+                        }
+                    }
+                }
+            }
+            let height = intercept(mut a)
+            let d = mask * 0.65 * (height / 0.65).tanh()
+            out[i] += d * nx
+            out[i + 1] += d * ny
+            out[i + 2] += d * nz
+        }
+    }
+    out
+}
+
+pub fn smoothing_layer(
+    fit: [f64],
+    mask: [f64],
+    anchor: [f64],
+    triangles: [u32],
+) -> SmoothingFilter {
+    let inverse = Mat3.from_fit(fit).invert()
+    let rows: Vec<SmoothingRow> = []
+    let i: u64 = 0
+    while i < head_vertices {
+        if !(mask[i] < 0.9) {
+            if smooth_zone(anchor, i) is .Some(zone) {
+                rows.push(SmoothingRow {
+                    id: i,
+                    mask: zone.mask,
+                    forehead: zone.forehead,
+                    chin: zone.chin,
+                })
+            }
+        }
+        i += 1
+    }
+    SmoothingFilter {
+        fit: fit.to_vec(),
+        mask: mask.to_vec(),
+        anchor: anchor.to_vec(),
+        triangles: triangles.to_vec(),
+        inverse,
+        rows,
+        source: .None,
+        levels: .None,
+    }
+}
+
+priv fn slices_equal(a: [f64], b: [f64]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn SmoothingFilter.prepare(mut f: SmoothingFilter, delta: [f64]) {
+    let p = Vec.filled<f64>(3 * head_vertices, 0.0)
+    let i: u64 = 0
+    while i < p.len() {
+        let j = i + joint_origin
+        let k = f.mask[i / 3] * 10.0
+        for c in 0..3 {
+            let a = c * 4
+            p[i + c] = 1000.0 * f.anchor[i + c] + k * (f.fit[a] * delta[j] + f.fit[a + 1] * delta[j + 1] + f.fit[a + 2] * delta[j + 2])
+        }
+        i += 3
+    }
+    let buffers: Vec<Vec<f64>> = []
+    buffers.push(p.clone())
+    let radii: [f64; 3] = [5.2, 7.5, 9.0]
+    for radius in radii {
+        let next = pass(p.view_of(), f.triangles.view_of(), f.rows.view_of(), radius)
+        buffers.push(next.clone())
+        p = next
+    }
+    f.source = .Some(delta.to_vec())
+    f.levels = .Some(buffers)
+}
+
+pub fn SmoothingFilter.apply(
+    mut f: SmoothingFilter,
+    delta: [f64],
+    layer: Option<SmoothingLayer>,
+    pins: Set<u64>,
+    mut field: SmoothingField,
+    local: Option<Map<str, Vec<f64>>>,
+) -> Vec<f64> fails { Error } {
+    let out = delta.to_vec()
+    let forehead_val: f64 = 0.0
+    let cheeks_val: f64 = 0.0
+    let chin_val: f64 = 0.0
+    let paint_map = Map.new<u64, f64>()
+    let has_paint = false
+    if layer is .Some(l) {
+        forehead_val = percent_value(l.forehead)
+        cheeks_val = percent_value(l.cheeks)
+        chin_val = percent_value(l.chin)
+        let paint_opt = l.paint.clone()
+        if paint_opt is .Some(p) {
+            has_paint = true
+            let keys = p.keys_view()
+            for key in keys {
+                paint_map.insert(key, p.lookup(key) ?? 0.0)
+            }
+        }
+    }
+    if cheeks_val != 0.0 || chin_val != 0.0 || forehead_val != 0.0 || has_paint {
+        if field.levels is .None {
+            let same = if f.source is .Some(source) {
+                slices_equal(source.view_of(), delta)
+            } else {
+                false
+            }
+            if !same {
+                f.prepare(delta)
+            }
+            if f.levels is .Some(levels) {
+                field.levels = .Some(levels.clone())
+            }
+        }
+        let mapped = field.levels.clone()
+        if mapped is .Some(levels) {
+            let first = levels[0].view_of()
+            for ri in 0..f.rows.len() {
+                let row = f.rows[ri]
+                if pins.contains(row.id) {
+                    continue
+                }
+                let base = if row.forehead {
+                    forehead_val
+                } else {
+                    cheeks_val * (1.0 - row.chin) + chin_val * row.chin
+                }
+                let painted = js_number_or_zero(match paint_map.lookup(row.id) {
+                    .Some(v) => v,
+                    .None => 0.0,
+                })
+                let t = percent(base + painted) * 0.03
+                if !(t != 0.0) {
+                    continue
+                }
+                let i = 3 * row.id
+                let floored = t.floor()
+                let l = if floored > 2.0 { 2u64 } else { floored.to_u64() }
+                let a = levels[l].view_of()
+                let b = levels[l + 1].view_of()
+                let frac = t - l.to_f64()
+                let ox = a[i] + (b[i] - a[i]) * frac - first[i]
+                let oy = a[i + 1] + (b[i + 1] - a[i + 1]) * frac - first[i + 1]
+                let oz = a[i + 2] + (b[i + 2] - a[i + 2]) * frac - first[i + 2]
+                let v = Vec3.new(ox, oy, oz).scale(0.1 / f.mask[row.id]).apply_matrix3(f.inverse)
+                let k = joint_origin + i
+                out[k] += v.x
+                out[k + 1] += v.y
+                out[k + 2] += v.z
+            }
+        }
+    }
+    if local is .Some(entries) {
+        let keys = entries.keys_view()
+        for key in keys {
+            let d = entries.lookup(key) ?? []
+            if !valid_smoothing_id(key) || !valid_offset(d.view_of()) {
+                fail Error { message: "Invalid face smoothing layer" }
+            }
+            let id = parse_canonical_id(key) ?? 0
+            if pins.contains(id) || f.mask[id] < 0.9 || relax_weight(f.anchor.view_of(), id) == 0.0 {
+                continue
+            }
+            let v = Vec3.from_slice(d.view_of(), 0).scale(0.1 / f.mask[id]).apply_matrix3(f.inverse)
+            let k = joint_origin + 3 * id
+            out[k] += v.x
+            out[k + 1] += v.y
+            out[k + 2] += v.z
+        }
+    }
+    out
+}
+
+pub fn SmoothingFilter.apply_fresh(
+    mut f: SmoothingFilter,
+    delta: [f64],
+    layer: Option<SmoothingLayer>,
+    pins: Set<u64>,
+    local: Option<Map<str, Vec<f64>>>,
+) -> Vec<f64> fails { Error } {
+    let field = SmoothingField {}
+    f.apply(delta, layer, pins, mut field, local)?
+}
+
+priv fn id_text(id: u64) -> str {
+    "$id"
+}
+
+pub fn smoothing_pins(markers: [Marker], settings: PinSettings) -> Set<u64> {
+    let result = Set.new<u64>()
+    if settings.pins.len() > 0 {
+        let pinned = Set.new<str>()
+        for p in settings.pins {
+            pinned.insert(p.clone())
+        }
+        let registry = Map.new<str, u64>()
+        for m in markers {
+            registry.insert(m.id.clone(), m.vertex)
+        }
+        for m in markers {
+            let text = id_text(m.vertex)
+            if pinned.contains(m.id) || pinned.contains(text) {
+                result.insert(m.vertex)
+                if settings.symmetry {
+                    let mate = registry.lookup(m.mirror)
+                    if mate is .Some(v) {
+                        result.insert(v)
+                    }
+                }
+            }
+        }
+    }
+    let include_precision = match settings.precision_strength {
+        .Some(v) => v != 0.0,
+        .None => true,
+    }
+    if include_precision {
+        for item in settings.precision_points {
+            let v = item.1
+            if v.x == 0.0 && v.y == 0.0 && v.z == 0.0 {
+                result.insert(item.0)
+            }
+        }
+    }
+    result
+}
+
+pub fn smoothing_stroke(
+    anchor: [f64],
+    head: StrokeHead,
+    layer: Option<SmoothingLayer>,
+    options: StrokeOptions,
+) -> SmoothingStroke {
+    let forehead_val: f64 = 0.0
+    let cheeks_val: f64 = 0.0
+    let chin_val: f64 = 0.0
+    let source_paint = Map.new<u64, f64>()
+    if layer is .Some(l) {
+        forehead_val = percent_value(l.forehead)
+        cheeks_val = percent_value(l.cheeks)
+        chin_val = percent_value(l.chin)
+        let paint_opt = l.paint.clone()
+        if paint_opt is .Some(p) {
+            let keys = p.keys_view()
+            for key in keys {
+                source_paint.insert(key, p.lookup(key) ?? 0.0)
+            }
+        }
+    }
+    let paint = source_paint.clone()
+    SmoothingStroke {
+        anchor: anchor.to_vec(),
+        head: head.clone(),
+        forehead: forehead_val,
+        cheeks: cheeks_val,
+        chin: chin_val,
+        source_paint,
+        paint,
+        peak: Map.new<u64, f64>(),
+        size: options.radius * 0.001,
+        strength: options.strength,
+        sign: if options.mode == "Erase" { -1.0 } else { 1.0 },
+        mirror: options.mirror,
+    }
+}
+
+priv fn SmoothingStroke.dab_at(mut s: SmoothingStroke, center: u64, point: Option<Vec3>) -> bool {
+    let k = 3 * center
+    let x: f64 = 0.0
+    let y: f64 = 0.0
+    let z: f64 = 0.0
+    if point is .Some(p) {
+        x = p.x
+        y = p.y
+        z = p.z
+    } else {
+        x = s.anchor[k]
+        y = s.anchor[k + 1]
+        z = s.anchor[k + 2]
+    }
+    let changed = false
+    let id: u64 = 0
+    while id < head_vertices {
+        let i = 3 * id
+        let dx = s.anchor[i] - x
+        let dy = s.anchor[i + 1] - y
+        let dz = s.anchor[i + 2] - z
+        let d2 = dx * dx + dy * dy + dz * dz
+        if !(d2 >= s.size * s.size) && s.head.can_detail(id) {
+            if smooth_zone(s.anchor.view_of(), id) is .Some(zone) {
+                let weight = js_round(s.strength * smooth(s.size, 0.0, d2.sqrt()))
+                let peak = s.peak.lookup(id) ?? 0.0
+                if !(weight <= peak) {
+                    s.peak.insert(id, weight)
+                    let base = if zone.forehead {
+                        s.forehead
+                    } else {
+                        s.cheeks * (1.0 - zone.chin) + s.chin * zone.chin
+                    }
+                    let raw = match s.source_paint.lookup(id) {
+                        .Some(v) => v,
+                        .None => 0.0,
+                    }
+                    let initial = percent(base + raw)
+                    let next = percent(initial + s.sign * weight)
+                    if next != initial {
+                        if next == base {
+                            s.paint.remove(id)
+                        } else {
+                            s.paint.insert(id, next - base)
+                        }
+                        changed = true
+                    }
+                }
+            }
+        }
+        id += 1
+    }
+    changed
+}
+
+pub fn SmoothingStroke.dab(mut s: SmoothingStroke, id: u64) -> Option<Map<u64, f64>> {
+    if !s.head.can_detail(id) {
+        return .None
+    }
+    if smooth_zone(s.anchor.view_of(), id) is .None {
+        return .None
+    }
+    let changed = s.dab_at(id, .None)
+    if s.mirror {
+        if mirrored_dab_target(s.head, id) is .Some(target) {
+            if s.dab_at(target.0, target.1) {
+                changed = true
+            }
+        }
+    }
+    if changed {
+        .Some(s.paint.clone())
+    } else {
+        .None
+    }
+}

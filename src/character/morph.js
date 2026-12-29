@@ -1,24 +1,10 @@
-export function morph(rest, starts, channels, vectors, knobs, destination = new Float32Array(rest.length)) {
-  const F = Math.fround
+import {engine,input,inOut,invoke} from '../blood.js'
 
-  for (let i = 0; i + 1 < starts.length; i++) {
-    const base = 3 * i
-    let x = 0
-    let y = 0
-    let z = 0
-
-    for (let j = starts[i]; j < starts[i + 1]; j++) {
-      const weight = knobs[channels[j]]
-      const offset = 3 * j
-      x = F(x + F(weight * vectors[offset]))
-      y = F(y + F(weight * vectors[offset + 1]))
-      z = F(z + F(weight * vectors[offset + 2]))
-    }
-
-    destination[base] = rest[base] + x
-    destination[base + 1] = rest[base + 1] + y
-    destination[base + 2] = rest[base + 2] + z
-  }
-
+// Fitted controls can be doubles. Keep them wide until Blood rounds each
+// product. Retain any unused tail in a caller-provided destination.
+export function morph(rest,starts,channels,vectors,knobs,destination=new Float32Array(rest.length)){
+  invoke(engine.humanoit_character_morph,input(Float32Array,rest),input(Uint32Array,starts),
+    input(Uint32Array,channels),input(Float32Array,vectors),input(Float64Array,knobs),
+    inOut(Float32Array,destination))
   return destination
 }

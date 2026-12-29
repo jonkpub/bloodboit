@@ -1,0 +1,414 @@
+// Port of tests/dynamics/support-plane.test.mjs and probe-volume.test.mjs
+namespace humanoit.dynamics
+
+priv fn pt_close(a: f64, b: f64, tol: f64) -> bool { (a - b).abs() <= tol }
+
+priv fn pt_topology(n: u64, triangles: [u32]) -> (Vec<u32>, Vec<u32>) {
+    let offsets = Vec.filled<u32>(n + 1, 0)
+    let k: u64 = 0
+    while k < triangles.len() {
+        offsets[triangles[k].to_u64() + 1] += 2
+        k += 1
+    }
+    let i: u64 = 1
+    while i <= n {
+        offsets[i] += offsets[i - 1]
+        i += 1
+    }
+    let neighbors = Vec.filled<u32>(offsets[n].to_u64(), 0)
+    let cursor = offsets.clone()
+    let t: u64 = 0
+    while t < triangles.len() {
+        let a = triangles[t].to_u64()
+        let b = triangles[t + 1].to_u64()
+        let c = triangles[t + 2].to_u64()
+        neighbors[cursor[a].to_u64()] = b.to_u32()
+        cursor[a] += 1
+        neighbors[cursor[a].to_u64()] = c.to_u32()
+        cursor[a] += 1
+        neighbors[cursor[b].to_u64()] = c.to_u32()
+        cursor[b] += 1
+        neighbors[cursor[b].to_u64()] = a.to_u32()
+        cursor[b] += 1
+        neighbors[cursor[c].to_u64()] = a.to_u32()
+        cursor[c] += 1
+        neighbors[cursor[c].to_u64()] = b.to_u32()
+        cursor[c] += 1
+        t += 3
+    }
+    (offsets, neighbors)
+}
+
+priv fn pt_normals(positions: [f64], triangles: [u32]) -> Vec<f64> {
+    let out = Vec.filled<f64>(positions.len(), 0.0)
+    let k: u64 = 0
+    while k < triangles.len() {
+        let i = 3 * triangles[k].to_u64()
+        let j = 3 * triangles[k + 1].to_u64()
+        let l = 3 * triangles[k + 2].to_u64()
+        let ax = positions[j] - positions[i]
+        let ay = positions[j + 1] - positions[i + 1]
+        let az = positions[j + 2] - positions[i + 2]
+        let bx = positions[l] - positions[i]
+        let by = positions[l + 1] - positions[i + 1]
+        let bz = positions[l + 2] - positions[i + 2]
+        let x = ay * bz - az * by
+        let y = az * bx - ax * bz
+        let z = ax * by - ay * bx
+        out[i] += x; out[i + 1] += y; out[i + 2] += z
+        out[j] += x; out[j + 1] += y; out[j + 2] += z
+        out[l] += x; out[l + 1] += y; out[l + 2] += z
+        k += 3
+    }
+    let i2: u64 = 0
+    while i2 + 2 < out.len() {
+        let x = out[i2]
+        let y = out[i2 + 1]
+        let z = out[i2 + 2]
+        let len = (x * x + y * y + z * z).sqrt()
+        let inv = if len > 0.0 { 1.0 / len } else { 1.0 }
+        out[i2] = x * inv
+        out[i2 + 1] = y * inv
+        out[i2 + 2] = z * inv
+        i2 += 3
+    }
+    out
+}
+
+priv fn pt_vertex(axis: u64, x: f64, z: f64, sign: f64, level: f64) -> (f64, f64, f64) {
+    let a: u64 = axis
+    let b: u64 = (axis + 1) % 3
+    let c: u64 = (axis + 2) % 3
+    let v = [0.0f64, 0.0, 0.0]
+    v[a] = level
+    v[b] = x
+    v[c] = -sign * z
+    (v[0], v[1], v[2])
+}
+
+@derive(Copy)
+priv struct PtEdit {
+    pub mode: Option<SupportMode>
+    pub inward: Option<(f64, f64, f64)>
+}
+
+priv struct PtRunResult {
+    positions: Vec<f64>
+    pressure: Vec<f64>
+    initial: Vec<f64>
+    axis: u64
+    sign: f64
+}
+
+priv fn pt_mm(r: PtRunResult, i: u64) -> f64 {
+    r.sign * 1000.0 * (r.positions[3 * i + r.axis] - r.initial[3 * i + r.axis])
+}
+
+priv fn pt_run(
+    axis: u64,
+    sign: f64,
+    level: f64,
+    shift: f64,
+    edit: Option<PtEdit>,
+    strength: f64
+) -> PtRunResult {
+    let v0 = pt_vertex(axis, 0.0, 0.0, sign, level)
+    let v1 = pt_vertex(axis, 0.09, 0.0, sign, level)
+    let v2 = pt_vertex(axis, 0.0, 0.13, sign, level)
+    let anchor: Vec<f64> = [
+        v0.0, v0.1, v0.2, v1.0, v1.1, v1.2, v2.0, v2.1, v2.2,
+        v0.0, v0.1, v0.2, v1.0, v1.1, v1.2, v2.0, v2.1, v2.2,
+    ]
+    let triangles: Vec<u32> = [0, 1, 2, 3, 5, 4]
+    let topo = pt_topology(6, triangles)
+    let body = Body {
+        anchor: anchor.clone(),
+        triangles: triangles.clone(),
+        offsets: topo.0,
+        neighbors: topo.1,
+    }
+    let ids = Ids {
+        zone: [Zone.Arms, Zone.Arms, Zone.Arms, Zone.Arms, Zone.Arms, Zone.Arms],
+        side: Vec.new(),
+        digit: Vec.new(),
+        joint_names: Vec.new(),
+    }
+    let solver = create_pressure(body, ids, Regions.empty(), .None)
+    let positions = anchor.clone()
+    let idx = axis
+    while idx < positions.len() {
+        positions[idx] += sign * shift
+        idx += 3
+    }
+    let initial = positions.clone()
+    let frame = Frame.new(positions, pt_normals(positions, triangles))
+    let pressure = Vec.filled<f64>(6, 0.0)
+    let tool = SupportTool {
+        point: v0,
+        inward: (0.0, 0.0, 0.0),
+        mode: .Wall,
+        offset: 4.0,
+        radius: 100.0,
+    }
+    let axis_in = [0.0f64, 0.0, 0.0]
+    axis_in[axis] = sign
+    tool.inward = (axis_in[0], axis_in[1], axis_in[2])
+    let tools = PressureTools.empty()
+    if edit is .Some(e) {
+        if e.mode is .Some(m) { tool.mode = m }
+        if e.inward is .Some(inw) { tool.inward = inw }
+        tools.support_plane = .Some(tool)
+    }
+    let soft = Softness.uniform(strength)
+    let _out = solver.solve(mut frame, tools, soft, mut pressure)
+    let expected = pt_normals(frame.positions, triangles)
+    let ni: u64 = 0
+    while ni < frame.normals.len() {
+        assert pt_close(frame.normals[ni], expected[ni], 1e-5)
+        ni += 1
+    }
+    assert frame.refinement.is_none()
+    PtRunResult { positions: frame.positions, pressure, initial, axis, sign }
+}
+
+test "a fixed table releases on lift, falls off at the rim and never pushes the back" {
+    let table = PtEdit { mode: .Some(.Level), inward: .None }
+    let a = pt_run(1, 1.0, 0.8, 0.0, .Some(table), 1.0)
+    assert pt_close(pt_mm(a, 0), 4.0, 0.001)
+    assert pt_mm(a, 1) > 0.0 && pt_mm(a, 1) < 4.0
+    assert pt_mm(a, 2) == 0.0
+    let k: u64 = 9
+    while k < 18 {
+        assert a.positions[k] == a.initial[k]
+        k += 1
+    }
+    assert pt_close(a.pressure[0], 0.5, 0.001)
+    let lifted = pt_run(1, 1.0, 0.8, 0.003, .Some(table), 1.0)
+    assert pt_close(pt_mm(lifted, 0), 1.0, 0.001)
+    let far = pt_run(1, 1.0, 0.8, 0.01, .Some(table), 1.0)
+    for p in far.pressure { assert p == 0.0 }
+    let again = pt_run(1, 1.0, 0.8, 0.0, .Some(table), 1.0)
+    let p: u64 = 0
+    while p < a.positions.len() {
+        assert pt_close(again.positions[p], a.positions[p], 1e-12)
+        p += 1
+    }
+}
+
+test "absolute floor, either face of a wall and a picked tangent" {
+    let floor_mode = PtEdit { mode: .Some(.Floor), inward: .None }
+    let floor = pt_run(1, 1.0, -0.003, 0.0, .Some(floor_mode), 1.0)
+    assert pt_close(pt_mm(floor, 0), 3.0, 0.001)
+    for axis in [0u64, 2u64] {
+        for side in [-1.0f64, 1.0f64] {
+            let run0 = PtEdit { mode: .None, inward: .None }
+            let base = pt_run(axis, side, 0.25, 0.0, .Some(run0), 1.0)
+            assert pt_close(pt_mm(base, 0), 4.0, 0.001)
+            let inward = [0.0f64, 0.6, 0.0]
+            inward[axis] = 0.8 * side
+            let tangent = PtEdit {
+                mode: .Some(.Tangent),
+                inward: .Some((inward[0], inward[1], inward[2])),
+            }
+            let tilted = pt_run(axis, side, 0.25, 0.0, .Some(tangent), 1.0)
+            assert pt_close(pt_mm(tilted, 0), 3.2, 0.001)
+            assert pt_close(tilted.positions[1] * 1000.0, 2.4, 0.001)
+            let deeper = pt_run(axis, side, 0.25, -0.008, .Some(run0), 1.0)
+            assert pt_close(pt_mm(deeper, 0), 8.0, 0.001)
+            let weaker = pt_run(axis, side, 0.25, 0.0, .Some(run0), 0.25)
+            assert pt_close(pt_mm(weaker, 0), 2.0, 0.001)
+            let cases = [
+                pt_run(axis, side, 0.25, -0.05, .Some(run0), 1.0),
+                pt_run(axis, side, 0.25, 0.0, .None, 1.0),
+                pt_run(axis, side, 0.25, 0.0, .Some(run0), 0.0),
+            ]
+            for result in cases {
+                let q: u64 = 0
+                while q < result.positions.len() {
+                    assert result.positions[q] == result.initial[q]
+                    q += 1
+                }
+                for pv in result.pressure { assert pv == 0.0 }
+            }
+        }
+    }
+}
+
+priv fn pv_volume(positions: [f64], triangles: [u32]) -> f64 {
+    let sum: f64 = 0.0
+    let k: u64 = 0
+    while k < triangles.len() {
+        let ai = 3 * triangles[k].to_u64()
+        let bi = 3 * triangles[k + 1].to_u64()
+        let ci = 3 * triangles[k + 2].to_u64()
+        let a = (positions[ai], positions[ai + 1], positions[ai + 2])
+        let b = (positions[bi], positions[bi + 1], positions[bi + 2])
+        let c = (positions[ci], positions[ci + 1], positions[ci + 2])
+        let cross = (
+            b.1 * c.2 - b.2 * c.1,
+            b.2 * c.0 - b.0 * c.2,
+            b.0 * c.1 - b.1 * c.0,
+        )
+        sum += (a.0 * cross.0 + a.1 * cross.1 + a.2 * cross.2) / 6.0
+        k += 3
+    }
+    sum
+}
+
+priv fn pv_slab() -> Body {
+    let p: Vec<f64> = Vec.new()
+    let t: Vec<u32> = Vec.new()
+    let n: u64 = 21
+    let m = n * n
+    for z in [0.05f64, -0.05f64] {
+        let y: i64 = -10
+        while y <= 10 {
+            let x: i64 = -10
+            while x <= 10 {
+                let xf = x.to_f64()
+                p.push(0.001 * xf * (8.0 + 0.45 * xf.abs()))
+                p.push(y.to_f64() * 0.012)
+                p.push(z)
+                x += 1
+            }
+            y += 1
+        }
+    }
+    let yq: u64 = 0
+    while yq < n - 1 {
+        let xq: u64 = 0
+        while xq < n - 1 {
+            let i = (yq * n + xq).to_u32()
+            let j = (m + yq * n + xq).to_u32()
+            let in_ = i + 1
+            let i2 = i + n.to_u32()
+            let in2 = in_ + n.to_u32()
+            t.push(i); t.push(in_); t.push(in2); t.push(i); t.push(in2); t.push(i2)
+            t.push(j); t.push(j + n.to_u32()); t.push(j + n.to_u32() + 1); t.push(j); t.push(j + n.to_u32() + 1); t.push(j + 1)
+            xq += 1
+        }
+        yq += 1
+    }
+    let k: u64 = 0
+    while k < n - 1 {
+        let ku = k.to_u32()
+        let nn = n.to_u32()
+        let mm = m.to_u32()
+        // side edges: quad(b,a,m+a,m+b)
+        let edges = [
+            (ku + 1, ku), (mm - 1 - ku, mm - 2 - ku),
+            (ku * nn + nn - 1, ku * nn + 2 * nn - 1),
+            (ku * nn + nn, ku * nn),
+        ]
+        for e in edges {
+            let a = e.0
+            let b = e.1
+            t.push(b); t.push(a); t.push(mm + a)
+            t.push(b); t.push(mm + a); t.push(mm + b)
+        }
+        k += 1
+    }
+    let tri = t
+    let topo = pt_topology(2 * m, tri)
+    Body { anchor: p, triangles: tri, offsets: topo.0, neighbors: topo.1 }
+}
+
+priv struct PvSurface {
+    pub positions: Vec<f64>
+    pub triangles: Vec<u32>
+}
+
+priv struct PvPress {
+    pub volume: f64
+    pub positions: Vec<f64>
+    pub normal: Vec<f64>
+}
+
+priv fn pv_press(
+    body: Body,
+    mut solver: PressureSolver,
+    center: u64,
+    balance: bool,
+    depth: f64,
+    radius: f64
+) -> PvPress {
+    let frame = Frame.new(body.anchor, pt_normals(body.anchor, body.triangles))
+    let tools = PressureTools.empty()
+    tools.probe = .Some(ProbeTool { vertex: center, depth, radius, balance })
+    let pressure_vec = Vec.filled<f64>(body.anchor.len() / 3, 0.0)
+    let soft = Softness.uniform(1.0)
+    let _out = solver.solve(mut frame, tools, soft, mut pressure_vec)
+    let positions: Vec<f64> = if frame.refinement is .Some(p) {
+        p.positions.clone()
+    } else {
+        frame.positions.clone()
+    }
+    let triangles: Vec<u32> = if frame.refinement is .Some(p) {
+        p.triangles.clone()
+    } else {
+        body.triangles.clone()
+    }
+    let vol = pv_volume(positions, triangles)
+    PvPress { volume: vol, positions, normal: frame.normals.clone() }
+}
+
+test "compensate on the refined surface without changing the contact center or the back" {
+    let body = pv_slab()
+    let n = 21
+    let m = n * n
+    let center = (m - 1) / 2
+    let ids = Ids {
+        zone: Vec.filled<Zone>(2 * m, Zone.Arms),
+        side: Vec.new(), digit: Vec.new(), joint_names: Vec.new(),
+    }
+    let solver = create_pressure(body, ids, Regions.empty(), .None)
+    let rest = pv_volume(body.anchor, body.triangles)
+    let raw = pv_press(body, mut solver, center, false, 8.0, 30.0)
+    let balanced = pv_press(body, mut solver, center, true, 8.0, 30.0)
+    let loss = rest - raw.volume
+    assert loss > 1e-7
+    assert (rest - balanced.volume).abs() < loss * 0.001
+    assert raw.positions[3 * center + 2] == balanced.positions[3 * center + 2]
+    for v in balanced.normal { assert v - v == 0.0 }
+    let k: u64 = 0
+    while k < balanced.positions.len() {
+        let rise = balanced.positions[k + 2] - raw.positions[k + 2]
+        assert rise >= 0.0 && rise <= 0.002401
+        if raw.positions[k + 2] < 0.0 { assert rise == 0.0 }
+        k += 3
+    }
+}
+
+test "no balance leaks between layouts, release, or an unbalanced preview" {
+    let body = pv_slab()
+    let n = 21
+    let m = n * n
+    let center = (m - 1) / 2
+    let ids = Ids {
+        zone: Vec.filled<Zone>(2 * m, Zone.Arms),
+        side: Vec.new(), digit: Vec.new(), joint_names: Vec.new(),
+    }
+    assert body.anchor.len() == 6 * 441
+    let solver = create_pressure(body, ids, Regions.empty(), .None)
+    let start = pv_press(body, mut solver, center, true, 8.0, 30.0)
+    let _changed = pv_press(body, mut solver, center, true, 4.0, 19.0)
+    let released = pv_press(body, mut solver, center, true, 0.0, 30.0)
+    let i: u64 = 0
+    while i < body.anchor.len() {
+        assert released.positions[i] == body.anchor[i]
+        i += 1
+    }
+    let unbalanced = pv_press(body, mut solver, center, false, 8.0, 30.0)
+    let unbalanced2 = pv_press(body, mut solver, center, false, 8.0, 30.0)
+    let q: u64 = 0
+    while q < start.positions.len() {
+        assert unbalanced.positions[q] == unbalanced2.positions[q]
+        q += 1
+    }
+    let again = pv_press(body, mut solver, center, true, 8.0, 30.0)
+    let q2: u64 = 0
+    while q2 < start.positions.len() {
+        assert start.positions[q2] == again.positions[q2]
+        q2 += 1
+    }
+}

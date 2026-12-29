@@ -1,0 +1,333 @@
+// Port of deploy/release-assets.mjs
+
+namespace humanoit.deploy
+
+pub const RELEASE_LIFETIME_MS: i64 = 14 * 86400000
+pub const RELEASE_INDEX_NAME: str = ".releases.json"
+
+@derive(Copy)
+pub enum ReleaseError {
+    InvalidAssetDirectory,
+    InvalidIndex
+}
+
+pub fn release_error_message(e: ReleaseError) -> str {
+    match e {
+        ReleaseError.InvalidAssetDirectory => "Invalid asset directory",
+        ReleaseError.InvalidIndex => "Invalid asset retention index"
+    }
+}
+
+@derive(Copy, Eq)
+pub enum ReleaseDirKind {
+    File,
+    Directory,
+    Other
+}
+
+pub struct ReleaseEntry {
+    pub name: str
+    pub kind: ReleaseDirKind
+}
+
+pub struct ReleaseFile {
+    pub name: str
+    pub data: Vec<u8>
+}
+
+pub struct ReleaseDirectoryPlan {
+    pub dir: str
+    pub create_dir: bool
+    pub mode: u32
+    pub chown_uid: Option<u32>
+}
+
+pub enum ReleaseDirectoryOutcome {
+    NotMounted,
+    Unavailable,
+    Ready(ReleaseDirectoryPlan)
+}
+
+pub fn release_directory(mount: str, real_path: Option<str>, is_root: bool) -> ReleaseDirectoryOutcome {
+    if mount != "/data" { return .NotMounted }
+    if real_path is .None { return .Unavailable }
+    if real_path.clone().unwrap_or("") != "/data/editor-assets" { return .Unavailable }
+    let uid: Option<u32> = if is_root { .Some(1000) } else { Option.None }
+    .Ready(ReleaseDirectoryPlan {
+        dir: "/data/editor-assets",
+        create_dir: true,
+        mode: 448,
+        chown_uid: uid
+    })
+}
+
+priv fn release_word_char(b: u8) -> bool {
+    b == 95 || (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+}
+
+priv fn release_prefix_char(b: u8) -> bool {
+    release_word_char(b) || b == 45 || b == 46
+}
+
+pub fn release_asset_name(name: str) -> bool {
+    let stem: u64 = 0
+    if name.ends_with(".js") { stem = name.len() - 3 }
+    else if name.ends_with(".css") { stem = name.len() - 4 }
+    else { return false }
+    if stem < 10 { return false }
+    let dash = stem - 9
+    if name.byte(dash) != 45 { return false }
+    let i: u64 = 0
+    while i < dash {
+        if !release_prefix_char(name.byte(i)) { return false }
+        i += 1
+    }
+    let j = dash + 1
+    while j < stem {
+        if !release_word_char(name.byte(j)) && name.byte(j) != 45 { return false }
+        j += 1
+    }
+    true
+}
+
+pub fn release_eligible(entry: ReleaseEntry) -> bool {
+    entry.kind == .File && !entry.name.starts_with(".") && release_asset_name(entry.name)
+}
+
+pub struct ReleaseRetainInput {
+    pub root: str
+    pub dir: str
+    pub now_ms: i64
+    pub source_real: str
+    pub volume_real: str
+    pub source_entries: Vec<ReleaseEntry>
+    pub volume_entries: Vec<ReleaseEntry>
+    pub source_files: Vec<ReleaseFile>
+    pub volume_files: Map<str, Vec<u8>>
+    pub corrupt_names: Vec<str>
+}
+
+pub struct ReleaseRetainOutcome {
+    pub active: bool
+    pub previous: Map<str, str>
+    pub next_index: str
+    pub index_written: bool
+    pub unlinked: Vec<str>
+    pub published: Vec<str>
+    pub volume_files: Map<str, Vec<u8>>
+    pub failed: u64
+    pub degraded: Option<str>
+    pub log: str
+}
+
+priv fn release_contains(list: [str], value: str) -> bool {
+    for item in list {
+        if item == value { return true }
+    }
+    false
+}
+
+priv fn release_file_data(files: [ReleaseFile], name: str) -> Option<Vec<u8>> {
+    for file in files {
+        if file.name == name { return .Some(file.data.clone()) }
+    }
+    .None
+}
+
+priv fn release_has_entry(entries: [ReleaseEntry], name: str, kind: ReleaseDirKind) -> bool {
+    for entry in entries {
+        if entry.name == name && entry.kind == kind { return true }
+    }
+    false
+}
+
+priv fn release_has_file_entry(entries: [ReleaseEntry], name: str) -> bool {
+    for entry in entries {
+        if entry.name == name && entry.kind == .File { return true }
+    }
+    false
+}
+
+priv fn release_u64(n: u64) -> str {
+    let s = ""
+    std.text.push_u64(mut s, n)
+    s
+}
+
+priv fn release_i64(n: i64) -> str {
+    let s = ""
+    std.text.push_i64(mut s, n)
+    s
+}
+
+priv fn release_join(dir: str, name: str) -> str {
+    let p = dir.clone()
+    p.push("/")
+    p.push(name)
+    p
+}
+
+priv fn release_degrade(mut out: ReleaseRetainOutcome, code: str) {
+    if out.failed == 0 {
+        let msg = "Editor asset retention degraded "
+        msg.push(code)
+        out.degraded = .Some(msg)
+    }
+    out.failed += 1
+}
+
+priv fn release_publish(
+    input: ReleaseRetainInput,
+    mut out: ReleaseRetainOutcome,
+    name: str,
+    data: Vec<u8>
+) -> bool {
+    if release_contains(input.corrupt_names, name) {
+        release_degrade(mut out, "verification failed")
+        return false
+    }
+    if release_has_entry(input.volume_entries, name, .Directory) {
+        release_degrade(mut out, "EISDIR")
+        return false
+    }
+    out.volume_files.insert(name.clone(), data.clone())
+    if name != RELEASE_INDEX_NAME {
+        out.published.push(name.clone())
+    }
+    true
+}
+
+priv fn release_parse_last(content: str) -> ReleaseLast fails { ReleaseError } {
+    let doc = try { std.json.Doc.parse(content)? } catch { _ => fail .InvalidIndex }
+    let root = doc.root()
+    if !root.is_object() { fail .InvalidIndex }
+    let entries: Map<str, Option<i64>> = Map.new()
+    let it = root.fields()
+    while it.next(root) is .Some(field) {
+        let key = field.key_str()
+        let node = field.value
+        let value: Option<i64> = if node.is_null() {
+            Option.None
+        } else if node.as_i64() is .Some(v) {
+            .Some(v)
+        } else if node.as_u64() is .Some(v) {
+            .Some(v.to_i64())
+        } else {
+            Option.None
+        }
+        entries.insert(key, value)
+    }
+    ReleaseLast { entries }
+}
+
+struct ReleaseLast {
+    entries: Map<str, Option<i64>>
+}
+
+priv fn release_next_json(next: std.OrderedMap<str, Option<i64>>) -> str {
+    let out = "{"
+    let first = true
+    for key in next.keys() {
+        if !first { out.push(",") }
+        first = false
+        out.push("\"")
+        out.push(key)
+        out.push("\":")
+        let value = next.get_cloned(key)
+        if value is .Some(v) {
+            if v is .Some(ms) { std.text.push_i64(mut out, ms) }
+            else { out.push("null") }
+        } else {
+            out.push("null")
+        }
+    }
+    out.push("}")
+    out
+}
+
+pub fn release_retain(input: ReleaseRetainInput) -> ReleaseRetainOutcome fails { ReleaseError } {
+    let out = ReleaseRetainOutcome {
+        active: true,
+        previous: Map.new(),
+        next_index: "",
+        index_written: false,
+        unlinked: Vec.new(),
+        published: Vec.new(),
+        volume_files: input.volume_files.clone(),
+        failed: 0,
+        degraded: Option.None,
+        log: ""
+    }
+    if input.dir.len() == 0 {
+        out.active = false
+        return out
+    }
+    let source_path = std.path.join(input.root, "assets")
+    if input.source_real != source_path || input.volume_real != input.dir {
+        fail .InvalidAssetDirectory
+    }
+    let current_order: Vec<str> = Vec.new()
+    let current_set: Map<str, bool> = Map.new()
+    for entry in input.source_entries {
+        if release_eligible(entry) {
+            if !current_set.contains(entry.name) {
+                current_set.insert(entry.name.clone(), true)
+                current_order.push(entry.name.clone())
+            }
+        }
+    }
+    let last = ReleaseLast { entries: Map.new() }
+    if release_has_file_entry(input.volume_entries, RELEASE_INDEX_NAME) {
+        let content_opt = out.volume_files.get_cloned(RELEASE_INDEX_NAME)
+        if content_opt is .None { fail .InvalidIndex }
+        let content = std.text.from_utf8(content_opt.unwrap_or(Vec.new())) catch { _ => fail .InvalidIndex }
+        last = release_parse_last(content)?
+    }
+    let next: std.OrderedMap<str, Option<i64>> = std.OrderedMap.new()
+    for entry in input.volume_entries {
+        if !release_eligible(entry) { continue }
+        if current_set.contains(entry.name) || !last.entries.contains(entry.name) { continue }
+        let last_value = last.entries.get_cloned(entry.name).unwrap_or(Option.None)
+        let retired: i64 = if last_value is .Some(v) { v } else { input.now_ms }
+        if input.now_ms - retired > RELEASE_LIFETIME_MS {
+            let _ = out.volume_files.remove(entry.name)
+            out.unlinked.push(entry.name.clone())
+        } else {
+            next.insert(entry.name.clone(), .Some(retired))
+            let key = "assets/"
+            key.push(entry.name)
+            out.previous.insert(key, release_join(input.dir, entry.name))
+        }
+    }
+    for name in current_order {
+        let data_opt = release_file_data(input.source_files, name)
+        if data_opt is .None {
+            release_degrade(mut out, "ENOENT")
+            if last.entries.contains(name) { next.insert(name.clone(), Option.None) }
+            continue
+        }
+        let data = data_opt.unwrap_or(Vec.new())
+        if release_publish(input, mut out, name, data) {
+            next.insert(name.clone(), Option.None)
+        } else if last.entries.contains(name) {
+            next.insert(name.clone(), Option.None)
+        }
+    }
+    let index_json = release_next_json(next)
+    out.next_index = index_json.clone()
+    let index_bytes = std.bytes.of_str(index_json)
+    if release_publish(input, mut out, RELEASE_INDEX_NAME, index_bytes) {
+        out.index_written = true
+    }
+    let built = release_u64(current_set.len())
+    let retained = release_u64(out.previous.len())
+    let errors = release_u64(out.failed)
+    let log = "Editor assets in build: "
+    log.push(built)
+    log.push(" retained: ")
+    log.push(retained)
+    log.push(" storage errors: ")
+    log.push(errors)
+    out.log = log
+    out
+}

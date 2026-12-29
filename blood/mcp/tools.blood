@@ -1,0 +1,488 @@
+// Port of src/automation/protocol.js, controls-protocol.js, wizard-protocol.js and mcp/discovery.mjs tool schemas.
+namespace humanoit.mcp
+
+@derive(Copy, Eq)
+pub enum InputRule {
+    Inspect
+    OpenPanel
+    SetHairColor
+    SetGarmentColor
+    Capture
+    Measurements
+    WizardPoll
+    ForwardedRecord
+}
+
+@derive(Copy, Eq)
+pub enum OutputRule {
+    InspectState
+    CaptureOutput
+    MeasurementsOutput
+    WizardPollOutput
+    ForwardedOutput
+    DefaultState
+}
+
+pub struct ToolDef {
+    pub name: str
+    pub handler: bool
+    pub input_rule: InputRule
+    pub output_rule: OutputRule
+}
+
+pub struct ToolTable {
+    pub entries: Vec<ToolDef>
+}
+
+pub fn default_tool_table() -> ToolTable {
+    let entries = Vec.new<ToolDef>()
+    entries.push(ToolDef { name: "humanoit_inspect", handler: false, input_rule: .Inspect, output_rule: .DefaultState })
+    entries.push(ToolDef { name: "humanoit_open_panel", handler: false, input_rule: .OpenPanel, output_rule: .DefaultState })
+    entries.push(ToolDef { name: "humanoit_set_hair_color", handler: false, input_rule: .SetHairColor, output_rule: .DefaultState })
+    entries.push(ToolDef { name: "humanoit_set_garment_color", handler: false, input_rule: .SetGarmentColor, output_rule: .DefaultState })
+    entries.push(ToolDef { name: "humanoit_capture", handler: true, input_rule: .Capture, output_rule: .CaptureOutput })
+    entries.push(ToolDef { name: "humanoit_measurements", handler: true, input_rule: .Measurements, output_rule: .MeasurementsOutput })
+    entries.push(ToolDef { name: "humanoit_wizard_poll", handler: true, input_rule: .WizardPoll, output_rule: .WizardPollOutput })
+    ToolTable { entries }
+}
+
+pub fn tool_table_find(table: ToolTable, name: str) -> Option<ToolDef> {
+    for i in 0..table.entries.len() {
+        if table.entries[i].name == name { return .Some(table.entries[i].clone()) }
+    }
+    .None
+}
+
+pub fn forwarded_tool_def() -> ToolDef {
+    ToolDef { name: "", handler: true, input_rule: .ForwardedRecord, output_rule: .ForwardedOutput }
+}
+
+priv fn is_uuid_rfc(s: str) -> bool {
+    if s.len() != 36 { return false }
+    for i in 0..36 {
+        let b = s.byte(i)
+        if i == 8 || i == 13 || i == 18 || i == 23 {
+            if b != '-' { return false }
+            continue
+        }
+        if i == 19 {
+            if !(b == '8' || b == '9' || b == 'a' || b == 'b' || b == 'A' || b == 'B') { return false }
+            continue
+        }
+        if !is_ascii_hex(b) { return false }
+    }
+    true
+}
+
+priv fn is_enum_str(value: str, options: [str]) -> bool {
+    for i in 0..options.len() {
+        if value == options[i] { return true }
+    }
+    false
+}
+
+priv fn string_field(value: std.json.Value, key: str, min: u64, max: u64) -> Option<str> {
+    let field = json_field(value, key) ?? return .None
+    let s = field.as_str() ?? return .None
+    let n = utf16_len(s)
+    if n < min || n > max { return .None }
+    .Some(s)
+}
+
+priv fn number_field(value: std.json.Value, key: str) -> Option<f64> {
+    let field = json_field(value, key) ?? return .None
+    .Some(field.as_f64() ?? return .None)
+}
+
+priv fn int_field(value: std.json.Value, key: str, min: u64, max: u64) -> Option<u64> {
+    let field = json_field(value, key) ?? return .None
+    if !json_is_integer(field) { return .None }
+    let n = json_u64(field) ?? return .None
+    if n < min || n > max { return .None }
+    .Some(n)
+}
+
+priv fn bool_field(value: std.json.Value, key: str) -> Option<bool> {
+    let field = json_field(value, key) ?? return .None
+    .Some(field.as_bool() ?? return .None)
+}
+
+priv fn color_valid(value: std.json.Value) -> bool {
+    if value.as_str() is .Some(s) { return is_hex_color(s) }
+    false
+}
+
+priv fn state_validate(value: std.json.Value) -> Option<std.json.Value> {
+    if !value.is_object() { return .None }
+    let allowed: [str] = ["access", "panel", "engine", "busy", "busyReason", "projects", "files", "capture", "hairColor", "garments"]
+    if !json_object_exact_keys(value, allowed) { return .None }
+    let access = string_field(value, "access", 1, 16) ?? return .None
+    if !is_enum_str(access, ["inspect", "control"]) { return .None }
+    let panel = string_field(value, "panel", 0, 40) ?? return .None
+    let engine = string_field(value, "engine", 1, 16) ?? return .None
+    if !is_enum_str(engine, ["epic", "momentum"]) { return .None }
+    let busy = bool_field(value, "busy") ?? return .None
+    let out = Vec.new<(str, std.json.Value)>()
+    out.push(( "access", std.json.Value.Str(access) ))
+    out.push(( "panel", std.json.Value.Str(panel) ))
+    out.push(( "engine", std.json.Value.Str(engine) ))
+    out.push(( "busy", std.json.Value.Bool(busy) ))
+    if json_field(value, "busyReason") is .Some(reason) {
+        let s = reason.as_str() ?? return .None
+        if utf16_len(s) > 180 { return .None }
+        out.push(("busyReason", std.json.Value.Str(s)))
+    }
+    if json_field(value, "projects") is .Some(projects) {
+        if !projects.is_object() { return .None }
+        if !json_object_exact_keys(projects, ["source", "writable"]) { return .None }
+        let source_value = json_field(projects, "source") ?? return .None
+        let source_out = if source_value.is_null() {
+            std.json.Value.Null
+        } else {
+            let s = source_value.as_str() ?? return .None
+            if !is_enum_str(s, ["browser", "companion", "local"]) { return .None }
+            std.json.Value.Str(s)
+        }
+        let writable = bool_field(projects, "writable") ?? return .None
+        let pe = Vec.new<(str, std.json.Value)>()
+        pe.push(("source", source_out))
+        pe.push(("writable", std.json.Value.Bool(writable)))
+        out.push(("projects", json_object_from(pe)))
+    }
+    if json_field(value, "files") is .Some(files) {
+        let b = files.as_bool() ?? return .None
+        out.push(("files", std.json.Value.Bool(b)))
+    }
+    if json_field(value, "capture") is .Some(capture) {
+        let b = capture.as_bool() ?? return .None
+        out.push(("capture", std.json.Value.Bool(b)))
+    }
+    let hair_raw = json_field(value, "hairColor") ?? return .None
+    let hair_out = if hair_raw.is_null() {
+        std.json.Value.Null
+    } else {
+        if !color_valid(hair_raw) { return .None }
+        std.json.Value.Str(hair_raw.as_str() ?? return .None)
+    }
+    out.push(("hairColor", hair_out))
+    let garments_raw = json_field(value, "garments") ?? return .None
+    if !garments_raw.is_array() || garments_raw.len() > 32 { return .None }
+    let garments = std.buf.new<std.json.Value>()
+    for i in 0..garments_raw.len() {
+        let item = garments_raw.at_view(i) ?? return .None
+        if !item.is_object() || !json_object_exact_keys(item.clone(), ["id", "color"]) { return .None }
+        let id = string_field(item.clone(), "id", 1, 80) ?? return .None
+        if !is_garment_id(id) { return .None }
+        let color_value = json_field(item.clone(), "color") ?? return .None
+        if !color_valid(color_value) { return .None }
+        let ge = Vec.new<(str, std.json.Value)>()
+        ge.push(("id", std.json.Value.Str(id)))
+        ge.push(("color", std.json.Value.Str(color_value.as_str() ?? return .None)))
+        garments.push(json_object_from(ge))
+    }
+    out.push(("garments", std.json.Value.List(garments)))
+    .Some(json_object_from(out))
+}
+
+pub fn state_valid(value: std.json.Value) -> Option<std.json.Value> {
+    state_validate(value)
+}
+
+pub fn validate_inspect_input(value: std.json.Value) -> Option<std.json.Value> {
+    if !value.is_object() || !json_object_exact_keys(value, []) { return .None }
+    let out = Vec.new<(str, std.json.Value)>()
+    .Some(json_object_from(out))
+}
+
+pub fn validate_open_panel_input(value: std.json.Value) -> Option<std.json.Value> {
+    if !value.is_object() || !json_object_exact_keys(value, ["panel"]) { return .None }
+    let panel = string_field(value, "panel", 1, 16) ?? return .None
+    if !is_enum_str(panel, ["Body", "Hair", "Clothing"]) { return .None }
+    let out = Vec.new<(str, std.json.Value)>()
+    out.push(("panel", std.json.Value.Str(panel)))
+    .Some(json_object_from(out))
+}
+
+pub fn validate_hair_color_input(value: std.json.Value) -> Option<std.json.Value> {
+    if !value.is_object() || !json_object_exact_keys(value, ["color"]) { return .None }
+    let color = string_field(value, "color", 7, 7) ?? return .None
+    if !is_hex_color(color) { return .None }
+    let out = Vec.new<(str, std.json.Value)>()
+    out.push(("color", std.json.Value.Str(color)))
+    .Some(json_object_from(out))
+}
+
+pub fn validate_garment_color_input(value: std.json.Value) -> Option<std.json.Value> {
+    if !value.is_object() || !json_object_exact_keys(value, ["garment", "color"]) { return .None }
+    let garment = string_field(value, "garment", 1, 80) ?? return .None
+    if !is_garment_id(garment) { return .None }
+    let color = string_field(value, "color", 7, 7) ?? return .None
+    if !is_hex_color(color) { return .None }
+    let out = Vec.new<(str, std.json.Value)>()
+    out.push(("garment", std.json.Value.Str(garment)))
+    out.push(("color", std.json.Value.Str(color)))
+    .Some(json_object_from(out))
+}
+
+pub fn validate_capture_input(value: std.json.Value) -> Option<std.json.Value> {
+    if !value.is_object() { return .None }
+    let allowed: [str] = ["angle", "focus", "side", "width", "height"]
+    if !json_object_exact_keys(value, allowed) { return .None }
+    let angle = if json_field(value, "angle") is .Some(field) {
+        field.as_str() ?? return .None
+    } else { "front" }
+    if !is_enum_str(angle, ["front", "threeQuarter", "45", "left", "right", "back", "top", "bottom", "triptych", "current"]) { return .None }
+    let focus = if json_field(value, "focus") is .Some(field) {
+        field.as_str() ?? return .None
+    } else { "full" }
+    if !is_enum_str(focus, ["full", "far", "head", "eyes", "mouth", "torso", "hips", "handPair", "hands", "legs", "feet"]) { return .None }
+    let side = if json_field(value, "side") is .Some(field) {
+        field.as_str() ?? return .None
+    } else { "both" }
+    if !is_enum_str(side, ["left", "right", "both"]) { return .None }
+    let width = if json_field(value, "width") is .Some(field) {
+        if !json_is_integer(field) { return .None }
+        json_u64(field) ?? return .None
+    } else { 1024 }
+    if width < 64 || width > 2048 { return .None }
+    let height = if json_field(value, "height") is .Some(field) {
+        if !json_is_integer(field) { return .None }
+        json_u64(field) ?? return .None
+    } else { 1024 }
+    if height < 64 || height > 2048 { return .None }
+    let out = Vec.new<(str, std.json.Value)>()
+    out.push(("angle", std.json.Value.Str(angle)))
+    out.push(("focus", std.json.Value.Str(focus)))
+    out.push(("side", std.json.Value.Str(side)))
+    out.push(("width", std.json.Value.from_u64(width)))
+    out.push(("height", std.json.Value.from_u64(height)))
+    .Some(json_object_from(out))
+}
+
+pub fn validate_measurements_input(value: std.json.Value) -> Option<std.json.Value> {
+    if !value.is_object() || !json_object_exact_keys(value, []) { return .None }
+    let out = Vec.new<(str, std.json.Value)>()
+    .Some(json_object_from(out))
+}
+
+pub fn validate_wizard_poll_input(value: std.json.Value) -> Option<std.json.Value> {
+    if !value.is_object() { return .None }
+    if !json_object_exact_keys(value, ["wizardId", "since", "waitMs"]) { return .None }
+    let wizard_id = string_field(value, "wizardId", 36, 36) ?? return .None
+    if !is_uuid_rfc(wizard_id) { return .None }
+    let out = Vec.new<(str, std.json.Value)>()
+    out.push(("wizardId", std.json.Value.Str(wizard_id)))
+    if json_field(value, "since") is .Some(since) {
+        if !json_is_integer(since) { return .None }
+        out.push(("since", std.json.Value.from_u64(json_u64(since) ?? return .None)))
+    }
+    if json_field(value, "waitMs") is .Some(wait) {
+        if !json_is_integer(wait) { return .None }
+        let ms = json_u64(wait) ?? return .None
+        if ms > 30000 { return .None }
+        out.push(("waitMs", std.json.Value.from_u64(ms)))
+    }
+    .Some(json_object_from(out))
+}
+
+pub fn validate_forwarded_input(value: std.json.Value) -> Option<std.json.Value> {
+    if !value.is_object() { return .None }
+    .Some(value.clone())
+}
+
+pub fn validate_input_rule(rule: InputRule, value: std.json.Value) -> Option<std.json.Value> {
+    match rule {
+        .Inspect => validate_inspect_input(value),
+        .OpenPanel => validate_open_panel_input(value),
+        .SetHairColor => validate_hair_color_input(value),
+        .SetGarmentColor => validate_garment_color_input(value),
+        .Capture => validate_capture_input(value),
+        .Measurements => validate_measurements_input(value),
+        .WizardPoll => validate_wizard_poll_input(value),
+        .ForwardedRecord => validate_forwarded_input(value),
+    }
+}
+
+pub fn validate_tool_input(tool: ToolDef, value: std.json.Value) -> Option<std.json.Value> {
+    validate_input_rule(tool.input_rule, value)
+}
+
+priv fn capture_output_validate(value: std.json.Value) -> Option<std.json.Value> {
+    if !value.is_object() { return .None }
+    let allowed: [str] = ["angle", "focus", "side", "width", "height", "faceBrush", "cameraKey", "image"]
+    if !json_object_exact_keys(value, allowed) { return .None }
+    let angle = string_field(value, "angle", 1, 32) ?? return .None
+    if !is_enum_str(angle, ["front", "threeQuarter", "45", "left", "right", "back", "top", "bottom", "triptych", "current"]) { return .None }
+    let focus = string_field(value, "focus", 1, 32) ?? return .None
+    if !is_enum_str(focus, ["full", "far", "head", "eyes", "mouth", "torso", "hips", "handPair", "hands", "legs", "feet"]) { return .None }
+    let side = string_field(value, "side", 1, 16) ?? return .None
+    if !is_enum_str(side, ["left", "right", "both"]) { return .None }
+    let width = int_field(value, "width", 64, 2048) ?? return .None
+    let height = int_field(value, "height", 64, 2048) ?? return .None
+    let out = Vec.new<(str, std.json.Value)>()
+    out.push(("angle", std.json.Value.Str(angle)))
+    out.push(("focus", std.json.Value.Str(focus)))
+    out.push(("side", std.json.Value.Str(side)))
+    out.push(("width", std.json.Value.from_u64(width)))
+    out.push(("height", std.json.Value.from_u64(height)))
+    if json_field(value, "faceBrush") is .Some(brush) {
+        let s = brush.as_str() ?? return .None
+        if !is_uuid_v4(s) { return .None }
+        out.push(("faceBrush", std.json.Value.Str(s)))
+    }
+    if json_field(value, "cameraKey") is .Some(key) {
+        let s = key.as_str() ?? return .None
+        if utf16_len(s) > 1024 { return .None }
+        out.push(("cameraKey", std.json.Value.Str(s)))
+    }
+    let image = json_field(value, "image") ?? return .None
+    if !image.is_object() || !json_object_exact_keys(image, ["mimeType", "data"]) { return .None }
+    let mime = string_field(image, "mimeType", 1, 16) ?? return .None
+    if mime != "image/png" { return .None }
+    let data = string_field(image, "data", 0, MAX_OUTPUT) ?? return .None
+    let ie = Vec.new<(str, std.json.Value)>()
+    ie.push(("mimeType", std.json.Value.Str(mime)))
+    ie.push(("data", std.json.Value.Str(data)))
+    out.push(("image", json_object_from(ie)))
+    .Some(json_object_from(out))
+}
+
+priv fn nullable_number(value: std.json.Value, key: str) -> Option<std.json.Value> {
+    let field = json_field(value, key) ?? return .None
+    if field.is_null() { return .Some(std.json.Value.Null) }
+    if !field.is_number() { return .None }
+    .Some(field)
+}
+
+priv fn measurement_output_item(value: std.json.Value) -> Option<std.json.Value> {
+    if !value.is_object() { return .None }
+    let allowed: [str] = ["id", "group", "label", "unit", "target", "fitted", "value", "min", "max", "readOnly"]
+    if !json_object_exact_keys(value, allowed) { return .None }
+    let id = string_field(value, "id", 1, 128) ?? return .None
+    let group = string_field(value, "group", 0, 160) ?? return .None
+    let label = string_field(value, "label", 0, 160) ?? return .None
+    let unit = string_field(value, "unit", 0, 160) ?? return .None
+    let target = nullable_number(value, "target") ?? return .None
+    let fitted = nullable_number(value, "fitted") ?? return .None
+    let current = nullable_number(value, "value") ?? return .None
+    let min = nullable_number(value, "min") ?? return .None
+    let max = nullable_number(value, "max") ?? return .None
+    let read_only = bool_field(value, "readOnly") ?? return .None
+    let out = Vec.new<(str, std.json.Value)>()
+    out.push(("id", std.json.Value.Str(id)))
+    out.push(("group", std.json.Value.Str(group)))
+    out.push(("label", std.json.Value.Str(label)))
+    out.push(("unit", std.json.Value.Str(unit)))
+    out.push(("target", target))
+    out.push(("fitted", fitted))
+    out.push(("value", current))
+    out.push(("min", min))
+    out.push(("max", max))
+    out.push(("readOnly", std.json.Value.Bool(read_only)))
+    .Some(json_object_from(out))
+}
+
+priv fn landmark_output_item(value: std.json.Value) -> Option<std.json.Value> {
+    if !value.is_object() { return .None }
+    if !json_object_exact_keys(value, ["id", "label", "x", "y", "z"]) { return .None }
+    let id = string_field(value, "id", 1, 128) ?? return .None
+    let label = string_field(value, "label", 0, 160) ?? return .None
+    let x = number_field(value, "x") ?? return .None
+    let y = number_field(value, "y") ?? return .None
+    let z = number_field(value, "z") ?? return .None
+    let out = Vec.new<(str, std.json.Value)>()
+    out.push(("id", std.json.Value.Str(id)))
+    out.push(("label", std.json.Value.Str(label)))
+    out.push(("x", std.json.Value.from_f64(x)))
+    out.push(("y", std.json.Value.from_f64(y)))
+    out.push(("z", std.json.Value.from_f64(z)))
+    .Some(json_object_from(out))
+}
+
+priv fn measurements_output_validate(value: std.json.Value) -> Option<std.json.Value> {
+    if !value.is_object() { return .None }
+    let allowed: [str] = ["measurements", "landmarks", "space", "unit", "up"]
+    if !json_object_exact_keys(value, allowed) { return .None }
+    let measurements_raw = json_field(value, "measurements") ?? return .None
+    if !measurements_raw.is_array() || measurements_raw.len() > 512 { return .None }
+    let measurements = std.buf.new<std.json.Value>()
+    for i in 0..measurements_raw.len() {
+        let item = measurements_raw.at_view(i) ?? return .None
+        measurements.push(measurement_output_item(item.clone()) ?? return .None)
+    }
+    let landmarks_raw = json_field(value, "landmarks") ?? return .None
+    if !landmarks_raw.is_array() || landmarks_raw.len() > 1024 { return .None }
+    let landmarks = std.buf.new<std.json.Value>()
+    for i in 0..landmarks_raw.len() {
+        let item = landmarks_raw.at_view(i) ?? return .None
+        landmarks.push(landmark_output_item(item.clone()) ?? return .None)
+    }
+    let space = string_field(value, "space", 5, 5) ?? return .None
+    if space != "posed" { return .None }
+    let unit = string_field(value, "unit", 2, 2) ?? return .None
+    if unit != "mm" { return .None }
+    let up = string_field(value, "up", 1, 1) ?? return .None
+    if up != "Y" { return .None }
+    let out = Vec.new<(str, std.json.Value)>()
+    out.push(("measurements", std.json.Value.List(measurements)))
+    out.push(("landmarks", std.json.Value.List(landmarks)))
+    out.push(("space", std.json.Value.Str(space)))
+    out.push(("unit", std.json.Value.Str(unit)))
+    out.push(("up", std.json.Value.Str(up)))
+    .Some(json_object_from(out))
+}
+
+priv fn wizard_poll_output_validate(value: std.json.Value) -> Option<std.json.Value> {
+    if !value.is_object() { return .None }
+    if !json_object_exact_keys(value, ["id", "revision", "state"]) { return .None }
+    let id = string_field(value, "id", 36, 36) ?? return .None
+    if !is_uuid_rfc(id) { return .None }
+    let revision_value = json_field(value, "revision") ?? return .None
+    if !json_is_integer(revision_value) { return .None }
+    let revision = json_u64(revision_value) ?? return .None
+    let out = Vec.new<(str, std.json.Value)>()
+    out.push(("id", std.json.Value.Str(id)))
+    out.push(("revision", std.json.Value.from_u64(revision)))
+    if json_field(value, "state") is .Some(state) {
+        if !state.is_object() { return .None }
+        out.push(("state", state))
+    }
+    .Some(json_object_from(out))
+}
+
+priv fn forwarded_output_validate(value: std.json.Value) -> Option<std.json.Value> {
+    if !value.is_object() { return .None }
+    let entries = json_entries(value) ?? return .None
+    let out = Vec.new<(str, std.json.Value)>()
+    for (key, field) in entries {
+        if key == "image" {
+            if !field.is_object() { return .None }
+            let mime = string_field(field, "mimeType", 1, 32) ?? return .None
+            if !is_enum_str(mime, ["image/png", "image/jpeg", "image/webp"]) { return .None }
+            let data_field = json_field(field, "data") ?? return .None
+            let data = data_field.as_str() ?? return .None
+            let ie = Vec.new<(str, std.json.Value)>()
+            ie.push(("mimeType", std.json.Value.Str(mime)))
+            ie.push(("data", std.json.Value.Str(data)))
+            out.push(("image", json_object_from(ie)))
+        } else {
+            out.push((key.clone(), field.clone()))
+        }
+    }
+    .Some(json_object_from(out))
+}
+
+pub fn validate_output_rule(rule: OutputRule, value: std.json.Value) -> Option<std.json.Value> {
+    match rule {
+        .InspectState => state_validate(value),
+        .DefaultState => state_validate(value),
+        .CaptureOutput => capture_output_validate(value),
+        .MeasurementsOutput => measurements_output_validate(value),
+        .WizardPollOutput => wizard_poll_output_validate(value),
+        .ForwardedOutput => forwarded_output_validate(value),
+    }
+}
+
+pub fn validate_tool_output(tool: ToolDef, value: std.json.Value) -> Option<std.json.Value> {
+    validate_output_rule(tool.output_rule, value)
+}

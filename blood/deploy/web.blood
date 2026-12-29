@@ -1,0 +1,497 @@
+// Port of deploy/web.mjs
+
+namespace humanoit.deploy
+
+pub const WEB_STATIC_CSP: str = "frame-ancestors 'none'; base-uri 'none'; object-src 'none'; form-action 'none'; connect-src 'self' data: blob: http://127.0.0.1:5868 ws://127.0.0.1:5867 ws://127.0.0.1:15867 ws://127.0.0.1:25867"
+
+pub struct WebDownload {
+    pub key: Option<str>
+    pub has_motion: bool
+    pub has_character: bool
+    pub has_library: bool
+}
+
+pub struct WebServerOptions {
+    pub root: str
+    pub download: Option<WebDownload>
+    pub usage: Option<UsageRoutesConfig>
+    pub previous: Map<str, str>
+}
+
+pub struct WebServer {
+    pub root: str
+    download: Option<WebDownload>
+    usage: Option<UsageRoutes>
+    previous: Map<str, str>
+    pub startup_error: Option<str>
+}
+
+pub struct WebLibraryCall {
+    pub key: str
+    pub method: str
+}
+
+pub struct WebDownloadCall {
+    pub method: str
+}
+
+pub struct WebStaticCall {
+    pub method: str
+    pub key: str
+    pub root: str
+    pub file: str
+    pub retained: bool
+}
+
+pub enum WebDecision {
+    Respond(HttpResponse),
+    Coffee(HttpRequest),
+    Motion(HttpRequest),
+    Character(HttpRequest),
+    Library(WebLibraryCall),
+    DownloadLocation(WebDownloadCall),
+    Static(WebStaticCall)
+}
+
+pub struct WebStaticMeta {
+    pub real_path: str
+    pub is_file: bool
+    pub size: u64
+}
+
+pub struct WebStaticAsset {
+    pub key: str
+    pub file: str
+    pub headers: Vec<HttpHeader>,
+    pub head_only: bool
+}
+
+@derive(Copy)
+pub struct WebLibraryItem {
+    pub bytes: u64
+}
+
+pub struct WebUpstream {
+    pub status: u16
+    pub content_length: Option<str>
+    pub body: Vec<u8>
+}
+
+pub struct WebLibraryStream {
+    pub headers: Vec<HttpHeader>,
+    pub body: Vec<u8>
+}
+
+pub enum WebLibraryOutcome {
+    Missing,
+    BadGateway { cancel: bool },
+    Streaming(WebLibraryStream)
+}
+
+pub struct HostedUsageEnv {
+    pub password: Option<str>
+    pub volume_mount_path: str
+    pub is_root: bool
+    pub service_id: Option<str>
+}
+
+pub struct HostedUsageConfig {
+    pub file: str
+    pub password: str
+}
+
+pub struct HostedUsagePlan {
+    pub usage: Option<HostedUsageConfig>
+    pub mkdir_dir: Option<str>
+    pub mkdir_mode: u32
+    pub chown_uid: Option<u32>
+    pub drop_privileges: bool,
+    pub drop_gid: u32,
+    pub drop_uid: u32,
+    pub messages: Vec<str>
+}
+
+pub struct WebListenConfig {
+    pub host: str,
+    pub port: Option<u16>,
+    pub hosted_downloads: bool
+}
+
+pub fn web_server(options: WebServerOptions) -> WebServer {
+    let usage: Option<UsageRoutes> = .None
+    let startup_error: Option<str> = .None
+    if options.usage is .Some(config) {
+        let result = try { usage_routes(config)? }
+        match result {
+            .Ok(found) => {
+                usage = found
+            },
+            .Err(e) => {
+                startup_error = .Some(usage_error_message(e))
+            }
+        }
+    }
+    WebServer {
+        root: options.root.clone(),
+        download: options.download.clone(),
+        usage,
+        previous: options.previous.clone(),
+        startup_error
+    }
+}
+
+priv fn web_response(status: u16) -> HttpResponse {
+    http_response(status)
+}
+
+priv fn web_header_list(status: u16, header_name: str, header_value: str) -> HttpResponse {
+    let res = http_response(status)
+    res.set_header(header_name, header_value)
+    res
+}
+
+priv fn web_empty(status: u16) -> WebDecision {
+    .Respond(http_response(status))
+}
+
+priv fn web_without_query(url: str) -> str {
+    url.split("?")[0].clone()
+}
+
+priv fn web_starts_dot_segment(key: str) -> bool {
+    for part in key.split("/") {
+        if part.starts_with(".") { return true }
+    }
+    false
+}
+
+priv fn web_resolve(root: str, key: str) -> str {
+    if key.starts_with("/") {
+        std.path.normalize(key)
+    } else {
+        let joined = std.path.join(root, key)
+        std.path.normalize(joined)
+    }
+}
+
+priv fn web_href_path(href: str) -> str {
+    let scheme_end = try { href.find("://")? } catch { NotFound { .. } => return "/" }
+    let start = scheme_end + 3
+    let i = start
+    while i < href.len() {
+        let b = href.byte(i)
+        if b == 47 {
+            let path = ""
+            let j = i
+            while j < href.len() {
+                let c = href.byte(j)
+                if c == 63 || c == 35 { break }
+                if c < 128 {
+                    std.text.push_byte(mut path, c & 127)
+                    j += 1
+                } else {
+                    let n: u64 = if c >= 240 { 4 } else if c >= 224 { 3 } else if c >= 192 { 2 } else { 1 }
+                    let end = if j + n <= href.len() { j + n } else { href.len() }
+                    path.push(href[j..end])
+                    j = end
+                }
+            }
+            return path
+        }
+        if b == 63 || b == 35 {
+            return "/"
+        }
+        i += 1
+    }
+    "/"
+}
+
+pub fn web_pathname(raw_url: str) -> Option<str> {
+    let resolved = try { std.url.resolve("http://localhost", raw_url)? } catch { std.Malformed { .. } => return .None }
+    let href = std.url.Url.href(resolved)
+    let path = web_href_path(href)
+    let decoded = ""
+    try { std.url.decode_component(path, mut decoded)? } catch { std.Malformed { .. } => return .None }
+    .Some(decoded)
+}
+
+pub fn web_extname(file: str) -> str {
+    let last_slash: i64 = -1
+    let i: u64 = 0
+    while i < file.len() {
+        if file.byte(i) == 47 { last_slash = i.to_i64() }
+        i += 1
+    }
+    let base_start: u64 = if last_slash >= 0 { (last_slash + 1).to_u64() } else { 0 }
+    let dot: i64 = -1
+    let j = base_start
+    while j < file.len() {
+        if file.byte(j) == 46 { dot = j.to_i64() }
+        j += 1
+    }
+    if dot < 0 { return "" }
+    let dot_u = dot.to_u64()
+    if dot_u == base_start { return "" }
+    file[dot_u..file.len()].clone()
+}
+
+pub fn web_content_type(file: str) -> str {
+    let ext = web_extname(file)
+    if ext == ".js" { "text/javascript" }
+    else if ext == ".zip" { "application/zip" }
+    else if ext == ".html" { "text/html; charset=utf-8" }
+    else if ext == ".css" { "text/css" }
+    else if ext == ".wasm" { "application/wasm" }
+    else if ext == ".json" { "application/json" }
+    else if ext == ".txt" { "text/plain; charset=utf-8" }
+    else if ext == ".png" { "image/png" }
+    else if ext == ".webp" { "image/webp" }
+    else if ext == ".jpg" { "image/jpeg" }
+    else if ext == ".woff" { "font/woff" }
+    else if ext == ".woff2" { "font/woff2" }
+    else if ext == ".svg" { "image/svg+xml" }
+    else { "application/octet-stream" }
+}
+
+pub fn web_static_asset(
+    call: WebStaticCall,
+    real_path: Option<str>,
+    meta: Option<WebStaticMeta>
+) -> Option<WebStaticAsset> {
+    if real_path is .None { return .None }
+    if real_path.clone().unwrap_or("") != call.file { return .None }
+    if meta is .None { return .None }
+    let info = meta.clone().unwrap_or(WebStaticMeta { real_path: "", is_file: false, size: 0 })
+    if !info.is_file { return .None }
+    let headers: Vec<HttpHeader> = Vec.new()
+    headers.push(HttpHeader { name: "Content-Type", value: web_content_type(call.file) })
+    let length = ""
+    std.text.push_u64(mut length, info.size)
+    headers.push(HttpHeader { name: "Content-Length", value: length })
+    let cache = if call.key.starts_with("assets/") { "public, max-age=31536000, immutable" } else { "no-cache" }
+    headers.push(HttpHeader { name: "Cache-Control", value: cache })
+    headers.push(HttpHeader { name: "X-Content-Type-Options", value: "nosniff" })
+    headers.push(HttpHeader { name: "Referrer-Policy", value: "no-referrer" })
+    headers.push(HttpHeader { name: "Content-Security-Policy", value: WEB_STATIC_CSP })
+    .Some(WebStaticAsset {
+        key: call.key.clone(),
+        file: call.file.clone(),
+        headers,
+        head_only: call.method == "HEAD"
+    })
+}
+
+priv fn web_number_matches(text: Option<str>, bytes: u64) -> bool {
+    if text is .None { return bytes == 0 }
+    let trimmed = (text.clone().unwrap_or("")).trim()
+    if trimmed.len() == 0 { return bytes == 0 }
+    let value = try { std.num.parse_f64(trimmed)? } catch { std.Malformed { .. } => return false }
+    value == bytes.to_f64()
+}
+
+pub fn web_library_outcome(
+    item: Option<WebLibraryItem>,
+    upstream: Option<WebUpstream>,
+    method: str
+) -> WebLibraryOutcome {
+    if item is .None { return .Missing }
+    let pin = item.unwrap_or(WebLibraryItem { bytes: 0 })
+    if upstream is .None {
+        return .BadGateway { cancel: false }
+    }
+    let source = upstream.clone().unwrap_or(WebUpstream { status: 0, content_length: Option.None, body: Vec.new() })
+    if source.status != 200 || !web_number_matches(source.content_length, pin.bytes) {
+        return .BadGateway { cancel: true }
+    }
+    let headers: Vec<HttpHeader> = Vec.new()
+    headers.push(HttpHeader { name: "Content-Type", value: "application/octet-stream" })
+    let length = ""
+    std.text.push_u64(mut length, pin.bytes)
+    headers.push(HttpHeader { name: "Content-Length", value: length })
+    headers.push(HttpHeader { name: "Cache-Control", value: "public, max-age=31536000, immutable" })
+    headers.push(HttpHeader { name: "X-Content-Type-Options", value: "nosniff" })
+    let body: Vec<u8> = if method == "HEAD" { Vec.new() } else { source.body.clone() }
+    .Streaming(WebLibraryStream { headers, body })
+}
+
+pub fn web_download_location_response(location: Option<str>) -> HttpResponse {
+    if location is .None {
+        return web_header_list(503, "Cache-Control", "no-store")
+    }
+    let res = web_response(307)
+    res.set_header("Location", location.clone().unwrap_or(""))
+    res.set_header("Cache-Control", "private, no-store")
+    res.set_header("Referrer-Policy", "no-referrer")
+    res
+}
+
+pub fn web_server_handle(
+    mut server: WebServer,
+    req: HttpRequest,
+    now_ms: i64,
+    fresh_token: str
+) -> WebDecision {
+    if req.url == "/usage" && server.usage.is_some() {
+        let res = web_response(307)
+        res.set_header("Location", "/usage/")
+        return .Respond(res)
+    }
+    if req.url == "/activity" || req.url.starts_with("/usage/") {
+        if server.usage.is_none() {
+            return .Respond(web_header_list(404, "Cache-Control", "no-store"))
+        }
+        let current = server.usage.clone()
+        if current is .Some(routes) {
+            let response = usage_routes_handle(mut routes, req, now_ms, fresh_token)
+            server.usage = .Some(routes)
+            return .Respond(response)
+        }
+        return web_empty(503)
+    }
+    if req.url.starts_with("/coffee/") || web_without_query(req.url) == "/donate" {
+        return .Coffee(req.clone())
+    }
+    if req.url.starts_with("/motion-prompt/") {
+        if server.download is .Some(download) {
+            if download.has_motion {
+                let forwarded = req.clone()
+                forwarded.url = req.url["/motion-prompt".len()..].clone()
+                return .Motion(forwarded)
+            }
+        }
+    }
+    if req.method != "GET" && req.method != "HEAD" {
+        return .Respond(web_header_list(405, "Allow", "GET, HEAD"))
+    }
+    let path_opt = web_pathname(req.url)
+    if path_opt is .None { return web_empty(404) }
+    let path = path_opt.unwrap_or("/")
+    let key: str = if path == "/" {
+        "index.html"
+    } else if path == "/editor" {
+        "editor.html"
+    } else if path.len() > 0 {
+        path[1..path.len()].clone()
+    } else {
+        ""
+    }
+    if key.starts_with("character/") {
+        if server.download is .Some(download) {
+            if download.has_character { return .Character(req.clone()) }
+        }
+        return web_empty(404)
+    }
+    if key.starts_with("library/") {
+        if server.download is .Some(download) {
+            if download.has_library {
+                return .Library(WebLibraryCall { key: key.clone(), method: req.method.clone() })
+            }
+        }
+        return web_empty(404)
+    }
+    if server.download is .Some(download) {
+        if download.key is .Some(download_key) {
+            if download_key == key {
+                return .DownloadLocation(WebDownloadCall { method: req.method.clone() })
+            }
+        }
+    }
+    let retained = server.previous.get_cloned(key.clone())
+    let file: str = if retained is .Some(retained_file) {
+        retained_file.clone()
+    } else {
+        web_resolve(server.root, key)
+    }
+    let has_retained = false
+    if retained is .Some(value) {
+        if value.len() > 0 { has_retained = true }
+    }
+    if !has_retained && !file.starts_with(server.root) {
+        return web_empty(404)
+    }
+    if web_starts_dot_segment(key) {
+        return web_empty(404)
+    }
+    .Static(WebStaticCall {
+        method: req.method.clone(),
+        key,
+        root: server.root.clone(),
+        file,
+        retained: retained.is_some()
+    })
+}
+
+pub fn hosted_usage(env: HostedUsageEnv, storage_ok: bool, failure_code: str) -> HostedUsagePlan {
+    let has_password = false
+    let password = ""
+    if env.password is .Some(value) {
+        if value.len() > 0 {
+            has_password = true
+            password = value.clone()
+        }
+    }
+    let has_service = false
+    if env.service_id is .Some(value) {
+        if value.len() > 0 { has_service = true }
+    }
+    let drop = env.is_root && (has_service || has_password)
+    let messages: Vec<str> = Vec.new()
+    let usage: Option<HostedUsageConfig> = .None
+    let mkdir_dir: Option<str> = .None
+    let chown_uid: Option<u32> = .None
+    if has_password {
+        if env.volume_mount_path != "/data" {
+            messages.push("Usage disabled: mount the persistent volume at /data.")
+        } else if !storage_ok {
+            let msg = "Usage directory unavailable"
+            if failure_code.len() > 0 {
+                msg.push(" ")
+                msg.push(failure_code)
+            }
+            messages.push(msg)
+        } else {
+            usage = .Some(HostedUsageConfig {
+                file: "/data/usage/counts.sqlite",
+                password: password.clone()
+            })
+            mkdir_dir = .Some("/data/usage")
+            if env.is_root { chown_uid = .Some(1000) }
+        }
+    }
+    HostedUsagePlan {
+        usage,
+        mkdir_dir,
+        mkdir_mode: 448,
+        chown_uid,
+        drop_privileges: drop,
+        drop_gid: 1000,
+        drop_uid: 1000,
+        messages
+    }
+}
+
+priv fn web_parse_port(text: str) -> Option<u16> {
+    if text.len() == 0 { return .None }
+    let value: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b < 48 || b > 57 { return .None }
+        value = value * 10 + (b - 48).to_u64()
+        if value > 65535 { return .None }
+        i += 1
+    }
+    .Some(value.to_u16())
+}
+
+pub fn web_listen_config(host: Option<str>, port: Option<str>, downloads: Option<str>) -> WebListenConfig {
+    let host_value: str = if host is .Some(h) { if h.len() > 0 { h.clone() } else { "127.0.0.1" } } else { "127.0.0.1" }
+    let port_value: Option<u16> = .Some(5850)
+    if port is .Some(p) {
+        if p.len() > 0 {
+            port_value = web_parse_port(p.trim())
+        }
+    }
+    let hosted = downloads is .Some(d) && d == "1"
+    WebListenConfig { host: host_value, port: port_value, hosted_downloads: hosted }
+}

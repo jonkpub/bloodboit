@@ -1,0 +1,674 @@
+// Port of src/dynamics/pressure.js (band, cuff, probe and extra field math)
+namespace humanoit.dynamics
+
+priv fn pinfo_dummy() -> PatchInfo {
+    PatchInfo {
+        id: 0,
+        base: 0,
+        count: 0,
+        parents: Vec.new(),
+        triangles: Vec.new(),
+        positions: Vec.new(),
+        normals: Vec.new(),
+        weights: Vec.new(),
+    }
+}
+
+priv fn fade_val(d: f64, inner: f64, outer: f64) -> f64 {
+    1.0 - smooth_ld((d - inner) / (outer - inner))
+}
+
+priv fn vec_add(a: (f64, f64, f64), b: (f64, f64, f64)) -> (f64, f64, f64) {
+    (a.0 + b.0, a.1 + b.1, a.2 + b.2)
+}
+
+priv fn vec_sub(a: (f64, f64, f64), b: (f64, f64, f64)) -> (f64, f64, f64) {
+    (a.0 - b.0, a.1 - b.1, a.2 - b.2)
+}
+
+priv fn vec_scale(a: (f64, f64, f64), k: f64) -> (f64, f64, f64) {
+    (a.0 * k, a.1 * k, a.2 * k)
+}
+
+priv fn vec_dot(a: (f64, f64, f64), b: (f64, f64, f64)) -> f64 {
+    a.0 * b.0 + a.1 * b.1 + a.2 * b.2
+}
+
+priv fn vec_cross(a: (f64, f64, f64), b: (f64, f64, f64)) -> (f64, f64, f64) {
+    (
+        a.1 * b.2 - a.2 * b.1,
+        a.2 * b.0 - a.0 * b.2,
+        a.0 * b.1 - a.1 * b.0,
+    )
+}
+
+priv fn vec_len(a: (f64, f64, f64)) -> f64 {
+    (a.0 * a.0 + a.1 * a.1 + a.2 * a.2).sqrt()
+}
+
+priv fn vec_unit(a: (f64, f64, f64)) -> (f64, f64, f64) {
+    let l = vec_len(a)
+    if l > 0.0 { vec_scale(a, 1.0 / l) } else { (0.0, 0.0, 0.0) }
+}
+
+priv fn vec_lerp_unit(a: (f64, f64, f64), b: (f64, f64, f64), t: f64) -> (f64, f64, f64) {
+    let l = vec_len(a)
+    let la: (f64, f64, f64) = if l > 0.0 { vec_scale(a, 1.0 / l) } else { (0.0, 0.0, 0.0) }
+    let lb = vec_unit(b)
+    let out = (
+        la.0 + (lb.0 - la.0) * t,
+        la.1 + (lb.1 - la.1) * t,
+        la.2 + (lb.2 - la.2) * t,
+    )
+    vec_unit(out)
+}
+
+priv fn vec_rotate_axis(v: (f64, f64, f64), axis: (f64, f64, f64), angle: f64) -> (f64, f64, f64) {
+    let c = angle.cos()
+    let s = angle.sin()
+    let cross = vec_cross(axis, v)
+    let dot = vec_dot(axis, v) * (1.0 - c)
+    (
+        v.0 * c + cross.0 * s + axis.0 * dot,
+        v.1 * c + cross.1 * s + axis.1 * dot,
+        v.2 * c + cross.2 * s + axis.2 * dot,
+    )
+}
+
+priv fn at3(p: [f64], i: u64) -> (f64, f64, f64) {
+    (p[3 * i], p[3 * i + 1], p[3 * i + 2])
+}
+
+priv fn flat3(p: [f64], k: u64) -> (f64, f64, f64) {
+    (p[k], p[k + 1], p[k + 2])
+}
+
+priv fn joint_at(joints: [f64], idx: u64) -> (f64, f64, f64) {
+    (joints[3 * idx], joints[3 * idx + 1], joints[3 * idx + 2])
+}
+
+priv fn segment_endpoints(part: str, side: Option<VertexSide>) -> Option<(str, str)> {
+    let sfx = match side {
+        .Some(.Left) => "l",
+        .Some(.Right) => "r",
+        _ => "",
+    }
+    if part == "torso" { return .Some(("pelvis", "spine_05")) }
+    if part == "neck" { return .Some(("neck_01", "head")) }
+    if sfx.len() == 0 { return .None }
+    if part == "thigh" { return .Some(("${part}_${sfx}", "calf_${sfx}")) }
+    if part == "calf" { return .Some(("calf_${sfx}", "foot_${sfx}")) }
+    if part == "foot" { return .Some(("foot_${sfx}", "ball_${sfx}")) }
+    if part == "upperarm" { return .Some(("upperarm_${sfx}", "lowerarm_${sfx}")) }
+    if part == "forearm" { return .Some(("lowerarm_${sfx}", "hand_${sfx}")) }
+    if part == "palm" { return .Some(("hand_${sfx}", "middle_01_${sfx}")) }
+    if part == "thumb" { return .Some(("thumb_01_${sfx}", "thumb_03_${sfx}")) }
+    if part == "index" { return .Some(("index_01_${sfx}", "index_03_${sfx}")) }
+    if part == "middle" { return .Some(("middle_01_${sfx}", "middle_03_${sfx}")) }
+    if part == "ring" { return .Some(("ring_01_${sfx}", "ring_03_${sfx}")) }
+    if part == "pinky" { return .Some(("pinky_01_${sfx}", "pinky_03_${sfx}")) }
+    .None
+}
+
+priv fn segment_frame(
+    part: str,
+    side: Option<VertexSide>,
+    ids: Ids,
+    joints: [f64]
+) -> Option<((f64, f64, f64), (f64, f64, f64), f64)> {
+    let names = match segment_endpoints(part, side) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let ia = ids.joint_id(names.0)
+    let ib = ids.joint_id(names.1)
+    if ia is .None || ib is .None {
+        return .None
+    }
+    let start = joint_at(joints, ia ?? 0)
+    let end = joint_at(joints, ib ?? 0)
+    let axis0 = vec_sub(end, start)
+    let length = vec_len(axis0)
+    let axis: (f64, f64, f64) = if length > 0.0 { vec_scale(axis0, 1.0 / length) } else { (0.0, 0.0, 0.0) }
+    .Some((start, axis, length))
+}
+
+priv fn part_zone(part: str) -> Zone {
+    if part == "thigh" || part == "calf" { .Legs }
+    else if part == "upperarm" || part == "forearm" { .Arms }
+    else if part == "foot" { .Feet }
+    else if part == "palm" || part == "thumb" || part == "index" || part == "middle"
+        || part == "ring" || part == "pinky" { .Hands }
+    else { .Torso }
+}
+
+priv fn part_digit(part: str) -> Digit {
+    if part == "thumb" { .Thumb }
+    else if part == "index" { .Index }
+    else if part == "middle" { .Middle }
+    else if part == "ring" { .Ring }
+    else if part == "pinky" { .Pinky }
+    else { .None }
+}
+
+priv fn next_part(part: str) -> Option<str> {
+    if part == "thigh" { .Some("calf") }
+    else if part == "calf" { .Some("thigh") }
+    else if part == "upperarm" { .Some("forearm") }
+    else if part == "forearm" { .Some("upperarm") }
+    else { Option.None }
+}
+
+pub fn band_field(
+    frame: Frame,
+    ids: Ids,
+    regions: Regions,
+    tool: BandTool,
+    compliance: f64
+) -> Option<ExtraField> {
+    let seg = segment_frame(tool.part, tool.side, ids, frame.joints)
+    if seg is .None {
+        return .None
+    }
+    let sf = seg ?? ((0.0, 0.0, 0.0), (0.0, 0.0, 0.0), 0.0)
+    let start = sf.0
+    let axis0 = sf.1
+    let length = sf.2
+    let center = vec_add(start, vec_scale(axis0, tool.t * length))
+    let part = tool.part
+    let kind = part_zone(part)
+    let axis = axis0
+    let support: f64 = 1.0
+    let next = next_part(part)
+    if next is .Some(npart) {
+        let adj = segment_frame(npart, tool.side, ids, frame.joints)
+        if adj is .Some(a) {
+            let dist = (if part == "thigh" || part == "upperarm" {
+                1.0 - tool.t
+            } else {
+                tool.t
+            }) * length
+            axis = vec_lerp_unit(axis, a.1, 0.5 * fade_val(dist, 0.0, 0.075))
+            support -= 0.32 * fade_val(dist, 0.012, 0.065)
+        }
+    }
+    let u = vec_cross((0.0, 0.0, 1.0), axis)
+    let u2 = vec_dot(u, u)
+    if u2 < 0.02 {
+        u = vec_cross((1.0, 0.0, 0.0), axis)
+    }
+    u = vec_unit(u)
+    axis = vec_rotate_axis(axis, u, tool.tilt * 3.141592653589793 / 180.0)
+    let v = vec_cross(axis, u)
+    let digit = kind is .Hands && part != "palm"
+    let radius = match kind {
+        .Torso => if part == "neck" { 0.104 } else { 0.245 },
+        .Arms => 0.113,
+        .Legs => 0.17,
+        .Feet => 0.136,
+        .Hands => if digit { 0.028 } else { 0.103 },
+    }
+    let half0 = tool.width * 0.0005
+    let half1 = if half0 > 0.003 { half0 } else { 0.003 }
+    let half_cap = radius * 0.55
+    let half = if half1 < half_cap { half1 } else { half_cap }
+    let limit = tool.depth * 0.001 * compliance * support
+    let positions = frame.positions
+    let indices = regions.get(kind)
+    let points: Vec<u32> = Vec.new()
+    let pi: u64 = 0
+    while pi < indices.len() {
+        let iu = indices[pi]
+        let i = iu.to_u64()
+        let keep = true
+        if tool.side is .Some(s) {
+            if i < ids.side.len() && ids.side[i] != s {
+                keep = false
+            }
+        }
+        if digit {
+            let want = part_digit(part)
+            if i < ids.digit.len() && ids.digit[i] != want {
+                keep = false
+            }
+        }
+        if keep {
+            let delta = vec_sub(at3(positions, i), center)
+            let h = vec_dot(delta, axis)
+            if h.abs() <= half * 3.5 + 0.022 {
+                let perp = vec_sub(delta, vec_scale(axis, h))
+                if vec_dot(perp, perp) < radius * radius {
+                    points.push(iu)
+                }
+            }
+        }
+        pi += 1
+    }
+    let f = empty_extra(.Ring)
+    .Some(ExtraField {
+        points,
+        limit,
+        center,
+        origin: start,
+        axis,
+        half,
+        radius,
+        u,
+        v,
+        ring_radii: Vec.filled<f64>(ring_steps, 0.0),
+        ring_weights: Vec.filled<f64>(ring_steps, 0.0),
+        ..f
+    })
+}
+
+priv fn empty_extra(kind: ExtraKind) -> ExtraField {
+    ExtraField {
+        kind,
+        points: Vec.new(),
+        limit: 0.0,
+        refine: true,
+        center: (0.0, 0.0, 0.0),
+        origin: (0.0, 0.0, 0.0),
+        axis: (0.0, 0.0, 0.0),
+        half: 0.0,
+        radius: 0.0,
+        coord_vals: Vec.new(),
+        u: (0.0, 0.0, 0.0),
+        v: (0.0, 0.0, 0.0),
+        ring_radii: Vec.new(),
+        ring_weights: Vec.new(),
+        ring_loop: Vec.new(),
+        ring_peak: 0.0,
+        probe_base: (0.0, 0.0, 0.0),
+        probe_center: (0.0, 0.0, 0.0),
+        probe_axis: (0.0, 0.0, 0.0),
+        probe_radius: 0.0,
+        probe_requested: 0.0,
+        probe_depth: 0.0,
+        probe_used: 0.0,
+        probe_balance: false,
+        probe_active: false,
+        probe_travel: Vec.new(),
+        probe_support: Vec.new(),
+        probe_tris: Vec.new(),
+        probe_normals: Vec.new(),
+        probe_peak: 0.0,
+        plane: .None,
+    }
+}
+
+pub fn cuff_field(
+    anchor: [f64],
+    ids: Ids,
+    regions: Regions,
+    joints: [f64],
+    side: VertexSide,
+    level: f64,
+    compliance: f64
+) -> Option<ExtraField> {
+    let sfx = if side is .Left { "l" } else { "r" }
+    let thigh_name = "thigh_${sfx}"
+    let calf_name = "calf_${sfx}"
+    let ith = ids.joint_id(thigh_name)
+    let ic = ids.joint_id(calf_name)
+    if ith is .None || ic is .None {
+        return .None
+    }
+    let origin = joint_at(joints, ith ?? 0)
+    let axis = vec_unit(vec_sub(joint_at(joints, ic ?? 0), origin))
+    let limit = 0.0026 * compliance
+    let n = anchor.len() / 3
+    let coord = Vec.filled<f64>(n, 0.0)
+    let i: u64 = 0
+    while i < n {
+        coord[i] = anchor[3 * i + 1] + 0.042 * (anchor[3 * i].abs() - 0.106) - level
+        i += 1
+    }
+    let points: Vec<u32> = Vec.new()
+    let legs = regions.get(.Legs)
+    let k: u64 = 0
+    while k < legs.len() {
+        let iu = legs[k]
+        let ii = iu.to_u64()
+        let ok = true
+        if ii < ids.side.len() && ids.side[ii] != side {
+            ok = false
+        }
+        if ok && ii < coord.len() && coord[ii].abs() < 0.08 {
+            points.push(iu)
+        }
+        k += 1
+    }
+    let f = empty_extra(.Cuff)
+    .Some(ExtraField {
+        limit,
+        origin,
+        axis,
+        coord_vals: coord,
+        points,
+        ..f
+    })
+}
+
+pub fn probe_field(
+    frame: Frame,
+    body: Body,
+    tool: ProbeTool,
+    compliance: f64,
+    seated: f64
+) -> ExtraField {
+    let vertex = tool.vertex
+    let base = at3(frame.positions, vertex)
+    let axis = vec_unit(at3(frame.normals, vertex))
+    let radius = tool.radius * 0.001
+    let requested0 = radius * 0.48
+    let requested1 = tool.depth * 0.001 * compliance
+    let requested = if requested0 < requested1 { requested0 } else { requested1 }
+    let used0 = if seated > 0.0 { seated } else { 0.0 }
+    let used = if requested < used0 { requested } else { used0 }
+    let depth = requested - used
+    let center = vec_add(base, vec_scale(axis, radius - depth))
+    let n = frame.positions.len() / 3
+    let seen = Vec.filled(n, false)
+    let pending: Vec<u32> = Vec.new()
+    let points: Vec<u32> = Vec.new()
+    if vertex < n {
+        seen[vertex] = true
+        pending.push(vertex.to_u32())
+    }
+    let reach = radius * 2.4 + 0.018
+    while pending.len() > 0 {
+        let iu = pending.pop() ?? 0
+        let i = iu.to_u64()
+        let delta = vec_sub(at3(frame.positions, i), base)
+        if vec_len(delta) <= reach {
+            points.push(iu)
+            if body.has_topology() {
+                let k = body.offsets[i].to_u64()
+                let end = body.offsets[i + 1].to_u64()
+                while k < end {
+                    let j = body.neighbors[k].to_u64()
+                    if j < n && !seen[j] {
+                        seen[j] = true
+                        pending.push(body.neighbors[k])
+                    }
+                    k += 1
+                }
+            }
+        }
+    }
+    let f = empty_extra(.Probe)
+    ExtraField {
+        points,
+        limit: requested,
+        refine: true,
+        probe_base: base,
+        probe_center: center,
+        probe_axis: axis,
+        probe_radius: radius,
+        probe_requested: requested,
+        probe_depth: depth,
+        probe_used: used,
+        probe_balance: tool.balance,
+        probe_peak: requested,
+        ..f
+    }
+}
+
+priv fn extra_falloff(extra: ExtraField, frame_positions: [f64], k: u64) -> f64 {
+    let i = k / 3
+    match extra.kind {
+        .Cuff => {
+            if i < extra.coord_vals.len() {
+                fade_val(extra.coord_vals[i].abs(), 0.025, 0.075)
+            } else {
+                0.0
+            }
+        }
+        .Ring => {
+            let delta = vec_sub(at3(frame_positions, i), extra.center)
+            let h = vec_dot(delta, extra.axis)
+            fade_val(h.abs(), extra.half * 1.7, extra.half * 3.5 + 0.018)
+        }
+        .Probe => {
+            let delta = vec_sub(at3(frame_positions, i), extra.probe_base)
+            fade_val(vec_len(delta), extra.probe_radius * 1.2, extra.probe_radius * 2.4 + 0.018)
+        }
+        .Plane => 0.0,
+    }
+}
+
+priv fn extra_has_coord(extra: ExtraField) -> bool {
+    extra.kind is .Cuff || extra.kind is .Plane
+}
+
+priv fn extra_coordinate(extra: ExtraField, i: u64) -> f64 {
+    match extra.kind {
+        .Cuff => if i < extra.coord_vals.len() { extra.coord_vals[i] } else { 0.0 },
+        .Plane => match extra.plane {
+            .Some(f) => f.coordinate(i),
+            .None => 0.0,
+        },
+        _ => 0.0,
+    }
+}
+
+priv fn finish_ring(mut extra: ExtraField) {
+    let populated: Vec<u32> = Vec.new()
+    let i: u64 = 0
+    while i < ring_steps {
+        if extra.ring_weights[i] > 1e-5 {
+            extra.ring_radii[i] /= extra.ring_weights[i]
+            populated.push(i.to_u32())
+        }
+        i += 1
+    }
+    let q: u64 = 0
+    while q < populated.len() {
+        let a = populated[q].to_u64()
+        let b_raw = if q + 1 < populated.len() {
+            populated[q + 1].to_u64()
+        } else {
+            populated[0].to_u64() + ring_steps
+        }
+        let j = a + 1
+        while j < b_raw {
+            let bj = b_raw % ring_steps
+            extra.ring_radii[j % ring_steps] = extra.ring_radii[a]
+                + (extra.ring_radii[bj] - extra.ring_radii[a])
+                    * (j - a).to_f64() / (b_raw - a).to_f64()
+            j += 1
+        }
+        q += 1
+    }
+    let lp = Vec.filled<f64>(3 * ring_steps, 0.0)
+    let j: u64 = 0
+    while j < ring_steps {
+        let angle = j.to_f64() * tau / ring_steps.to_f64()
+        let r = (if populated.len() > 0 {
+            let prev = (j + ring_steps - 1) % ring_steps
+            let next = (j + 1) % ring_steps
+            (extra.ring_radii[prev] + 2.0 * extra.ring_radii[j] + extra.ring_radii[next]) * 0.25
+        } else {
+            extra.radius * 0.5
+        }) + 0.00065
+        let pos = vec_add(
+            extra.center,
+            vec_add(
+                vec_scale(extra.u, r * angle.cos()),
+                vec_scale(extra.v, r * angle.sin()),
+            ),
+        )
+        lp[3 * j] = pos.0
+        lp[3 * j + 1] = pos.1
+        lp[3 * j + 2] = pos.2
+        j += 1
+    }
+    extra.ring_loop = lp
+}
+
+priv fn finish_probe(mut extra: ExtraField, mut p: [f64]) {
+    if !extra.probe_active {
+        return
+    }
+    let lost: f64 = 0.0
+    let capacity: f64 = 0.0
+    let tris = extra.probe_tris
+    let k: u64 = 0
+    while k < tris.len() {
+        let i = tris[k].to_u64()
+        let j = tris[k + 1].to_u64()
+        let l = tris[k + 2].to_u64()
+        let d = extra.probe_travel[i] + extra.probe_travel[j] + extra.probe_travel[l]
+        let w = extra.probe_support[i] + extra.probe_support[j] + extra.probe_support[l]
+        if d != 0.0 || w != 0.0 {
+            let a = at3(p, i)
+            let b = vec_sub(at3(p, j), a)
+            let c = vec_sub(at3(p, l), a)
+            let area = vec_dot(vec_cross(b, c), extra.probe_axis) / 6.0
+            lost += d * area
+            capacity += w * area
+        }
+        k += 3
+    }
+    if lost <= 0.0 || capacity < 1e-12 {
+        return
+    }
+    let limit_rise = if extra.probe_depth * 0.3 < 0.003 { extra.probe_depth * 0.3 } else { 0.003 }
+    let rise0 = lost / capacity
+    let rise = if rise0 < 0.0 { 0.0 } else if rise0 > limit_rise { limit_rise } else { rise0 }
+    let i: u64 = 0
+    while i < extra.probe_support.len() {
+        if extra.probe_support[i] != 0.0 {
+            let amt = rise * extra.probe_support[i]
+            p[3 * i] += extra.probe_axis.0 * amt
+            p[3 * i + 1] += extra.probe_axis.1 * amt
+            p[3 * i + 2] += extra.probe_axis.2 * amt
+        }
+        i += 1
+    }
+}
+
+priv fn extra_apply(
+    mut extra: ExtraField,
+    mut p: [f64],
+    k: u64,
+    y: f64,
+    weight: f64,
+    normals: [f64]
+) -> f64 {
+    match extra.kind {
+        .Cuff => {
+            let arg1 = -0.5 * (y / 0.011) * (y / 0.011)
+            let arg2 = -0.5 * (y / 0.0275) * (y / 0.0275)
+            let d = extra.limit * (arg1.exp() - 0.4 * arg2.exp())
+                * fade_val(y.abs(), 0.05, 0.074)
+            let delta = vec_sub(flat3(p, k), extra.origin)
+            let proj = vec_dot(delta, extra.axis)
+            delta = vec_unit(vec_sub(delta, vec_scale(extra.axis, proj)))
+            p[k] -= d * delta.0
+            p[k + 1] -= d * delta.1
+            p[k + 2] -= d * delta.2
+            clamp01_ld(d / 0.004)
+        }
+        .Ring => {
+            let delta = vec_sub(flat3(p, k), extra.center)
+            let h = vec_dot(delta, extra.axis)
+            let x = h.abs() / extra.half
+            let perp = vec_sub(delta, vec_scale(extra.axis, h))
+            let r = vec_len(perp)
+            if r < 0.001 {
+                return 0.0
+            }
+            let bed = fade_val(x, 0.22, 1.67)
+            let shoulder = smooth_ld((x - 0.78) / 1.14) * fade_val(x, 1.92, 3.45)
+            let a0 = r * 0.105
+            let a1 = extra.half * 0.62
+            let min0 = if extra.limit < a0 { extra.limit } else { a0 }
+            let amount = (if min0 < a1 { min0 } else { a1 }) * (bed - 0.14 * shoulder)
+            let s = amount / r
+            p[k] -= delta.0 * s
+            p[k + 1] -= delta.1 * s
+            p[k + 2] -= delta.2 * s
+            if amount > extra.ring_peak {
+                extra.ring_peak = amount
+            }
+            let hcap = if extra.half * 0.68 > 0.008 { extra.half * 0.68 } else { 0.008 }
+            let hfade = fade_val(h.abs(), 0.0, hcap)
+            if hfade > 0.0 {
+                let ang = vec_dot(delta, extra.v).atan2(vec_dot(delta, extra.u))
+                let bin = (ang / tau + 1.0) * ring_steps.to_f64()
+                let a = bin.floor().to_i64()
+                let j = a - 1
+                while j <= a + 2 {
+                    let bj = j.to_f64()
+                    let id0 = j % ring_steps.to_i64()
+                    let id = (if id0 < 0 { id0 + ring_steps.to_i64() } else { id0 }).to_u64()
+                    let w = hfade * fade_val((bj - bin).abs(), 0.0, 2.0)
+                    extra.ring_radii[id] += w * (r - amount)
+                    extra.ring_weights[id] += w
+                    j += 1
+                }
+            }
+            clamp01_ld(amount / 0.003)
+        }
+        .Probe => {
+            let delta = vec_sub(flat3(p, k), extra.probe_base)
+            let dist = vec_len(delta)
+            let height = vec_dot(delta, extra.probe_axis)
+            let sq0 = dist * dist - height * height
+            let sq = if sq0 > 0.0 { sq0 } else { 0.0 }
+            let rr = extra.probe_radius * extra.probe_radius
+            let overlap = if sq < rr {
+                height + (rr - sq).sqrt() - extra.probe_radius + extra.probe_depth
+            } else {
+                0.0
+            }
+            let ratio = dist / extra.probe_radius
+            let profile = (-2.8 * ratio * ratio).exp() - 0.23 * (-0.7 * ratio * ratio).exp()
+            let over_term = if overlap > 0.0 { overlap } else { -1.0e308 }
+            let p0 = extra.probe_depth * profile / 0.77
+            let max0 = if p0 > over_term { p0 } else { over_term }
+            let depth_term = extra.probe_depth * 1.3
+            let raw = if depth_term < max0 { depth_term } else { max0 }
+            let height_f = smooth_ld((height / extra.probe_radius + 1.2) * 1.3)
+            let fade_d = fade_val(dist, extra.probe_radius * 1.8, extra.probe_radius * 2.4)
+            let d = raw * height_f * fade_d
+            if extra.probe_active {
+                let i = k / 3
+                if i < extra.probe_travel.len() {
+                    extra.probe_travel[i] = d
+                    let radial = sq.sqrt() / extra.probe_radius
+                    if radial <= 1.0 || radial >= 2.3 {
+                        extra.probe_support[i] = 0.0
+                    } else {
+                        let facing = if 3 * i + 2 < extra.probe_normals.len() {
+                            vec_dot(at3(extra.probe_normals, i), extra.probe_axis)
+                        } else {
+                            0.0
+                        }
+                        let hnorm = height / extra.probe_radius
+                        let supp = smooth_ld((radial - 1.0) / 0.4)
+                            * smooth_ld((2.3 - radial) / 0.6)
+                            * smooth_ld((hnorm + 0.95) / 0.65)
+                            * smooth_ld(facing * 2.0)
+                        extra.probe_support[i] = supp
+                    }
+                }
+            }
+            p[k] -= d * extra.probe_axis.0
+            p[k + 1] -= d * extra.probe_axis.1
+            p[k + 2] -= d * extra.probe_axis.2
+            let used_term = if extra.probe_used != 0.0 {
+                extra.probe_used * (-2.8 * ratio * ratio).exp()
+            } else {
+                0.0
+            }
+            clamp01_ld((d + used_term) / 0.008)
+        }
+        .Plane => match extra.plane {
+            .Some(f) => f.apply(mut p, k, y, weight, normals),
+            .None => 0.0,
+        },
+    }
+}

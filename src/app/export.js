@@ -1,3 +1,4 @@
+import {request} from '../blood.js'
 import {editableFace,isCharacterFile,writeCharacterFile,writeRecords} from '../epic/package-writer.js'
 import {epicExportNotice} from '../epic/export-terms.js'
 import {confirmExport} from './download.js'
@@ -14,7 +15,6 @@ import {hasConversion} from '../character/compatibility.js'
 const jsonOnly=()=>import.meta.env?.HUMANOIT_PROFILE_ONLY&&!hasConversion('normals')
 import {measurementRows} from './measurement-report.js'
 import {faceCapabilities} from '../studio/face-capabilities.js'
-const quote=v=>'"'+String(v??'').replaceAll('"','""')+'"'
 function wardrobeNote({included,omitted}){
   const names=items=>items.map(({name,type,inactiveMarks:n})=>{
     const label=(name||type).replace(/[\r\n]/g,' ')
@@ -26,10 +26,7 @@ function wardrobeNote({included,omitted}){
   return lines.join(' ')
 }
 export function measurements(ctx){
-  const rows=[['Group','Measurement','Unit','Target','Fitted','With sculpt','Minimum target','Maximum target','Read only']]
-  for(const row of measurementRows(ctx))
-    rows.push([row.group,row.label,row.unit,row.target,row.fitted,row.value,row.min,row.max,row.readOnly])
-  return rows.map(r=>r.map(quote).join(',')).join('\r\n')+'\r\n'
+  return request('workspace.csv',measurementRows(ctx))
 }
 
 // The editor accepts projects up to 256 MB. Two GLBs plus facial curves

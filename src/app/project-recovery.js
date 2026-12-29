@@ -1,4 +1,5 @@
-import {unzipSync,strFromU8} from 'fflate'
+import {strFromU8} from 'fflate'
+import {unpackProject} from '../platform/project-archive.js'
 import {recoverSources} from './legacy-project.js'
 import {fingerprint} from '../state/source.js'
 import {button,div,h,info,readFile} from './ui.js'
@@ -6,14 +7,13 @@ import {button,div,h,info,readFile} from './ui.js'
 // Only read a sibling explicitly selected by the user. Validate the original
 // rig signature, neutral settings and every attachment before using its data.
 export async function recoverBundle(project,files,bytes){
-  let total=0
-  const parts=unzipSync(bytes,{filter:f=>{
-    if(f.name!=='project.json'&&!/^assets\/[0-9a-f]{64}$/.test(f.name))return false
-    total+=f.originalSize
-    if(total>350e6||f.name==='project.json'&&f.originalSize>2700000)throw Error('Rigged copy exceeds the project size limit.')
-    return true
-  }})
-  if(!parts['project.json'])throw Error('Choose a bundled rigged project.')
+  let parts
+  try{parts=unpackProject(bytes,{recovery:true})}
+  catch(error){
+    if(error.message==='This archive exceeds the local project budget')throw Error('Rigged copy exceeds the project size limit.')
+    if(error.message==='The ZIP has no Humanoit project')throw Error('Choose a bundled rigged project.')
+    throw error
+  }
   const donor=JSON.parse(strFromU8(parts['project.json']))
   const state=await recoverSources(project,donor)
   const additions={}

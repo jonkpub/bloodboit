@@ -1,3 +1,4 @@
+import {request} from '../blood.js'
 import {controlFrame} from '../character/body-tree.js'
 import {boneTwist,poseDrag,mirrorRotation} from '../posing/ik.js'
 import {Quaternion,Vector3} from 'three'
@@ -15,7 +16,7 @@ const unit=a=>a.map(v=>v/(Math.hypot(...a)||1))
 const point=p=>p.map(x=>x.toFixed(1)).join(',')
 const path=points=>'M'+points.map(point).join('L')
 const rad=Math.PI/180
-export const posing=ctx=>ctx.tab==='Pose'&&['Preview','Skeleton','Posture'].includes(ctx.sub)
+export const posing=ctx=>request('editor.pose_page',{tab:ctx.tab??'',page:ctx.sub??''})
 const jointRotation=(m,i)=>i<0?new Quaternion():new Quaternion().fromArray(m.rotations,4*i).normalize()
 const parentRotation=(ctx,i)=>jointRotation(ctx.model,controlFrame(ctx.body,i))
 

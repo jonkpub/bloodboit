@@ -1,0 +1,89 @@
+// Port of src/app/project-zip-worker.js and the container operations in
+// src/app/storage.js and src/platform/project-file.js. The host transfers
+// [one-byte UTF-8 path length, path, u32 LE payload length, payload] records.
+// Archive paths are keys only: they never reach the filesystem.
+namespace humanoit.project
+
+@derive(Copy, Eq)
+pub enum Selection {
+    Store
+    Editor
+    Face
+    Recovery
+}
+
+pub const MAX_MEMBERS: u64 = 256
+pub const TRANSFER_LIMIT: u64 = INFLATED_LIMIT + MAX_MEMBERS * 260
+
+pub fn pack(stream: [u8]) -> Vec<u8> fails { Error } {
+    if stream.len() > TRANSFER_LIMIT { fail .TooLarge }
+    let archive = zip.Archive.new()
+    let pos: u64 = 0
+    let inflated: u64 = 0
+    while pos < stream.len() {
+        let n = stream[pos].to_u64()
+        pos += 1
+        if n == 0 || stream.len() - pos < n + 4 { fail .InvalidArchive }
+        let path = std.text.from_utf8_slice(stream[pos..pos+n]) catch { _ => fail Error.InvalidArchive }
+        pos += n
+        let count = std.bytes.load_u32_le(stream, pos).to_u64()
+        pos += 4
+        let limit = entry_limit(path)
+        if limit == 0 || count > stream.len() - pos || archive.find(path).is_some() { fail .InvalidArchive }
+        inflated += count
+        if count > limit || inflated > INFLATED_LIMIT || archive.entries().len() >= MAX_MEMBERS { fail .TooLarge }
+        archive.put(path, stream[pos..pos+count], .Deflated) catch { _ => fail Error.InvalidArchive }
+        pos += count
+    }
+    if archive.find("project.json").is_none() { fail .InvalidDocument }
+    let wire = archive.to_bytes()
+    if wire.len() > ARCHIVE_LIMIT { fail .TooLarge }
+    wire
+}
+
+priv fn selected(path: str, selection: Selection) -> bool {
+    match selection {
+        .Store => true,
+        .Recovery => path == "project.json" || (path.starts_with("assets/") && entry_limit(path) != 0),
+        .Face => path == "project.json",
+        .Editor => path != "thumbnail.jpg" && entry_limit(path) != 0,
+    }
+}
+
+// Callers can size the return buffer without decompressing the members.
+// With an undersized buffer, the return value is the required byte count.
+// No unverified bytes become visible to the consumer on failure.
+pub fn unpack(data: [u8], selection: Selection, mut out: [u8]) -> u64 fails { Error } {
+    if data.len() > ARCHIVE_LIMIT { fail .TooLarge }
+    let options = limits()
+    let archive = zip.Archive.from_bytes_with(data, options) catch { _ => fail Error.InvalidArchive }
+    let total: u64 = 0
+    for entry in archive.entries() {
+        if !selected(entry.path, selection) { continue }
+        let limit = entry_limit(entry.path)
+        if limit == 0 { fail .InvalidArchive }
+        if entry.uncompressed_size > limit { fail .TooLarge }
+        total += entry.path.len() + 5 + entry.uncompressed_size
+    }
+    if archive.find("project.json").is_none() { fail .InvalidDocument }
+    if total > out.len() { return total }
+    let pos: u64 = 0
+    let scratch = zip.DecodeScratch.new()
+    let block: Vec<u8> = []
+    for i in 0..archive.entries().len() {
+        let path = archive.entries()[i].path
+        if !selected(path, selection) { continue }
+        block.clear()
+        let count = archive.bytes_at_into(i, options, mut scratch, mut block) catch { _ => fail Error.InvalidArchive }
+        if count != archive.entries()[i].uncompressed_size || block.len() != count { fail .InvalidArchive }
+        out[pos] = path.len().to_u8()
+        pos += 1
+        for k in 0..path.len() { out[pos+k] = path.byte(k) }
+        pos += path.len()
+        std.bytes.store_u32_le_slice(mut out, pos, count.to_u32())
+        pos += 4
+        for k in 0..count { out[pos+k] = block[k] }
+        pos += count
+    }
+    pos
+}

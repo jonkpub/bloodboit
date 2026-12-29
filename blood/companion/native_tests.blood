@@ -1,0 +1,360 @@
+// Tests for native.blood (companion/native.mjs, services/humanoit-home.mjs)
+namespace humanoit.companion
+
+struct FixedProbe {
+    ok: bool
+    backend: str,
+}
+
+impl Probe for FixedProbe {
+    fn run(p: FixedProbe, command: NativeCommand, timeout_ms: u64, input: [u8]) -> ProbeReply {
+        if !p.ok { return ProbeReply { ok: false, output: Vec.new<u8>() } }
+        let text: str = "{\"backend\":\""
+        text.push(p.backend)
+        text.push("\"}\n")
+        ProbeReply { ok: true, output: std.bytes.of_str(text) }
+    }
+}
+
+struct RouteProbe {
+    metal_ok: bool,
+    optimizer_mode: str,
+}
+
+impl Probe for RouteProbe {
+    fn run(p: RouteProbe, command: NativeCommand, timeout_ms: u64, input: [u8]) -> ProbeReply {
+        let fail = ProbeReply { ok: false, output: Vec.new<u8>() }
+        if p.optimizer_mode == "unavailable" { return fail }
+        if has_arg(command, "--metal-optimizer") {
+            match p.optimizer_mode.clone() {
+                "metal" => return backend_reply("metal"),
+                "mismatch" => return backend_reply("cpu"),
+                _ => return fail,
+            }
+        }
+        if has_arg(command, "metal") {
+            if p.metal_ok { return backend_reply("metal") }
+            return fail
+        }
+        if has_arg(command, "cpu") { return backend_reply("cpu") }
+        if has_arg(command, "auto") { return backend_reply("cuda") }
+        return backend_reply("cpu")
+    }
+}
+
+priv fn has_arg(command: NativeCommand, want: str) -> bool {
+    let i: u64 = 0
+    while i < command.args.len() {
+        if command.args[i] == want { return true }
+        i += 1
+    }
+    false
+}
+
+priv fn backend_reply(name: str) -> ProbeReply {
+    let text: str = "{\"backend\":\""
+    text.push(name)
+    text.push("\"}")
+    ProbeReply { ok: true, output: std.bytes.of_str(text) }
+}
+
+priv fn put32_le(mut bytes: Vec<u8>, at: u64, v: u64) {
+    bytes[at] = (v & 255).to_u8()
+    bytes[at + 1] = ((v >> 8) & 255).to_u8()
+    bytes[at + 2] = ((v >> 16) & 255).to_u8()
+    bytes[at + 3] = ((v >> 24) & 255).to_u8()
+}
+
+@derive(Copy)
+struct VoiceProbe {
+    truncate: bool,
+}
+
+impl Probe for VoiceProbe {
+    fn run(p: VoiceProbe, command: NativeCommand, timeout_ms: u64, input: [u8]) -> ProbeReply {
+        let frames: u64 = input.len() / 4
+        let out = Vec.filled<u8>(16 + 5 + 20, 0)
+        out[0] = 85
+        out[1] = 72
+        out[2] = 86
+        out[3] = 49
+        put32_le(mut out, 4, frames)
+        put32_le(mut out, 8, 5)
+        put32_le(mut out, 12, 1)
+        out[16] = 91
+        out[17] = 34
+        out[18] = 65
+        out[19] = 34
+        out[20] = 93
+        if p.truncate {
+            let cut = Vec.new<u8>()
+            let i: u64 = 0
+            while i + 1 < out.len() { cut.push(out[i]); i += 1 }
+            return ProbeReply { ok: true, output: cut }
+        }
+        ProbeReply { ok: true, output: out }
+    }
+}
+
+priv fn env_windows() -> Vec<(str, str)> {
+    let env = Vec.new<(str, str)>()
+    env.push(("LOCALAPPDATA", "C:/Profiles/Test Person/AppData/Local"))
+    env.push(("SYSTEMROOT", "C:/Windows"))
+    env.push(("PATH", "C:/Windows/System32"))
+    env.push(("PYTHONPATH", "unsafe"))
+    env.push(("GEMINI_API_KEY", "private"))
+    env
+}
+
+priv fn env_with(extra_key: str, extra_value: str) -> Vec<(str, str)> {
+    let env = env_windows()
+    env.push((extra_key.clone(), extra_value.clone()))
+    env
+}
+
+test "native paths: defaults, absolute checks, Windows folders and legacy preference" {
+    let env = Vec.new<(str, str)>()
+    env.push(("PATH", "/usr/bin"))
+    let home = "/home/sample"
+    let p = humanoit_paths(env, home, "darwin", "arm64", [])?
+    assert p.root == "/home/sample/Humanoit"
+    assert p.releases == "/home/sample/Humanoit/Companion"
+    assert p.connections == "/home/sample/Humanoit/PrivateAssets/Companion/connections.json"
+    assert p.projects == "/home/sample/Humanoit/Projects"
+    assert p.settings == "/home/sample/Library/Application Support/Humanoit"
+    assert p.safe_hair == "/home/sample/Humanoit/Runtimes/safe-hair/v1-arm64"
+    assert p.cloth == "/home/sample/Humanoit/Runtimes/cloth-bake"
+    for v in ["relative", "./Humanoit", "../Humanoit", "~/Humanoit"] {
+        let bad = env_with("HUMANOIT_HOME", v)
+        let rejected = try { humanoit_paths(bad, home, "darwin", "arm64", [])?; false } catch { NativeError.InvalidHome => true, NativeError.InvalidProjects => false }
+        assert rejected
+    }
+    // empty environment variables behave as unset (JavaScript truthiness)
+    let empty_env = Vec.new<(str, str)>()
+    empty_env.push(("HUMANOIT_HOME", ""))
+    empty_env.push(("HUMANOIT_PROJECTS", ""))
+    empty_env.push(("FORMA_NEDO_HOME", ""))
+    empty_env.push(("XDG_CONFIG_HOME", ""))
+    let empty_paths = humanoit_paths(empty_env, home, "darwin", "arm64", [])?
+    assert empty_paths.root == "/home/sample/Humanoit"
+    assert empty_paths.projects == "/home/sample/Humanoit/Projects"
+    assert empty_paths.cloth == "/home/sample/Humanoit/Runtimes/cloth-bake"
+    assert empty_paths.settings == "/home/sample/Library/Application Support/Humanoit"
+    // Windows absolute root predicate
+    for v in ["Humanoit", "\\Humanoit", "C:Humanoit", "/Humanoit"] {
+        assert !is_absolute_root(v, "win32")
+    }
+    for v in ["C:\\Humanoit", "d:/Humanoit", "\\\\server\\share\\Humanoit"] {
+        assert is_absolute_root(v, "win32")
+    }
+    assert is_absolute_root("/Humanoit", "darwin")
+    assert !is_absolute_root("Humanoit", "darwin")
+    // custom HUMANOIT_HOME moves installed locations, not projects/settings
+    let custom_env = Vec.new<(str, str)>()
+    custom_env.push(("HUMANOIT_HOME", "/home/sample/Elsewhere"))
+    let custom = humanoit_paths(custom_env, home, "darwin", "arm64", [])?
+    assert custom.root == "/home/sample/Elsewhere"
+    assert custom.cloth == "/home/sample/Elsewhere/Runtimes/cloth-bake"
+    assert custom.projects == "/home/sample/Humanoit/Projects"
+    assert custom.settings == "/home/sample/Library/Application Support/Humanoit"
+    // projects/providers overrides
+    let override_env = Vec.new<(str, str)>()
+    override_env.push(("HUMANOIT_PROJECTS", "/home/sample/Shared"))
+    override_env.push(("FORMA_NEDO_HOME", "/nedo"))
+    override_env.push(("HUMANOIT_PACKAGES_ROOT", "/packs"))
+    override_env.push(("HUMANOIT_EPIC_ROOT", "/epic"))
+    let ov = humanoit_paths(override_env, home, "darwin", "arm64", [])?
+    assert ov.projects == "/home/sample/Shared" && ov.cloth == "/nedo"
+    assert ov.models == "/packs" && ov.epic == "/epic"
+    let bad_projects = env_with("HUMANOIT_PROJECTS", "Projects")
+    let rejected_projects = try { humanoit_paths(bad_projects, home, "darwin", "arm64", [])?; false } catch { NativeError.InvalidProjects => true, NativeError.InvalidHome => false }
+    assert rejected_projects
+    // legacy paths used only when current absent and legacy present
+    let legacy_cloth = "/home/sample/.local/share/ultrahuman/cloth-bake"
+    let legacy = Vec.new<str>()
+    legacy.push(legacy_cloth.clone())
+    let old = humanoit_paths(env, home, "darwin", "arm64", legacy)?
+    assert old.cloth == legacy_cloth
+    let explicit = Vec.new<(str, str)>()
+    explicit.push(("HUMANOIT_HOME", "/home/sample/New"))
+    let explicit_paths = humanoit_paths(explicit, home, "darwin", "arm64", legacy.clone())?
+    assert explicit_paths.cloth == "/home/sample/New/Runtimes/cloth-bake"
+    // Windows LOCALAPPDATA folders and profile root
+    let win_env = env_windows()
+    let win = humanoit_paths(win_env, "C:\\Users\\Test", "win32", "x64", [])?
+    assert win.root == "C:\\Users\\Test\\Humanoit"
+    assert win.settings == "C:\\Profiles\\Test Person\\AppData\\Local\\Humanoit"
+    assert win.safe_hair == "C:\\Users\\Test\\Humanoit\\Runtimes\\safe-hair\\v1-x64"
+    let cache = humanoit.locations.cache_env(p)
+    assert cache.humanoit_home == "/home/sample/Humanoit"
+    assert cache.warp_cache_path == "/home/sample/Humanoit/Caches/warp"
+    assert cache.humanoit_cloth_cache == "/home/sample/Humanoit/Caches/cloth-native"
+}
+
+test "native runtime: Windows isolated venv, env allowlist and CUDA graph opt-in" {
+    let rt = native_runtime("win32", "x64", env_windows(), "C:/Profiles/Test Person", "C:/repo", [])?
+    let root = "C:\\Profiles\\Test Person\\Humanoit\\Runtimes\\cloth-bake"
+    assert rt.root == root
+    let job = bake_command(rt, .None, false, .None)
+    assert job.program == "C:\\Profiles\\Test Person\\Humanoit\\Runtimes\\cloth-bake\\venv\\Scripts\\python.exe"
+    assert job.windows_hide
+    assert env_get(job.env, "PYTHONPATH") == Option.Some("C:\\Profiles\\Test Person\\Humanoit\\Runtimes\\cloth-bake\\source")
+    assert env_get(job.env, "NEDO_PATH") == Option.Some("C:\\Profiles\\Test Person\\Humanoit\\Runtimes\\cloth-bake\\source")
+    assert env_get(job.env, "SYSTEMROOT") == Option.Some("C:/Windows")
+    assert env_get(job.env, "GEMINI_API_KEY").is_none()
+    assert env_get(job.env, "PYTHONPATH") != Option.Some("unsafe")
+    let voice = voice_command(rt)
+    assert voice.program == "C:\\Profiles\\Test Person\\Humanoit\\PrivateAssets\\Speech\\.venv\\Scripts\\python.exe"
+    assert env_get(voice.env, "PYTHONPATH").is_none()
+    let garment = bake_command(rt, .Some("auto"), true, .None)
+    assert !has_arg(garment, "--backend")
+    assert garment.args.len() == 3 && garment.args[0] == "-u" && garment.args[1] == "-B"
+    assert garment.args[2].ends_with("garment.py")
+    assert env_get(garment.env, "PYTHONPATH") == Option.Some("C:\\Profiles\\Test Person\\Humanoit\\Runtimes\\cloth-bake\\source;C:\\Profiles\\Test Person\\Humanoit\\Runtimes\\cloth-bake\\metal\\src")
+    // CUDA graph opt-in is shared by probe and garment job only
+    let values: [str] = ["", "0", "1", "yes"]
+    for val in values {
+        let env = if val.is_empty() {
+            env_windows()
+        } else {
+            env_with("HUMANOIT_CUDA_GRAPH", val)
+        }
+        let rt_cuda = native_runtime("win32", "x64", env, "C:/Profiles/Test Person", "C:/repo", [])?
+        let devices = Vec.new<Option<str>>()
+        devices.push(.None)
+        devices.push(.Some("auto"))
+        devices.push(.Some("cuda"))
+        devices.push(.Some("cpu"))
+        devices.push(.Some("metal"))
+        for device in devices {
+            let command = bake_command(rt_cuda, device, false, .None)
+            let enabled = val == "1" && match device.clone() {
+                .Some(d) => d == "auto" || d == "cuda",
+                .None => false,
+            }
+            if enabled {
+                assert env_get(command.env, "HUMANOIT_CUDA_GRAPH") == Option.Some("1")
+            } else {
+                assert env_get(command.env, "HUMANOIT_CUDA_GRAPH").is_none()
+            }
+            assert env_get(command.env, "PYTHONPATH") != Option.Some("unsafe")
+        }
+        let voice_cuda = voice_command(rt_cuda)
+        assert env_get(voice_cuda.env, "HUMANOIT_CUDA_GRAPH").is_none()
+    }
+}
+
+test "native probes: Metal fallback, task scoping and speech self-test" {
+    let apple = Vec.new<(str, str)>()
+    apple.push(("PATH", "/usr/bin"))
+    apple.push(("GEMINI_API_KEY", "private"))
+    // Mac garment: Metal first, CPU fallback on failure
+    let rt1 = native_runtime("darwin", "x64", apple.clone(), "/home/Test Person", "/repo", [])?
+    let probe_metal_ok = RouteProbe { metal_ok: true, optimizer_mode: "metal" }
+    let caps1 = native_capabilities(mut rt1, probe_metal_ok, .Some("garment"), 0)
+    let garment1 = capability_status(caps1, "garment") ?? fail NativeError.InvalidHome
+    assert garment1.available && garment1.backend == Option.Some("metal")
+    let rt2 = native_runtime("darwin", "x64", apple.clone(), "/home/Test Person", "/repo", [])?
+    let probe_metal_bad = RouteProbe { metal_ok: false, optimizer_mode: "missing" }
+    let caps2 = native_capabilities(mut rt2, probe_metal_bad, .Some("garment"), 0)
+    let garment2 = capability_status(caps2, "garment") ?? fail NativeError.InvalidHome
+    assert garment2.available && garment2.backend == Option.Some("cpu")
+    // Unsupported report is rejected
+    let rt3 = native_runtime("win32", "x64", env_windows(), "C:/Profiles/Test Person", "C:/repo", [])?
+    let bad_probe = FixedProbe { ok: true, backend: "metal" }
+    let caps3 = native_capabilities(mut rt3, bad_probe, .Some("garment"), 0)
+    let garment3 = capability_status(caps3, "garment") ?? fail NativeError.InvalidHome
+    assert !garment3.available && garment3.backend.is_none()
+    // task-specific checks reject unknown names and do not probe others
+    let rt4 = native_runtime("darwin", "x64", apple.clone(), "/home/Test Person", "/repo", [])?
+    let names: [str] = ["hair", "keys", "mcp", "lips", "__proto__"]
+    for name in names {
+        let empty = native_capabilities(mut rt4, FixedProbe { ok: true, backend: "cuda" }, .Some(name.clone()), 0)
+        assert empty.entries.len() == 0
+    }
+    // speech self-test validates PCM output header and exact length
+    for truncate in [false, true] {
+        let rt_voice = native_runtime("darwin", "x64", apple, "/home/Test Person", "/repo", [])?
+        let caps_v = native_capabilities(mut rt_voice, VoiceProbe { truncate }, .Some("voice"), 0)
+        let voice = capability_status(caps_v, "voice") ?? fail NativeError.InvalidHome
+        assert voice.available != truncate
+        if truncate {
+            assert voice.backend.is_none() && voice.reason.is_some()
+        } else {
+            assert voice.backend == Option.Some("cpu")
+        }
+    }
+    // missing installations isolate reasons without local paths
+    let isolated_env = Vec.new<(str, str)>()
+    isolated_env.push(("FORMA_NEDO_HOME", "/home/Test Person/custom root"))
+    let rt_missing = native_runtime("darwin", "x64", isolated_env, "/home/Test Person", "/repo", [])?
+    assert rt_missing.root == "/home/Test Person/custom root"
+    assert !voice_files_present(rt_missing, [])
+    let all = native_capabilities(mut rt_missing, MissingProbe {}, .None, 0)
+    assert all.entries.len() == 3
+    assert all.entries[0].name == "cloth" && all.entries[1].name == "garment" && all.entries[2].name == "voice"
+    for entry in all.entries {
+        assert !entry.status.available && entry.status.backend.is_none()
+        assert entry.status.reason == Option.Some(PROBE_HOST_UNAVAILABLE)
+    }
+}
+
+test "native probes: Apple optimizer independent, Intel/Windows CPU only" {
+    let apple = Vec.new<(str, str)>()
+    apple.push(("PATH", "/usr/bin"))
+    let modes: [str] = ["metal", "mismatch", "missing", "unavailable"]
+    for mode in modes {
+        let rt = native_runtime("darwin", "arm64", apple, "/home/Test Person", "/repo", [])?
+        let probe = RouteProbe {
+            metal_ok: if mode == "unavailable" { false } else { true },
+            optimizer_mode: if mode == "unavailable" { "unavailable" } else { mode.clone() },
+        }
+        let caps = native_capabilities(mut rt, probe, .Some("cloth"), 0)
+        let cloth = capability_status(caps, "cloth") ?? fail NativeError.InvalidHome
+        if mode == "metal" {
+            assert cloth.available && cloth.backend == Option.Some("metal")
+        } else if mode == "unavailable" {
+            assert !cloth.available && cloth.backend.is_none()
+        } else {
+            assert cloth.available && cloth.backend == Option.Some("cpu")
+        }
+    }
+    for platform in ["darwin", "win32"] {
+        let env = if platform == "win32" { env_windows() } else { apple }
+        let home = if platform == "win32" { "C:/Profiles/Test Person" } else { "/home/Test Person" }
+        let rt = native_runtime(platform, "x64", env, home, "/repo", [])?
+        let caps = native_capabilities(mut rt, FixedProbe { ok: true, backend: "cpu" }, .Some("cloth"), 0)
+        let cloth = capability_status(caps, "cloth") ?? fail NativeError.InvalidHome
+        assert cloth.available && cloth.backend == Option.Some("cpu")
+    }
+}
+
+test "native probes: cache expiry shares results, success 60s and failure 2s" {
+    let rt = native_runtime("darwin", "x64", env_windows(), "/home/Test Person", "/repo", [])?
+    // success cached at now=0 until 60000
+    let c1 = native_capabilities(mut rt, FixedProbe { ok: true, backend: "cpu" }, .Some("cloth"), 0)
+    assert (capability_status(c1, "cloth") ?? fail NativeError.InvalidHome).available
+    let c2 = native_capabilities(mut rt, FixedProbe { ok: false, backend: "cuda" }, .Some("cloth"), 30000)
+    let s2 = capability_status(c2, "cloth") ?? fail NativeError.InvalidHome
+    assert s2.available && s2.backend == Option.Some("cpu")
+    let c3 = native_capabilities(mut rt, FixedProbe { ok: false, backend: "cuda" }, .Some("cloth"), 60000)
+    let s3 = capability_status(c3, "cloth") ?? fail NativeError.InvalidHome
+    assert !s3.available && s3.backend.is_none()
+    // failure cached until 62000
+    let c4 = native_capabilities(mut rt, FixedProbe { ok: true, backend: "cpu" }, .Some("cloth"), 61000)
+    assert !(capability_status(c4, "cloth") ?? fail NativeError.InvalidHome).available
+    let c5 = native_capabilities(mut rt, FixedProbe { ok: true, backend: "cpu" }, .Some("cloth"), 62000)
+    assert (capability_status(c5, "cloth") ?? fail NativeError.InvalidHome).available
+}
+
+test "native host: platform names and runtime construction" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", if std.os.windows() { "C:\\home\\sample" } else { "/home/sample" })
+        let current = platform_name()
+        assert current == "darwin" || current == "linux" || current == "win32" || current == "wasm"
+        let arch = arch_name()
+        assert !arch.is_empty()
+        let rt = native_runtime_host("/repo")?
+        assert rt.root.len() > 0
+    }
+}

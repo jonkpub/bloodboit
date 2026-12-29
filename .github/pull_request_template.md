@@ -1,4 +1,4 @@
-<!-- Please set the base branch to dev before submitting. Maintainers use main for releases. -->
+<!-- For the Blood port, set the base repository to jonkpub/bloodboit and the branch to main. -->
 
 ## What changed and why?
 
@@ -6,7 +6,7 @@
 
 ## How did you test it?
 
-<!-- List commands, browser checks and any checks you skipped. Note required local packages. -->
+<!-- List the Blood and public tests, browser checks and any checks you skipped. Note required local packages. -->
 
 ## Assets and compatibility
 

@@ -1,0 +1,248 @@
+// Port of tests/rig/optimize.test.mjs
+namespace humanoit.rig
+
+priv fn make_attr(name: str, item_size: u64, values: Vec<f32>) -> Attribute {
+    Attribute { name: name.clone(), item_size, normalized: false, interleaved: false, values: values.clone() }
+}
+
+priv fn make_grid(segments: u64, uniform_morph: bool) -> Geometry {
+    let side = segments + 1
+    let count = side * side
+    let positions = Vec.filled<f32>(count * 3, 0.0)
+    let normals = Vec.filled<f32>(count * 3, 0.0)
+    let uvs = Vec.filled<f32>(count * 2, 0.0)
+    let skin_indices = Vec.filled<f32>(count * 4, 0.0)
+    let skin_weights = Vec.filled<f32>(count * 4, 0.0)
+    let morph = Vec.filled<f32>(count * 3, 0.0)
+    let segf = segments.to_f64()
+    for j in 0..side {
+        for i in 0..side {
+            let v = j * side + i
+            let u = i.to_f64() / segf
+            let w = j.to_f64() / segf
+            positions[3 * v] = u.to_f32()
+            positions[3 * v + 1] = w.to_f32()
+            positions[3 * v + 2] = 0.0
+            normals[3 * v] = 0.0
+            normals[3 * v + 1] = 0.0
+            normals[3 * v + 2] = 1.0
+            uvs[2 * v] = u.to_f32()
+            uvs[2 * v + 1] = w.to_f32()
+            skin_indices[4 * v] = 0.0
+            skin_indices[4 * v + 1] = 1.0
+            skin_indices[4 * v + 2] = 0.0
+            skin_indices[4 * v + 3] = 0.0
+            skin_weights[4 * v] = (1.0 - u).to_f32()
+            skin_weights[4 * v + 1] = u.to_f32()
+            skin_weights[4 * v + 2] = 0.0
+            skin_weights[4 * v + 3] = 0.0
+            if uniform_morph { morph[3 * v + 2] = 0.05 }
+        }
+    }
+    let index: Vec<u32> = []
+    for j in 0..segments {
+        for i in 0..segments {
+            let a = (j * side + i).to_u32()
+            let b = a + 1
+            let c = (a.to_u64() + side).to_u32()
+            let d = c + 1
+            index.push(a)
+            index.push(b)
+            index.push(c)
+            index.push(b)
+            index.push(d)
+            index.push(c)
+        }
+    }
+    Geometry {
+        attributes: [
+            make_attr("position", 3, positions),
+            make_attr("normal", 3, normals),
+            make_attr("uv", 2, uvs),
+            make_attr("skinIndex", 4, skin_indices),
+            make_attr("skinWeight", 4, skin_weights),
+        ],
+        index: .Some(index),
+        morph_attributes: [MorphGroup { name: "position", targets: [make_attr("", 3, morph)] }],
+        morph_targets_relative: true,
+        groups: [],
+        bounding_box: .None,
+        bounding_sphere: .None,
+    }
+}
+
+priv fn attr_by_name(g: Geometry, name: str) -> Attribute {
+    for a in g.attributes {
+        if a.name == name { return a.clone() }
+    }
+    make_attr("missing", 1, [])
+}
+
+priv fn vertex_coord(g: Geometry, vertex: u64) -> Vec3 {
+    let pos = attr_by_name(g, "position")
+    let o = vertex * 3
+    v3(pos.values[o].to_f64(), pos.values[o + 1].to_f64(), pos.values[o + 2].to_f64())
+}
+
+priv fn same_coord(a: Vec3, b: Vec3) -> bool {
+    (a.x - b.x).abs() < 1e-6 && (a.y - b.y).abs() < 1e-6 && (a.z - b.z).abs() < 1e-6
+}
+
+test "optimize: simplify_geometry reduces triangles and compacts skinning and morph attributes" {
+    let g = make_grid(12, true)
+    let r = simplify_geometry(mut g, SimplifyOptions { ratio: 0.4, error: 0.05, lock_border: true })?
+    assert r.simplified
+    assert r.triangles_before == 288
+    assert r.triangles_after < r.triangles_before
+    assert r.vertices_after < r.vertices_before
+    assert r.triangles_after == 114
+    assert r.vertices_after == 82
+    let count = r.vertices_after
+    let pos = attr_by_name(g, "position")
+    let uv = attr_by_name(g, "uv")
+    let normal = attr_by_name(g, "normal")
+    let skin_index = attr_by_name(g, "skinIndex")
+    let skin_weight = attr_by_name(g, "skinWeight")
+    let morph = g.morph_attributes[0].targets[0]
+    assert pos.values.len() == count * 3
+    assert uv.values.len() == count * 2
+    assert normal.values.len() == count * 3
+    assert skin_index.values.len() == count * 4
+    assert skin_weight.values.len() == count * 4
+    assert morph.values.len() == count * 3
+    for v in 0..count {
+        let o = v * 4
+        let sum = skin_weight.values[o].to_f64() + skin_weight.values[o + 1].to_f64() +
+            skin_weight.values[o + 2].to_f64() + skin_weight.values[o + 3].to_f64()
+        assert (sum - 1.0).abs() < 1e-5
+        assert (morph.values[3 * v + 2].to_f64() - 0.05).abs() < 1e-6
+    }
+    let idx = g.index ?? []
+    assert idx.len() == r.triangles_after * 3
+    for id in idx { assert id.to_u64() < count }
+    assert g.bounding_box is .Some(_)
+    assert g.bounding_sphere is .Some(_)
+}
+
+test "optimize: skips grouped meshes, incompatible morphs and rejects invalid options" {
+    let grouped = make_grid(8, true)
+    let len = (grouped.index ?? []).len()
+    grouped.groups = [
+        GeometryGroup { start: 0, count: len / 2, material_index: 0 },
+        GeometryGroup { start: len / 2, count: len / 2, material_index: 1 },
+    ]
+    let skipped = simplify_geometry(mut grouped, SimplifyOptions { ratio: 0.5, error: 0.01, lock_border: true })?
+    assert !skipped.simplified
+    assert skipped.triangles_after == skipped.triangles_before
+    let nonrelative = make_grid(4, true)
+    nonrelative.morph_targets_relative = false
+    let skipped2 = simplify_geometry(mut nonrelative, SimplifyOptions { ratio: 0.5, error: 0.01, lock_border: true })?
+    assert !skipped2.simplified
+    let interleaved = make_grid(4, true)
+    interleaved.attributes[0].interleaved = true
+    let skipped3 = simplify_geometry(mut interleaved, SimplifyOptions { ratio: 0.5, error: 0.01, lock_border: true })?
+    assert !skipped3.simplified
+    let no_index = make_grid(4, true)
+    no_index.index = .None
+    let skipped4 = simplify_geometry(mut no_index, SimplifyOptions { ratio: 0.5, error: 0.01, lock_border: true })?
+    assert !skipped4.simplified && skipped4.triangles_before == 0
+    let bad1 = try {
+        let _ = simplify_geometry(mut make_grid(4, true), SimplifyOptions { ratio: 0.0, error: 0.01, lock_border: true })?
+        false
+    } catch {
+        RigError { message } => message == "Choose a simplification ratio in (0, 1] and a finite error bound."
+    }
+    assert bad1
+    let bad2 = try {
+        let _ = simplify_geometry(mut make_grid(4, true), SimplifyOptions { ratio: 1.5, error: 0.01, lock_border: true })?
+        false
+    } catch {
+        RigError { message } => message == "Choose a simplification ratio in (0, 1] and a finite error bound."
+    }
+    assert bad2
+    let bad3 = try {
+        let _ = simplify_geometry(mut make_grid(4, true), SimplifyOptions { ratio: 0.5, error: -1.0, lock_border: true })?
+        false
+    } catch {
+        RigError { message } => message == "Choose a simplification ratio in (0, 1] and a finite error bound."
+    }
+    assert bad3
+}
+
+test "optimize: optimizeGameScene deduplicates shared geometries and records LOD metadata" {
+    let shared = make_grid(10, true)
+    let scene = OptimizeScene {
+        nodes: [
+            OptimizeNode { is_mesh: false, geometry: .None, face_hair: false, children: [1, 2] },
+            OptimizeNode { is_mesh: true, geometry: .Some(0), face_hair: false, children: [] },
+            OptimizeNode { is_mesh: true, geometry: .Some(0), face_hair: false, children: [] },
+        ],
+        root: 0,
+        geometries: [shared],
+        ultrahuman: .Some(UltrahumanMeta { preset: "game" }),
+    }
+    let stats = optimize_game_scene(mut scene, SimplifyOptions { ratio: 0.5, error: 0.05, lock_border: true })?
+    assert stats.meshes == 1
+    assert stats.triangles_before == 200
+    assert stats.triangles_after < 200
+    let meta = scene.ultrahuman ?? UltrahumanMeta {}
+    assert meta.lod_set
+    assert meta.lod_ratio == 0.5
+    assert meta.lod_triangles_before == stats.triangles_before
+    assert meta.lod_triangles_after == stats.triangles_after
+}
+
+test "optimize: face hair ribbons keep their ordered geometry when LOD runs" {
+    let ribbon = make_grid(10, true)
+    let scene = OptimizeScene {
+        nodes: [
+            OptimizeNode { is_mesh: true, geometry: .Some(0), face_hair: true, children: [] },
+        ],
+        root: 0,
+        geometries: [ribbon],
+        ultrahuman: .Some(UltrahumanMeta { preset: "game" }),
+    }
+    let stats = optimize_game_scene(mut scene, SimplifyOptions { ratio: 0.5, error: 0.05, lock_border: true })?
+    assert stats.meshes == 0
+    assert stats.triangles_before == 200 && stats.triangles_after == 200
+    assert (scene.geometries[0].index ?? []).len() == 600
+}
+
+test "optimize: game LOD keeps localized expression deltas on their original vertices" {
+    let g = make_grid(12, true)
+    let target = g.morph_attributes[0].targets[0]
+    target.name = "eyeBlinkLeft"
+    for i in 0..target.values.len() { target.values[i] = 0.0 }
+    let active: [u64; 3] = [41, 42, 54]
+    let original: Vec<Vec3> = []
+    for k in 0..3 {
+        let idx = active[k]
+        let z = ((k + 1).to_f64() * 0.01).to_f32()
+        target.values[3 * idx + 2] = z
+        let p = vertex_coord(g, idx)
+        original.push(v3(p.x, p.y, z.to_f64()))
+    }
+    g.morph_attributes[0].targets[0] = target.clone()
+    let r = simplify_geometry(mut g, SimplifyOptions.default())?
+    assert r.simplified
+    assert r.triangles_after == 144
+    assert r.vertices_after == 97
+    let after = g.morph_attributes[0].targets[0]
+    assert after.name == "eyeBlinkLeft"
+    let kept: Vec<Vec3> = []
+    for i in 0..after.values.len() / 3 {
+        let z = after.values[3 * i + 2].to_f64()
+        if z != 0.0 {
+            let p = vertex_coord(g, i)
+            kept.push(v3(p.x, p.y, z))
+        }
+    }
+    assert kept.len() == 3
+    for o in original {
+        let found = false
+        for k in kept {
+            if same_coord(o, k) { found = true }
+        }
+        assert found
+    }
+}

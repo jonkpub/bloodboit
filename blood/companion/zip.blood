@@ -1,0 +1,152 @@
+// Port of companion/unpack.mjs and companion/runtimes.mjs archive input:
+// minimal ZIP central-directory reader with stored/deflate entries.
+namespace humanoit.companion
+
+@derive(Copy, Eq, Show)
+pub enum ZipError {
+    TooShort,
+    BadEnd,
+    MultiDisk,
+    UnsupportedZip64,
+    BadDirectory,
+    BadLocalHeader,
+    UnsupportedMethod,
+    Encrypted,
+    BadName,
+    DecompressFailed,
+    SizeMismatch,
+}
+
+pub struct ZipMeta {
+    pub name: str
+    pub local_offset: u64
+    pub compressed_size: u64
+    pub uncompressed_size: u64
+    pub method: u16
+    pub flags: u16
+}
+
+pub struct ZipListing {
+    pub entries: Vec<ZipMeta>
+}
+
+priv fn u16_le(bytes: [u8], at: u64) -> u16 {
+    bytes[at].to_u16() | (bytes[at + 1].to_u16() << 8)
+}
+
+priv fn u32_le(bytes: [u8], at: u64) -> u32 {
+    bytes[at].to_u32() | (bytes[at + 1].to_u32() << 8) | (bytes[at + 2].to_u32() << 16) | (bytes[at + 3].to_u32() << 24)
+}
+
+priv fn find_eocd(bytes: [u8]) -> Option<u64> {
+    if bytes.len() < 22 { return .None }
+    let pos = bytes.len() - 22
+    let low = if bytes.len() > 22 + 65535 { bytes.len() - 22 - 65535 } else { 0 }
+    while true {
+        if u32_le(bytes, pos) == 0x06054b50 {
+            let comment = u16_le(bytes, pos + 20).to_u64()
+            if pos + 22 + comment == bytes.len() { return .Some(pos) }
+        }
+        if pos == low { break }
+        pos -= 1
+    }
+    .None
+}
+
+pub fn zip_list(archive: [u8]) -> ZipListing fails { ZipError } {
+    let eocd = match find_eocd(archive) {
+        .Some(p) => p,
+        .None => fail ZipError.BadEnd,
+    }
+    let disk = u16_le(archive, eocd + 4)
+    let cd_disk = u16_le(archive, eocd + 6)
+    let entries_disk = u16_le(archive, eocd + 8)
+    let entries = u16_le(archive, eocd + 10)
+    let cd_size = u32_le(archive, eocd + 12).to_u64()
+    let cd_offset = u32_le(archive, eocd + 16).to_u64()
+    if disk != 0 || cd_disk != 0 || entries_disk != entries { fail ZipError.MultiDisk }
+    if entries == 0xffff || cd_size == 0xffffffff || cd_offset == 0xffffffff { fail ZipError.UnsupportedZip64 }
+    if cd_offset + cd_size > archive.len() { fail ZipError.BadDirectory }
+    let list = Vec.new<ZipMeta>()
+    let pos = cd_offset
+    let limit = cd_offset + cd_size
+    let i: u64 = 0
+    while i < entries.to_u64() {
+        if pos + 46 > limit { fail ZipError.BadDirectory }
+        if u32_le(archive, pos) != 0x02014b50 { fail ZipError.BadDirectory }
+        let flags = u16_le(archive, pos + 8)
+        let method = u16_le(archive, pos + 10)
+        let compressed_size = u32_le(archive, pos + 20).to_u64()
+        let uncompressed_size = u32_le(archive, pos + 24).to_u64()
+        let name_len = u16_le(archive, pos + 28).to_u64()
+        let extra_len = u16_le(archive, pos + 30).to_u64()
+        let comment_len = u16_le(archive, pos + 32).to_u64()
+        let disk_start = u16_le(archive, pos + 34)
+        let local_offset = u32_le(archive, pos + 42).to_u64()
+        if disk_start != 0 { fail ZipError.MultiDisk }
+        if compressed_size == 0xffffffff || uncompressed_size == 0xffffffff || local_offset == 0xffffffff {
+            fail ZipError.UnsupportedZip64
+        }
+        let name_start = pos + 46
+        let name_end = name_start + name_len
+        let next = name_end + extra_len + comment_len
+        if next > limit { fail ZipError.BadDirectory }
+        let name = try { std.text.from_utf8_slice(archive[name_start..name_end])? } catch { std.Malformed { .. } => fail ZipError.BadName }
+        list.push(ZipMeta {
+            name,
+            local_offset,
+            compressed_size,
+            uncompressed_size,
+            method,
+            flags,
+        })
+        pos = next
+        i += 1
+    }
+    ZipListing { entries: list }
+}
+
+pub fn zip_read(archive: [u8], meta: ZipMeta) -> Vec<u8> fails { ZipError } {
+    let off = meta.local_offset
+    if off + 30 > archive.len() { fail ZipError.BadLocalHeader }
+    if u32_le(archive, off) != 0x04034b50 { fail ZipError.BadLocalHeader }
+    let name_len = u16_le(archive, off + 26).to_u64()
+    let extra_len = u16_le(archive, off + 28).to_u64()
+    let local_flags = u16_le(archive, off + 6)
+    let start = off + 30 + name_len + extra_len
+    let end = start + meta.compressed_size
+    if end > archive.len() { fail ZipError.BadLocalHeader }
+    if ((meta.flags | local_flags) & 1) != 0 { fail ZipError.Encrypted }
+    let raw = archive[start..end]
+    if meta.method == 0 {
+        if meta.compressed_size != meta.uncompressed_size { fail ZipError.SizeMismatch }
+        return raw.to_vec()
+    }
+    if meta.method == 8 {
+        if meta.uncompressed_size > 80_000_000 { fail ZipError.DecompressFailed }
+        let max_out = meta.uncompressed_size + 1
+        let out = try { std.compress.deflate.inflate_raw(raw, max_out)? } catch { _ => fail ZipError.DecompressFailed }
+        if out.len() != meta.uncompressed_size { fail ZipError.SizeMismatch }
+        return out
+    }
+    fail ZipError.UnsupportedMethod
+}
+
+pub fn zip_find(listing: ZipListing, name: str) -> Option<ZipMeta> {
+    let i: u64 = 0
+    while i < listing.entries.len() {
+        if listing.entries[i].name == name {
+            let e = listing.entries[i]
+            return .Some(ZipMeta {
+                name: e.name.clone(),
+                local_offset: e.local_offset,
+                compressed_size: e.compressed_size,
+                uncompressed_size: e.uncompressed_size,
+                method: e.method,
+                flags: e.flags,
+            })
+        }
+        i += 1
+    }
+    .None
+}

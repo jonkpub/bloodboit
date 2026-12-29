@@ -1,0 +1,213 @@
+// Port of src/rig/influences.js
+namespace humanoit.rig
+
+pub struct SkinSet {
+    pub weights: Vec<f32>
+    pub joints: Vec<u32>
+}
+
+pub struct SkinGeometry {
+    pub setup: bool
+    pub base_weights: Vec<f32>
+    pub base_joints: Vec<u32>
+    pub extras: Vec<SkinSet>
+}
+
+pub struct SkinMaterial {
+    pub vertex_shader: str
+    pub custom_program_cache_key: str
+    pub needs_update: bool
+}
+
+pub struct FullSkinMesh {
+    pub is_skinned: bool
+    pub geometry: u64
+    pub installed: bool
+    pub materials: Vec<SkinMaterial>
+    pub material_array: bool
+    pub depth_shader: str
+    pub distance_shader: str
+    pub depth_material: Option<SkinMaterial>
+    pub distance_material: Option<SkinMaterial>
+    pub bind_matrix: Mat4
+    pub bind_matrix_inverse: Mat4
+    pub bounding_box_valid: bool
+    pub bounding_sphere_valid: bool
+}
+
+pub struct SkinScene {
+    pub geometries: Vec<SkinGeometry>
+    pub meshes: Vec<FullSkinMesh>
+}
+
+pub struct SkinPose {
+    pub bones_world: Vec<Mat4>
+    pub bone_inverses: Vec<Mat4>
+    pub bind_matrix: Mat4
+    pub bind_matrix_inverse: Mat4
+}
+
+priv fn total_sets(geometry: SkinGeometry) -> u64 {
+    1 + geometry.extras.len()
+}
+
+priv fn set_weight(geometry: SkinGeometry, k: u64, at: u64) -> f32 {
+    if k == 0 {
+        geometry.base_weights[at]
+    } else {
+        geometry.extras[k - 1].weights[at]
+    }
+}
+
+priv fn set_joint(geometry: SkinGeometry, k: u64, at: u64) -> u32 {
+    if k == 0 {
+        geometry.base_joints[at]
+    } else {
+        geometry.extras[k - 1].joints[at]
+    }
+}
+
+pub fn sets(mut geometry: SkinGeometry) -> Option<u64> fails { RigError } {
+    let count_sets = total_sets(geometry)
+    if count_sets < 2 {
+        return .None
+    }
+    if !geometry.setup {
+        let vertex_count = geometry.base_weights.len() / 4
+        for i in 0..vertex_count {
+            let tail: f64 = 0.0
+            let sum: f64 = 0.0
+            for k in 0..count_sets {
+                for c in 0..4 {
+                    let w = set_weight(geometry, k, i * 4 + c).to_f64()
+                    if !w.is_finite() || w < 0.0 {
+                        fail RigError { message: "Invalid skin weights." }
+                    }
+                    if k == 0 {
+                        sum += w
+                    } else {
+                        tail += w
+                    }
+                }
+            }
+            if tail > 1.00001 || sum < 1e-8 {
+                fail RigError { message: "Invalid GLB influence distribution." }
+            }
+            let factor = if 1.0 - tail > 0.0 { 1.0 - tail } else { 0.0 } / sum
+            for c in 0..4 {
+                let idx = i * 4 + c
+                geometry.base_weights[idx] = (geometry.base_weights[idx].to_f64() * factor).to_f32()
+            }
+        }
+        geometry.setup = true
+    }
+    .Some(count_sets)
+}
+
+pub fn patch_vertex_shader(shader: str, count: u64) -> str {
+    let fields = ""
+    let accumulate = ""
+    let k: u64 = 1
+    while k < count {
+        fields.push("attribute vec4 weights_")
+        fields.push_u64(k)
+        fields.push(";\nattribute vec4 joints_")
+        fields.push_u64(k)
+        fields.push(";\n")
+        for c in "xyzw".chars() {
+            let letter = std.text.from_scalar(c)
+            accumulate.push("if (weights_")
+            accumulate.push_u64(k)
+            accumulate.push(".")
+            accumulate.push(letter)
+            accumulate.push(" > 0.) joinedSkin += weights_")
+            accumulate.push_u64(k)
+            accumulate.push(".")
+            accumulate.push(letter)
+            accumulate.push(" * getBoneMatrix(joints_")
+            accumulate.push_u64(k)
+            accumulate.push(".")
+            accumulate.push(letter)
+            accumulate.push(");\n")
+        }
+        k += 1
+    }
+    let base = "#include <skinbase_vertex>\n      mat4 joinedSkin = skinWeight.x * boneMatX + skinWeight.y * boneMatY + skinWeight.z * boneMatZ + skinWeight.w * boneMatW;\n      "
+    base.push(accumulate)
+    base.push("\n      ")
+    let normal = "\n      mat4 skinMatrix = bindMatrixInverse * joinedSkin * bindMatrix;\n      objectNormal = (skinMatrix * vec4(objectNormal,0.)).xyz;\n      #ifdef USE_TANGENT\n        objectTangent = (skinMatrix * vec4(objectTangent,0.)).xyz;\n      #endif\n      "
+    let skinning = "\n      transformed = (bindMatrixInverse * joinedSkin * bindMatrix * vec4(transformed,1.)).xyz;\n      "
+    let patched = shader.replace("#include <skinbase_vertex>", base)
+    let patched2 = patched.replace("#include <skinnormal_vertex>", normal)
+    let patched3 = patched2.replace("#include <skinning_vertex>", skinning)
+    let out = fields.clone()
+    out.push(patched3)
+    out
+}
+
+pub fn patch_material(mat: SkinMaterial, count: u64) -> SkinMaterial {
+    let key = mat.custom_program_cache_key.clone()
+    key.push("|joined-")
+    key.push_u64(count)
+    SkinMaterial {
+        vertex_shader: patch_vertex_shader(mat.vertex_shader, count),
+        custom_program_cache_key: key,
+        needs_update: true,
+    }
+}
+
+pub fn enable_full_skin(mut scene: SkinScene) -> u64 fails { RigError } {
+    let total: u64 = 0
+    for i in 0..scene.meshes.len() {
+        if !scene.meshes[i].is_skinned || scene.meshes[i].installed {
+            continue
+        }
+        let gidx = scene.meshes[i].geometry
+        let data = sets(mut scene.geometries[gidx])?
+        if data is .None {
+            continue
+        }
+        let count = data ?? 0
+        let source_materials = scene.meshes[i].materials.clone()
+        let patched_materials: Vec<SkinMaterial> = []
+        for mat in source_materials {
+            patched_materials.push(patch_material(mat, count))
+        }
+        scene.meshes[i].materials = patched_materials
+        let depth_base = SkinMaterial {
+            vertex_shader: scene.meshes[i].depth_shader.clone(),
+            custom_program_cache_key: "",
+            needs_update: false,
+        }
+        let distance_base = SkinMaterial {
+            vertex_shader: scene.meshes[i].distance_shader.clone(),
+            custom_program_cache_key: "",
+            needs_update: false,
+        }
+        scene.meshes[i].depth_material = .Some(patch_material(depth_base, count))
+        scene.meshes[i].distance_material = .Some(patch_material(distance_base, count))
+        scene.meshes[i].bounding_box_valid = false
+        scene.meshes[i].bounding_sphere_valid = false
+        scene.meshes[i].installed = true
+        total += 1
+    }
+    total
+}
+
+pub fn apply_bone_transform(geometry: SkinGeometry, pose: SkinPose, id: u64, out: Vec3) -> Vec3 {
+    let src = mat4_apply(pose.bind_matrix, out)
+    let result = v3_zero()
+    let count_sets = total_sets(geometry)
+    for k in 0..count_sets {
+        for i in 0..4 {
+            let at = id * 4 + i
+            let w = set_weight(geometry, k, at)
+            if w == 0.0 { continue }
+            let joint = set_joint(geometry, k, at).to_u64()
+            let m = mat4_mul(pose.bones_world[joint], pose.bone_inverses[joint])
+            let v = mat4_apply(m, src)
+            result = v3_add_scaled(mut result, v, w.to_f64())
+        }
+    }
+    mat4_apply(pose.bind_matrix_inverse, result)
+}

@@ -1,12 +1,14 @@
 import {builtInBodies} from '../content/body-presets.js'
+import {request} from '../blood.js'
+const catalog=request('editor.presets')
 // Keep the saved ID stable. The launcher reads this without loading either rig.
-export const names=Object.freeze(Object.fromEntries(builtInBodies.map(({id,name})=>[id,name])))
+export const names=Object.freeze(Object.fromEntries(catalog.map(({id,name})=>[id,name])))
 export const order=Object.freeze(Object.keys(names))
 export const bodyPreset=id=>builtInBodies.find(p=>p.id===id)
 export const presetsFor=engine=>engine==='epic'?order:[]
 // Blend sources use the base solver without post-fit contours or posing.
 // Keep derived cards in the gallery and Compare, out of this donor list.
-export const donorsFor=engine=>presetsFor(engine).filter(id=>!bodyPreset(id).base)
+export const donorsFor=engine=>engine==='epic'?catalog.filter(item=>item.donor).map(item=>item.id):[]
 export const defaultPresetFor=engine=>presetsFor(engine)[0]
 export const engines={epic:'MetaHuman',momentum:'Momentum'}
 

@@ -1,0 +1,192 @@
+// Port of src/rig/reduce.js tests (bestFour from tests/rig/calibration.test.mjs and weight optimization checks)
+namespace humanoit.rig
+
+@derive(Copy)
+priv struct CountingMetric {
+    mixes: u64
+    adds: u64
+}
+
+impl ReduceMetric for CountingMetric {
+    fn mix_row(mut m: Self, idx: u64, full: [Influence]) -> Vec<Influence> {
+        m.mixes += 1
+        full.to_vec()
+    }
+    fn add_row(mut m: Self, idx: u64, all: [Influence], n: u64, mut g: [f64], factor: f64) {
+        m.adds += 1
+        if n > 0 { g[0] += factor * 0.0 }
+    }
+}
+
+priv fn close_enough(a: f64, b: f64, eps: f64) -> bool { (a - b).abs() < eps }
+
+test "reduce: best_four solves the constrained simplex including boundary optima" {
+    let weights: [[f64; 5]; 4] = [
+        [0.1, 0.6, 0.3, 0.0, 0.0],
+        [-0.5, 1.2, 0.3, 0.0, 0.0],
+        [0.36, 0.26, 0.23, 0.09, 0.06],
+        [0.0, 0.0, 0.0, 1.0, 0.0],
+    ]
+    let expected: [[f64; 5]; 4] = [
+        [0.1, 0.6, 0.3, 0.0, 0.0],
+        [0.0, 0.95, 0.05, 0.0, 0.0],
+        [0.375, 0.275, 0.245, 0.105, 0.0],
+        [0.0, 0.0, 0.0, 1.0, 0.0],
+    ]
+    let ns: [u64; 4] = [3, 3, 5, 5]
+    for t in 0..4 {
+        let n = ns[t]
+        let g = Vec.filled<f64>(n * n, 0.0)
+        for q in 0..n * n {
+            let i = q / n
+            let j = q % n
+            g[q] = (if i == j { 1.0 } else { 0.0 }) - weights[t][i] - weights[t][j]
+        }
+        let result = best_four(g, n)
+        for i in 0..n {
+            assert close_enough(result[i], expected[t][i], 1e-8)
+        }
+        let sum: f64 = 0.0
+        for i in 0..result.len() { sum += result[i] }
+        assert close_enough(sum, 1.0, 1e-8)
+    }
+}
+
+test "reduce: compact_rows drops zero columns and packs dense rows" {
+    let rows: Vec<f64> = [1.0, 0.0, 2.0, 0.0, 0.0, 0.0, 3.0, 0.0]
+    let used = Vec.filled<u8>(4, 7)
+    let index = Vec.filled<i32>(4, 99)
+    let packed = Vec.filled<f64>(2 * 4, 9.0)
+    let m = compact_rows(rows, 2, 4, mut used, mut index, mut packed)
+    assert m == 2
+    assert used.view_of() == [1, 0, 1, 0]
+    assert index[0] == 0 && index[1] == 2
+    assert packed[0] == 1.0 && packed[1] == 2.0 && packed[2] == 0.0 && packed[3] == 3.0
+}
+
+priv fn zero_mesh() -> ReduceMesh {
+    ReduceMesh {
+        positions: Vec.filled<f32>(HEAD * 3, 0.0),
+        teeth: Vec.filled<f32>(TEETH * 3, 0.0),
+        eye_left: Vec.filled<f32>(EYE * 3, 0.0),
+        eye_right: Vec.filled<f32>(EYE * 3, 0.0),
+        lashes: Vec.filled<f32>(LASH * 3, 0.0),
+    }
+}
+
+test "reduce: build_vertices keeps head positions and transforms accessory parts" {
+    let mesh = zero_mesh()
+    mesh.positions[0] = 1.5
+    mesh.positions[1] = -2.0
+    mesh.teeth[0] = 1.0
+    mesh.teeth[1] = 2.0
+    mesh.teeth[2] = 3.0
+    mesh.lashes[0] = 4.0
+    let space = ReduceSpace {
+        root: mat4_identity(),
+        model: mat4_from_translation(v3(10.0, 20.0, 30.0)),
+        face_end: HEAD,
+    }
+    let out = build_vertices(mesh, space)
+    assert out.len() == SHAPE_STRIDE
+    assert out[0] == 1.5 && out[1] == -2.0
+    let t = 3 * HEAD
+    assert out[t] == 11.0 && out[t + 1] == 22.0 && out[t + 2] == 33.0
+    let l = 3 * LIDS
+    assert out[l] == 14.0 && out[l + 1] == 20.0 && out[l + 2] == 30.0
+}
+
+priv fn synthetic_reduce_pose(raw: [f32]) -> Vec<f32> {
+    let out = Vec.filled<f32>(SHAPE_STRIDE, 0.0)
+    let amount = if raw.len() > 0 { raw[0].to_f64() } else { 0.0 }
+    out[0] = (amount * 0.01).to_f32()
+    out
+}
+
+priv fn synthetic_reduce_world(raw: [f32]) -> Vec<Mat4> {
+    let amount = if raw.len() > 0 { raw[0].to_f64() } else { 0.0 }
+    if amount > 0.0 {
+        [mat4_identity(), mat4_from_translation(v3(0.02, 0.0, 0.0))]
+    } else {
+        [mat4_identity(), mat4_identity()]
+    }
+}
+
+priv fn reduce_noop_progress(_v: f64) {}
+
+priv fn make_reduce_input(full: Vec<Vec<Influence>>) -> ReduceInput {
+    let entry = PoseEntry {
+        name: "jaw",
+        channels: [Channel { name: "jawOpen", amount: 1.0 }],
+    }
+    ReduceInput {
+        body_bone_count: 1,
+        bone_count: 2,
+        bone_inverses: [mat4_identity(), mat4_identity()],
+        mesh: zero_mesh(),
+        space: ReduceSpace { root: mat4_identity(), model: mat4_identity(), face_end: HEAD },
+        raw_controls: ["jawOpen"],
+        entries: [entry],
+        full: full.clone(),
+        top: [],
+        capture_reference: false,
+    }
+}
+
+test "reduce: reduce_weights optimizes facial influences and reports omitted columns" {
+    let full: Vec<Vec<Influence>> = [
+        [Influence { bone: 0, weight: 0.5 }, Influence { bone: 1, weight: 0.5 }],
+        [],
+    ]
+    let input = make_reduce_input(full)
+    let result = reduce_weights(input, ReduceOptions.default(), synthetic_reduce_pose, synthetic_reduce_world, reduce_noop_progress)?
+    assert result.changed >= 1
+    let row = result.top[0]
+    assert row.len() >= 1 && row.len() <= 4
+    let sum: f64 = 0.0
+    for item in row {
+        assert item.weight.is_finite() && item.weight > 0.0
+        sum += item.weight
+    }
+    assert close_enough(sum, 1.0, 1e-8)
+}
+
+test "reduce: omitted counts rows over the limit and capture_reference returns skin trajectory" {
+    let many: Vec<Influence> = []
+    for _ in 0..25 { many.push(Influence { bone: 1, weight: 0.04 }) }
+    let full: Vec<Vec<Influence>> = [
+        [Influence { bone: 1, weight: 1.0 }],
+        many,
+    ]
+    let input = make_reduce_input(full)
+    let result = reduce_weights(input, ReduceOptions.default(), synthetic_reduce_pose, synthetic_reduce_world, reduce_noop_progress)?
+    assert result.changed == 1
+    assert result.omitted == 1
+    let input2 = make_reduce_input([
+        [Influence { bone: 1, weight: 1.0 }],
+    ])
+    let captured = ReduceInput { capture_reference: true, ..input2 }
+    let result2 = reduce_weights(captured, ReduceOptions.default(), synthetic_reduce_pose, synthetic_reduce_world, reduce_noop_progress)?
+    assert result2.reference is .Some(_)
+    let data = result2.reference ?? []
+    assert result2.reference_count == 1
+    assert data.len() == 2 * 12
+    assert data[15] == 20.0
+}
+
+test "reduce: metric hooks run for facial rows and can adjust the matrix" {
+    let row: Vec<Influence> = [Influence { bone: 0, weight: 0.4 }, Influence { bone: 1, weight: 0.6 }]
+    let metric = CountingMetric { mixes: 0, adds: 0 }
+    let input = make_reduce_input([row])
+    let (result, m) = reduce_weights_with_metric(
+        input,
+        ReduceOptions.default(),
+        true,
+        move metric,
+        synthetic_reduce_pose,
+        synthetic_reduce_world,
+        reduce_noop_progress,
+    )?
+    assert m.mixes == 1 && m.adds == 1
+    assert result.changed >= 1
+}

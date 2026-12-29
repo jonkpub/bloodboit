@@ -1,0 +1,650 @@
+// Port of src/lips/surface.js
+//
+// A normalized chart is a temporary input to material estimation. Only the
+// four scalar channels and two artist-editable colors enter the document.
+namespace humanoit.lips
+
+pub struct LipTrace {
+    pub upper: Vec<(f64, f64)>
+    pub inner_upper: Vec<(f64, f64)>
+    pub inner_lower: Vec<(f64, f64)>
+    pub lower: Vec<(f64, f64)>
+    pub face: Option<TraceFace> = .None
+}
+
+@derive(Copy)
+pub struct TraceFace {
+    pub eye_center: Option<(f64, f64)> = .None
+    pub eye_width: Option<f64> = .None
+    pub eye_angle: Option<f64> = .None
+}
+
+pub struct RgbaImage {
+    pub width: u64
+    pub height: u64
+    pub data: Vec<u8>
+}
+
+pub struct Unwrapped {
+    pub chart: Vec<u8>
+    pub colors: Vec<(f64, f64, f64)>
+}
+
+pub struct ChartProjection {
+    pub anchor: Vec<f64>
+    pub engine: str
+    pub positions: Vec<f64>
+    pub view: ViewAngles
+}
+
+pub struct CapturedLips {
+    pub look: LipLook
+    pub chart: Vec<u8>
+}
+
+@derive(Copy)
+pub enum SurfaceError {
+    LipOrder
+    ChartOrder
+    VisibleSurface
+    BadChartSize
+    GeneratedBase
+    UnusableDetail
+    CloserCrop
+    GeneratedImage
+    TextureRatio
+    BadImage
+}
+
+/// Exact diagnostic text used by the JavaScript implementation.
+pub fn SurfaceError.message(e: SurfaceError) -> str {
+    match e {
+        .LipOrder => "Check the order of the lip marks."
+        .ChartOrder => "Choose a larger mouth crop for surface detail."
+        .VisibleSurface => "Check the inner and outer edges. Both lips need visible surface."
+        .BadChartSize => "Expected a 512 × 256 lip height chart."
+        .GeneratedBase => "Expected two opaque grayscale lip bands with a mid-gray base."
+        .UnusableDetail => "Generated relief lacks usable detail. Keep the local surface or try another generation."
+        .CloserCrop => "Choose a closer mouth crop."
+        .GeneratedImage => "Expected a generated lip image."
+        .TextureRatio => "Expected a 2:1 lip texture."
+        .BadImage => "Expected RGBA image data."
+    }
+}
+
+priv fn band_height() -> u64 {
+    128
+}
+
+priv fn map_pixels() -> u64 {
+    512 * 256
+}
+
+priv fn curve_at(points: [(f64, f64)], x: f64) -> f64 {
+    let j: u64 = 1
+    while j < points.len() {
+        let a = points[j - 1]
+        let c = points[j]
+        if x <= c.0 && c.0 > a.0 {
+            return a.1 + (c.1 - a.1) * clamp01((x - a.0) / (c.0 - a.0))
+        }
+        j += 1
+    }
+    points[points.len() - 1].1
+}
+
+priv fn trace_curves(trace: LipTrace) -> Vec<Vec<(f64, f64)>> {
+    let curves: Vec<Vec<(f64, f64)>> = []
+    curves.push(trace.upper.clone())
+    curves.push(trace.inner_upper.clone())
+    curves.push(trace.inner_lower.clone())
+    curves.push(trace.lower.clone())
+    curves
+}
+
+/// Bilinear-free strip unwrapper: interpolate inside each lip independently.
+pub fn unwrap_lips(image: RgbaImage, trace: LipTrace) -> Unwrapped fails { SurfaceError } {
+    if image.data.len() != image.width * image.height * 4 {
+        fail .BadImage
+    }
+    let curves = trace_curves(trace)
+    let ci: u64 = 0
+    while ci < curves.len() {
+        let curve = curves[ci].view_of()
+        if curve.len() < 2 {
+            fail .LipOrder
+        }
+        let j: u64 = 0
+        while j < curve.len() {
+            let point = curve[j]
+            if !(point.0 + point.1).is_finite() || (j > 0 && point.0 < curve[j - 1].0) {
+                fail .LipOrder
+            }
+            j += 1
+        }
+        ci += 1
+    }
+    let left: f64 = 0.0
+    let right: f64 = (image.width - 1).to_f64()
+    ci = 0
+    while ci < curves.len() {
+        let start_x = curves[ci][0].0
+        let end_x = curves[ci][curves[ci].len() - 1].0
+        if start_x > left {
+            left = start_x
+        }
+        if end_x < right {
+            right = end_x
+        }
+        ci += 1
+    }
+    if right - left < 24.0 {
+        fail .ChartOrder
+    }
+    let n = map_pixels()
+    let band = band_height()
+    let width = image.width
+    let height = image.height
+    let height_f = height.to_f64()
+    let chart = Vec.filled<u8>(n * 4, 0)
+    let colors: Vec<(f64, f64, f64)> = []
+    let side: u64 = 0
+    while side < 2 {
+        let reds: Vec<f64> = []
+        let greens: Vec<f64> = []
+        let blues: Vec<f64> = []
+        let base = side * n / 2
+        let x: u64 = 0
+        while x < 512 {
+            let u = left + (x.to_f64() + 0.5) / 512.0 * (right - left)
+            let a = u.floor()
+            let a_u = a.to_u64()
+            let f = u - a
+            let col0 = a_u.to_f64()
+            let col1 = (a_u + 1).to_f64()
+            let top0 = curve_at(curves[0].view_of(), col0)
+            let hi0 = curve_at(curves[1].view_of(), col0)
+            let lo0 = curve_at(curves[2].view_of(), col0)
+            let bottom0 = curve_at(curves[3].view_of(), col0)
+            let top1 = curve_at(curves[0].view_of(), col1)
+            let hi1 = curve_at(curves[1].view_of(), col1)
+            let lo1 = curve_at(curves[2].view_of(), col1)
+            let bottom1 = curve_at(curves[3].view_of(), col1)
+            let start0 = if side == 1 { max_f(lo0, hi0) } else { top0 }
+            let end0 = if side == 1 { bottom0 } else { min_f(hi0, lo0) }
+            let start1 = if side == 1 { max_f(lo1, hi1) } else { top1 }
+            let end1 = if side == 1 { bottom1 } else { min_f(hi1, lo1) }
+            let margin0 = max_f(1.0, (end0 - start0) * 0.045)
+            let margin1 = max_f(1.0, (end1 - start1) * 0.045)
+            let s0 = start0 + margin0
+            let e0 = end0 - margin0
+            let s1 = start1 + margin1
+            let e1 = end1 - margin1
+            let valid_range = !(s0 < 0.0 || e0 >= height_f || e0 <= s0 ||
+                s1 < 0.0 || e1 >= height_f || e1 <= s1)
+            if valid_range {
+                let y: u64 = 0
+                while y < band {
+                    let i = 4 * (base + y * 512 + x)
+                    let valid = true
+                    let j: u64 = 0
+                    while j < 2 && valid {
+                        let s = if j == 0 { s0 } else { s1 }
+                        let e = if j == 0 { e0 } else { e1 }
+                        let v = s + (e - s) * (y.to_f64() + 0.5) / band.to_f64()
+                        let b = v.floor().to_u64()
+                        let k = 4 * (b * width + a_u + j)
+                        let q = k + 4 * width
+                        if image.data[k + 3] < 248 || image.data[q + 3] < 248 {
+                            valid = false
+                        } else {
+                            let c: u64 = 0
+                            while c < 3 {
+                                let value = image.data[k + c].to_f64() +
+                                    (v - b.to_f64()) * (image.data[q + c].to_f64() - image.data[k + c].to_f64())
+                                if j == 0 {
+                                    chart[i + c] = round_clamp_byte(value)
+                                } else {
+                                    let current = chart[i + c].to_f64()
+                                    chart[i + c] = round_clamp_byte(current + f * (value - current))
+                                }
+                                c += 1
+                            }
+                        }
+                        j += 1
+                    }
+                    if valid {
+                        chart[i + 3] = 255
+                        if x % 3 == 0 && y % 3 == 0 && y > 16 && y < 108 && x > 72 && x < 440 {
+                            reds.push(chart[i].to_f64())
+                            greens.push(chart[i + 1].to_f64())
+                            blues.push(chart[i + 2].to_f64())
+                        }
+                    }
+                    y += 1
+                }
+            }
+            x += 1
+        }
+        if reds.len() < 320 {
+            fail .VisibleSurface
+        }
+        let c0 = median_f64(mut reds)
+        let c1 = median_f64(mut greens)
+        let c2 = median_f64(mut blues)
+        colors.push((c0, c1, c2))
+        let fill0 = js_byte(c0)
+        let fill1 = js_byte(c1)
+        let fill2 = js_byte(c2)
+        let idx = 4 * base
+        let end_idx = 4 * (base + n / 2)
+        while idx < end_idx {
+            let row = (idx / (4 * 512)) % band
+            let v = (row.to_f64() + 0.5) / band.to_f64()
+            let near_contact = if side == 1 { v < 0.2 } else { 1.0 - v < 0.2 }
+            let neutral = chart[idx].to_f64() - chart[idx + 1].to_f64() < 0.3 * (c0 - c1)
+            let replace = chart[idx + 3] == 0 ||
+                (near_contact && (chart[idx].to_f64() < 0.38 * c0 ||
+                    (neutral && chart[idx + 1].to_f64() > c1 + 20.0)))
+            if replace {
+                chart[idx] = fill0
+                chart[idx + 1] = fill1
+                chart[idx + 2] = fill2
+                chart[idx + 3] = 255
+            }
+            idx += 4
+        }
+        side += 1
+    }
+    Unwrapped { chart, colors }
+}
+
+priv fn blur(src: [f32], r: u64) -> Vec<f32> {
+    let n = map_pixels()
+    let band = band_height()
+    let tmp = Vec.filled<f32>(n, 0.0)
+    let dst = Vec.filled<f32>(n, 0.0)
+    let r_i: i64 = r.to_i64()
+    let y: u64 = 0
+    while y < 256 {
+        let sum = 0.0
+        let x: i64 = -r_i
+        while x < 512 {
+            if x + r_i < 512 {
+                sum += src[y * 512 + (x + r_i).to_u64()].to_f64()
+            }
+            if x > r_i {
+                sum -= src[y * 512 + (x - r_i - 1).to_u64()].to_f64()
+            }
+            if x >= 0 {
+                let xu = x.to_u64()
+                let denom = 1 + min_u64(xu, r) + min_u64(511 - xu, r)
+                tmp[y * 512 + xu] = (sum / denom.to_f64()).to_f32()
+            }
+            x += 1
+        }
+        y += 1
+    }
+    let x: u64 = 0
+    while x < 512 {
+        let starts: [u64; 2] = [x, x + n / 2]
+        for start in starts {
+            let sum = 0.0
+            let y_i: i64 = -r_i
+            while y_i < band.to_i64() {
+                if y_i + r_i < band.to_i64() {
+                    sum += tmp[start + (y_i + r_i).to_u64() * 512].to_f64()
+                }
+                if y_i > r_i {
+                    sum -= tmp[start + (y_i - r_i - 1).to_u64() * 512].to_f64()
+                }
+                if y_i >= 0 {
+                    let yu = y_i.to_u64()
+                    let denom = 1 + min_u64(yu, r) + min_u64(band - 1 - yu, r)
+                    dst[start + yu * 512] = (sum / denom.to_f64()).to_f32()
+                }
+                y_i += 1
+            }
+        }
+        x += 1
+    }
+    dst
+}
+
+priv fn min_u64(a: u64, b: u64) -> u64 {
+    if a < b { a } else { b }
+}
+
+priv fn mask_at(i: u64) -> f64 {
+    let band = band_height()
+    let x = i % 512
+    let y = (i / 512) % band
+    ramp_f(min_u64(x, 511 - x).to_f64() / 64.0) *
+        ramp_f(min_u64(y, band - 1 - y).to_f64() / 15.0)
+}
+
+priv fn hex_digit(v: u8) -> str {
+    match v {
+        0 => "0"
+        1 => "1"
+        2 => "2"
+        3 => "3"
+        4 => "4"
+        5 => "5"
+        6 => "6"
+        7 => "7"
+        8 => "8"
+        9 => "9"
+        10 => "a"
+        11 => "b"
+        12 => "c"
+        13 => "d"
+        14 => "e"
+        _ => "f"
+    }
+}
+
+priv fn hex_color(rgb: (f64, f64, f64)) -> str {
+    let parts: Vec<str> = []
+    parts.push("#")
+    let values: [f64; 3] = [rgb.0, rgb.1, rgb.2]
+    for value in values {
+        let b = js_byte(value)
+        parts.push(hex_digit(b >> 4))
+        parts.push(hex_digit(b & 15))
+    }
+    std.text.join(parts, "")
+}
+
+/// The corner-to-corner width is the reference unit, independent of
+/// camera roll. Open or thick lips expose far more of the folded surface.
+pub fn surface_exposure(trace: LipTrace) -> f64 {
+    let a = trace.upper[0]
+    let b = trace.upper[trace.upper.len() - 1]
+    let w = b.0 - a.0
+    let h = b.1 - a.1
+    let thickness: Vec<f64> = []
+    let gaps: Vec<f64> = []
+    let i: u64 = 1
+    while i + 1 < trace.upper.len() {
+        let t = i.to_f64() / (trace.upper.len() - 1).to_f64()
+        if !(t < 0.25 || t > 0.75) {
+            let il = trace.inner_lower[i]
+            let lo = trace.lower[i]
+            let iu = trace.inner_upper[i]
+            let thick = ((lo.1 - il.1) * w - (lo.0 - il.0) * h) / (w * w + h * h)
+            let gap = ((il.1 - iu.1) * w - (il.0 - iu.0) * h) / (w * w + h * h)
+            thickness.push(thick)
+            gaps.push(gap)
+        }
+        i += 1
+    }
+    if thickness.len() == 0 {
+        return 0.0
+    }
+    let med_thick = median_f64(mut thickness)
+    let med_gaps = median_f64(mut gaps)
+    max_f(
+        ramp_f((med_thick - 0.16) / 0.1),
+        0.74 * ramp_f(med_gaps / 0.09)
+    )
+}
+
+/// Estimate the compact lip material from a normalized chart.
+pub fn estimate_surface(result: Unwrapped, exposure: f64) -> LipLook fails { LipMapError } {
+    let n = map_pixels()
+    let n_f = n.to_f64()
+    let l = Vec.filled<f32>(n, 0.0)
+    let red = Vec.filled<f32>(n, 0.0)
+    let i: u64 = 0
+    while i < n {
+        let k = 4 * i
+        let r = result.chart[k].to_f64()
+        let g = result.chart[k + 1].to_f64()
+        let b = result.chart[k + 2].to_f64()
+        l[i] = (12.0 + 0.23 * r + 0.65 * g + 0.12 * b).ln().to_f32()
+        red[i] = ((r + 20.0) / (g + 20.0)).ln().to_f32()
+        i += 1
+    }
+    let local = blur(l.view_of(), 4)
+    let ambient = blur(l.view_of(), 16)
+    let chroma = blur(red.view_of(), 12)
+    let matte = Vec.filled<f32>(n, 0.0)
+    let shine = Vec.filled<f32>(n, 0.0)
+    let bytes = Vec.filled<u8>(4 * n, 0)
+    let gloss = 0.0
+    i = 0
+    while i < n {
+        let li = l[i].to_f64()
+        let d = li - ambient[i].to_f64()
+        let hue = red[i].to_f64() - chroma[i].to_f64()
+        let wet = ramp_f((d - 0.015) / 0.18) * ramp_f((0.025 - hue) / 0.09)
+        shine[i] = wet.to_f32()
+        let m = mask_at(i)
+        gloss += wet * m
+        matte[i] = (li - wet * max_f(0.0, d)).to_f32()
+        bytes[4 * i + 1] = js_byte(128.0 + m * (1.0 - wet) * 87.0 * (5.0 * hue).tanh())
+        i += 1
+    }
+    let fine = blur(matte.view_of(), 1)
+    let near = blur(matte.view_of(), 5)
+    let broad = blur(matte.view_of(), 13)
+    let oil = blur(shine.view_of(), 3)
+    let peak = 0.0
+    i = 0
+    while i < n {
+        let m = mask_at(i)
+        let k = i * 4
+        let x = i % 512
+        let fi = fine[i].to_f64()
+        let across = if x >= 10 && x < 502 {
+            0.5 * (fine[i - 9].to_f64() + fine[i + 9].to_f64())
+        } else {
+            fi
+        }
+        let relief = 0.64 * (fi - near[i].to_f64()) +
+            0.36 * (fi - broad[i].to_f64()) +
+            exposure * 0.22 * (fi - across)
+        let oil_i = oil[i].to_f64()
+        relief *= 1.0 - exposure * 0.89 * clamp01(2.5 * oil_i)
+        let hue = red[i].to_f64() - chroma[i].to_f64()
+        if exposure > 0.0 {
+            bytes[k + 1] = js_byte(bytes[k + 1].to_f64() +
+                m * (1.0 - shine[i].to_f64()) * exposure * 48.0 * (6.0 * hue).tanh())
+        }
+        bytes[k] = js_byte(128.0 + m * 102.0 * (11.0 * relief).tanh())
+        bytes[k + 2] = js_byte(128.0 + m * (55.0 * (16.0 * (l[i].to_f64() - local[i].to_f64()).abs()).tanh() - 100.0 * oil_i))
+        bytes[k + 3] = js_byte(m * 255.0 * oil_i)
+        peak = max_f(peak, m * oil_i)
+        i += 1
+    }
+    let polish = clamp01(gloss / n_f * 40.0) * (0.2 + 0.8 * ramp_f((peak - 0.65) / 0.35))
+    let lip_map = pack_lip_map(bytes, "photo")?
+    LipLook {
+        lip_map: .Some(lip_map),
+        lip_map_strength: .Some(100.0),
+        lip_color: .Some(hex_color(result.colors[0])),
+        lip_lower_color: .Some(hex_color(result.colors[1])),
+        lip_lower_mix: .Some(100.0),
+        lip_tint: .Some(81.0),
+        lip_gradient: .Some(8.0),
+        lip_gloss: .Some(js_round_f64(22.0 + 58.0 * polish)),
+        lip_definition: .Some(js_round_f64(55.0 * exposure)),
+        lip_scattering: .Some(js_round_f64(100.0 * exposure)),
+        lip_feather: .Some(js_round_f64(13.0 - 11.0 * exposure)),
+        lip_corners: .Some(16.0),
+        lip_fine: .Some(83.0),
+        lip_bounce: .Some(87.0),
+        lip_depth: .Some(4.0)
+    }
+}
+
+/// Generate only the missing relief. Preserve the observed pigment, finish
+/// and low frequencies. Reject a photograph, cutout, flat plate or empty band.
+pub fn add_generated_height(look: LipLook, rgba: [u8]) -> LipLook fails { SurfaceError, LipMapError } {
+    let n = map_pixels()
+    let n_f = n.to_f64()
+    if rgba.len() != 4 * n {
+        fail .BadChartSize
+    }
+    let values = Vec.filled<f32>(n, 0.0)
+    let side: u64 = 0
+    while side < 2 {
+        let tint = 0.0
+        let clipped: u64 = 0
+        let total = 0.0
+        let start = side * n / 2
+        let i: u64 = start
+        while i < start + n / 2 {
+            let k = 4 * i
+            let r = rgba[k].to_f64()
+            let g = rgba[k + 1].to_f64()
+            let b = rgba[k + 2].to_f64()
+            let v = (r + g + b) / 3.0
+            values[i] = v.to_f32()
+            total += v
+            tint += max_f(r, max_f(g, b)) - min_f(r, min_f(g, b))
+            if v > 247.0 || v < 8.0 || rgba[k + 3] < 240 {
+                clipped += 1
+            }
+            i += 1
+        }
+        if tint > 4.0 * n_f || clipped.to_f64() > 0.025 * n_f ||
+            (total * 2.0 / n_f - 128.0).abs() > 52.0 {
+            fail .GeneratedBase
+        }
+        side += 1
+    }
+    let current = unpack_lip_map(look.lip_map ?? "")?
+    let bytes = current.bytes
+    let fine = blur(values.view_of(), 1)
+    let broad = blur(values.view_of(), 7)
+    side = 0
+    while side < 2 {
+        let start = side * n / 2
+        let energy = 0.0
+        let i: u64 = start
+        while i < start + n / 2 {
+            energy += (fine[i].to_f64() - broad[i].to_f64()).abs() * mask_at(i)
+            i += 1
+        }
+        let contrast = energy * 2.0 / n_f
+        if contrast < 0.65 || contrast > 33.0 {
+            fail .UnusableDetail
+        }
+        i = start
+        while i < start + n / 2 {
+            let k = 4 * i
+            let signal = (fine[i].to_f64() - broad[i].to_f64()) / max_f(6.0, contrast * 2.0)
+            let confidence = clamp01((bytes[k].to_f64() - 128.0).abs() / 70.0)
+            bytes[k] = js_byte(bytes[k].to_f64() +
+                (1.0 - 0.75 * confidence) * mask_at(i) * 64.0 * signal.tanh())
+            i += 1
+        }
+        side += 1
+    }
+    let result = look.clone()
+    result.lip_map = .Some(pack_lip_map(bytes, "generated")?)
+    result
+}
+
+/// Pure boundary for captureLips: the host decodes the image into RGBA bytes
+/// and, when present, supplies registration data. The returned chart is ready
+/// for the host to encode as PNG; the look is the estimated material.
+pub fn capture_lips_core(image: RgbaImage, trace: LipTrace, projection: Option<ChartProjection>) -> CapturedLips fails { SurfaceError, LipMapError } {
+    if image.data.len() != image.width * image.height * 4 {
+        fail .BadImage
+    }
+    let curves = trace_curves(trace)
+    let min_x = 1.0e308
+    let max_x = -1.0e308
+    let min_y = 1.0e308
+    let max_y = -1.0e308
+    let ci: u64 = 0
+    while ci < curves.len() {
+        for point in curves[ci].view_of() {
+            if point.0 < min_x { min_x = point.0 }
+            if point.0 > max_x { max_x = point.0 }
+            if point.1 < min_y { min_y = point.1 }
+            if point.1 > max_y { max_y = point.1 }
+        }
+        ci += 1
+    }
+    let x_f = max_f(0.0, min_x.floor() - 2.0)
+    let y_f = max_f(0.0, min_y.floor() - 2.0)
+    let width_f = min_f(image.width.to_f64() - x_f, max_x.ceil() + 3.0 - x_f)
+    let height_f = min_f(image.height.to_f64() - y_f, max_y.ceil() + 3.0 - y_f)
+    if !(width_f > 0.0 && height_f > 0.0 && width_f * height_f <= 16000000.0) {
+        fail .CloserCrop
+    }
+    let origin_x = x_f.to_u64()
+    let origin_y = y_f.to_u64()
+    let width = width_f.to_u64()
+    let height = height_f.to_u64()
+    let crop = Vec.filled<u8>(width * height * 4, 0)
+    let ly: u64 = 0
+    while ly < height {
+        let lx: u64 = 0
+        while lx < width {
+            let src = 4 * ((origin_y + ly) * image.width + origin_x + lx)
+            let dst = 4 * (ly * width + lx)
+            let c: u64 = 0
+            while c < 4 {
+                crop[dst + c] = image.data[src + c]
+                c += 1
+            }
+            lx += 1
+        }
+        ly += 1
+    }
+    let local_trace = LipTrace {
+        upper: translate_curve(trace.upper.view_of(), origin_x, origin_y),
+        inner_upper: translate_curve(trace.inner_upper.view_of(), origin_x, origin_y),
+        inner_lower: translate_curve(trace.inner_lower.view_of(), origin_x, origin_y),
+        lower: translate_curve(trace.lower.view_of(), origin_x, origin_y)
+    }
+    let local_image = RgbaImage { width, height, data: crop }
+    let unwrapped = unwrap_lips(local_image, local_trace)?
+    let exposure = surface_exposure(trace)
+    let chart = unwrapped.chart
+    if exposure > 0.0 {
+        if projection is .Some(proj) {
+            let body = RegistrationBody { anchor: proj.anchor.clone(), engine: proj.engine.clone() }
+            chart = register_chart(chart, body, proj.positions, proj.view)
+        }
+    }
+    let result = Unwrapped { chart, colors: unwrapped.colors }
+    let look = estimate_surface(result, exposure)?
+    let final_chart = result.chart
+    if exposure > 0.0 {
+        look.lip_fine = .Some(js_round_f64(83.0 - 42.0 * exposure * ramp_f((225.0 - width.to_f64()) / 95.0)))
+    }
+    CapturedLips { look, chart: final_chart }
+}
+
+priv fn translate_curve(points: [(f64, f64)], x: u64, y: u64) -> Vec<(f64, f64)> {
+    let out: Vec<(f64, f64)> = []
+    let xf = x.to_f64()
+    let yf = y.to_f64()
+    for point in points {
+        out.push((point.0 - xf, point.1 - yf))
+    }
+    out
+}
+
+/// Pure boundary for blendGenerated: the host decodes the data URL and scales
+/// it to 512x256 RGBA before calling this function. The original dimensions
+/// remain typed inputs so the same validation and errors are preserved.
+pub fn blend_generated(look: LipLook, url: str, width: u64, height: u64, scaled_rgba: [u8]) -> LipLook fails { SurfaceError, LipMapError } {
+    let prefix_ok = url.starts_with("data:image/png;base64,") ||
+        url.starts_with("data:image/jpeg;base64,") ||
+        url.starts_with("data:image/webp;base64,")
+    if url.len() > 26_000_000 || !prefix_ok {
+        fail .GeneratedImage
+    }
+    if width < 256 || height < 128 || width * height > 16000000 ||
+        (width.to_f64() / height.to_f64() - 2.0).abs() > 0.05 {
+        fail .TextureRatio
+    }
+    add_generated_height(look, scaled_rgba)?
+}

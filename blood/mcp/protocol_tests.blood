@@ -1,0 +1,224 @@
+// Tests for protocol.blood, paired-editor hashing/paths and tool schema validators.
+namespace humanoit.mcp
+
+priv fn origin_rejected(value: str) -> bool {
+    try {
+        let _ = editor_origin(value)?
+        false
+    } catch {
+        McpError { .. } => true
+    }
+}
+
+test "origin accepts exact https and loopback http only" {
+    for bad in ["http://example.org", "https://example.org/path", "https://user@example.org", "null", "file:///", "*", "HTTPS://example.org", "https://example.org:443", "http://localhost:80", "https://example.org/", "http://localhost?x=1"] {
+        assert origin_rejected(bad)
+    }
+    assert editor_origin("https://studio.example.org")? == "https://studio.example.org"
+    assert editor_origin("https://example.org:8443")? == "https://example.org:8443"
+    assert editor_origin("http://localhost:5848")? == "http://localhost:5848"
+    assert editor_origin("http://127.0.0.1:5850")? == "http://127.0.0.1:5850"
+    assert editor_origin("http://[::1]")? == "http://[::1]"
+    assert editor_origin("http://[::1]:5850")? == "http://[::1]:5850"
+    assert origin_rejected("http://[::2]")
+    assert origin_rejected("https://example.org:99999")
+}
+
+test "HMAC signing matches the Web Crypto reference vector" {
+    let code = "6f1c5a8e-2d6f-4a0c-9e4b-0d0f3a2e1b7c"
+    let nonce = "11111111-2222-4333-8444-555555555555"
+    assert sign(code, nonce, "editor") == "cfb17b3351a0826f49627ee8f69bd02243ff5e9022f7af1656f962520eadf732"
+    assert sign(code, nonce, "bridge") != sign(code, nonce, "editor")
+    assert signature_equals(sign(code, nonce, "bridge"), sign(code, nonce, "bridge"))
+    assert !signature_equals(sign(code, nonce, "bridge"), sign(code, nonce, "editor"))
+    assert !signature_equals("abc", "abcd")
+}
+
+test "uuid, tool name and guide name validation" {
+    assert is_uuid_v4("6f1c5a8e-2d6f-4a0c-9e4b-0d0f3a2e1b7c")
+    assert is_uuid_v4("6F1C5A8E-2D6F-4A0C-9E4B-0D0F3A2E1B7C")
+    assert !is_uuid_v4("00000000-0000-4000-c000-000000000000")
+    assert !is_uuid_v4("00000000-0000-4000-0000-000000000000")
+    assert !is_uuid_v4("6f1c5a8e-2d6f-3a0c-9e4b-0d0f3a2e1b7c")
+    let max_name = "humanoit_"
+    max_name.push("a".repeat(80))
+    assert is_tool_name(max_name)
+    let long_name = max_name.clone()
+    long_name.push("a")
+    assert !is_tool_name(long_name)
+    assert is_tool_name("humanoit_a0_")
+    assert !is_tool_name("humanoit_pair")
+    assert !is_tool_name("humanoit_editor_catalog")
+    assert !is_tool_name("humanoit_")
+    assert !is_tool_name("humanoit-a")
+    assert !is_tool_name("constructor")
+    assert !is_tool_name("../file")
+    assert is_guide_name("a")
+    assert is_guide_name("clothing-materials")
+    assert !is_guide_name("-a")
+    assert !is_guide_name("A")
+    let long_guide = "a"
+    long_guide.push("b".repeat(63))
+    assert is_guide_name(long_guide)
+    long_guide.push("b")
+    assert !is_guide_name(long_guide)
+}
+
+test "pair, hello, proof and reply strict protocol shapes" {
+    let pair_json = r#"{"code":"6f1c5a8e-2d6f-4a0c-9e4b-0d0f3a2e1b7c","port":5867}"#
+    let pair_value = json_value_parse(pair_json) ?? std.json.Value.Null
+    let parsed = pair_input_parse(pair_value) ?? PairInput { code: "", port: .None }
+    assert parsed.code == "6f1c5a8e-2d6f-4a0c-9e4b-0d0f3a2e1b7c" && parsed.port == .Some(5867)
+    for bad in [
+        r#"{"code":"6f1c5a8e-2d6f-4a0c-9e4b-0d0f3a2e1b7c","port":1234}"#,
+        r#"{"code":"6f1c5a8e-2d6f-4a0c-9e4b-0d0f3a2e1b7c","extra":1}"#,
+        r#"{}"#,
+        r#"{"code":"00000000-0000-4000-c000-000000000000"}"#,
+        r#"[]"#,
+    ] {
+        let value = json_value_parse(bad) ?? std.json.Value.Null
+        assert pair_input_parse(value) is .None
+    }
+    let nonce_value = json_value_parse(r#"{"nonce":"6f1c5a8e-2d6f-4a0c-9e4b-0d0f3a2e1b7c"}"#) ?? std.json.Value.Null
+    assert hello_parse(nonce_value) == .Some("6f1c5a8e-2d6f-4a0c-9e4b-0d0f3a2e1b7c")
+    let extra_hello = json_value_parse(r#"{"nonce":"6f1c5a8e-2d6f-4a0c-9e4b-0d0f3a2e1b7c","x":1}"#) ?? std.json.Value.Null
+    assert hello_parse(extra_hello) is .None
+    let upper_proof = json_value_parse(r#"{"signature":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}"#) ?? std.json.Value.Null
+    assert proof_parse(upper_proof) is .Some(_)
+    let bad_proof = json_value_parse(r#"{"signature":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}"#) ?? std.json.Value.Null
+    assert proof_parse(bad_proof) is .None
+    let result_reply = json_value_parse(r#"{"id":"6f1c5a8e-2d6f-4a0c-9e4b-0d0f3a2e1b7c","result":{"ok":true}}"#) ?? std.json.Value.Null
+    match reply_parse(result_reply) {
+        .Some(Reply.Result { id, .. }) => assert id == "6f1c5a8e-2d6f-4a0c-9e4b-0d0f3a2e1b7c",
+        _ => assert false,
+    }
+    let progress_reply = json_value_parse(r#"{"id":"6f1c5a8e-2d6f-4a0c-9e4b-0d0f3a2e1b7c","progress":"Rendering"}"#) ?? std.json.Value.Null
+    match reply_parse(progress_reply) {
+        .Some(Reply.Progress { message, .. }) => assert message == "Rendering",
+        _ => assert false,
+    }
+    let error_reply = json_value_parse(r#"{"id":"6f1c5a8e-2d6f-4a0c-9e4b-0d0f3a2e1b7c","error":""}"#) ?? std.json.Value.Null
+    match reply_parse(error_reply) {
+        .Some(Reply.Error { message, .. }) => assert message == "",
+        _ => assert false,
+    }
+    for bad in [
+        r#"{"id":"6f1c5a8e-2d6f-4a0c-9e4b-0d0f3a2e1b7c","result":{},"x":1}"#,
+        r#"{"id":"6f1c5a8e-2d6f-4a0c-9e4b-0d0f3a2e1b7c","result":{},"progress":"x"}"#,
+        r#"{"id":"6f1c5a8e-2d6f-4a0c-9e4b-0d0f3a2e1b7c","progress":""}"#,
+        r#"{"id":"6f1c5a8e-2d6f-4a0c-9e4b-0d0f3a2e1b7c"}"#,
+    ] {
+        let value = json_value_parse(bad) ?? std.json.Value.Null
+        assert reply_parse(value) is .None
+    }
+}
+
+test "JSON value deep equality ignores object key order and numeric spelling" {
+    let a = json_value_parse(r#"{"a":1,"b":[true,"x"],"c":{"d":null}}"#) ?? std.json.Value.Null
+    let b = json_value_parse(r#"{"c":{"d":null},"b":[true,"x"],"a":1.0}"#) ?? std.json.Value.Null
+    assert json_deep_equal(a, b)
+    let c = json_value_parse(r#"{"c":{"d":null},"b":[false,"x"],"a":1}"#) ?? std.json.Value.Null
+    assert !json_deep_equal(a, c)
+    assert utf16_len("a€😀") == 4
+}
+
+test "paired editor path, platform directory and JSON stringify match Node" {
+    assert json_stringify_str("/srv/server.mjs") == "\"/srv/server.mjs\""
+    assert json_stringify_str("/a\"b\\c") == "\"/a\\\"b\\\\c\""
+    assert json_stringify_str("tab\tline\n") == "\"tab\\tline\\n\""
+    // Reference: createHash('sha256').update(JSON.stringify([...])).digest('hex')
+    assert paired_id("/srv/server.mjs", "http://localhost:5850", "one") == "8423043fd4d0024352924a253d16c41e4c29ee3573400936d12c76e93360d479"
+    let weird = std.bytes.Bytes.new()
+    weird.push_str("p")
+    weird.push_byte(1)
+    weird.push_str("q")
+    weird.push_byte(226)
+    weird.push_byte(128)
+    weird.push_byte(168)
+    let weird_text = weird.to_str()?
+    assert paired_id("/a\"b\\c", "https://x.test", weird_text) == "651bc7b45c304cfc794e8148e16a52fae412556f2007854af022a74350709960"
+    assert paired_directory(.Darwin, "/home/sample", .None, .None) == "/home/sample/Library/Application Support/Humanoit/MCP"
+    assert paired_directory(.Other, "/home/me", .None, .None) == "/home/me/.config/humanoit/mcp"
+    assert paired_directory(.Other, "/home/me", .None, .Some("/xdg")) == "/xdg/humanoit/mcp"
+    assert paired_directory(.Other, "/home/me", .None, .Some("")) == "/home/me/.config/humanoit/mcp"
+    assert paired_directory(.Windows, "C:\\Users\\me", .None, .None) == "C:\\Users\\me\\AppData\\Local\\Humanoit\\MCP"
+    assert paired_directory(.Windows, "C:\\Users\\me", .Some("D:\\Local"), .None) == "D:\\Local\\Humanoit\\MCP"
+    assert paired_directory(.Windows, "C:\\Users\\me", .Some(""), .None) == "C:\\Users\\me\\AppData\\Local\\Humanoit\\MCP"
+}
+
+test "paired record validation rejects malformed ports and keys" {
+    let key = "1".repeat(64)
+    assert paired_record_parse(paired_record_encode(5867, key)) == .Some(PairedRecord { port: 5867, key: key.clone() })
+    assert paired_record_parse(paired_record_encode(15867, key)) == .Some(PairedRecord { port: 15867, key: key.clone() })
+    assert paired_record_parse(paired_record_encode(25867, key)) == .Some(PairedRecord { port: 25867, key: key.clone() })
+    assert paired_record_parse(paired_record_encode(5868, key)) is .None
+    let upper_key = "A"
+    upper_key.push("0".repeat(63))
+    assert paired_record_parse(paired_record_encode(5867, upper_key)) is .None
+    assert paired_record_parse("bad") is .None
+    assert paired_save_valid(5867, key)
+    assert !paired_save_valid(5867, "6f1c5a8e-2d6f-4a0c-9e4b-0d0f3a2e1b7c")
+    assert !paired_save_valid(1234, key)
+}
+
+test "tool input validators match strict schemas and defaults" {
+    let inspect = validate_inspect_input(json_object_from(Vec.new<(str, std.json.Value)>()))
+    assert inspect is .Some(_)
+    let bad_inspect = json_value_parse(r#"{"x":1}"#) ?? std.json.Value.Null
+    assert validate_inspect_input(bad_inspect) is .None
+    let panel = json_value_parse(r#"{"panel":"Hair"}"#) ?? std.json.Value.Null
+    assert validate_open_panel_input(panel) is .Some(_)
+    let bad_panel = json_value_parse(r#"{"panel":"Settings"}"#) ?? std.json.Value.Null
+    assert validate_open_panel_input(bad_panel) is .None
+    let color = json_value_parse(r##"{"color":"#ff0011"}"##) ?? std.json.Value.Null
+    assert validate_hair_color_input(color) is .Some(_)
+    let bad_color = json_value_parse(r#"{"color":"red"}"#) ?? std.json.Value.Null
+    assert validate_hair_color_input(bad_color) is .None
+    let strict_color = json_value_parse(r##"{"color":"#123456","extra":true}"##) ?? std.json.Value.Null
+    assert validate_hair_color_input(strict_color) is .None
+    let garment = json_value_parse(r##"{"garment":"apparel-3","color":"#123456"}"##) ?? std.json.Value.Null
+    assert validate_garment_color_input(garment) is .Some(_)
+    let capture = json_value_parse(r#"{"focus":"eyes"}"#) ?? std.json.Value.Null
+    if validate_capture_input(capture) is .Some(cleaned) {
+        assert (json_field(cleaned, "angle") ?? std.json.Value.Null).as_str() == .Some("front")
+        assert (json_field(cleaned, "focus") ?? std.json.Value.Null).as_str() == .Some("eyes")
+        assert (json_field(cleaned, "side") ?? std.json.Value.Null).as_str() == .Some("both")
+        assert (json_field(cleaned, "width") ?? std.json.Value.Null).as_u64() == .Some(1024)
+        assert (json_field(cleaned, "height") ?? std.json.Value.Null).as_u64() == .Some(1024)
+    } else { assert false }
+    let bad_width = json_value_parse(r#"{"width":63}"#) ?? std.json.Value.Null
+    assert validate_capture_input(bad_width) is .None
+    let forwarded = json_value_parse(r#"{"count":2}"#) ?? std.json.Value.Null
+    assert validate_forwarded_input(forwarded) is .Some(_)
+    assert validate_forwarded_input(std.json.Value.Null) is .None
+    let bad_wizard = json_value_parse(r#"{"wizardId":"not-a-wizard"}"#) ?? std.json.Value.Null
+    assert validate_wizard_poll_input(bad_wizard) is .None
+}
+
+test "tool output validators enforce strict shapes and loose forwarded image envelope" {
+    let state_json = r#"{"access":"inspect","panel":"Body","engine":"epic","busy":false,"hairColor":null,"garments":[]}"#
+    let state_value = json_value_parse(state_json) ?? std.json.Value.Null
+    assert validate_output_rule(.DefaultState, state_value) is .Some(_)
+    let bad_state = json_value_parse(r#"{"access":"inspect","panel":"Body","engine":"epic","busy":false,"hairColor":null,"garments":[],"unknown":true}"#) ?? std.json.Value.Null
+    assert validate_output_rule(.DefaultState, bad_state) is .None
+    let capture_json = r#"{"angle":"front","focus":"eyes","side":"both","width":1024,"height":1024,"image":{"mimeType":"image/png","data":"AAAA"}}"#
+    let capture_value = json_value_parse(capture_json) ?? std.json.Value.Null
+    assert validate_output_rule(.CaptureOutput, capture_value) is .Some(_)
+    let bad_capture = json_value_parse(r#"{"angle":"front","focus":"eyes","side":"both","width":1024,"height":1024}"#) ?? std.json.Value.Null
+    assert validate_output_rule(.CaptureOutput, bad_capture) is .None
+    let forwarded = json_value_parse(r#"{"ok":true,"image":{"mimeType":"image/webp","data":"AAAA","extra":1},"rest":3}"#) ?? std.json.Value.Null
+    if validate_output_rule(.ForwardedOutput, forwarded) is .Some(cleaned) {
+        assert (json_field(cleaned, "ok") ?? std.json.Value.Null).as_bool() == .Some(true)
+        if json_field(cleaned, "image") is .Some(image) {
+            assert (json_field(image, "mimeType") ?? std.json.Value.Null).as_str() == .Some("image/webp")
+            assert json_field(image, "extra") is .None
+        } else { assert false }
+    } else { assert false }
+    let bad_mime = json_value_parse(r#"{"ok":true,"image":{"mimeType":"image/gif","data":"AAAA"}}"#) ?? std.json.Value.Null
+    assert validate_output_rule(.ForwardedOutput, bad_mime) is .None
+    let poll = json_value_parse(r#"{"id":"6f1c5a8e-2d6f-4a0c-9e4b-0d0f3a2e1b7c","revision":3}"#) ?? std.json.Value.Null
+    assert validate_output_rule(.WizardPollOutput, poll) is .Some(_)
+    let measurements = json_value_parse(r#"{"measurements":[],"landmarks":[],"space":"posed","unit":"mm","up":"Y"}"#) ?? std.json.Value.Null
+    assert validate_output_rule(.MeasurementsOutput, measurements) is .Some(_)
+    assert validate_output_rule(.MeasurementsOutput, state_value) is .None
+}

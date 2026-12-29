@@ -1,0 +1,232 @@
+// Tests for pairing.blood (companion/pairing.mjs)
+namespace humanoit.companion
+
+test "pairing state: pending expiry, limits and approval branches" {
+    let s = PairingState.new(Map.new<str, str>())
+    let id = s.begin_at("https://editor.test", false, 1000, "id-one") ?? ""
+    assert id == "id-one"
+    assert s.take_pending(id, 121000).is_none()
+    let id2 = s.begin_at("https://editor.test", false, 2000, "id-two") ?? ""
+    let grant = s.take_pending(id2, 121999)
+    assert grant.is_some()
+    match grant {
+        .Some(g) => {
+            assert g.origin == "https://editor.test" && g.expires == 122000 && !g.remember
+        }
+        .None => assert false,
+    }
+    assert s.take_pending(id2, 121999).is_none()
+    // 32 pending limit
+    let i: u64 = 0
+    while i < 32 {
+        let name: str = "p"
+        std.text.push_u64(mut name, i)
+        assert s.begin_at("https://editor.test", false, 3000, name).is_some()
+        i += 1
+    }
+    assert s.begin_at("https://editor.test", false, 3000, "overflow").is_none()
+    s.begin_for("https://editor.test", Remember { requested: true, available: false }, 0, "x")
+    s.clear()
+    assert s.pending.len() == 0 && s.sessions.len() == 0 && s.saved.len() == 0
+}
+
+test "pairing state: remembered grants are perpetual and session-only downgrades" {
+    let s = PairingState.new(Map.new<str, str>())
+    let challenge = s.begin_for("https://editor.test", Remember { requested: true, available: true }, 10, "challenge") ?? ""
+    assert challenge == "challenge"
+    let approved = s.approve_at(challenge, 20, "token-remembered", "hash-one")
+    match approved {
+        .Some(a) => {
+            assert a.remembered && a.token == "token-remembered" && a.hash == "hash-one"
+        }
+        .None => assert false,
+    }
+    assert s.saved_origin("hash-one") == Option.Some("https://editor.test")
+    // No time limit on remembered approvals
+    assert s.saved_origin("hash-one").is_some()
+    let plan = s.plan_session_only("token-remembered", "hash-one")
+    assert plan.is_some()
+    match plan {
+        .Some(p) => {
+            s.apply_session_only(p, 5000)
+        }
+        .None => assert false,
+    }
+    assert s.saved_origin("hash-one").is_none()
+    assert s.session_origin("token-remembered", 12 * 60 * 60_000 + 4999) == Option.Some("https://editor.test")
+    assert s.session_origin("token-remembered", 12 * 60 * 60_000 + 5000).is_none()
+    // temporary approval issues a session token, no saved entry
+    let tmp = s.begin_for("https://editor.test", Remember { requested: true, available: false }, 0, "challenge2") ?? ""
+    assert s.take_pending(tmp, 1).is_some()
+}
+
+test "pairing state: session limit 64" {
+    let s = PairingState.new(Map.new<str, str>())
+    let i: u64 = 0
+    while i < 64 {
+        let name: str = "s"
+        std.text.push_u64(mut name, i)
+        assert s.issue_session("https://editor.test", i, name).is_some()
+        i += 1
+    }
+    assert s.issue_session("https://editor.test", 100, "overflow").is_none()
+}
+
+test "pairing query and token validation" {
+    let q = parse_query("origin=https%3A%2F%2Fexample.test&nonce=abcdef12-1234-1234-1234-123456789abc")
+    assert q.size() == 2
+    assert q.get("origin") == Option.Some("https://example.test")
+    assert q.get("nonce") == Option.Some("abcdef12-1234-1234-1234-123456789abc")
+    assert q.get("missing").is_none()
+    let dup = parse_query("a=1&a=2&&flag&x=b+c")
+    assert dup.size() == 4
+    assert dup.get("a") == Option.Some("1")
+    assert dup.get("flag") == Option.Some("")
+    assert dup.get("x") == Option.Some("b c")
+    assert parse_query("").size() == 0
+    let origins: [str] = ["https://example.test"]
+    let good = parse_query("origin=https%3A%2F%2Fexample.test&nonce=abcdef12-1234-1234-1234-123456789abc")
+    match connect_query_valid(good, origins, true) {
+        .Some(r) => assert r.origin == "https://example.test" && r.remember == false,
+        .None => assert false,
+    }
+    let remembered = parse_query("origin=https%3A%2F%2Fexample.test&nonce=abcdef12-1234-1234-1234-123456789abc&remember=1")
+    match connect_query_valid(remembered, origins, true) {
+        .Some(r) => assert r.remember,
+        .None => assert false,
+    }
+    let unsupported = parse_query("origin=https%3A%2F%2Fexample.test&nonce=abcdef12-1234-1234-1234-123456789abc&remember=1")
+    assert connect_query_valid(unsupported, origins, false).is_none()
+    assert connect_query_valid(parse_query("origin=https%3A%2F%2Fexample.test&nonce=bad"), origins, false).is_none()
+    assert connect_query_valid(parse_query("origin=https%3A%2F%2Fother.test&nonce=abcdef12-1234-1234-1234-123456789abc"), origins, false).is_none()
+    assert is_uuid("abcdef12-1234-1234-1234-123456789abc")
+    assert is_uuid("ABCDEF12-1234-1234-1234-123456789ABC")
+    assert !is_uuid("abcdef12-1234-1234-1234-123456789ab")
+    assert !is_uuid("abcdef12_1234-1234-1234-123456789abc")
+    let token: str = "A"
+    while token.len() < 43 { token.push("b") }
+    assert token.len() == 43
+    let bearer: str = "Bearer "
+    bearer.push(token)
+    assert bearer_token(bearer) == Option.Some(token.clone())
+    assert bearer_token("Bearer short").is_none()
+    assert bearer_token("Basic no-token").is_none()
+}
+
+test "pairing pages: CSP, ready, connect text and nonce/challenge insertion" {
+    let ready = ready_page_with_nonce("NONCE123")
+    assert ready.status == 200
+    assert ready.headers[0].0 == "Content-Security-Policy"
+    assert ready.headers[0].1 == "default-src 'none'; connect-src 'self'; script-src 'nonce-NONCE123'; style-src 'nonce-NONCE123'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
+    assert ready.headers[1].0 == "Content-Type"
+    assert ready.headers[1].1 == "text/html; charset=utf-8"
+    assert ready.body.contains("Ready to connect")
+    assert ready.body.contains("nonce-") == false
+    assert ready.body.contains("nonce=\"NONCE123\"")
+    let page = connect_page_html("https://editor.test", "CLIENTNONCE", "CHALLENGE", ConnectOptions { remember: true, projects: true }, "PAGENONCE")
+    assert page.body.contains("https://editor.test")
+    assert page.body.contains("CLIENTNONCE")
+    assert page.body.contains("PAGENONCE")
+    assert page.body.contains("CHALLENGE")
+    assert page.headers[0].1.contains("nonce-PAGENONCE")
+    assert page.body.contains("Projects folder")
+    assert page.body.contains("until you choose Disconnect")
+    assert page.body.contains("X-Humanoit-Approval")
+    let temporary = connect_page_html("https://editor.test", "N", "C", ConnectOptions { remember: false, projects: false }, "P")
+    assert temporary.body.contains("Access ends when you disconnect")
+    assert !temporary.body.contains("Projects folder")
+}
+
+test "pairing host: persistent grants, session-only, disconnect and file permissions" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("companion-pair-")?
+        defer t.close_quiet()
+        let file = t.join("private/connections.json")?
+        let p = pairing(file)
+        assert p.supports_remember()
+        assert p.warning == false
+        let auth_origin = "https://editor.test"
+        // temporary session
+        let tmp_id = match p.begin(auth_origin, false)? {
+            .Some(v) => v,
+            .None => "",
+        }
+        assert tmp_id.len() == 43
+        let tmp_token = match p.approve(tmp_id.clone())? {
+            .Some(v) => v,
+            .None => "",
+        }
+        assert tmp_token.len() == 43
+        assert std.sys.Fs.exists(file)? == false
+        let tmp_auth: str = "Bearer "
+        tmp_auth.push(tmp_token)
+        assert p.authenticate(auth_origin, tmp_auth.clone()) == Option.Some(tmp_token.clone())
+        assert p.authenticate("https://other.test", tmp_auth.clone()).is_none()
+        // remembered grant persists only the hash and approved origin
+        let rem_id = match p.begin(auth_origin, true)? {
+            .Some(v) => v,
+            .None => "",
+        }
+        let rem_token = match p.approve(rem_id.clone())? {
+            .Some(v) => v,
+            .None => "",
+        }
+        assert rem_token.len() == 43
+        let stored = std.sys.Fs.read_text(file)?
+        assert !stored.contains(rem_token)
+        assert stored.contains(auth_origin)
+        let st = std.sys.Fs.lstat(file)?
+        assert st.kind == std.sys.FileKind.File
+        if !std.os.windows() {
+            assert (st.mode.to_u64() & 0o777) == 0o600
+        }
+        let rem_auth: str = "Bearer "
+        rem_auth.push(rem_token)
+        // reload from disk
+        let p2 = pairing(file)
+        assert p2.authenticate(auth_origin, rem_auth.clone()) == Option.Some(rem_token.clone())
+        assert p2.authenticate("https://other.test", rem_auth.clone()).is_none()
+        assert p2.authenticate(auth_origin, tmp_auth.clone()).is_none()
+        // sessionOnly downgrades remembered token to a current session
+        p2.session_only(rem_token.clone())?
+        assert p2.authenticate(auth_origin, rem_auth.clone()) == .Some(rem_token.clone())
+        // disconnect removes session and saved hash
+        p2.disconnect(rem_token.clone())?
+        assert p2.authenticate(auth_origin, rem_auth.clone()).is_none()
+        let p3 = pairing(file)
+        assert p3.authenticate(auth_origin, rem_auth).is_none()
+        // corrupt file warns and yields empty
+        std.sys.Fs.write(file, std.bytes.of_str("{bad"))?
+        let p4 = pairing(file)
+        assert p4.warning
+        assert p4.state.saved.len() == 0
+    }
+}
+
+test "pairing host: connect page status codes and invalid query" {
+    provide { std.sys.Host } {
+        let p = Pairing {
+            file: "",
+            state: PairingState.new(Map.new<str, str>()),
+            crypto: StdDigest {},
+            warning: false,
+        }
+        let origins: [str] = ["https://editor.test"]
+        let nonce = "abcdef12-1234-1234-1234-123456789abc"
+        let query: str = "origin=https%3A%2F%2Feditor.test&nonce="
+        query.push(nonce)
+        let bad_mem = Pairing {
+            file: "",
+            state: PairingState.new(Map.new<str, str>()),
+            crypto: StdDigest {},
+            warning: false,
+        }
+        let ok = connect_page(mut p, query.clone(), origins, true)?
+        assert ok.status == 200
+        assert ok.body.contains("https://editor.test")
+        assert ok.body.contains(nonce)
+        assert ok.body.contains("Projects folder")
+        let bad = connect_page(mut bad_mem, "origin=https%3A%2F%2Feditor.test&nonce=bad", origins, false)?
+        assert bad.status == 400 && bad.body.is_empty()
+    }
+}

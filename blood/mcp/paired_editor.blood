@@ -1,0 +1,260 @@
+// Port of mcp/paired-editor.mjs.
+namespace humanoit.mcp
+
+@derive(Copy, Eq)
+pub enum Platform {
+    Darwin
+    Windows
+    Other
+}
+
+@derive(Eq)
+pub struct PairedRecord {
+    pub port: u64
+    pub key: str
+}
+
+pub struct PairedEditorSpec {
+    pub server_path: str
+    pub origin: str
+    pub client: str
+    pub dir: str
+}
+
+pub struct PairedEditor {
+    pub server_path: str
+    pub origin: str
+    pub client: str
+    pub dir: str
+}
+
+priv fn join_with(sep: str, base: str, child: str) -> str {
+    if base.is_empty() { return child.clone() }
+    let end = base.len()
+    while end > 1 {
+        let b = base.byte(end - 1)
+        if b != '/' && b != '\\' { break }
+        end -= 1
+    }
+    let out: str = base[0..end].clone()
+    if out.is_empty() { out.push(sep) } else if out.byte(out.len() - 1) != sep.byte(0) { out.push(sep) }
+    let start: u64 = 0
+    while start < child.len() && (child.byte(start) == '/' || child.byte(start) == '\\') { start += 1 }
+    if start < child.len() { out.push(child[start..]) }
+    out
+}
+
+pub fn paired_directory(platform: Platform, home: str, local_app_data: Option<str>, xdg_config_home: Option<str>) -> str {
+    match platform {
+        .Darwin => {
+            let a = join_with("/", home, "Library")
+            let b = join_with("/", a, "Application Support")
+            let c = join_with("/", b, "Humanoit")
+            join_with("/", c, "MCP")
+        }
+        .Windows => {
+            let base = if local_app_data is .Some(s) && !s.is_empty() {
+                s
+            } else {
+                let a = join_with("\\", home, "AppData")
+                join_with("\\", a, "Local")
+            }
+            let b = join_with("\\", base, "Humanoit")
+            join_with("\\", b, "MCP")
+        }
+        .Other => {
+            let base = if xdg_config_home is .Some(s) && !s.is_empty() {
+                s
+            } else {
+                join_with("/", home, ".config")
+            }
+            let b = join_with("/", base, "humanoit")
+            join_with("/", b, "mcp")
+        }
+    }
+}
+
+priv fn push_hex_escape(mut out: std.bytes.Bytes, b: u8) {
+    let digits = "0123456789abcdef"
+    out.push_str("\\u00")
+    out.push_byte(digits.byte((b >> 4).to_u64()))
+    out.push_byte(digits.byte((b & 15).to_u64()))
+}
+
+pub fn json_stringify_str(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('"')
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '"' {
+            out.push_str("\\\"")
+        } else if b == '\\' {
+            out.push_str("\\\\")
+        } else if b == 8 {
+            out.push_str("\\b")
+        } else if b == 9 {
+            out.push_str("\\t")
+        } else if b == 10 {
+            out.push_str("\\n")
+        } else if b == 12 {
+            out.push_str("\\f")
+        } else if b == 13 {
+            out.push_str("\\r")
+        } else if b < 32 {
+            push_hex_escape(mut out, b)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte('"')
+    out.to_str() ?? ""
+}
+
+pub fn paired_id(server_path: str, origin: str, client: str) -> str {
+    let text = std.bytes.Bytes.new()
+    text.push_byte('[')
+    text.push_str(json_stringify_str(server_path))
+    text.push_byte(',')
+    text.push_str(json_stringify_str(origin))
+    text.push_byte(',')
+    text.push_str(json_stringify_str(client))
+    text.push_byte(']')
+    let body = text.to_str() ?? ""
+    let digest = std.crypto.sha256(std.bytes.of_str(body).view_of())
+    std.enc.hex_32(digest)
+}
+
+pub fn paired_record_parse(text: str) -> Option<PairedRecord> {
+    let value = json_value_parse(text) ?? return .None
+    if !value.is_object() { return .None }
+    let port_value = json_field(value, "port") ?? return .None
+    let key_value = json_field(value, "key") ?? return .None
+    let port = json_u64(port_value) ?? return .None
+    if !is_mcp_port(port) { return .None }
+    let key = key_value.as_str() ?? return .None
+    if !is_lower_hex_64(key) { return .None }
+    .Some(PairedRecord { port, key })
+}
+
+pub fn paired_record_encode(port: u64, key: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"port\":")
+    out.push_u64(port)
+    out.push_str(",\"key\":\"")
+    out.push_str(key)
+    out.push_str("\"}")
+    out.to_str() ?? ""
+}
+
+pub fn paired_save_valid(port: u64, key: str) -> bool {
+    is_mcp_port(port) && is_lower_hex_64(key)
+}
+
+pub fn paired_editor_new(spec: PairedEditorSpec) -> PairedEditor {
+    PairedEditor {
+        server_path: spec.server_path.clone(),
+        origin: spec.origin.clone(),
+        client: spec.client.clone(),
+        dir: spec.dir.clone(),
+    }
+}
+
+pub fn paired_editor_file_path(editor: PairedEditor) -> str {
+    let name = paired_id(editor.server_path, editor.origin, editor.client)
+    name.push(".json")
+    std.path.join(editor.dir, name)
+}
+
+pub fn paired_load(editor: PairedEditor) -> Option<PairedRecord> needs { std.sys.Fs } {
+    let path = paired_editor_file_path(editor)
+    let text = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => return .None,
+        std.Malformed { .. } => return .None,
+    }
+    paired_record_parse(text)
+}
+
+priv fn try_mkdir(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.create_dir_mode(path, 0o700)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn ensure_dir(path: str) -> bool needs { std.sys.Fs } {
+    if path.is_empty() { return false }
+    if try_mkdir(path) { return true }
+    let is_dir = try {
+        let info = std.sys.Fs.stat(path)?
+        info.kind is std.sys.FileKind.Dir
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if is_dir { return true }
+    let parent = try { std.path.parent(path)? } catch { std.NotFound { .. } => return false }
+    if parent == path || parent.is_empty() { return false }
+    if !ensure_dir(parent) { return false }
+    try_mkdir(path)
+}
+
+priv fn write_temp(path: str, body: str) -> bool needs { std.sys.Fs } {
+    let fd = try {
+        std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), std.sys.OpenHow.CreateNew, 0o600)?
+    } catch {
+        std.sys.IoError { .. } => return false
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    try {
+        std.sys.Fs.write_all(fd, body)?
+        std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn remove_quiet(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.remove(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+pub fn paired_save(editor: PairedEditor, port: u64, key: str) -> bool needs { std.sys.Fs, std.sys.Random } {
+    if !paired_save_valid(port, key) { return false }
+    let token = try { std.Uuid.v4()? } catch { std.os.Errno { .. } => return false }
+    let temp_name = token.text()
+    temp_name.push(".tmp")
+    let temp_path = std.path.join(editor.dir, temp_name)
+    if !ensure_dir(editor.dir) { return false }
+    let body = paired_record_encode(port, key)
+    if !write_temp(temp_path, body) {
+        remove_quiet(temp_path)
+        return false
+    }
+    let target = paired_editor_file_path(editor)
+    let renamed = try {
+        std.sys.Fs.rename(temp_path, target)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !renamed {
+        remove_quiet(temp_path)
+        return false
+    }
+    true
+}
+
+pub fn paired_revoke(editor: PairedEditor, key: str) -> bool needs { std.sys.Fs } {
+    if paired_load(editor) is .Some(record) {
+        if record.key == key {
+            return remove_quiet(paired_editor_file_path(editor))
+        }
+    }
+    false
+}

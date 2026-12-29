@@ -1,0 +1,191 @@
+// Port of src/hair-studio/strand-lookahead.js tests
+namespace humanoit.hair
+
+priv fn la_test_fibers() -> PreviewFibers {
+    let ids: [u16] = [0, 1]
+    let inner: [u8] = [0, 1]
+    let times = Vec.filled<f32>(2 * knots, 0.0)
+    for p in 0..times.len() {
+        times[p] = ((p % knots).to_f64() * 0.5).to_f32()
+    }
+    PreviewFibers { ids: ids.to_vec(), inner: .Some(inner.to_vec()), times: .Some(times) }
+}
+
+priv fn la_test_out() -> Vec<f32> {
+    let out = Vec.filled<f32>(2 * knots * 3, 0.0)
+    for i in 0..2u64 {
+        for j in 0..knots {
+            let p = (i * knots + j) * 3
+            let a = i.to_f64() * 0.7 + j.to_f64() * 0.33
+            let b = j.to_f64() * 0.5 + i.to_f64() * 0.2
+            out[p] = (0.02 * std.f64.sin(a)).to_f32()
+            out[p + 1] = (1.72 - 0.0085 * j.to_f64() + 0.002 * i.to_f64()).to_f32()
+            out[p + 2] = (0.03 * std.f64.cos(b)).to_f32()
+        }
+    }
+    out
+}
+
+test "copy channel reuses matching spare buffers and otherwise clones" {
+    let source: [f32] = [1.0, -2.0, 3.5]
+    let spare = Vec.filled<f32>(3, 0.0)
+    let filled = copy_channel_f32(source, .Some(spare))
+    assert filled.view_of() == source
+    let other: [f32] = [4.0, 5.0]
+    let cloned = copy_channel_f32(other, .Some(filled))
+    assert cloned.view_of() == other
+    let bytes: [u8] = [1, 2, 3, 4]
+    let byte_spare = Vec.filled<u8>(4, 0)
+    let copied = copy_channel_u8(bytes, .Some(byte_spare))
+    assert copied.view_of() == bytes
+    let small: [u8] = [9, 8]
+    let cloned_bytes = copy_channel_u8(small, .Some(copied))
+    assert cloned_bytes.view_of() == small
+}
+
+test "prefetched depth order matches live sorting and rejects stale poses, views and plans" {
+    let guide_samples = 2 * knots
+    let plan = SpanPlan.with_token(initial_spans(la_test_out(), [0u16, 1]), 1)
+    let fibers = la_test_fibers()
+    let order = preview_order(fibers.clone(), guide_samples)
+    order.transition.advance(plan, 0.0, 0.0)
+    let worker_order = preview_order(fibers.clone(), guide_samples)
+    worker_order.transition.advance(plan, 0.0, 0.0)
+    let la = StrandLookahead.new(fibers, guide_samples)
+    let motion = Vec.filled<f32>(4 * guide_samples, 0.0)
+    for i in 0..motion.len() {
+        motion[i] = (0.01 * std.f64.cos(i.to_f64() * 1.7)).to_f32()
+    }
+    let axis = [0.0f64, 0.0, 1.0]
+    let worker_slots: Option<Vec<u32>> = .None
+    let old_ticket: Option<LookaheadTicket> = .None
+    let iteration: u64 = 0
+    while iteration < 3 {
+        let slots: Option<Vec<u32>> = if iteration == 0 {
+            .Some(Vec.filled<u32>(2 * knots, 1))
+        } else if iteration == 1 {
+            .None
+        } else {
+            .Some(Vec.new<u32>())
+        }
+        let contact: Option<Vec<u8>> = if slots is .Some(s) && s.len() == 0 {
+            .None
+        } else {
+            .Some(Vec.filled<u8>(8 * knots, 137))
+        }
+        let dispatch_opt = la.request(plan, axis, motion, contact, slots)
+        assert dispatch_opt.is_some()
+        let dispatch = match dispatch_opt {
+            .Some(value) => value,
+            .None => LookaheadDispatch {
+                ticket: LookaheadTicket { id: 0, x: 0.0, y: 0.0, z: 0.0 },
+                request: LookaheadRequest {
+                    ticket_id: 0,
+                    axis: LookaheadAxis { x: 0.0, y: 0.0, z: 0.0 },
+                    motion: Vec.new(),
+                    contact: .None,
+                    words: .None,
+                    plan: .None,
+                    slots: SlotUpdate.Unchanged,
+                    fibers: .None,
+                    guide_samples: .None
+                }
+            }
+        }
+        let second = la.request(plan, axis, motion, contact, slots)
+        assert second.is_none()
+        let ticket = dispatch.ticket
+        assert la.consume(.Some(ticket), mut order, axis).is_none()
+        if old_ticket is .Some(_previous) {
+            assert dispatch.request.words.is_some()
+            assert dispatch.request.plan.is_none()
+            assert dispatch.request.fibers.is_none()
+        }
+        let LookaheadDispatch { ticket: _ticket_check, request } = dispatch
+        let LookaheadRequest { axis: req_axis, motion: req_motion, contact: req_contact,
+            words: req_words, plan: req_plan, slots: slot_update, .. } = request
+        if req_plan.is_some() {
+            worker_order.transition.advance(plan, 0.0, 0.0)
+        }
+        match slot_update {
+            .Unchanged => (),
+            .Clear => worker_slots = .None,
+            .Set { values } => worker_slots = .Some(values)
+        }
+        let req_dir = [req_axis.x, req_axis.y, req_axis.z]
+        let wsize = worker_order.sort(req_dir, .Some(req_motion.clone()), req_contact.clone(), worker_slots.clone())?
+        let buffer = match req_words {
+            .Some(values) => values,
+            .None => Vec.new<u32>()
+        }
+        let needed = wsize * 2
+        let out_words = if buffer.len() >= needed { buffer } else { Vec.filled<u32>(needed, 0) }
+        for i in 0..needed {
+            out_words[i] = worker_order.words[i]
+        }
+        let result = LookaheadResult {
+            size: wsize,
+            words: out_words,
+            motion: req_motion,
+            contact: req_contact
+        }
+        la.complete(move result)
+        if old_ticket is .Some(previous) {
+            assert la.consume(.Some(previous), mut order, axis).is_none()
+        }
+        assert la.consume(.Some(ticket), mut order, [1.0, 0.0, 0.0]).is_none()
+        let live_size = order.sort(axis, .Some(motion), contact, slots)?
+        assert live_size == wsize
+        let expected = Vec.filled<u32>(2 * live_size, 0)
+        for i in 0..2 * live_size {
+            expected[i] = order.words[i]
+            order.words[i] = 0
+        }
+        let consumed = la.consume(.Some(ticket), mut order, axis)
+        let consumed_size = match consumed {
+            .Some(value) => value,
+            .None => 0
+        }
+        assert consumed_size == live_size
+        for i in 0..2 * live_size {
+            assert order.words[i] == expected[i]
+        }
+        old_ticket = .Some(ticket)
+        iteration += 1
+    }
+    assert motion.len() == 4 * guide_samples
+    let new_plan = SpanPlan.with_token(initial_spans(la_test_out(), [0u16, 1]), 2)
+    order.transition.advance(new_plan, 100.0, 125.0)
+    let stale: Option<LookaheadTicket> = match old_ticket {
+        .Some(t) => Option.Some(t),
+        .None => Option.None
+    }
+    assert la.consume(stale, mut order, axis).is_none()
+    let target_opt = order.transition.target_plan()
+    let target = match target_opt {
+        .Some(value) => value,
+        .None => SpanPlan { token: 0, words: Vec.new(), centers: Vec.new(), ranges: Vec.new() }
+    }
+    order.transition.advance(target, 230.0, 125.0)
+    assert la.consume(stale, mut order, axis).is_none()
+    la.dispose()
+    assert la.consume(stale, mut order, axis).is_none()
+    order.dispose()
+}
+
+test "failed lookahead refuses new requests and dispose clears pending work" {
+    let la = StrandLookahead.new(la_test_fibers(), 2 * knots)
+    let plan = SpanPlan.with_token(initial_spans(la_test_out(), [0u16, 1]), 1)
+    let axis = [0.0f64, 0.0, 1.0]
+    let motion = Vec.filled<f32>(8 * knots, 0.0)
+    let first = la.request(plan, axis, motion, .None, .None)
+    assert first.is_some()
+    assert la.stats.requests == 1
+    la.fail()
+    let refused = la.request(plan, axis, motion, .None, .None)
+    assert refused.is_none()
+    assert la.stats.requests == 1
+    la.dispose()
+    assert la.result.is_none()
+    assert !la.busy
+}

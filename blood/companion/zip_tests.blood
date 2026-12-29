@@ -1,0 +1,133 @@
+// Tests for zip.blood (companion/unpack.mjs, companion/runtimes.mjs archive input)
+namespace humanoit.companion
+
+priv struct ZipTestEntry {
+    name: str
+    data: Vec<u8>,
+}
+
+priv fn push_u16(mut out: Vec<u8>, v: u64) {
+    out.push((v & 255).to_u8())
+    out.push(((v >> 8) & 255).to_u8())
+}
+
+priv fn push_u32(mut out: Vec<u8>, v: u64) {
+    out.push((v & 255).to_u8())
+    out.push(((v >> 8) & 255).to_u8())
+    out.push(((v >> 16) & 255).to_u8())
+    out.push(((v >> 24) & 255).to_u8())
+}
+
+priv fn zpush_text(mut out: Vec<u8>, s: str) {
+    let j: u64 = 0
+    while j < s.len() { out.push(s.byte(j)); j += 1 }
+}
+
+priv fn stored_zip(entries: Vec<ZipTestEntry>) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    let offsets = Vec.new<u64>()
+    let sizes = Vec.new<u64>()
+    let names = Vec.new<str>()
+    for entry in entries {
+        offsets.push(out.len())
+        sizes.push(entry.data.len())
+        names.push(entry.name.clone())
+        push_u32(mut out, 0x04034b50)
+        push_u16(mut out, 20)
+        push_u16(mut out, 0)
+        push_u16(mut out, 0)
+        push_u16(mut out, 0)
+        push_u16(mut out, 0)
+        push_u32(mut out, 0)
+        push_u32(mut out, entry.data.len())
+        push_u32(mut out, entry.data.len())
+        push_u16(mut out, entry.name.len())
+        push_u16(mut out, 0)
+        zpush_text(mut out, entry.name)
+        for b in entry.data { out.push(b) }
+    }
+    let cd_start = out.len()
+    let i: u64 = 0
+    while i < offsets.len() {
+        let name = names[i]
+        let data_len = sizes[i]
+        push_u32(mut out, 0x02014b50)
+        push_u16(mut out, 20)
+        push_u16(mut out, 20)
+        push_u16(mut out, 0)
+        push_u16(mut out, 0)
+        push_u16(mut out, 0)
+        push_u16(mut out, 0)
+        push_u32(mut out, 0)
+        push_u32(mut out, data_len)
+        push_u32(mut out, data_len)
+        push_u16(mut out, name.len())
+        push_u16(mut out, 0)
+        push_u16(mut out, 0)
+        push_u16(mut out, 0)
+        push_u16(mut out, 0)
+        push_u32(mut out, 0)
+        push_u32(mut out, offsets[i])
+        zpush_text(mut out, name)
+        i += 1
+    }
+    let cd_size = out.len() - cd_start
+    push_u32(mut out, 0x06054b50)
+    push_u16(mut out, 0)
+    push_u16(mut out, 0)
+    push_u16(mut out, offsets.len())
+    push_u16(mut out, offsets.len())
+    push_u32(mut out, cd_size)
+    push_u32(mut out, cd_start)
+    push_u16(mut out, 0)
+    out
+}
+
+test "zip: deflated and stored entries read through central directory" {
+    let fixture = std.enc.base64_decode_vec(std.bytes.of_str("UEsDBBQAAAAIAAAAAACAiPnlCgAAABEAAAAFAAAAYS50eHTLSM3JyVfIQJAAUEsBAhQAFAAAAAgAAAAAAICI+eUKAAAAEQAAAAUAAAAAAAAAAAAAAAAAAAAAAGEudHh0UEsFBgAAAAABAAEAMwAAAC0AAAAAAA=="), std.enc.Base64.Standard) ?? Vec.new<u8>()
+    let listing = zip_list(fixture)?
+    assert listing.entries.len() == 1
+    assert listing.entries[0].name == "a.txt"
+    assert listing.entries[0].method == 8
+    assert listing.entries[0].uncompressed_size == 17
+    let meta = match zip_find(listing, "a.txt") {
+        .Some(m) => m,
+        .None => fail ZipError.BadName,
+    }
+    let data = zip_read(fixture, meta)?
+    assert std.text.from_utf8_slice(data)? == "hello hello hello"
+    let stored = stored_zip(vec_one_entry("b.txt", "stored content"))
+    let list2 = zip_list(stored)?
+    let meta2 = zip_find(list2, "b.txt") ?? fail ZipError.BadName
+    let data2 = zip_read(stored, meta2)?
+    assert std.text.from_utf8_slice(data2)? == "stored content"
+    assert zip_find(list2, "missing").is_none()
+}
+
+priv fn vec_one_entry(name: str, text: str) -> Vec<ZipTestEntry> {
+    let out = Vec.new<ZipTestEntry>()
+    out.push(ZipTestEntry { name: name.clone(), data: std.bytes.of_str(text) })
+    out
+}
+
+test "zip: malformed and encrypted entries fail explicitly" {
+    assert (try { zip_list([1u8, 2, 3])? }).is_err()
+    let fixture = std.enc.base64_decode_vec(std.bytes.of_str("UEsDBBQAAAAIAAAAAACAiPnlCgAAABEAAAAFAAAAYS50eHTLSM3JyVfIQJAAUEsBAhQAFAAAAAgAAAAAAICI+eUKAAAAEQAAAAUAAAAAAAAAAAAAAAAAAAAAAGEudHh0UEsFBgAAAAABAAEAMwAAAC0AAAAAAA=="), std.enc.Base64.Standard) ?? Vec.new<u8>()
+    let bad = fixture.clone()
+    bad[0] = 0
+    let listing_bad = zip_list(bad)?
+    let meta_bad = zip_find(listing_bad, "a.txt") ?? fail ZipError.BadName
+    let bad_read = try { zip_read(bad, meta_bad)? }
+    assert bad_read.is_err()
+    let stored = stored_zip(vec_one_entry("c.txt", "x"))
+    let listing = zip_list(stored)?
+    let meta = zip_find(listing, "c.txt") ?? fail ZipError.BadName
+    let enc = stored.clone()
+    // set encryption bit in local header flags (offset 6) and central header flags
+    enc[6] = 1
+    let listing2 = zip_list(enc)?
+    let meta2 = zip_find(listing2, "c.txt") ?? fail ZipError.BadName
+    let enc_read = try { zip_read(enc, meta2)? }
+    assert enc_read.is_err()
+    let _ = meta
+}

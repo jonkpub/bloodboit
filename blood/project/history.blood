@@ -1,0 +1,51 @@
+// The editor records a checkpoint after a committed change and clears the
+// forward history on a new branch. Project attachments do not change during
+// these edits. Only project.json needs to be retained in each checkpoint.
+namespace humanoit.project
+
+pub struct History {
+    priv prior: Vec<Vec<u8>> = []
+    priv future: Vec<Vec<u8>> = []
+    priv current: Vec<u8>
+    priv engine: str
+}
+
+pub fn History.open(bundle: Bundle) -> History fails { Error } {
+    History { current: bundle.document()?, engine: bundle.summary.engine.clone() }
+}
+
+pub fn History.document(h: History) -> [u8] { h.current.view_of() }
+pub fn History.undo_count(h: History) -> u64 { h.prior.len() }
+pub fn History.redo_count(h: History) -> u64 { h.future.len() }
+
+pub fn History.step(mut h: History, edit: Edit) fails { Error } {
+    let action: humanoit.workspace.HistoryAction = match edit {
+        .Undo => .Undo,
+        .Redo => .Redo,
+        _ => .Commit,
+    }
+    let .Some(step) = humanoit.workspace.timeline(action, h.prior.len(), h.future.len()) else { return }
+    if step.backward {
+        let before = h.prior.pop() catch { NotFound { .. } => fail Error.InvalidEdit }
+        let now = std.mem.replace(mut h.current, move before)
+        h.future.push(move now)
+        return
+    }
+    if action is .Redo {
+        let after = h.future.pop() catch { NotFound { .. } => fail Error.InvalidEdit }
+        let now = std.mem.replace(mut h.current, move after)
+        h.prior.push(move now)
+        return
+    }
+    let doc = std.json.Cursor.new(h.current)
+    let next = apply_edit(doc, h.engine, edit) catch {
+        std.json.Bad { .. } => fail Error.InvalidDocument,
+        _ => ?,
+    }
+    if next.len() > DOCUMENT_LIMIT { fail .TooLarge }
+    let bytes = std.bytes.of_str(next)
+    let previous = std.mem.replace(mut h.current, move bytes)
+    h.prior.push(move previous)
+    if step.evict { let _ = h.prior.try_remove(0) }
+    h.future.clear()
+}

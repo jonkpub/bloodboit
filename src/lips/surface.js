@@ -1,212 +1,171 @@
 // A normalized chart is a temporary input to material estimation. Only the
 // four scalar channels and two artist-editable colors enter the document.
-import {registerChart} from './registration.js'
-import {packLipMap,unpackLipMap,lipMapWidth as W,lipMapHeight as H} from './map.js'
+// Surface settings and pixel work run in humanoit.lips (Blood).
+import {engine,withHeap} from '../blood.js'
+import {lipMapWidth as W,lipMapHeight as H} from './map.js'
 
-const band=H/2,N=W*H
-const clamp=(v,l=0,h=1)=>Math.min(h,Math.max(l,v))
-const byte=v=>Math.round(clamp(v,0,255))
-const hex=rgb=>'#'+rgb.map(x=>byte(x).toString(16).padStart(2,'0')).join('')
-const ramp=v=>clamp(v)**2*(3-2*clamp(v))
 const fields=['upper','innerUpper','innerLower','lower']
-const median=xs=>xs.sort((a,b)=>a-b)[xs.length>>1]
-
-// Interpolate inside each lip independently. Bilinear sources use their own
-// contour heights so even a sloping edge cannot pull teeth into the chart.
-function curveAt(points,x){
-  for(let j=1;j<points.length;j++){
-    const [a,b]=points[j-1],[c,d]=points[j]
-    if(x<=c&&c>a)return b+(d-b)*clamp((x-a)/(c-a))
-  }
-  return points.at(-1)[1]
+const N=W*H
+const MAP_CAP=6+9+4*Math.ceil((N*4)/3)
+const encoder=new TextEncoder()
+const decoder=new TextDecoder('utf-8',{fatal:true})
+const EMPTY=new Uint8Array(0)
+const EMPTY_F64=new Float64Array(0)
+const surfaceMessages={
+  [-101]:'Check the order of the lip marks.',
+  [-102]:'Choose a larger mouth crop for surface detail.',
+  [-103]:'Check the inner and outer edges. Both lips need visible surface.',
+  [-104]:'Expected a 512 × 256 lip height chart.',
+  [-105]:'Expected two opaque grayscale lip bands with a mid-gray base.',
+  [-106]:'Generated relief lacks usable detail. Keep the local surface or try another generation.',
+  [-107]:'Choose a closer mouth crop.',
+  [-108]:'Expected a generated lip image.',
+  [-109]:'Expected a 2:1 lip texture.',
+  [-110]:'Expected RGBA image data.'
 }
-export function unwrapLips({data,width,height},trace){
-  const curves=fields.map(name=>trace[name])
-  for(const curve of curves){
-    if(!Array.isArray(curve)||curve.length<2||curve.some(([x,y],i)=>
-      !Number.isFinite(x+y)||i&&x<curve[i-1][0]))throw Error('Check the order of the lip marks.')
+const mapMessages={
+  [-201]:'Invalid lip map source',
+  [-202]:'Invalid lip map size',
+  [-203]:'Invalid lip map',
+  [-204]:'Invalid lip map encoding',
+  [-205]:'Invalid lip material value',
+  [-206]:'Invalid lower lip color'
+}
+const surfaceError=code=>Error(mapMessages[code]??surfaceMessages[code]??'Invalid lip surface.')
+
+function withTyped(array,run){
+  const bytes=array.length*array.BYTES_PER_ELEMENT
+  return withHeap(bytes,start=>{
+    if(bytes)new Uint8Array(engine.memory.buffer,start,bytes)
+      .set(new Uint8Array(array.buffer,array.byteOffset,bytes))
+    return run(start,array.length)
+  })
+}
+function withArrays(arrays,run){
+  const ptrs=new Array(arrays.length),lens=new Array(arrays.length)
+  const step=i=>{
+    if(i===arrays.length)return run(ptrs,lens)
+    return withTyped(arrays[i],(ptr,len)=>{ptrs[i]=ptr;lens[i]=len;return step(i+1)})
   }
-  const left=Math.max(0,...curves.map(line=>line[0][0]))
-  const right=Math.min(width-1,...curves.map(line=>line.at(-1)[0]))
-  if(right-left<24)throw Error('Choose a larger mouth crop for surface detail.')
-  const chart=new Uint8ClampedArray(N*4)
-  const colors=[]
-  for(let side=0;side<2;side++){
-    const rgb=[[],[],[]],base=side*N/2
-    for(let x=0;x<W;x++){
-      const u=left+(x+.5)/W*(right-left)
-      const a=Math.floor(u),f=u-a
-      const bounds=[a,a+1].map(col=>curves.map(line=>curveAt(line,col)))
-      // Erode the rim and the seam by at least one source pixel. Near
-      // collapsed corners fill with that lip's own median instead of skin.
-      const ranges=bounds.map(([top,hi,lo,bottom])=>{
-        const start=side?Math.max(lo,hi):top,end=side?bottom:Math.min(hi,lo)
-        const margin=Math.max(1,(end-start)*.045)
-        return [start+margin,end-margin]
-      })
-      if(ranges.some(([s,e])=>s<0||e>=height||e<=s))continue
-      for(let y=0;y<band;y++){
-        const i=4*(base+y*W+x)
-        let valid=true
-        for(let j=0;j<2;j++){
-          const [s,e]=ranges[j],v=s+(e-s)*(y+.5)/band,b=Math.floor(v)
-          const k=4*(b*width+a+j),q=k+4*width
-          if(data[k+3]<248||data[q+3]<248){valid=false;break}
-          for(let c=0;c<3;c++){
-            const value=data[k+c]+(v-b)*(data[q+c]-data[k+c])
-            chart[i+c]=j?chart[i+c]+f*(value-chart[i+c]):value
-          }
-        }
-        if(!valid)continue
-        chart[i+3]=255
-        if(x%3===0&&y%3===0&&y>16&&y<108&&x>72&&x<W-72)
-          for(let c=0;c<3;c++)rgb[c].push(chart[i+c])
+  return step(0)
+}
+function toBytes(values){
+  if(values instanceof Uint8Array||values instanceof Uint8ClampedArray)
+    return new Uint8Array(values.buffer,values.byteOffset,values.byteLength)
+  if(Array.isArray(values))return Uint8Array.from(values)
+  if(ArrayBuffer.isView(values))return new Uint8Array(values.buffer,values.byteOffset,values.byteLength)
+  throw Error('Expected RGBA image data.')
+}
+function toF64(values){
+  if(values instanceof Float64Array)return values
+  if(ArrayBuffer.isView(values)||Array.isArray(values))return Float64Array.from(values)
+  throw Error('Invalid lip surface.')
+}
+
+function encodeTrace(trace){
+  const curves=fields.map(key=>trace?.[key])
+  let total=0
+  for(const curve of curves)if(Array.isArray(curve))total+=curve.length
+  const data=new Float64Array(9+2*total)
+  let at=9
+  for(let c=0;c<4;c++){
+    const curve=curves[c],n=Array.isArray(curve)?curve.length:0
+    data[c]=n
+    for(let j=0;j<n;j++){
+      const p=curve[j]
+      if(Array.isArray(p)&&p.length===2&&typeof p[0]==='number'&&typeof p[1]==='number'){
+        data[at++]=p[0];data[at++]=p[1]
+      } else {
+        data[at++]=NaN;data[at++]=NaN
       }
     }
-    if(rgb[0].length<320)throw Error('Check the inner and outer edges. Both lips need visible surface.')
-    const color=rgb.map(median)
-    colors.push(color)
-    const fill=[...color,255]
-    for(let i=4*base;i<4*(base+N/2);i+=4){
-      // When a visible tooth or aperture falls just inside the estimated
-      // contact edge, replace it instead of transferring a bright/dark band.
-      const v=(Math.floor(i/(4*W))%band+.5)/band
-      const nearContact=(side?v:1-v)<.2
-      const neutral=chart[i]-chart[i+1]<.3*(color[0]-color[1])
-      if(!chart[i+3]||nearContact&&(chart[i]<.38*color[0]||neutral&&chart[i+1]>color[1]+20))
-        chart.set(fill,i)
-    }
   }
-  return {chart,colors}
+  return data
 }
 
-// Bounded box filters never cross the upper/lower contact. A small and a
-// wider kernel separate grooves from incident light and larger bulges.
-function blur(src,r){
-  const tmp=new Float32Array(N),dst=new Float32Array(N)
-  for(let y=0;y<H;y++){
-    let sum=0
-    for(let x=-r;x<W;x++){
-      if(x+r<W)sum+=src[y*W+x+r]
-      if(x>r)sum-=src[y*W+x-r-1]
-      if(x>=0)tmp[y*W+x]=sum/(1+Math.min(x,r)+Math.min(W-x-1,r))
-    }
+function decodeLook(meta,colorText,mapText){
+  return {
+    lipMap:mapText,
+    lipMapStrength:meta[0],
+    lipColor:colorText.slice(0,7),
+    lipLowerColor:colorText.slice(7,14),
+    lipLowerMix:meta[1],
+    lipTint:meta[2],
+    lipGradient:meta[3],
+    lipGloss:meta[4],
+    lipDefinition:meta[5],
+    lipScattering:meta[6],
+    lipFeather:meta[7],
+    lipCorners:meta[8],
+    lipFine:meta[9],
+    lipBounce:meta[10],
+    lipDepth:meta[11]
   }
-  for(let x=0;x<W;x++)for(const start of [x,x+N/2]){
-    let sum=0
-    for(let y=-r;y<band;y++){
-      if(y+r<band)sum+=tmp[start+(y+r)*W]
-      if(y>r)sum-=tmp[start+(y-r-1)*W]
-      if(y>=0)dst[start+y*W]=sum/(1+Math.min(y,r)+Math.min(band-y-1,r))
-    }
-  }
-  return dst
 }
-function mask(i){
-  const x=i%W,y=Math.floor(i/W)%band
-  return ramp(Math.min(x,W-1-x)/64)*ramp(Math.min(y,band-1-y)/15)
+
+export function unwrapLips({data,width,height},trace){
+  const length=data?.length
+  if(!Number.isInteger(width)||!Number.isInteger(height)||width<0||height<0||
+    width>100000||height>100000||length!==width*height*4)
+    throw Error('Expected RGBA image data.')
+  const imageBytes=toBytes(data)
+  const traceData=encodeTrace(trace)
+  return withArrays([imageBytes,traceData],(p,l)=>
+    withHeap(N*4,chartPtr=>withHeap(6*8,colorsPtr=>{
+      const status=engine.humanoit_lips_unwrap_lips(
+        p[0],l[0],width,height,p[1],l[1],chartPtr,N*4,colorsPtr,6)
+      if(status<0)throw surfaceError(status)
+      const chart=new Uint8ClampedArray(N*4)
+      chart.set(new Uint8Array(engine.memory.buffer,chartPtr,N*4))
+      const colors=new Float64Array(engine.memory.buffer,colorsPtr,6)
+      return {chart,colors:[[colors[0],colors[1],colors[2]],[colors[3],colors[4],colors[5]]]}
+    })))
 }
-// The corner-to-corner width is the reference unit, independent of
-// camera roll. Open or thick lips expose far more of the folded surface.
+
 export function surfaceExposure(trace){
-  const a=trace.upper[0],b=trace.upper.at(-1),w=b[0]-a[0],h=b[1]-a[1]
-  const thickness=[],gaps=[]
-  for(let i=1;i<trace.upper.length-1;i++){
-    const t=i/(trace.upper.length-1)
-    if(t<.25||t>.75)continue
-    const span=(u,v)=>((v[1]-u[1])*w-(v[0]-u[0])*h)/(w*w+h*h)
-    thickness.push(span(trace.innerLower[i],trace.lower[i]))
-    gaps.push(span(trace.innerUpper[i],trace.innerLower[i]))
-  }
-  if(!thickness.length)return 0
-  return Math.max(ramp((median(thickness)-.16)/.1),.74*ramp(median(gaps)/.09))
+  const traceData=encodeTrace(trace)
+  return withArrays([traceData],(p,l)=>withHeap(8,outPtr=>{
+    const status=engine.humanoit_lips_surface_exposure(p[0],l[0],outPtr,1)
+    if(status<0)throw surfaceError(status)
+    return new Float64Array(engine.memory.buffer,outPtr,1)[0]
+  }))
 }
 
 export function estimateSurface({chart,colors},exposure=0){
-  const L=new Float32Array(N),red=new Float32Array(N)
-  for(let i=0;i<N;i++){
-    const k=4*i,r=chart[k],g=chart[k+1],b=chart[k+2]
-    L[i]=Math.log(12+.23*r+.65*g+.12*b)
-    red[i]=Math.log((r+20)/(g+20))
+  if(!chart||chart.length!==N*4)throw Error('Expected a 512 × 256 lip height chart.')
+  if(!colors||colors.length<2||!colors[0]||!colors[1])throw Error('Invalid lip surface.')
+  const chartBytes=toBytes(chart)
+  const colorValues=new Float64Array(6)
+  for(let side=0;side<2;side++)for(let c=0;c<3;c++){
+    const value=colors[side][c]
+    colorValues[side*3+c]=typeof value==='number'?value:NaN
   }
-  const local=blur(L,4),ambient=blur(L,16),chroma=blur(red,12)
-  const matte=new Float32Array(N),shine=new Float32Array(N),bytes=new Uint8Array(4*N)
-  let gloss=0
-  for(let i=0;i<N;i++){
-    // Bright, locally desaturated excursions are wetness evidence. Remove
-    // them before estimating height and never paint them into pigment.
-    const d=L[i]-ambient[i],hue=red[i]-chroma[i]
-    const wet=shine[i]=ramp((d-.015)/.18)*ramp((.025-hue)/.09)
-    gloss+=wet*mask(i)
-    matte[i]=L[i]-wet*Math.max(0,d)
-    bytes[4*i+1]=byte(128+mask(i)*(1-wet)*87*Math.tanh(5*hue))
-  }
-  const fine=blur(matte,1),near=blur(matte,5),broad=blur(matte,13),oil=blur(shine,3)
-  let peak=0
-  for(let i=0;i<N;i++){
-    const w=mask(i),k=i*4
-    // A coherent trough should survive diffuse lighting. Compare across
-    // the local fold rather than letting the vertical rim gradient dominate.
-    const x=i%W
-    const across=x>=10&&x<W-10 ? .5*(fine[i-9]+fine[i+9]) : fine[i]
-    let relief=.64*(fine[i]-near[i])+.36*(fine[i]-broad[i])+
-      exposure*.22*(fine[i]-across)
-    // A glossy patch can show a strong intensity edge without a crease.
-    // Suppress the paired false ridge around these isolated highlights.
-    relief*=1-exposure*.89*clamp(2.5*oil[i])
-    if(exposure>0){
-      const hue=red[i]-chroma[i]
-      bytes[k+1]=byte(bytes[k+1]+w*(1-shine[i])*exposure*48*Math.tanh(6*hue))
-    }
-    bytes[k]=byte(128+w*102*Math.tanh(11*relief))
-    bytes[k+2]=byte(128+w*(55*Math.tanh(16*Math.abs(L[i]-local[i]))-100*oil[i]))
-    bytes[k+3]=byte(w*255*oil[i])
-    peak=Math.max(peak,w*oil[i])
-  }
-  // A noisy matte surface may have many small excursions. Raise global
-  // gloss only when the peaks also survive neighborhood averaging.
-  const polish=clamp(gloss/N*40)*(.2+.8*ramp((peak-.65)/.35))
-  return {
-    lipMap:packLipMap(bytes,'photo'),lipMapStrength:100,
-    lipColor:hex(colors[0]),lipLowerColor:hex(colors[1]),lipLowerMix:100,
-    lipTint:81,lipGradient:8,lipGloss:Math.round(22+58*polish),
-    lipDefinition:Math.round(55*exposure),lipScattering:Math.round(100*exposure),
-    lipFeather:Math.round(13-11*exposure),lipCorners:16,lipFine:83,lipBounce:87,lipDepth:4
-  }
+  return withArrays([chartBytes,colorValues],(p,l)=>
+    withHeap(16*8,metaPtr=>withHeap(14,colorPtr=>withHeap(MAP_CAP,mapPtr=>{
+      const status=engine.humanoit_lips_estimate_surface(
+        p[0],l[0],p[1],l[1],exposure,metaPtr,16,colorPtr,14,mapPtr,MAP_CAP)
+      if(status<0)throw surfaceError(status)
+      const meta=new Float64Array(engine.memory.buffer,metaPtr,16)
+      const colorText=decoder.decode(new Uint8Array(engine.memory.buffer,colorPtr,14))
+      const mapText=decoder.decode(new Uint8Array(engine.memory.buffer,mapPtr,status))
+      return decodeLook(meta,colorText,mapText)
+    }))))
 }
 
-// Generate only the missing relief. Preserve the observed pigment, finish
-// and low frequencies. Reject a photograph, cutout, flat plate or empty band.
 export function addGeneratedHeight(look,rgba){
-  if(rgba.length!==4*N)throw Error('Expected a 512 × 256 lip height chart.')
-  const values=new Float32Array(N)
-  for(let side=0;side<2;side++){
-    let tint=0,clipped=0,total=0
-    for(let i=side*N/2;i<(side+1)*N/2;i++){
-      const k=4*i,r=rgba[k],g=rgba[k+1],b=rgba[k+2]
-      const v=values[i]=(r+g+b)/3
-      total+=v
-      tint+=Math.max(r,g,b)-Math.min(r,g,b)
-      if(v>247||v<8||rgba[k+3]<240)clipped++
-    }
-    if(tint>4*N||clipped>.025*N||Math.abs(total*2/N-128)>52)
-      throw Error('Expected two opaque grayscale lip bands with a mid-gray base.')
-  }
-  const fine=blur(values,1),broad=blur(values,7)
-  const bytes=unpackLipMap(look.lipMap).bytes.slice()
-  for(let side=0;side<2;side++){
-    const start=side*N/2
-    let energy=0
-    for(let i=start;i<start+N/2;i++)energy+=Math.abs(fine[i]-broad[i])*mask(i)
-    const contrast=energy*2/N
-    if(contrast<.65||contrast>33)throw Error('Generated relief lacks usable detail. Keep the local surface or try another generation.')
-    for(let i=start;i<start+N/2;i++){
-      const k=i*4,signal=(fine[i]-broad[i])/Math.max(6,contrast*2)
-      const confidence=clamp(Math.abs(bytes[k]-128)/70)
-      bytes[k]=byte(bytes[k]+(1-.75*confidence)*mask(i)*64*Math.tanh(signal))
-    }
-  }
-  return {...look,lipMap:packLipMap(bytes,'generated')}
+  const length=rgba?.length
+  if(length!==N*4)throw Error('Expected a 512 × 256 lip height chart.')
+  const rgbaBytes=toBytes(rgba)
+  const value=look?.lipMap
+  const mapBytes=typeof value==='string'?encoder.encode(value):EMPTY
+  return withArrays([mapBytes,rgbaBytes],(p,l)=>
+    withHeap(MAP_CAP,mapPtr=>{
+      const status=engine.humanoit_lips_add_generated_height(
+        p[0],l[0],p[1],l[1],mapPtr,MAP_CAP)
+      if(status<0)throw surfaceError(status)
+      const mapText=decoder.decode(new Uint8Array(engine.memory.buffer,mapPtr,status))
+      return {...look,lipMap:mapText}
+    }))
 }
 
 function canvas(width,height){
@@ -227,18 +186,38 @@ export async function captureLips(image,trace,projection){
   const src=canvas(width,height)
   src.drawImage(image,-x,-y)
   const local=Object.fromEntries(fields.map(key=>[key,trace[key].map(([u,v])=>[u-x,v-y])]))
-  const result=unwrapLips(src.getImageData(0,0,width,height),local)
-  const exposure=surfaceExposure(trace)
-  if(exposure>0&&projection){
-    const {body,positions,view}=projection
-    result.chart=registerChart(result.chart,body,positions,view)
+  const pixels=src.getImageData(0,0,width,height).data
+  const imageBytes=toBytes(pixels)
+  const traceData=encodeTrace(local)
+  let hasProjection=false
+  let anchor=EMPTY_F64,engineBytes=EMPTY,positions=EMPTY_F64,view=EMPTY_F64
+  if(projection){
+    const {body,positions:projPositions,view:projView}=projection
+    const {anchor:projAnchor,engine:engineKind}=body
+    const {yaw=0,pitch=0,roll=0}=projView
+    anchor=toF64(projAnchor)
+    positions=toF64(projPositions)
+    engineBytes=encoder.encode(typeof engineKind==='string'?engineKind:'')
+    view=new Float64Array([yaw,pitch,roll])
+    hasProjection=true
   }
-  const g=canvas(W,H)
-  g.putImageData(new ImageData(result.chart,W,H),0,0)
-  const look=estimateSurface(result,exposure)
-  // Avoid turning a few enlarged pixels into high relief on small crops.
-  if(exposure>0)look.lipFine=Math.round(83-42*exposure*ramp((225-width)/95))
-  return {look,chart:g.canvas.toDataURL('image/png')}
+  return withArrays([imageBytes,traceData,anchor,engineBytes,positions,view],(p,l)=>
+    withHeap(N*4,chartPtr=>withHeap(16*8,metaPtr=>withHeap(14,colorPtr=>withHeap(MAP_CAP,mapPtr=>{
+      const status=engine.humanoit_lips_capture_lips_core(
+        p[0],l[0],width,height,p[1],l[1],hasProjection?1:0,
+        p[2],l[2],p[3],l[3],p[4],l[4],p[5],l[5],
+        chartPtr,N*4,metaPtr,16,colorPtr,14,mapPtr,MAP_CAP)
+      if(status<0)throw surfaceError(status)
+      const chart=new Uint8ClampedArray(N*4)
+      chart.set(new Uint8Array(engine.memory.buffer,chartPtr,N*4))
+      const meta=new Float64Array(engine.memory.buffer,metaPtr,16)
+      const colorText=decoder.decode(new Uint8Array(engine.memory.buffer,colorPtr,14))
+      const mapText=decoder.decode(new Uint8Array(engine.memory.buffer,mapPtr,status))
+      const look=decodeLook(meta,colorText,mapText)
+      const g=canvas(W,H)
+      g.putImageData(new ImageData(chart,W,H),0,0)
+      return {look,chart:g.canvas.toDataURL('image/png')}
+    })))))
 }
 export async function blendGenerated(look,imageURL){
   if(typeof imageURL!=='string'||imageURL.length>26e6||!/^data:image\/(png|jpeg|webp);base64,/.test(imageURL))

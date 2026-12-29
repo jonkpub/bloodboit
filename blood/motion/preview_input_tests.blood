@@ -1,0 +1,304 @@
+// Port of tests for src/motion/preview-input.js
+namespace humanoit.motion
+
+priv fn itest_fit_identity(h: DataValue) -> DataValue { h.clone() }
+priv fn itest_tables_empty() -> DataValue { DataValue.Object([]) }
+priv fn itest_tables_marker() -> DataValue { DataValue.Object([("marker", .Bool(true))]) }
+
+priv fn fnum(x: f64) -> DataValue { .Number(x) }
+priv fn obj(entries: Vec<(str, DataValue)>) -> DataValue { .Object(entries.clone()) }
+
+priv fn value_eq(a: DataValue, b: DataValue) -> bool {
+    match (a, b) {
+        (.Undefined, .Undefined) => true
+        (.Null, .Null) => true
+        (.Bool(x), .Bool(y)) => x == y
+        (.Number(x), .Number(y)) => x == y || (x.is_nan() && y.is_nan())
+        (.Text(x), .Text(y)) => x == y
+        (.List(xs), .List(ys)) => {
+            if xs.len() != ys.len() { return false }
+            for i in 0..xs.len() {
+                if !value_eq(xs[i].clone(), ys[i].clone()) { return false }
+            }
+            true
+        }
+        (.Object(xs), .Object(ys)) => {
+            if xs.len() != ys.len() { return false }
+            for x in xs {
+                let xv = x.clone()
+                let found = false
+                for y in ys {
+                    if y.0 == xv.0 {
+                        if !value_eq(xv.1, y.1) { return false }
+                        found = true
+                    }
+                }
+                if !found { return false }
+            }
+            true
+        }
+        _ => false
+    }
+}
+
+priv fn dtest_drape(key: str, rotations: Vec<f64>) -> DrapeValue {
+    DrapeValue { key: key.clone(), rotations: rotations.clone() }
+}
+
+test "input: outfit filters jewelry, keeps legacy cuff and applies matching pullover preview" {
+    let saved = dtest_drape("old", [])
+    let preview = dtest_drape("current", [0.0, 0.0, 0.0, 1.0])
+    let top = OutfitItem { id: "top", kind: "sweater", visible: true, drape: .Some(saved.clone()) }
+    let ring = OutfitItem { id: "ring", kind: "silverRing", visible: true }
+    let hidden = OutfitItem { id: "hidden", kind: "skirt", visible: false }
+    let state = OutfitContext {
+        look: LookSettings { stockings: 48.0, stock_top: 54.0 }
+        wardrobe: .Some(WardrobeInput { items: [top.clone(), ring, hidden] })
+    }
+    let fits = [FitRecord { id: "top", key: "current", pose: [0.0, 0.0, 0.0, 1.0],
+        preview: .Some(preview.clone()) }]
+    let out = preview_outfit(state, fits.to_vec())
+    assert out.items.len() == 1
+    assert out.items[0].id == "top"
+    assert out.items[0].drape.clone().unwrap_or(dtest_drape("", [])).key == "current"
+    assert out.items[0].authored_drape.clone().unwrap_or(dtest_drape("", [])).key == "old"
+    assert top.drape.clone().unwrap_or(dtest_drape("", [])).key == "old"
+    let cuff = out.cuff.unwrap_or(0.0)
+    assert (cuff - (0.497 + 0.00128 * 54.0 - 0.0125)).abs() < 1e-12
+    // A changed key or pose falls back to the saved drape.
+    let stale = [FitRecord { id: "top", key: "changed", pose: [0.0, 0.0, 0.0, 1.0],
+        preview: .Some(preview.clone()) }]
+    assert preview_outfit(state, stale.to_vec()).items[0].drape.clone().unwrap_or(dtest_drape("", [])).key == "old"
+    let stale_pose = [FitRecord { id: "top", key: "current", pose: [0.0, 0.0, 1.0, 0.0],
+        preview: .Some(preview) }]
+    assert preview_outfit(state, stale_pose.to_vec()).items[0].drape.clone().unwrap_or(dtest_drape("", [])).key == "old"
+
+    // Stocking in the wardrobe removes the equipped legacy cuff.
+    let with_stocking = OutfitContext {
+        look: LookSettings { stockings: 48.0, stock_top: 54.0 }
+        wardrobe: .Some(WardrobeInput { items: [OutfitItem { id: "s", kind: "stocking", visible: true }] })
+    }
+    assert preview_outfit(with_stocking, []).cuff is .None
+    assert surface_family(OutfitItem { id: "p", kind: "unknown", pattern: true }) == .Some("loose")
+    assert is_pullover("knitCrew") && !is_pullover("jacket")
+}
+
+priv fn itest_root() -> RootInput {
+    let regs = obj([
+        ("thigh", obj([("a", fnum(1.0))]))
+    ])
+    let topology = BodyTopology { offsets: [0, 2, 4], neighbors: [1, 2, 0, 3] }
+    RootInput {
+        joint_names: ["root"]
+        parents: [-1]
+        topology: topology
+        anchor: [0.0, 0.0, 0.0]
+        triangles: [0, 1, 2]
+        engine: .Some("epic")
+        regions: regs
+        edge_rotations: .Some([0, 2, 1, 3])
+        joint_base: [1.0, 2.0, 3.0]
+        joint_rotation: [0.0, 0.0, 0.0, 1.0]
+        head_preview_state: itest_fit_identity
+        head_motion_tables: itest_tables_empty
+    }
+}
+
+priv fn itest_ctx() -> PreviewContext {
+    PreviewContext {
+        s: SceneState {
+            look: LookSettings {}
+            digits: .Some(obj([
+                ("left", obj([("calfResponse", fnum(60.0)), ("calfStiffness", fnum(25.0)),
+                    ("padResponse", fnum(68.0)), ("heelSoftness", fnum(86.0))])),
+                ("right", obj([("toeSpring", fnum(100.0)), ("toeGather", fnum(12.0))]))
+            ]))
+            engine: .Some("epic")
+        }
+        model: ModelInput {
+            positions: [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0]
+            rest_positions: [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0]
+            rotations: [0.0, 0.0, 0.0, 1.0]
+            rest_rotations: [0.0, 0.0, 0.0, 1.0]
+            joints: [0.0, 0.0, 0.0]
+            rest_joints: [0.0, 0.0, 0.0]
+            head: HeadState {}
+            rest: RestState { calf_offsets: .Some(obj([("medial", fnum(-0.04))])),
+                calf_padding: .Some(obj([("0", fnum(0.3))])),
+                calf_core: .Some(.List([fnum(0.1), fnum(0.2), fnum(0.3)])) }
+        }
+        root: itest_root()
+        base: .Some("http://localhost/")
+    }
+}
+
+priv fn itest_ctx_footsie() -> PreviewContext {
+    let mut_c = itest_ctx()
+    let ctx = mut_c
+    let root = ctx.root.clone()
+    let up_root = RootInput {
+        joint_names: root.joint_names.clone()
+        parents: root.parents.clone()
+        topology: root.topology.clone()
+        anchor: root.anchor.clone()
+        triangles: root.triangles.clone()
+        engine: root.engine.clone()
+        regions: root.regions.clone()
+        edge_rotations: root.edge_rotations.clone()
+        offsets: .Some([0.1, 0.2, 0.3])
+        joint_ids: .Some([1.0, 2.0, 3.0])
+        weights: .Some([0.5, 0.5, 0.0])
+        joint_base: root.joint_base.clone()
+        joint_rotation: root.joint_rotation.clone()
+        head_preview_state: itest_fit_identity
+        head_motion_tables: itest_tables_marker
+    }
+    ctx.root = up_root
+    ctx.s.digits = .Some(obj([
+        ("left", obj([("indextoeDip", fnum(0.0)), ("padResponse", fnum(68.0)),
+            ("heelSoftness", fnum(86.0)), ("toePlateRed", fnum(140.0))])),
+        ("right", obj([("toeGather", fnum(12.0))]))
+    ]))
+    ctx.model.seated = true
+    ctx.model.rest = RestState {}
+    ctx
+}
+
+test "input: standard template filters digit inputs and keeps fitted rest data" {
+    let ctx = itest_ctx()
+    let input = preview_input(ctx, "standard", false)
+    let digits = input.state.digits.clone().unwrap_or(.Undefined)
+    assert match data_get(digits, "left") {
+        .Some(left) => data_get_number(left, "heelSoftness") == .Some(86.0) &&
+            data_get_number(left, "padResponse") == .Some(68.0)
+        .None => false
+    }
+    assert match data_get(digits, "right") {
+        .Some(right) => data_get_number(right, "toeGather") == Option<f64>.None
+        .None => false
+    }
+    assert input.model.rest.calf_offsets is .Some(_)
+    assert input.model.rest.calf_padding is .Some(_)
+    assert input.model.rest.calf_core is .Some(_)
+    assert input.body is .Some(_)
+    let body = input.body.clone().unwrap_or(BodyOutput {})
+    assert body.edge_rotations.clone().unwrap_or([]) == [0, 2, 1, 3]
+    assert body.joint_base.clone().unwrap_or([]) == [1.0, 2.0, 3.0]
+    assert body.joint_rotation.clone().unwrap_or([]) == [0.0, 0.0, 0.0, 1.0]
+    assert input.base == "http://localhost/"
+    assert input.project_engine == .Some("epic")
+}
+
+test "input: footsie ships DNA slices, filtered digits, dynamics and sole revisions" {
+    let ctx = itest_ctx_footsie()
+    let input = preview_input(ctx, "Footsie", false)
+    let body = input.body.clone().unwrap_or(BodyOutput {})
+    assert body.offsets.clone().unwrap_or([]) == [0.1, 0.2, 0.3]
+    assert body.joint_ids.clone().unwrap_or([]) == [1.0, 2.0, 3.0]
+    assert body.weights.clone().unwrap_or([]) == [0.5, 0.5, 0.0]
+    assert input.model.seated
+    let digits = input.state.digits.clone().unwrap_or(.Undefined)
+    assert match data_get(digits, "left") {
+        .Some(left) => data_get_number(left, "indextoeDip") == .Some(0.0) &&
+            data_get_number(left, "toePlateRed") == Option<f64>.None
+        .None => false
+    }
+    let face_only = preview_input(ctx, "Footsie", true)
+    assert face_only.body is .None
+
+    // Sole revisions key playback and face-only payloads equally.
+    let mut_ctx = itest_ctx_footsie()
+    let ctx_soles = mut_ctx
+    ctx_soles.root.soles = .Some(SolesInput {
+        left: obj([("revision", .Text("one"))])
+        right: obj([("revision", .Text("one"))])
+    })
+    let a = preview_input(ctx_soles, "Footsie", false)
+    let b = preview_input(ctx_soles, "Footsie", true)
+    assert value_eq(a.state.head, b.state.head)
+    ctx_soles.root.soles = .Some(SolesInput {
+        left: obj([("revision", .Text("two"))])
+        right: obj([("revision", .Text("one"))])
+    })
+    let c = preview_input(ctx_soles, "Footsie", false)
+    assert match (a.state.sole_revisions.clone(), c.state.sole_revisions.clone()) {
+        (.Some(x), .Some(y)) => !value_eq(x[0].0.clone(), y[0].0.clone())
+        _ => false
+    }
+}
+
+test "input: Take carries shared loading and setPreviewTake guards moving takes" {
+    let ctx = itest_ctx()
+    let mut_ctx = ctx
+    let c = mut_ctx
+    let vertices: Vec<f32> = [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0]
+    c.model.spring_pose = .Some(obj([("right", obj([("ringtoeIp", fnum(12.0))]))]))
+    c.model.seated = true
+    c.model.knee_fold = .Some([[0.1, 0.0, 0.0, 0.0]])
+    c.model.foot_pressure = .Some([0.0, 0.8, 0.0, 0.0])
+    c.model.plantar_rest = .Some(obj([("x", fnum(1.0))]))
+    let base_take = TakeInput { physics: true }
+    let input = preview_input(c, "Take", false)
+    set_preview_take(mut input, c.model, base_take)
+    let still = input.model.clone()
+    assert still.seated
+    assert still.foot_pressure.clone().unwrap_or([]) == [0.0, 0.8, 0.0, 0.0]
+    assert still.spring_pose is .Some(_)
+    assert still.plantar_rest is .Some(_)
+    assert still.knee_fold is .Some(_)
+    let digits = still.digits.clone().unwrap_or(.Undefined)
+    assert match data_get(digits, "left") {
+        .Some(left) => data_get_number(left, "calfResponse") == .Some(60.0)
+        .None => false
+    }
+    // A moving take clears the static pose data.
+    let input_motion = preview_input(c, "Take", false)
+    set_preview_take(mut input_motion, c.model,
+        TakeInput { physics: true, motion: .Some(vertices) })
+    assert !input_motion.model.seated
+    assert input_motion.model.foot_pressure is .None
+    assert input_motion.model.spring_pose is .None
+    assert input_motion.model.plantar_rest is .None
+    assert input_motion.model.knee_fold is .None
+    let input_voice = preview_input(c, "Take", false)
+    set_preview_take(mut input_voice, c.model, TakeInput { physics: true, voice: true })
+    assert input_voice.model.foot_pressure is .None
+    let input_nophysics = preview_input(c, "Take", false)
+    set_preview_take(mut input_nophysics, c.model, TakeInput { physics: false })
+    assert input_nophysics.model.knee_fold is .None
+    assert input_nophysics.model.foot_pressure is .Some(_)
+    c.model.pose_euler = .Some([0.0, 0.0, 0.3])
+    let input_no_relax = preview_input(c, "Take", false)
+    set_preview_take(mut input_no_relax, c.model, base_take)
+    assert input_no_relax.model.pose_euler is .None
+    c.s.digits = .Some(obj([
+        ("left", obj([("calfResponse", fnum(60.0)),
+            ("relax", obj([("enabled", .Bool(true))]))]))
+    ]))
+    let input_relax = preview_input(c, "Take", false)
+    set_preview_take(mut input_relax, c.model, base_take)
+    assert input_relax.model.pose_euler.clone().unwrap_or([]) == [0.0, 0.0, 0.3]
+}
+
+test "input: age transform and face fidelity reach the fit boundary" {
+    let mut_ctx = itest_ctx()
+    let ctx = mut_ctx
+    ctx.s.engine = .Some("epic")
+    ctx.s.detail = obj([("age", fnum(80.0))])
+    ctx.s.look.face_fidelity = true
+    ctx.s.head = obj([
+        ("values", obj([("upperLip", fnum(15.0))]))
+    ])
+    ctx.root.head_preview_state = itest_fit_identity
+    let input = preview_input(ctx, "Take", true)
+    let fit = input.fit.clone()
+    assert data_get_bool(fit, "faceFidelity") == .Some(true)
+    assert data_get_number(fit, "values").is_none()
+    let values = match data_get(fit, "values") { .Some(v) => v, .None => DataValue.Undefined }
+    assert match data_get_number(values, "upperLip") { .Some(v) => v < 15.0, .None => false }
+    assert match data_get_number(values, "earSize") { .Some(v) => v > 0.0, .None => false }
+    let anatomy = match data_get(fit, "anatomy") { .Some(v) => v, .None => DataValue.Undefined }
+    assert match data_get_number(anatomy, "ageFolds") { .Some(v) => v == 100.0, .None => false }
+    let left = match data_get(anatomy, "left") { .Some(v) => v, .None => DataValue.Undefined }
+    assert match data_get_number(left, "lidHood") { .Some(v) => v > 0.0, .None => false }
+}

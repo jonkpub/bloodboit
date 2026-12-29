@@ -4,74 +4,36 @@
 import {Matrix3,Matrix4,Vector3} from 'three'
 import {HEAD,LEFT,RIGHT,LIDS,LASH} from '../head/archive.js'
 import {poseRaw,mappedPoses} from './morphs.js'
+import {engine,input,inOut,output,invoke} from '../blood.js'
 
 const limit=24
 // Minimise w'Gw subject to sum(w)=1, w>=0 and support size <=4.
 // Eliminate the first weight, then use Schur complements of each leading
 // minor. Testing the lower-dimensional faces handles boundary minimisers.
 export function compactRows(rows,n,length,used,index,packed){
-  used.fill(0,0,length)
-  for(let a=0;a<n;a++)for(let k=0,o=a*length;k<length;k++)if(rows[o+k]!==0)used[k]=1
-  let m=0
-  for(let k=0;k<length;k++)if(used[k])index[m++]=k
-  for(let a=0;a<n;a++)for(let t=0,o=a*length,q=a*m;t<m;t++)packed[q+t]=rows[o+index[t]]
-  return m
+  if(!Number.isInteger(n)||n<0||!Number.isInteger(length)||length<0||
+    rows.length<n*length||used.length<length||index.length<length||packed.length<n*length)
+    throw RangeError('Invalid skin reduction dimensions.')
+  const r=rows instanceof Float64Array?rows:Float64Array.from(rows)
+  const u=used instanceof Uint8Array?used:Uint8Array.from(used)
+  const ix=index instanceof Int32Array?index:Int32Array.from(index)
+  const p=packed instanceof Float64Array?packed:Float64Array.from(packed)
+  const result=new Uint32Array(1)
+  invoke(engine.humanoit_rig_compact_rows,input(Float64Array,r),n,length,
+    inOut(Uint8Array,u),inOut(Int32Array,ix),inOut(Float64Array,p),output(Uint32Array,result))
+  if(u!==used)for(let i=0;i<used.length;i++)used[i]=u[i]
+  if(ix!==index)for(let i=0;i<index.length;i++)index[i]=ix[i]
+  if(p!==packed)for(let i=0;i<packed.length;i++)packed[i]=p[i]
+  return result[0]
 }
 
-let scratch
 export function bestFour(G,n,w=new Float64Array(limit)){
-  if(!scratch||scratch.size<n){
-    const size=Math.max(limit,n)
-    scratch={size,P:new Float64Array(size),F:new Float64Array(size),C:new Float64Array(size),
-      H:new Float64Array(size),S:new Float64Array(size),E:new Float64Array(size*size)}
-  }
-  const {P,F,C,H,S,E}=scratch
-  let best=Infinity,x=0,y=0,z=0,t=0,I=-1,J=-1,K=-1,L=-1
-  for(let i=0;i<n;i++){
-    const a=i*n,r=G[a+i]
-    if(r<best){best=r;x=1;y=z=t=0;I=i;J=K=L=-1}
-    for(let l=i+1;l<n;l++){
-      P[l]=r-G[a+l]
-      F[l]=G[l*n+l]-r+2*P[l]
-    }
-    for(let k=i+1;k<n;k++){
-      const c=k*n,v=P[k]
-      for(let l=k+1;l<n;l++)E[c+l]=G[c+l]-r+v+P[l]
-    }
-    for(let j=i+1;j<n;j++){
-      const b=j*n,u=P[j],A=F[j]
-      if(!(A>1e-15))continue
-      const f=u/A,e=r-u*f
-      if(f>0&&f<1&&e<best){best=e;x=1-f;y=f;z=t=0;I=i;J=j;K=L=-1}
-      for(let l=j+1;l<n;l++){
-        const q=G[b+l]-r+u+P[l],h=q/A
-        C[l]=q;H[l]=h;S[l]=F[l]-q*h
-      }
-      for(let k=j+1;k<n;k++){
-        const c=k*n,v=P[k],B=C[k],d=H[k],Q=F[k]-B*d
-        if(!(Q>1e-15))continue
-        const s=v-B*f,h=s/Q,g=f-d*h,beta=e-s*h
-        if(g>0&&h>0&&g+h<1&&beta<best){
-          best=beta;x=1-g-h;y=g;z=h;t=0;I=i;J=j;K=k;L=-1
-        }
-        for(let l=k+1;l<n;l++){
-          const Ekl=E[c+l],Hl=H[l],U=Ekl-Hl*B,V=U/Q,W=S[l]-U*V
-          if(!(W>1e-15))continue
-          const R=P[l]-C[l]*g-Ekl*h,T=R/W
-          if(T<=0||T>=1)continue
-          const Z=h-V*T,Y=g+(d*V-Hl)*T,X=1-T-Z-Y
-          if(X<=0||Y<=0||Z<=0)continue
-          const err=beta-R*T
-          if(err<best){best=err;x=X;y=Y;z=Z;t=T;I=i;J=j;K=k;L=l}
-        }
-      }
-    }
-  }
-  w.fill(0)
-  w[I]=x
-  if(J>=0)w[J]=y
-  if(K>=0)w[K]=z
-  if(L>=0)w[L]=t
+  if(!Number.isInteger(n)||n<0||G.length<n*n)
+    throw RangeError('Invalid skin reduction dimensions.')
+  const g=G instanceof Float64Array?G:Float64Array.from(G)
+  const target=w instanceof Float64Array?w:new Float64Array(w.length)
+  invoke(engine.humanoit_rig_best_four,input(Float64Array,g),n,output(Float64Array,target))
+  if(target!==w)for(let i=0;i<w.length;i++)w[i]=target[i]
   return w
 }
 function vertices(m,space){

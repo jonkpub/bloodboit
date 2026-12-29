@@ -1,0 +1,193 @@
+// Port of companion/runtimes.mjs Unix extraction: gzip + tar reader for the two shipped files.
+namespace humanoit.companion
+
+@derive(Copy, Eq, Show)
+pub enum TarError {
+    GzipFailed,
+    InvalidHeader,
+    InvalidName,
+    Truncated,
+    Overflow,
+}
+
+pub struct TarFile {
+    pub name: str
+    pub data: Vec<u8>
+}
+
+priv fn parse_octal(bytes: [u8], start: u64, len: u64) -> Option<u64> {
+    let i = start
+    while i < start + len && (bytes[i] == 32 || bytes[i] == 0) { i += 1 }
+    if i >= start + len { return .Some(0) }
+    if (bytes[i] & 128) != 0 { return .None }
+    let value: u64 = 0
+    let digits: u64 = 0
+    while i < start + len {
+        let c = bytes[i]
+        if c == 0 || c == 32 { break }
+        if c < 48 || c > 55 { return .None }
+        value = value * 8 + (c - 48).to_u64()
+        digits += 1
+        i += 1
+    }
+    if digits == 0 { .None } else { .Some(value) }
+}
+
+priv fn checksum_ok(header: [u8]) -> bool {
+    let stored = parse_octal(header, 148, 8) ?? 0
+    let sum: u64 = 0
+    let i: u64 = 0
+    while i < 512 {
+        if i >= 148 && i < 156 {
+            sum += 32
+        } else {
+            sum += header[i].to_u64()
+        }
+        i += 1
+    }
+    sum == stored
+}
+
+priv fn entry_name(header: [u8]) -> str fails { TarError } {
+    let name = try { std.text.from_utf8_slice(header[0..100])? } catch { std.Malformed { .. } => fail TarError.InvalidName }
+    let end = name.len()
+    let i: u64 = 0
+    while i < name.len() {
+        if name.byte(i) == 0 { end = i; break }
+        i += 1
+    }
+    let base = name[0..end].clone()
+    let magic = header[257]
+    let prefix = if magic == 117 && header[258] == 115 && header[259] == 116 && header[260] == 97 && header[261] == 114 {
+        let p = try { std.text.from_utf8_slice(header[345..500])? } catch { std.Malformed { .. } => fail TarError.InvalidName }
+        let pe = p.len()
+        let j: u64 = 0
+        while j < p.len() {
+            if p.byte(j) == 0 { pe = j; break }
+            j += 1
+        }
+        p[0..pe].clone()
+    } else {
+        ""
+    }
+    if prefix.is_empty() { return base }
+    let out = prefix
+    out.push("/")
+    out.push(base)
+    out
+}
+
+priv fn parse_pax_path(data: [u8]) -> Option<str> {
+    let pos: u64 = 0
+    let result: Option<str> = .None
+    while pos < data.len() {
+        let rec_start = pos
+        let len: u64 = 0
+        let ok_len = false
+        while pos < data.len() {
+            let c = data[pos]
+            if c >= 48 && c <= 57 {
+                len = len * 10 + (c - 48).to_u64()
+                ok_len = true
+                pos += 1
+            } else {
+                break
+            }
+        }
+        if !ok_len || pos >= data.len() || data[pos] != 32 { break }
+        if len < 1 || rec_start + len > data.len() { break }
+        let rec_end = rec_start + len
+        let body_start = pos + 1
+        let equals = rec_end
+        let k = body_start
+        while k < rec_end {
+            if data[k] == 61 { equals = k; break }
+            k += 1
+        }
+        if equals < rec_end {
+            let key = try { std.text.from_utf8_slice(data[body_start..equals])? } catch { std.Malformed { .. } => return .None }
+            if key == "path" {
+                let val_end = if data[rec_end - 1] == 10 { rec_end - 1 } else { rec_end }
+                let val = try { std.text.from_utf8_slice(data[equals + 1..val_end])? } catch { std.Malformed { .. } => return .None }
+                result = .Some(val)
+            }
+        }
+        pos = rec_end
+    }
+    result
+}
+
+priv fn find_file(files: [TarFile], name: str) -> Option<Vec<u8>> {
+    let i = files.len()
+    while i > 0 {
+        i -= 1
+        if files[i].name == name { return .Some(files[i].data.clone()) }
+    }
+    .None
+}
+
+/// Extract only the wanted regular files from a .tar.gz archive.
+pub fn extract_gzip_tar(archive: [u8], wanted: [str], max_out: u64) -> Vec<TarFile> fails { TarError } {
+    let bytes = try { std.compress.gzip.decompress(archive, max_out)? } catch { _ => fail TarError.GzipFailed }
+    let found = Vec.new<TarFile>()
+    let offset: u64 = 0
+    let pending_path: Option<str> = .None
+    while offset + 512 <= bytes.len() {
+        if bytes[offset] == 0 { break }
+        let header = bytes[offset..offset + 512]
+        if !checksum_ok(header) { fail TarError.InvalidHeader }
+        let size = match parse_octal(header, 124, 12) {
+            .Some(v) => v,
+            .None => fail TarError.Overflow,
+        }
+        let typeflag = header[156]
+        let data_start = offset + 512
+        if data_start + size > bytes.len() { fail TarError.Truncated }
+        let data = bytes[data_start..data_start + size]
+        let base_name = entry_name(header)?
+        let name = match pending_path.clone() {
+            .Some(p) => p,
+            .None => base_name,
+        }
+        if typeflag == 120 {
+            match parse_pax_path(data) {
+                .Some(p) => { pending_path = .Some(p) }
+                .None => { pending_path = .None }
+            }
+            let _ = name
+        } else if typeflag == 76 {
+            let end = data.len()
+            let j: u64 = 0
+            while j < data.len() {
+                if data[j] == 0 { end = j; break }
+                j += 1
+            }
+            let long = try { std.text.from_utf8_slice(data[0..end])? } catch { _ => fail TarError.InvalidName }
+            pending_path = .Some(long)
+            let _ = name
+        } else {
+            pending_path = .None
+            let regular = typeflag == 48 || typeflag == 0
+            if regular {
+                let j: u64 = 0
+                while j < wanted.len() {
+                    if wanted[j] == name {
+                        found.push(TarFile { name: name.clone(), data: data.to_vec() })
+                        break
+                    }
+                    j += 1
+                }
+            }
+        }
+        let blocks = (size + 511) / 512
+        offset = data_start + blocks * 512
+    }
+    found
+}
+
+pub fn tar_take(files: [TarFile], name: str) -> Option<Vec<u8>> {
+    match find_file(files, name) {
+        .Some(data) => .Some(data),
+        .None => .None,
+    }
+}

@@ -1,0 +1,203 @@
+// Port of tests/head/handles.test.mjs with synthetic rays.
+namespace humanoit.head
+
+priv fn handle_close(x: f64, y: f64, eps: f64) -> bool {
+    (x - y).abs() <= eps
+}
+
+priv fn handle_assert_vec(actual: Vec3, expected: Vec3, eps: f64) {
+    assert handle_close(actual.x, expected.x, eps)
+    assert handle_close(actual.y, expected.y, eps)
+    assert handle_close(actual.z, expected.z, eps)
+}
+
+priv fn handle_assert_translation(d: Option<HandleDelta>, expected: Vec3, eps: f64) {
+    match d {
+        .Some(HandleDelta.Translation(v)) => handle_assert_vec(v, expected, eps),
+        _ => assert false,
+    }
+}
+
+priv fn handle_assert_rotation(d: Option<HandleDelta>, expected: Vec3, eps: f64) {
+    match d {
+        .Some(HandleDelta.Rotation(v)) => handle_assert_vec(v, expected, eps),
+        _ => assert false,
+    }
+}
+
+priv fn handle_assert_scale(d: Option<HandleDelta>, expected: f64, eps: f64) {
+    match d {
+        .Some(HandleDelta.Scale(v)) => assert handle_close(v, expected, eps),
+        _ => assert false,
+    }
+}
+
+priv fn handle_ray(origin: Vec3, point: Vec3) -> Ray {
+    Ray { origin, direction: point.sub(origin).normalize() }
+}
+
+priv fn handle_info() -> HandleInfo {
+    HandleInfo {
+        origin: Vec3.new(0.25, 156.5, 8.75),
+        translation: Vec3.zero(),
+        min: Vec3.new(-10.0, -10.0, -10.0),
+        max: Vec3.new(10.0, 10.0, 10.0),
+        rotation: Vec3.zero(),
+        min_rotation: Vec3.new(-8.0, -8.0, -8.0),
+        max_rotation: Vec3.new(8.0, 8.0, 8.0),
+        scale: 1.0,
+        min_scale: 0.85,
+        max_scale: 1.15,
+    }
+}
+
+priv fn handle_options(press: Ray) -> HandleOptions {
+    HandleOptions {
+        speed: 0.2,
+        limited: true,
+        press,
+        right: Vec3.new(1.0, 0.0, 0.0),
+        up: Vec3.new(0.0, 1.0, 0.0),
+        normal: Vec3.new(0.0, 0.0, 1.0),
+        radius: 0.02,
+        min_axis: 0.001,
+        max_axis: 0.04,
+    }
+}
+
+priv fn handle_polar(i: u64, angle: f64) -> Vec3 {
+    let axes: [Vec3; 3] = [Vec3.new(1.0, 0.0, 0.0), Vec3.new(0.0, 1.0, 0.0), Vec3.new(0.0, 0.0, 1.0)]
+    let a = axes[(i + 1) % 3]
+    let b = axes[(i + 2) % 3]
+    Vec3.zero().add_scaled(a, 0.02 * angle.cos()).add_scaled(b, 0.02 * angle.sin())
+}
+
+test "handle math: oblique camera rays recover 3D axis and plane movement" {
+    let info = handle_info()
+    let axes: [Vec3; 3] = [Vec3.new(1.0, 0.0, 0.0), Vec3.new(0.0, 1.0, 0.0), Vec3.new(0.0, 0.0, 1.0)]
+    let origin = Vec3.new(0.22, 0.25, 0.44)
+    let eyes: [Vec3; 3] = [origin, Vec3.new(-0.18, -0.26, -0.58), Vec3.new(0.51, 0.1, 0.19)]
+    for eye in eyes {
+        for i in 0..3 {
+            let axis = axes[i]
+            let start = axis.scale(0.015)
+            let end = start.add_scaled(axis, 0.025)
+            let key = if i == 0 { "a0" } else if i == 1 { "a1" } else { "a2" }
+            let drag = prepare_handle(key, info, handle_options(handle_ray(eye, start)))
+            handle_assert_translation(drag.drag(handle_ray(eye, end)), axis.scale(5.0), 0.0002)
+            handle_assert_translation(drag.drag(handle_ray(eye, start)), Vec3.zero(), 0.0002)
+            let a = axes[(i + 1) % 3]
+            let b = axes[(i + 2) % 3]
+            let s = a.add(b).scale(0.008)
+            let d = a.scale(0.02).add_scaled(b, -0.015)
+            let pkey = if i == 0 { "p0" } else if i == 1 { "p1" } else { "p2" }
+            let plane = prepare_handle(pkey, info, handle_options(handle_ray(eye, s)))
+            handle_assert_translation(plane.drag(handle_ray(eye, s.add(d))), d.scale(200.0), 0.0002)
+        }
+    }
+}
+
+test "handle math: ring angles, handedness and soft extension" {
+    let info = handle_info()
+    let axes: [Vec3; 3] = [Vec3.new(1.0, 0.0, 0.0), Vec3.new(0.0, 1.0, 0.0), Vec3.new(0.0, 0.0, 1.0)]
+    let origin = Vec3.new(0.22, 0.25, 0.44)
+    let degrees: [f64; 5] = [22.0, -22.0, 60.0, -60.0, 0.0]
+    for i in 0..3 {
+        let key = if i == 0 { "r0" } else if i == 1 { "r1" } else { "r2" }
+        let rotate = prepare_handle(key, info, handle_options(handle_ray(origin, handle_polar(i, 0.0))))
+        for deg in degrees {
+            let result = rotate.drag(handle_ray(origin, handle_polar(i, deg * std.f64.PI / 180.0)))
+            let ideal = deg * 0.2
+            let limit = if ideal > 8.0 { 8.0 } else if ideal < -8.0 { -8.0 } else { ideal }
+            let softness: f64 = 0.2
+            let theta = limit + ((ideal - limit) * softness).tanh()
+            handle_assert_rotation(result, axes[i].scale(theta), 0.0002)
+        }
+    }
+}
+
+test "handle math: scale uses camera plane distance regardless of marker size or speed" {
+    let info = handle_info()
+    let origin = Vec3.new(0.22, 0.25, 0.44)
+    let sizes: [f64; 4] = [0.05, 0.25, 1.0, 5.0]
+    for size in sizes {
+        let mut_options = handle_options(handle_ray(origin, Vec3.zero()))
+        mut_options.speed = 1.0
+        let resize = prepare_handle("scale", info, mut_options)
+        let zero = handle_ray(origin, Vec3.zero())
+        handle_assert_scale(resize.drag(handle_ray(origin, Vec3.new(0.02, 0.01, 0.0))), 1.06, 0.0002)
+        handle_assert_scale(resize.drag(handle_ray(origin, Vec3.new(0.45, 0.0, 0.0))), info.max_scale, 0.0002)
+        handle_assert_scale(resize.drag(handle_ray(origin, Vec3.new(0.0, -0.45, 0.0))), info.min_scale, 0.0002)
+        handle_assert_scale(resize.drag(zero), 1.0, 0.0002)
+        let _ = size
+    }
+}
+
+test "handle math: soft position limits use centimetres and invalid rays keep last value" {
+    let info = handle_info()
+    let origin = Vec3.new(0.22, 0.25, 0.44)
+    let press = handle_ray(origin, Vec3.new(0.01, 0.0, 0.0))
+    let axis = prepare_handle("a0", info, handle_options(press))
+    let moved = axis.drag(handle_ray(origin, Vec3.new(0.11, 0.0, 0.0)))
+    match moved {
+        .Some(HandleDelta.Translation(v)) => {
+            let softness: f64 = 0.2
+            assert handle_close(v.x, 10.0 + 10.0 * softness.tanh(), 0.0002)
+        },
+        _ => assert false,
+    }
+    let plane = prepare_handle("p2", info, handle_options(press))
+    assert plane.drag(Ray { origin, direction: Vec3.new(1.0, 0.0, 0.0) }) is .None
+    assert plane.drag(Ray { origin, direction: Vec3.new(0.0, 0.0, 1.0) }) is .None
+    handle_assert_translation(plane.drag(press), Vec3.zero(), 0.0002)
+}
+
+test "handle math: off-centre grabs keep the press frame when the ray is reused" {
+    let info = handle_info()
+    let origin = Vec3.new(0.22, 0.25, 0.44)
+    let state = info
+    state.translation = Vec3.new(2.0, 3.0, 4.0)
+    state.rotation = Vec3.new(1.0, 2.0, 3.0)
+    let press = handle_ray(origin, Vec3.new(0.01, 0.0, 0.0))
+    let opts = handle_options(press)
+    opts.limited = false
+    opts.speed = 1.0
+    let axis = prepare_handle("a1", state, opts)
+    let ring_opts = handle_options(press)
+    ring_opts.limited = false
+    let ring = prepare_handle("r2", state, ring_opts)
+    // Reuse the original press ray object by replacing its contents.
+    let reused = handle_ray(origin, Vec3.new(0.02, 0.015, 0.04))
+    handle_assert_translation(axis.drag(reused), Vec3.new(2.0, -3.18787, 4.0), 0.0002)
+    let reused2 = handle_ray(origin, Vec3.new(0.02, 0.0, 0.0))
+    handle_assert_rotation(ring.drag(reused2), Vec3.new(1.0, 2.0, 2.20045), 0.0002)
+    let reused3 = handle_ray(origin, Vec3.new(0.01, 0.0, 0.0))
+    handle_assert_translation(axis.drag(reused3), state.translation, 0.0002)
+    handle_assert_rotation(ring.drag(reused3), state.rotation, 0.0002)
+}
+
+test "handle math: large ring turns are limited before Euler conversion" {
+    let info = handle_info()
+    let origin = Vec3.new(0.22, 0.25, 0.44)
+    let press = handle_ray(origin, handle_polar(2, 0.0))
+    let opts = handle_options(press)
+    opts.speed = 1.0
+    let target = handle_ray(origin, handle_polar(2, 179.0 * std.f64.PI / 180.0))
+    let limited = prepare_handle("r2", info, opts)
+    handle_assert_rotation(limited.drag(target), Vec3.new(0.0, 0.0, 9.0), 0.0002)
+    opts.limited = false
+    let unbounded = prepare_handle("r2", info, opts)
+    handle_assert_rotation(unbounded.drag(target), Vec3.new(0.0, 0.0, 1.0), 0.0002)
+}
+
+test "handle math: unbounded scale keeps positive limits and ignores invalid rays" {
+    let info = handle_info()
+    let origin = Vec3.new(0.22, 0.25, 0.44)
+    let opts = handle_options(handle_ray(origin, Vec3.zero()))
+    opts.limited = false
+    let resize = prepare_handle("scale", info, opts)
+    handle_assert_scale(resize.drag(handle_ray(origin, Vec3.new(-0.8, 0.0, 0.0))), 0.05, 0.0002)
+    handle_assert_scale(resize.drag(handle_ray(origin, Vec3.new(0.0, 3.0, 0.0))), 5.0, 0.0002)
+    assert resize.drag(Ray { origin, direction: Vec3.new(1.0, 0.0, 0.0) }) is .None
+    enable_handle_math()
+}

@@ -1,0 +1,198 @@
+// Port of src/rig/alignment.js
+namespace humanoit.rig
+
+pub struct AlignFace {
+    pub skin_offsets: Vec<u32>
+    pub head: Vec<f32>
+    pub skin_ids: Vec<u32>
+    pub skin_weights: Vec<f32>
+    pub mask: Vec<f32>
+    pub field_offsets: Option<Vec<u32>>
+    pub field_ids: Vec<u32>
+    pub field_gains: Vec<f32>
+    pub parents: Vec<u32>
+}
+
+pub struct AlignSpace {
+    pub root: Mat4
+    pub model: Mat4
+    pub frame: Mat4
+}
+
+pub struct AlignMesh {
+    pub positions: Vec<f32>
+}
+
+pub struct AlignBone {
+    pub position: Vec3
+    pub quaternion: Quat
+    pub scale: Vec3
+    pub matrix_world: Mat4
+}
+
+pub struct Alignment {
+    pub world: Vec<Mat4>
+    pub ref_pts: Vec<Vec3>
+    pub src_pts: Vec<Vec3>
+    pub dw: Vec<f64>
+    pub extra: Vec<f64>
+    pub correction: Vec<Vec3>
+    pub parent: Vec<i64>
+    pub support: Vec<i64>
+    pub map: Vec<i64>
+    pub unique: Vec<u64>
+    pub count: u64
+    pub project: Mat3
+    pub bone_inverses: Vec<Mat4>
+}
+
+pub fn fit_displacements(
+    bones: Vec<AlignBone>,
+    map: Vec<i64>,
+    unique: Vec<u64>,
+    count: u64,
+    space: AlignSpace,
+    face: AlignFace,
+    mesh: AlignMesh,
+    bone_inverses: Vec<Mat4>,
+) -> Alignment {
+    let nb = bones.len()
+    let world: Vec<Mat4> = []
+    let ref_pts = Vec.filled<Vec3>(nb, v3_zero())
+    let src_pts = Vec.filled<Vec3>(nb, v3_zero())
+    let dw = Vec.filled<f64>(nb, 0.0)
+    let extra = Vec.filled<f64>(nb, 0.0)
+    for b in bones { world.push(b.matrix_world.clone()) }
+    let parent: Vec<i64> = []
+    for i in 0..map.len() {
+        parent.push(map[face.parents[i].to_u64()])
+    }
+    let project = mat3_from_mat4(mat4_mul(space.root, mat4_invert(space.model)))
+    let i_end = if face.skin_offsets.len() > 0 { face.skin_offsets.len() - 1 } else { 0 }
+    for i in 0..i_end {
+        let skin = i < HEAD
+        if skin {
+            let at = 3 * i
+            let p = v3(face.head[at].to_f64(), face.head[at + 1].to_f64(), face.head[at + 2].to_f64())
+            let ps_val = mat4_apply(space.frame, p)
+            let pt_val = v3(mesh.positions[at].to_f64(), mesh.positions[at + 1].to_f64(), mesh.positions[at + 2].to_f64())
+            let start = face.skin_offsets[i].to_u64()
+            let end = face.skin_offsets[i + 1].to_u64()
+            for j in start..end {
+                let id = map[face.skin_ids[j].to_u64()]
+                if id < count.to_i64() { continue }
+                let w = face.skin_weights[j].to_f64()
+                let mix = w * face.mask[i].to_f64()
+                let k = id.to_u64()
+                src_pts[k] = v3_madd(src_pts[k], ps_val, mix)
+                ref_pts[k] = v3_madd(ref_pts[k], pt_val, mix)
+                dw[k] += mix
+            }
+        } else {
+            let start = face.skin_offsets[i].to_u64()
+            let end = face.skin_offsets[i + 1].to_u64()
+            for j in start..end {
+                let id = map[face.skin_ids[j].to_u64()]
+                if id < count.to_i64() { continue }
+                let w = face.skin_weights[j].to_f64()
+                extra[id.to_u64()] += w
+            }
+        }
+    }
+    let support = parent.clone()
+    if face.field_offsets is .Some(offsets) {
+        for i in unique {
+            support[i] = -1
+            let start = offsets[i].to_u64()
+            let end = offsets[i + 1].to_u64()
+            for j in start..end {
+                let id = map[face.field_ids[j].to_u64()]
+                let gain = face.field_gains[j].to_f64()
+                if gain > 0.5 && id < map[i] && (dw[id.to_u64()] != 0.0 || extra[id.to_u64()] != 0.0) {
+                    support[i] = id
+                    break
+                }
+            }
+        }
+    }
+    let fidx = count
+    while fidx < nb {
+        if dw[fidx] > 0.0 {
+            let d = dw[fidx]
+            src_pts[fidx] = v3_scale(src_pts[fidx], 1.0 / d)
+            ref_pts[fidx] = v3_scale(ref_pts[fidx], 1.0 / d)
+        }
+        fidx += 1
+    }
+    Alignment {
+        world,
+        ref_pts,
+        src_pts,
+        dw,
+        extra,
+        correction: Vec.filled<Vec3>(nb, v3_zero()),
+        parent,
+        support,
+        map: map.clone(),
+        unique: unique.clone(),
+        count,
+        project,
+        bone_inverses: bone_inverses.clone(),
+    }
+}
+
+pub fn update_corrections(mut a: Alignment, bones: [AlignBone]) {
+    for i in a.unique {
+        let k = a.map[i]
+        let p = a.parent[i]
+        let bone = bones[k.to_u64()]
+        let local = mat4_compose(bone.position, bone.quaternion, bone.scale)
+        let new_world = mat4_mul(a.world[p.to_u64()], local)
+        a.world[k.to_u64()] = new_world
+        let dk = a.dw[k.to_u64()]
+        let delta = if dk > 0.0 {
+            let relative = mat4_mul(a.world[k.to_u64()], a.bone_inverses[k.to_u64()])
+            let s = a.src_pts[k.to_u64()]
+            let r = a.ref_pts[k.to_u64()]
+            let v = mat3_apply(a.project, v3_sub(mat4_apply(relative, s), s))
+            let d = v3_sub(mat4_apply(relative, r), r)
+            v3_scale(v3_sub(v, d), dk / (dk + a.extra[k.to_u64()]))
+        } else if a.extra[k.to_u64()] != 0.0 || a.support[i] < 0 {
+            v3_zero()
+        } else {
+            a.correction[a.support[i].to_u64()]
+        }
+        a.correction[k.to_u64()] = delta
+    }
+}
+
+pub fn apply_corrections(mut a: Alignment, mut bones: Vec<AlignBone>) {
+    for i in a.unique {
+        let k = a.map[i]
+        let p = a.parent[i]
+        let delta = a.correction[k.to_u64()]
+        let d = v3_sub(delta, a.correction[p.to_u64()])
+        if v3_length_sq(d) > 1e-24 {
+            let tmp = mat3_invert(mat3_from_mat4(a.world[p.to_u64()]))
+            let scaled = mat3_apply(tmp, d)
+            bones[k.to_u64()].position = v3_add(bones[k.to_u64()].position, scaled)
+        }
+    }
+}
+
+pub fn Alignment.correct(mut a: Alignment, mut bones: Vec<AlignBone>, raw: [f32]) {
+    let _ = raw
+    update_corrections(mut a, bones)
+    apply_corrections(mut a, mut bones)
+}
+
+pub fn Alignment.correct_with_transfer(
+    mut a: Alignment,
+    mut bones: Vec<AlignBone>,
+    raw: [f32],
+    transfer: ([f32], [Mat4], [Vec3]) -> (),
+) {
+    update_corrections(mut a, bones)
+    transfer(raw, a.world, a.correction)
+    apply_corrections(mut a, mut bones)
+}

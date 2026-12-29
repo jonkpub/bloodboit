@@ -1,0 +1,212 @@
+// Tests for port of src/state/scan-face.js
+namespace humanoit.state
+
+priv fn sf_pattern(n: u64) -> Vec<f32> {
+    let out = Vec.filled<f32>(n, 0.0)
+    let i: u64 = 0
+    while i < n {
+        out[i] = ((i % 41).to_f32() - 20.0) * 0.125
+        i += 1
+    }
+    out
+}
+
+priv fn sf_snapshot() -> ScanFaceSnapshot {
+    ScanFaceSnapshot {
+        joints: sf_pattern(3 * SCAN_FACE_JOINTS),
+        head: sf_pattern(3 * SCAN_FACE_HEAD),
+        teeth: sf_pattern(3 * SCAN_FACE_TEETH),
+        eye_left: sf_pattern(3 * SCAN_FACE_EYE_LEFT),
+        eye_right: sf_pattern(3 * SCAN_FACE_EYE_RIGHT),
+    }
+}
+
+priv fn sf_fitted() -> ScanFaceOptions {
+    ScanFaceOptions { generated: false, eyes: false }
+}
+
+priv fn sf_generated() -> ScanFaceOptions {
+    ScanFaceOptions { generated: true, eyes: false }
+}
+
+priv fn sf_eyed() -> ScanFaceOptions {
+    ScanFaceOptions { generated: true, eyes: true }
+}
+
+priv fn sf_no_caps() -> ScanFaceCapabilities {
+    ScanFaceCapabilities { dental: false, eye: false }
+}
+
+priv fn sf_all_caps() -> ScanFaceCapabilities {
+    ScanFaceCapabilities { dental: true, eye: true }
+}
+
+priv fn sf_import_rejected(bytes: [u8], caps: ScanFaceCapabilities, metadata: ScanFaceMetadata) -> Option<ScanFaceError> {
+    let result = import_scan_face(bytes, caps, metadata) catch {
+        ScanFaceError.DigestMismatch => return .Some(ScanFaceError.DigestMismatch),
+        ScanFaceError.InvalidAttachment => return .Some(ScanFaceError.InvalidAttachment),
+        ScanFaceError.InvalidCoordinates => return .Some(ScanFaceError.InvalidCoordinates),
+        ScanFaceError.InvalidFitted { part } => return .Some(ScanFaceError.InvalidFitted { part }),
+        ScanFaceError.MissingDentalTemplate => return .Some(ScanFaceError.MissingDentalTemplate),
+    }
+    let _ = result
+    .None
+}
+
+priv fn sf_write_rejected(snapshot: ScanFaceSnapshot, options: ScanFaceOptions) -> Option<ScanFaceError> {
+    let result = write_scan_face(snapshot, options) catch {
+        ScanFaceError.DigestMismatch => return .Some(ScanFaceError.DigestMismatch),
+        ScanFaceError.InvalidAttachment => return .Some(ScanFaceError.InvalidAttachment),
+        ScanFaceError.InvalidCoordinates => return .Some(ScanFaceError.InvalidCoordinates),
+        ScanFaceError.InvalidFitted { part } => return .Some(ScanFaceError.InvalidFitted { part }),
+        ScanFaceError.MissingDentalTemplate => return .Some(ScanFaceError.MissingDentalTemplate),
+    }
+    let _ = result
+    .None
+}
+
+test "scan-face: fitted, generated and eyed archives match JS reference bytes" {
+    let v1 = write_scan_face(sf_snapshot(), sf_fitted())?
+    assert v1.len() == 368468
+    assert v1[0] == 72 && v1[1] == 70 && v1[2] == 73 && v1[3] == 84
+    assert v1[4] == 1 && v1[5] == 0 && v1[6] == 0 && v1[7] == 0
+    assert fingerprint(v1) == "236bd380af4d4320c9bbf5f0bfa88859e1f68dc5aab619f71ad16d5f5d573e80"
+    let v2 = write_scan_face(sf_snapshot(), sf_generated())?
+    assert v2.len() == 368468 && v2[4] == 2
+    assert fingerprint(v2) == "9501619654b3eaca5ee9c48baf0db0c95d4ac02bed80866edbd444ae2e23fdad"
+    let v3 = write_scan_face(sf_snapshot(), sf_eyed())?
+    assert v3.len() == 368468 && v3[4] == 3
+    assert fingerprint(v3) == "6ca3f7eaee2d5d9251a24c8538625cb362ff810e4bb75911fbcaf73d018749ef"
+}
+
+test "scan-face: write validates options and every fitted part" {
+    let missing = sf_write_rejected(sf_snapshot(), ScanFaceOptions { generated: false, eyes: true })
+    assert missing is .Some(e) && e == ScanFaceError.MissingDentalTemplate
+    let bad_teeth = sf_snapshot()
+    bad_teeth.teeth = []
+    let r = sf_write_rejected(bad_teeth, sf_fitted())
+    assert r is .Some(e) && e == ScanFaceError.InvalidFitted { part: "teeth" }
+    let short_head = sf_snapshot()
+    short_head.head = sf_pattern(3 * SCAN_FACE_HEAD - 1)
+    let r2 = sf_write_rejected(short_head, sf_fitted())
+    assert r2 is .Some(e) && e == ScanFaceError.InvalidFitted { part: "head" }
+    let far_head = sf_snapshot()
+    far_head.head[5] = 10000.0
+    let r3 = sf_write_rejected(far_head, sf_fitted())
+    assert r3 is .Some(e) && e == ScanFaceError.InvalidFitted { part: "head" }
+    let far_left = sf_snapshot()
+    far_left.eye_left[0] = -10000.0
+    let r4 = sf_write_rejected(far_left, sf_eyed())
+    assert r4 is .Some(e) && e == ScanFaceError.InvalidFitted { part: "eyeLeft" }
+    let nan_right = sf_snapshot()
+    nan_right.eye_right[0] = std.f32.from_bits(0x7fc00000)
+    let r5 = sf_write_rejected(nan_right, sf_eyed())
+    assert r5 is .Some(e) && e == ScanFaceError.InvalidFitted { part: "eyeRight" }
+    let good_edge = sf_snapshot()
+    good_edge.head[0] = 9999.0
+    good_edge.joints[0] = -9999.0
+    let edge = write_scan_face(good_edge, sf_fitted())?
+    let imported = import_scan_face(edge, sf_all_caps(), ScanFaceMetadata {})?
+    assert imported.snapshot.head[0] == 9999.0 && imported.snapshot.joints[0] == -9999.0
+    assert ScanFaceError.message(ScanFaceError.MissingDentalTemplate) == "Missing dental template"
+    assert ScanFaceError.message(ScanFaceError.InvalidFitted { part: "teeth" }) == "Invalid fitted teeth"
+    assert ScanFaceError.message(ScanFaceError.InvalidAttachment) == "Invalid fitted face attachment"
+    assert ScanFaceError.message(ScanFaceError.InvalidCoordinates) == "Invalid fitted coordinates"
+    assert ScanFaceError.message(ScanFaceError.DigestMismatch) == "Face file digest mismatch."
+}
+
+test "scan-face: import round-trips parts, digest, id and name" {
+    let bytes = write_scan_face(sf_snapshot(), sf_fitted())?
+    let imported = import_scan_face(bytes, sf_no_caps(), ScanFaceMetadata {})?
+    assert imported.id == "dna:236bd380af4d4320c9bbf5f0bfa88859e1f68dc5aab619f71ad16d5f5d573e80"
+    assert imported.digest == "236bd380af4d4320c9bbf5f0bfa88859e1f68dc5aab619f71ad16d5f5d573e80"
+    assert imported.version == 1
+    assert imported.name is .None
+    assert imported.snapshot.joints.len() == 3 * SCAN_FACE_JOINTS
+    assert imported.snapshot.head.len() == 3 * SCAN_FACE_HEAD
+    assert imported.snapshot.teeth.len() == 3 * SCAN_FACE_TEETH
+    assert imported.snapshot.eye_left.len() == 3 * SCAN_FACE_EYE_LEFT
+    assert imported.snapshot.eye_right.len() == 3 * SCAN_FACE_EYE_RIGHT
+    assert imported.snapshot.joints[0] == -2.5
+    assert imported.snapshot.head[0] == -2.5
+    assert imported.snapshot.teeth[0] == -2.5
+    assert imported.snapshot.eye_right[0] == -2.5
+    let reencoded = write_scan_face(imported.snapshot, sf_fitted())?
+    assert std.bytes.eq(bytes, reencoded)
+    let metadata = ScanFaceMetadata { id: .Some(imported.digest.clone()), name: .Some("My Face") }
+    let named = import_scan_face(bytes, sf_no_caps(), metadata)?
+    assert named.name is .Some(value) && value == "My Face"
+    let empty_id = import_scan_face(bytes, sf_no_caps(), ScanFaceMetadata { id: .Some(""), name: .None })?
+    assert empty_id.name is .None
+}
+
+test "scan-face: import enforces version capabilities and metadata digest" {
+    let v1 = write_scan_face(sf_snapshot(), sf_fitted())?
+    let v2 = write_scan_face(sf_snapshot(), sf_generated())?
+    let v3 = write_scan_face(sf_snapshot(), sf_eyed())?
+    let dental_only = ScanFaceCapabilities { dental: true, eye: false }
+    let eye_only = ScanFaceCapabilities { dental: false, eye: true }
+    let no_caps = sf_no_caps()
+    let all = sf_all_caps()
+    let meta = ScanFaceMetadata {}
+    let ok2 = import_scan_face(v2, dental_only, meta)?
+    assert ok2.version == 2
+    let ok2_all = import_scan_face(v2, all, ScanFaceMetadata {})?
+    assert ok2_all.version == 2
+    let r2_missing = sf_import_rejected(v2, no_caps, ScanFaceMetadata {})
+    assert r2_missing is .Some(e) && e == ScanFaceError.InvalidAttachment
+    let r2_no_dental = sf_import_rejected(v2, eye_only, ScanFaceMetadata {})
+    assert r2_no_dental is .Some(e) && e == ScanFaceError.InvalidAttachment
+    let r3_no_eye = sf_import_rejected(v3, dental_only, ScanFaceMetadata {})
+    assert r3_no_eye is .Some(e) && e == ScanFaceError.InvalidAttachment
+    let r3_no_dental = sf_import_rejected(v3, eye_only, ScanFaceMetadata {})
+    assert r3_no_dental is .Some(e) && e == ScanFaceError.InvalidAttachment
+    let r3_none = sf_import_rejected(v3, no_caps, ScanFaceMetadata {})
+    assert r3_none is .Some(e) && e == ScanFaceError.InvalidAttachment
+    let ok3 = import_scan_face(v3, all, meta)?
+    assert ok3.version == 3
+    assert ok3.digest == "6ca3f7eaee2d5d9251a24c8538625cb362ff810e4bb75911fbcaf73d018749ef"
+    let wrong = ScanFaceMetadata { id: .Some("wrong"), name: .None }
+    let r_wrong = sf_import_rejected(v1, no_caps, wrong)
+    assert r_wrong is .Some(e) && e == ScanFaceError.DigestMismatch
+}
+
+test "scan-face: import rejects damaged headers, lengths and coordinates" {
+    let bytes = write_scan_face(sf_snapshot(), sf_fitted())?
+    let all = sf_all_caps()
+    let meta = ScanFaceMetadata {}
+    assert sf_import_rejected(bytes[1..], all, ScanFaceMetadata {}) is .Some(e) && e == ScanFaceError.InvalidAttachment
+    let bad_header = bytes.clone()
+    bad_header[0] = 0
+    assert sf_import_rejected(bad_header, all, ScanFaceMetadata {}) is .Some(e) && e == ScanFaceError.InvalidAttachment
+    let bad_tail = bytes.clone()
+    bad_tail[5] = 1
+    assert sf_import_rejected(bad_tail, all, ScanFaceMetadata {}) is .Some(e) && e == ScanFaceError.InvalidAttachment
+    let bad_version = bytes.clone()
+    bad_version[4] = 4
+    assert sf_import_rejected(bad_version, all, ScanFaceMetadata {}) is .Some(e) && e == ScanFaceError.InvalidAttachment
+    let zero_version = bytes.clone()
+    zero_version[4] = 0
+    assert sf_import_rejected(zero_version, all, ScanFaceMetadata {}) is .Some(e) && e == ScanFaceError.InvalidAttachment
+    let bad_coords = bytes.clone()
+    let n = bad_coords.len()
+    bad_coords[n - 4] = 255
+    bad_coords[n - 3] = 255
+    bad_coords[n - 2] = 255
+    bad_coords[n - 1] = 255
+    assert sf_import_rejected(bad_coords, all, ScanFaceMetadata {}) is .Some(e) && e == ScanFaceError.InvalidCoordinates
+    let wrong_meta = ScanFaceMetadata { id: .Some("wrong"), name: .None }
+    assert sf_import_rejected(bad_coords, all, wrong_meta) is .Some(e) && e == ScanFaceError.InvalidCoordinates
+    let ok = import_scan_face(bytes, all, meta)?
+    assert ok.version == 1
+}
+
+test "scan-face: HFIT migration flags follow legacy versions and available rig hooks" {
+    assert needs_dental_migration(1, true)
+    assert !needs_dental_migration(1, false)
+    assert !needs_dental_migration(2, true)
+    assert needs_eye_migration(1, true)
+    assert needs_eye_migration(2, true)
+    assert !needs_eye_migration(3, true)
+    assert !needs_eye_migration(2, false)
+}

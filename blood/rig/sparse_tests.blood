@@ -1,0 +1,234 @@
+// Port of tests/rig/image-order.test.mjs and sparse tests from tests/rig/calibration.test.mjs
+namespace humanoit.rig
+
+priv fn field(key: str, value: Json) -> JsonField { JsonField { key: key.clone(), value: value.clone() } }
+
+priv fn first_byte(views: [Json], bin: [u8], id: u64) -> u8 {
+    let off = view_offset(views[id])
+    bin[off]
+}
+
+priv fn jnum(n: u64) -> Json {
+    let s = ""
+    s.push_u64(n)
+    .Number(s)
+}
+
+priv fn jints(values: [u64]) -> Json {
+    let arr: Vec<Json> = []
+    for i in 0..values.len() { arr.push(jnum(values[i])) }
+    .Array(move arr)
+}
+
+priv fn example_glb(reverse: bool) -> Vec<u8> {
+    let a: Vec<u8> = [9, 8, 7, 6]
+    let b: Vec<u8> = [5, 4, 3, 2, 1, 0, 0, 0]
+    let extra: Vec<u8> = [11, 12, 13, 14]
+    let data: Vec<Vec<u8>> = if reverse { [b.clone(), extra.clone(), a.clone()] } else { [a.clone(), extra.clone(), b.clone()] }
+    let views: Vec<Json> = []
+    let mut_off = 0
+    for d in data {
+        views.push(Json.Object([
+            field("buffer", jnum(0)),
+            field("byteLength", jnum(d.len())),
+            field("byteOffset", jnum(mut_off)),
+        ]))
+        mut_off += d.len()
+    }
+    let imgs: Vec<Json> = []
+    let image_indices: [u64; 3] = if reverse { [2, 0, 2] } else { [0, 2, 0] }
+    for i in 0..3 {
+        imgs.push(Json.Object([
+            field("bufferView", jnum(image_indices[i])),
+            field("mimeType", Json.Str("image/png")),
+        ]))
+    }
+    let json = Json.Object([
+        field("buffers", Json.Array([Json.Object([field("byteLength", jnum(mut_off))])])),
+        field("bufferViews", Json.Array(views)),
+        field("images", Json.Array(imgs)),
+        field("textures", Json.Array([
+            Json.Object([field("sampler", jnum(0)), field("source", jnum(1))]),
+            Json.Object([field("sampler", jnum(2)), field("source", jnum(0))]),
+            Json.Object([field("sampler", jnum(1)), field("source", jnum(2))]),
+        ])),
+        field("nodes", Json.Array([
+            Json.Object([field("children", jints([1]))]),
+            Json.Object([field("skin", jnum(0))]),
+        ])),
+        field("scenes", Json.Array([Json.Object([field("nodes", jints([0]))])])),
+        field("meshes", Json.Array([])),
+    ])
+    let bin: Vec<u8> = []
+    for d in data { for x in d { bin.push(x) } }
+    write_glb(json, bin)
+}
+
+test "sparse: invalid binary glTF errors" {
+    let bad: Vec<u8> = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    let ok = try {
+        let _ = chunks(bad)?
+        false
+    } catch {
+        RigError { message } => message == "Invalid binary glTF output."
+    }
+    assert ok
+}
+
+test "sparse: writeGlb and chunks round-trip without comments" {
+    let json = Json.Object([
+        field("asset", Json.Object([field("version", Json.Str("2.0"))])),
+        field("buffers", Json.Array([Json.Object([field("byteLength", jnum(3))])])),
+    ])
+    let out = write_glb(json, [1, 2, 3])
+    let parts = chunks(out)?
+    assert parts.bin.len() == 4 && parts.bin[0] == 1 && parts.bin[1] == 2 && parts.bin[2] == 3 && parts.bin[3] == 0
+    assert json_object_get(parts.json, "asset") is .Some(.Object(_))
+}
+
+test "sparse: fidelity GLBs retain texture sources and custom data despite image encoding order" {
+    for posed in [true, false] {
+        let normal = compact_glb(example_glb(false), CompactOptions { posed, order_textures: true })?
+        let reversed = compact_glb(example_glb(true), CompactOptions { posed, order_textures: true })?
+        assert normal == reversed
+        let parts = chunks(normal)?
+        let json = parts.json
+        let views = json_get_array_field(json, "bufferViews") ?? []
+        let images = json_get_array_field(json, "images") ?? []
+        let textures = json_get_array_field(json, "textures") ?? []
+        // Textures keep their source indices and use the reordered image slots.
+        assert json_obj_u64(textures[0].clone(), "source") == .Some(1)
+        assert json_obj_u64(textures[1].clone(), "source") == .Some(0)
+        assert json_obj_u64(textures[2].clone(), "source") == .Some(2)
+        let src0 = json_obj_u64(images[0].clone(), "bufferView") ?? 0
+        let src1 = json_obj_u64(images[1].clone(), "bufferView") ?? 0
+        let src2 = json_obj_u64(images[2].clone(), "bufferView") ?? 0
+        assert src0 == 0 && src1 == 2 && src2 == 0
+        assert first_byte(views, parts.bin, src0) == 9
+        assert first_byte(views, parts.bin, src1) == 5
+        assert first_byte(views, parts.bin, src2) == 9
+        assert first_byte(views, parts.bin, 1) == 11
+        // Texture slots map to the same bytes as the JS reference: [[0,5],[2,9],[1,9]].
+        assert json_obj_u64(textures[0].clone(), "sampler") == .Some(0)
+        assert json_obj_u64(textures[1].clone(), "sampler") == .Some(2)
+        assert json_obj_u64(textures[2].clone(), "sampler") == .Some(1)
+        let scenes = json_get_array_field(json, "scenes") ?? []
+        let scene_nodes = json_get_array_field(scenes[0].clone(), "nodes") ?? []
+        assert scene_nodes.len() == if posed { 1 } else { 2 }
+        if !posed {
+            assert json_as_u64(scene_nodes[1].clone()) == .Some(1)
+        }
+    }
+}
+
+test "sparse: VEC3 morph accessor compacts to sparse with 4-byte alignment" {
+    let count: u64 = 100
+    let bin = Vec.filled<f32>(count * 3, 0.0)
+    bin[50] = 0.81
+    bin[170] = 0.15
+    let bytes = Vec.filled<u8>(count * 12, 0)
+    // Copy little-endian f32 bits from the synthetic array.
+    for i in 0..count * 3 {
+        let bits = std.f32.to_bits(bin[i])
+        bytes[4 * i] = (bits & 255).to_u8()
+        bytes[4 * i + 1] = ((bits >> 8) & 255).to_u8()
+        bytes[4 * i + 2] = ((bits >> 16) & 255).to_u8()
+        bytes[4 * i + 3] = ((bits >> 24) & 255).to_u8()
+    }
+    let json = Json.Object([
+        field("buffers", Json.Array([Json.Object([field("byteLength", jnum(1200))])])),
+        field("bufferViews", Json.Array([Json.Object([
+            field("buffer", jnum(0)),
+            field("byteOffset", jnum(0)),
+            field("byteLength", jnum(1200)),
+            field("byteStride", jnum(12)),
+        ])])),
+        field("accessors", Json.Array([Json.Object([
+            field("componentType", jnum(5126)),
+            field("type", Json.Str("VEC3")),
+            field("count", jnum(100)),
+            field("bufferView", jnum(0)),
+        ])])),
+        field("meshes", Json.Array([Json.Object([
+            field("primitives", Json.Array([Json.Object([
+                field("targets", Json.Array([Json.Object([field("POSITION", jnum(0))])])),
+            ])])),
+        ])])),
+        field("scenes", Json.Array([Json.Object([field("nodes", jints([]))])])),
+    ])
+    let input = write_glb(json, bytes)
+    let out = compact_glb(input, CompactOptions.default())?
+    assert out.len() < input.len()
+    let parts = chunks(out)?
+    let accessors = json_get_array_field(parts.json, "accessors") ?? []
+    let a = accessors[0].clone()
+    assert json_obj_has(a, "bufferView") == false
+    assert json_obj_has(a, "sparse")
+    let sparse = json_object_get(a, "sparse") ?? Json.Null
+    assert json_obj_u64(sparse, "count") == .Some(2)
+    let indices_obj = json_object_get(sparse, "indices") ?? Json.Null
+    let values_obj = json_object_get(sparse, "values") ?? Json.Null
+    let idx_view_id = json_obj_u64(indices_obj, "bufferView") ?? 0
+    let val_view_id = json_obj_u64(values_obj, "bufferView") ?? 0
+    let views = json_get_array_field(parts.json, "bufferViews") ?? []
+    assert views.len() == 2
+    for v in views {
+        assert view_offset(v) % 4 == 0
+    }
+    let idx_view = views[idx_view_id].clone()
+    let val_view = views[val_view_id].clone()
+    assert view_length(idx_view) == 4
+    assert view_length(val_view) == 24
+    let idx_off = view_offset(idx_view)
+    // u16 indices [16, 56]
+    assert word_le(parts.bin, idx_off) & 65535 == 16
+    assert word_le(parts.bin, idx_off + 2) & 65535 == 56
+    let val_off = view_offset(val_view)
+    let z0_bits = word_le(parts.bin, val_off + 8).to_u32()
+    let z0 = std.f32.from_bits(z0_bits).to_f64()
+    assert (z0 - 0.81).abs() < 1e-5
+}
+
+test "sparse: identical animation input accessors share a packed view" {
+    let bin = Vec.filled<u8>(16, 0)
+    // two f32 samples 0 and 1
+    bin[0] = 0; bin[1] = 0; bin[2] = 0; bin[3] = 0
+    let one = std.f32.to_bits(1.0)
+    bin[4] = (one & 255).to_u8()
+    bin[5] = ((one >> 8) & 255).to_u8()
+    bin[6] = ((one >> 16) & 255).to_u8()
+    bin[7] = ((one >> 24) & 255).to_u8()
+    bin[12] = (one & 255).to_u8()
+    bin[13] = ((one >> 8) & 255).to_u8()
+    bin[14] = ((one >> 16) & 255).to_u8()
+    bin[15] = ((one >> 24) & 255).to_u8()
+    let json = Json.Object([
+        field("buffers", Json.Array([Json.Object([field("byteLength", jnum(16))])])),
+        field("bufferViews", Json.Array([
+            Json.Object([field("buffer", jnum(0)), field("byteOffset", jnum(0)), field("byteLength", jnum(8))]),
+            Json.Object([field("buffer", jnum(0)), field("byteOffset", jnum(8)), field("byteLength", jnum(8))]),
+            Json.Object([field("buffer", jnum(0)), field("byteOffset", jnum(0)), field("byteLength", jnum(1))]),
+        ])),
+        field("accessors", Json.Array([
+            Json.Object([field("componentType", jnum(5126)), field("type", Json.Str("SCALAR")), field("count", jnum(2)), field("bufferView", jnum(0)), field("min", Json.Array([Json.Number("0")])), field("max", Json.Array([Json.Number("1")]))]),
+            Json.Object([field("componentType", jnum(5126)), field("type", Json.Str("SCALAR")), field("count", jnum(2)), field("bufferView", jnum(1)), field("min", Json.Array([Json.Number("0")])), field("max", Json.Array([Json.Number("1")]))]),
+            Json.Object([field("componentType", jnum(5121)), field("type", Json.Str("SCALAR")), field("count", jnum(1)), field("bufferView", jnum(2))]),
+        ])),
+        field("animations", Json.Array([Json.Object([
+            field("samplers", Json.Array([
+                Json.Object([field("input", jnum(0)), field("output", jnum(2)), field("interpolation", Json.Str("LINEAR"))]),
+                Json.Object([field("input", jnum(1)), field("output", jnum(2)), field("interpolation", Json.Str("LINEAR"))]),
+            ])),
+        ])])),
+        field("meshes", Json.Array([])),
+        field("scenes", Json.Array([Json.Object([field("nodes", jints([]))])])),
+        field("nodes", Json.Array([])),
+    ])
+    let out = compact_glb(write_glb(json, bin), CompactOptions.default())?
+    let parts = chunks(out)?
+    let views = json_get_array_field(parts.json, "bufferViews") ?? []
+    let off0 = view_offset(views[0].clone())
+    let off1 = view_offset(views[1].clone())
+    assert off0 == off1
+    assert view_length(views[0].clone()) == 8
+}

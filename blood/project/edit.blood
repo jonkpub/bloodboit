@@ -1,0 +1,138 @@
+// Edit only the selected JSON members, keeping unrecognized fields, high
+// precision numbers, attachment hashes and all other ZIP payloads intact.
+namespace humanoit.project
+
+pub enum Edit {
+    Undo
+    Redo
+    Pose { name: str }
+    Amount { value: f64 }
+    BodyDelta { value: f64 }
+    Angle { joint: str, value: [f64; 3] }
+    Translation { joint: str, value: [f64; 3] }
+    Name { value: str }
+    Scale { value: f64 }
+    Age { years: u64 }
+    Target { id: u64, value: Option<f64> }
+}
+
+priv fn replace_field(obj: std.json.Cursor, key: str, value: Option<str>) -> str fails { std.json.Bad, Error } {
+    check_unique(obj)?
+    let cursor = obj
+    let out = std.bytes.Bytes.new()
+    out.push_byte('{')
+    while cursor.next_field()? is .Some(field) {
+        if field.key_eq(key) { continue }
+        if out.len() > 1 { out.push_byte(',') }
+        out.push_byte('"')
+        out.push_bytes(field.key_raw)
+        out.push_str("\":")
+        out.push_bytes(field.value.raw()?)
+    }
+    if value is .Some(text) {
+        if out.len() > 1 { out.push_byte(',') }
+        out.push_str(std.json.encode(key))
+        out.push_byte(':')
+        out.push_str(text)
+    }
+    out.push_byte('}')
+    out.to_str() catch { std.Malformed { .. } => fail Error.InvalidDocument }
+}
+
+priv fn edit_member(doc: std.json.Cursor, parent: str, key: str, value: Option<str>) -> str
+        fails { std.json.Bad, Error } {
+    let obj = doc.opt_field(parent)? ?? std.json.Cursor.new("{}")
+    let update = replace_field(obj, key, value)?
+    replace_field(doc, parent, .Some(update))?
+}
+
+priv fn encode_vector(values: [f64; 3]) -> str {
+    let coords: Vec<f64> = [values[0], values[1], values[2]]
+    std.json.encode(coords)
+}
+
+priv fn check_vector(joint: str, xyz: [f64], maximum: f64) fails { Error } {
+    if !humanoit.editor.joint_key(joint) { fail .InvalidEdit }
+    for v in xyz {
+        if !v.is_finite() || v.abs() > maximum { fail .InvalidEdit }
+    }
+}
+
+priv fn apply_edit(doc: std.json.Cursor, engine: str, edit: Edit) -> str fails { std.json.Bad, Error } {
+    match edit {
+        .Undo | .Redo => fail Error.InvalidEdit,
+        .Pose(pose) => {
+            if !humanoit.editor.valid_pose(engine, pose) { fail Error.InvalidEdit }
+            let updated = replace_field(doc, "pose", .Some(std.json.encode(pose)))?
+            if doc.opt_field("poseOffsets")?.is_some() {
+                for key in ["angles", "translations"] {
+                    updated = replace_field(std.json.Cursor.new(updated), key, .Some("{}"))?
+                }
+                updated = replace_field(std.json.Cursor.new(updated), "poseOffsets", .Some("null"))?
+                for key in ["keepRootHeight", "footContact"] {
+                    updated = replace_field(std.json.Cursor.new(updated), key, .None)?
+                }
+            }
+            replace_field(std.json.Cursor.new(updated), "poseGround", .None)?
+        },
+        .Amount(value) => {
+            if !value.is_finite() || value < 0.0 || value > 100.0 { fail Error.InvalidEdit }
+            replace_field(doc, "amount", .Some(std.json.encode(value)))?
+        },
+        .BodyDelta(value) => {
+            if !value.is_finite() || value < 0.0 || value > 1.0 { fail Error.InvalidEdit }
+            replace_field(doc, "bodyDelta", .Some(std.json.encode(value)))?
+        },
+        .Angle { joint, value } => {
+            check_vector(joint, value, 360.0)?
+            edit_member(doc, "angles", joint, .Some(encode_vector(value)))?
+        },
+        .Translation { joint, value } => {
+            check_vector(joint, value, 4.0)?
+            edit_member(doc, "translations", joint, .Some(encode_vector(value)))?
+        },
+        .Name(name) => {
+            if name.trim().is_empty() || name.len() > 2048 { fail Error.InvalidEdit }
+            replace_field(doc, "name", .Some(std.json.encode(name)))?
+        },
+        .Scale(scale) => {
+            if !scale.is_finite() || scale < 0.1 || scale > 10.0 { fail Error.InvalidEdit }
+            replace_field(doc, "globalScale", .Some(std.json.encode(scale)))?
+        },
+        .Age(age) => {
+            if engine != "epic" || age < 20 || age > 80 { fail Error.InvalidEdit }
+            let value: Option<str> = if age == 30 { .None } else { .Some(std.json.encode(age)) }
+            edit_member(doc, "detail", "age", value)?
+        },
+        .Target { id, value } => {
+            if engine != "epic" || !humanoit.editor.editable_target(id) { fail Error.InvalidEdit }
+            let number: Option<str> = .None
+            if value is .Some(v) {
+                if !v.is_finite() || v.abs() > 1000.0 { fail Error.InvalidEdit }
+                number = .Some(std.json.encode(v))
+            }
+            let updated = edit_member(doc, "targets", "$id", number)?
+            if doc.opt_field("fitTargets")?.is_some() {
+                // A manually pinned target supersedes any automatic fitting estimate.
+                return edit_member(std.json.Cursor.new(updated), "fitTargets", "$id", .None)?
+            }
+            updated
+        },
+    }
+}
+
+pub fn Bundle.edited(move b: Bundle, changes: [Edit]) -> Bundle fails { Error } {
+    let history = History.open(b)?
+    for edit in changes { history.step(edit)? }
+    b.archive.put("project.json", history.document(), .Deflated) catch { _ => fail Error.InvalidArchive }
+    let bytes = b.to_bytes()
+    load(bytes)?
+}
+
+/// Preset and look defaults are shared with the browser editor.
+pub fn create(preset: str, name: str) -> Bundle fails { Error } {
+    if !humanoit.editor.valid_preset(.Epic, preset) { fail .InvalidEdit }
+    let body = humanoit.editor.new_document(.Epic, preset)
+    let b = load(body)?
+    Bundle.edited(move b, [Edit.Name(name.clone())])?
+}

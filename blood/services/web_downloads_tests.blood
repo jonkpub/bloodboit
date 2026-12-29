@@ -1,0 +1,260 @@
+// Port of tests/companion/downloads.test.mjs with synthetic archives
+namespace humanoit.services
+
+priv fn wd_sha_hex(data: Vec<u8>) -> str {
+    std.enc.hex_str(std.crypto.sha256(data))
+}
+
+priv fn build_deflate_zip(name: str, data: str) -> Vec<u8> {
+    let name_bytes = std.bytes.of_str(name)
+    let compressed = std.compress.deflate.deflate(std.bytes.of_str(data))
+    let out = std.bytes.Bytes.new()
+    out.push_u32_le(0x04034b50u32)
+    out.push_u16_le(20u16)
+    out.push_u16_le(0u16)
+    out.push_u16_le(8u16)
+    out.push_u16_le(0u16)
+    out.push_u16_le(0u16)
+    out.push_u32_le(0u32)
+    out.push_u32_le(compressed.len().to_u32())
+    out.push_u32_le(data.len().to_u32())
+    out.push_u16_le(name.len().to_u16())
+    out.push_u16_le(0u16)
+    out.push_bytes(name_bytes)
+    out.push_bytes(compressed)
+    let cd_offset = out.len()
+    out.push_u32_le(0x02014b50u32)
+    out.push_u16_le(20u16)
+    out.push_u16_le(20u16)
+    out.push_u16_le(0u16)
+    out.push_u16_le(8u16)
+    out.push_u16_le(0u16)
+    out.push_u16_le(0u16)
+    out.push_u32_le(0u32)
+    out.push_u32_le(compressed.len().to_u32())
+    out.push_u32_le(data.len().to_u32())
+    out.push_u16_le(name.len().to_u16())
+    out.push_u16_le(0u16)
+    out.push_u16_le(0u16)
+    out.push_u16_le(0u16)
+    out.push_u16_le(0u16)
+    out.push_u32_le(0u32)
+    out.push_u32_le(0u32)
+    out.push_bytes(name_bytes)
+    let cd_size = out.len() - cd_offset
+    out.push_u32_le(0x06054b50u32)
+    out.push_u16_le(0u16)
+    out.push_u16_le(0u16)
+    out.push_u16_le(1u16)
+    out.push_u16_le(1u16)
+    out.push_u32_le(cd_size.to_u32())
+    out.push_u32_le(cd_offset.to_u32())
+    out.push_u16_le(0u16)
+    out.into_vec()
+}
+
+priv fn zip_bytes() -> Vec<u8> {
+    build_deflate_zip("Humanoit Companion/install.mjs", "test installer")
+}
+
+priv fn asset_text(asset: CompanionAsset) -> str {
+    std.text.from_utf8(asset.source) ?? ""
+}
+
+test "json quote matches JSON stringify escaping" {
+    assert json_quote("plain") == "\"plain\""
+    assert json_quote("x\"y\\z\n\t") == "\"x\\\"y\\\\z\\n\\t\""
+    let ctrl = std.text.from_scalar(1)
+    assert json_quote(ctrl) == "\"\\u0001\""
+}
+
+priv fn sample_manifest() -> str {
+    let out = "{\"protocol\":1,\"downloads\":[{\"platform\":\"macos\",\"arch\":\"arm64\",\"label\":"
+    out.push("\"Mac\",\"file\":\"humanoit-companion-macos-arm64.zip\",\"size\":14,")
+    out.push("\"sha256\":\"446c0443863336b12d8e93768c6aa250ca65899140d64fe5c132067340d01c58\"}]}")
+    out
+}
+
+priv fn expected_manifest() -> str {
+    let out = "{\"protocol\":1,\"downloads\":[{\"platform\":\"macos\",\"arch\":\"arm64\",\"file\":"
+    out.push("\"humanoit-companion-macos-arm64.zip\",\"label\":\"Mac\",\"size\":14,")
+    out.push("\"sha256\":\"446c0443863336b12d8e93768c6aa250ca65899140d64fe5c132067340d01c58\"}]}")
+    out
+}
+
+priv fn cli_manifest(zip: Vec<u8>, installer: str) -> str {
+    let digest = wd_sha_hex(zip)
+    let name = "humanoit-companion-cli-${digest[0..16]}.zip"
+    let out = "{\"protocol\":1,\"downloads\":[{\"platform\":\"cli\",\"arch\":\"any\",\"file\":"
+    out.push(json_quote(name))
+    out.push(",\"label\":\"Node.js\",\"size\":")
+    out.push_u64(zip.len())
+    out.push(",\"sha256\":")
+    out.push(json_quote(digest))
+    out.push(",\"installerSha256\":")
+    out.push(json_quote(installer))
+    out.push("}]}")
+    out
+}
+
+test "missing manifest emits only the empty manifest asset" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/downloads")?
+        std.sys.Fs.write("/downloads/private.txt", std.bytes.of_str("ignored"))?
+        let emitted = companion_downloads_host("/downloads")?
+        assert emitted.len() == 1
+        assert emitted[0].file_name == "companion/manifest.json"
+        assert asset_text(emitted[0]) == "{\"protocol\":1,\"downloads\":[]}"
+    }
+}
+
+test "verified archive emits bytes and normalized manifest" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/downloads")?
+        std.sys.Fs.write("/downloads/manifest.json", std.bytes.of_str(sample_manifest()))?
+        std.sys.Fs.write("/downloads/humanoit-companion-macos-arm64.zip", std.bytes.of_str("sample archive"))?
+        let emitted = companion_downloads_host("/downloads")?
+        assert emitted.len() == 2
+        assert emitted[0].file_name == "companion/humanoit-companion-macos-arm64.zip"
+        assert asset_text(emitted[0]) == "sample archive"
+        assert emitted[1].file_name == "companion/manifest.json"
+        assert asset_text(emitted[1]) == expected_manifest()
+    }
+}
+
+test "invalid manifest shapes are rejected" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/downloads")?
+        for text in ["{", "{\"protocol\":2,\"downloads\":[]}",
+            "{\"protocol\":1,\"downloads\":{}}", "[]"] {
+            std.sys.Fs.write("/downloads/manifest.json", std.bytes.of_str(text))?
+            let message = try {
+                let _ = companion_downloads_host("/downloads")?
+                "ok"
+            } catch { e => error_text(e) }
+            assert message == "Invalid companion manifest."
+        }
+    }
+}
+
+priv fn download_entry(file_name: str) -> str {
+    let out = "{\"platform\":\"macos\",\"arch\":\"arm64\",\"label\":\"Mac\","
+    out.push("\"file\":\"$file_name\",\"size\":14,")
+    out.push("\"sha256\":\"446c0443863336b12d8e93768c6aa250ca65899140d64fe5c132067340d01c58\"}")
+    out
+}
+
+priv fn manifest_with(body: str) -> str {
+    "{\"protocol\":1,\"downloads\":[$body]}"
+}
+
+test "duplicate and unexpected download names are rejected" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/downloads")?
+        std.sys.Fs.write("/downloads/humanoit-companion-macos-arm64.zip", std.bytes.of_str("sample archive"))?
+        let body = download_entry("humanoit-companion-macos-arm64.zip")
+        body.push(",")
+        body.push(download_entry("humanoit-companion-macos-arm64.zip"))
+        std.sys.Fs.write("/downloads/manifest.json", std.bytes.of_str(manifest_with(body)))?
+        let msg = try {
+            let _ = companion_downloads_host("/downloads")?
+            "ok"
+        } catch { e => error_text(e) }
+        assert msg == "Unexpected companion download."
+        std.sys.Fs.write("/downloads/manifest.json", std.bytes.of_str(manifest_with(download_entry("../private.txt"))))?
+        let msg2 = try {
+            let _ = companion_downloads_host("/downloads")?
+            "ok"
+        } catch { e => error_text(e) }
+        assert msg2 == "Unexpected companion download."
+    }
+}
+
+test "altered archive linked file and missing file fail closed" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/downloads")?
+        std.sys.Fs.write("/downloads/manifest.json", std.bytes.of_str(sample_manifest()))?
+        let name = "humanoit-companion-macos-arm64.zip"
+        std.sys.Fs.write("/downloads/$name", std.bytes.of_str("altered source"))?
+        let msg = try {
+            let _ = companion_downloads_host("/downloads")?
+            "ok"
+        } catch { e => error_text(e) }
+        assert msg == "Invalid companion archive $name"
+        std.sys.Fs.remove("/downloads/$name")?
+        std.sys.Fs.write("/downloads/private.txt", std.bytes.of_str("sample archive"))?
+        std.sys.Fs.symlink("/downloads/private.txt", "/downloads/$name")?
+        let msg2 = try {
+            let _ = companion_downloads_host("/downloads")?
+            "ok"
+        } catch { e => error_text(e) }
+        assert msg2 == "Unexpected companion path."
+        std.sys.Fs.remove("/downloads/$name")?
+        let msg3 = try {
+            let _ = companion_downloads_host("/downloads")?
+            "ok"
+        } catch { e => error_text(e) }
+        assert msg3 == "Invalid companion archive $name"
+        std.sys.Fs.write("/downloads/manifest.json", std.bytes.of_str(
+            "{\"protocol\":1,\"downloads\":[{\"platform\":\"macos\",\"arch\":\"arm64\",\"label\":\"Mac\",\"file\":\"humanoit-companion-macos-arm64.zip\",\"size\":1,\"sha256\":\"446c0443863336b12d8e93768c6aa250ca65899140d64fe5c132067340d01c58\"}]}"))?
+        std.sys.Fs.write("/downloads/$name", std.bytes.of_str("sample archive"))?
+        let msg4 = try {
+            let _ = companion_downloads_host("/downloads")?
+            "ok"
+        } catch { e => error_text(e) }
+        assert msg4 == "Invalid companion archive $name"
+    }
+}
+
+test "cli archive checks the restart installer entry hash" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/downloads")?
+        let zip = zip_bytes()
+        let digest = wd_sha_hex(zip)
+        let name = "humanoit-companion-cli-${digest[0..16]}.zip"
+        std.sys.Fs.write("/downloads/$name", zip)?
+        let installer = wd_sha_hex(std.bytes.of_str("test installer"))
+        std.sys.Fs.write("/downloads/manifest.json", std.bytes.of_str(cli_manifest(zip, installer)))?
+        let emitted = companion_downloads_host("/downloads")?
+        assert emitted.len() == 2
+        let text = asset_text(emitted[1])
+        assert text.contains("\"installerSha256\":\"$installer\"")
+        assert text.starts_with("{\"protocol\":1,\"downloads\":[{\"platform\":\"cli\",\"arch\":\"any\",\"file\":\"$name\",\"label\":\"Node.js\",\"size\":${zip.len()},\"sha256\":\"$digest\",")
+        let wrong = "f".repeat(64)
+        std.sys.Fs.write("/downloads/manifest.json", std.bytes.of_str(cli_manifest(zip, wrong)))?
+        let msg = try {
+            let _ = companion_downloads_host("/downloads")?
+            "ok"
+        } catch { e => error_text(e) }
+        assert msg == "Invalid Companion restart entry point."
+        std.sys.Fs.write("/downloads/manifest.json", std.bytes.of_str(cli_manifest(zip, "unknown")))?
+        let msg2 = try {
+            let _ = companion_downloads_host("/downloads")?
+            "ok"
+        } catch { e => error_text(e) }
+        assert msg2 == "Invalid restart checksum."
+        let mac = manifest_with(download_entry("humanoit-companion-macos-arm64.zip"))
+        let mac_with_installer = mac.replace("\"sha256\":\"446c0443863336b12d8e93768c6aa250ca65899140d64fe5c132067340d01c58\"",
+            "\"sha256\":\"446c0443863336b12d8e93768c6aa250ca65899140d64fe5c132067340d01c58\",\"installerSha256\":\"$installer\"")
+        std.sys.Fs.write("/downloads/manifest.json", std.bytes.of_str(mac_with_installer))?
+        std.sys.Fs.write("/downloads/humanoit-companion-macos-arm64.zip", std.bytes.of_str("sample archive"))?
+        let msg3 = try {
+            let _ = companion_downloads_host("/downloads")?
+            "ok"
+        } catch { e => error_text(e) }
+        assert msg3 == "Invalid restart checksum."
+    }
+}
+
+test "zip entry extraction validates name filter size and archive structure" {
+    let bytes = zip_bytes()
+    let entry = zip_entry(bytes, "Humanoit Companion/install.mjs", 16777216)?
+    assert entry is .Some(data) && std.text.from_utf8(data)? == "test installer"
+    assert zip_entry(bytes, "Humanoit Companion/install.mjs", 5)?.is_none()
+    assert zip_entry(bytes, "other.txt", 16777216)?.is_none()
+    let msg = try {
+        let _ = zip_entry(bytes[0..40], "Humanoit Companion/install.mjs", 16777216)?
+        "ok"
+    } catch { e => error_text(e) }
+    assert msg == "Invalid zip archive."
+}

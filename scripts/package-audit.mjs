@@ -90,11 +90,37 @@ const fragments=text=>text.match(/[A-Za-z0-9+/_-]{96,}/g)??[]
 const meshopt=new Set(['clusterizer','decoder','encoder','simplifier'].flatMap(part=>
   fragments(readFileSync(new URL('../node_modules/meshoptimizer/meshopt_'+part+'.js',import.meta.url),'utf8'))
 ))
+// The locally compiled WASM must match its manifest exactly. Checking the
+// export list also catches a stale build when an entry point changes.
+function bloodRuntime(bytes,hash){
+  const source='output/blood/humanoit.wasm',manifest='blood/wasm/package.blood'
+  if(!existsSync(source)||!existsSync(manifest)||hash!==sha(regular(source))||!WebAssembly.validate(bytes))return false
+  const names=[...regular(manifest).toString('utf8').matchAll(/"(humanoit_\w+)"/g)].map(match=>match[1])
+  if(!names.includes('humanoit_request')||!names.includes('humanoit_normals'))return false
+  const expected=new Set(['__wasm_call_ctors','blood_alloc','blood_free','__blood_last_trap_ptr',...names])
+  const module=new WebAssembly.Module(bytes)
+  if(WebAssembly.Module.imports(module).length)return false
+  let memory=false
+  for(const {kind,name} of WebAssembly.Module.exports(module)){
+    if(name==='memory'&&kind==='memory'){memory=true;continue}
+    if(kind!=='function'||!expected.delete(name))return false
+  }
+  return memory&&!expected.size
+}
+
 function inspect(name,bytes,asset){
   const hash=sha(bytes)
   if(hashes.has(hash)||dependencies.get(bytes.length)?.has(sha(bytes,'sha1')))
     unsafe.add('Private package content · '+name)
   if(guideImages.get(name)===hash)return hash
+  // Accept the locally built Blood module only at the two distribution
+  // paths, byte-for-byte. Keep scanning every other binary as before.
+  if(/^(?:dist|output\/web)\/assets\/humanoit-[\w-]+\.wasm$/.test(name)||
+     /\/Humanoit Companion(?:\.app\/Contents\/Resources\/runtime)?\/output\/blood\/humanoit\.wasm$/.test(name)){
+    if(!bloodRuntime(bytes,hash))
+      unsafe.add('Unrecognized Blood runtime · '+name)
+    return hash
+  }
   if(asset&&publicFiles.has(asset)){
     const expected=sourceHashes.get('public/'+asset)??resources.get(asset)
     if(expected&&expected!==hash)unsafe.add('Changed public asset · '+name)

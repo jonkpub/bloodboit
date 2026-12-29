@@ -186,3 +186,15 @@ test('source-only inspection excludes standalone builds from a source review',t=
   assert.notEqual(run().status,0)
   assert.equal(run('--source-only').status,0)
 })
+
+test('an unrelated WebAssembly file cannot pass as the Blood engine',t=>{
+  const {put,run}=fixture(t)
+  const emptyWasm=Uint8Array.of(0,97,115,109,1,0,0,0)
+  assert.equal(WebAssembly.validate(emptyWasm),true)
+  put('dist/assets/humanoit-empty.wasm',emptyWasm)
+  put('output/blood/humanoit.wasm',emptyWasm)
+  put('blood/wasm/package.blood','Package { name: "humanoit.wasm" }')
+  const result=run()
+  assert.notEqual(result.status,0)
+  assert.match(result.stderr,/Unrecognized Blood runtime/)
+})

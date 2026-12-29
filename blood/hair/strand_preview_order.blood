@@ -1,0 +1,469 @@
+// Port of src/hair-studio/strand-preview-order.js
+namespace humanoit.hair
+
+@derive(Copy)
+pub enum PlanError {
+    PendingMixedStrandPlan
+    MissingPlan
+    StrandBudgetExceeded
+    InvalidPlanWords
+    InvalidGuideDelta
+}
+
+/// Plan words, centers and group ranges. token models JavaScript object
+/// identity across transition handoffs and lookahead stale-plan checks.
+pub struct SpanPlan {
+    pub token: u64
+    pub words: Vec<u32>
+    pub centers: Vec<f32>
+    pub ranges: Vec<u32>
+}
+
+pub fn SpanPlan.with_token(move plan: SpanPlan, token: u64) -> SpanPlan {
+    plan.token = token
+    plan
+}
+
+priv fn po_scalp_origin(k: u64) -> f64 {
+    if k == 0 { 0.0 } else if k == 1 { 1.61 } else { 0.01 }
+}
+
+priv fn po_js_round(x: f64) -> f64 {
+    (x + 0.5).floor()
+}
+
+/// The first visible frame must also fit, including after a brush stroke.
+/// Until visibility is available keep every fiber, every other knot and
+/// both ends. Fit the omitted middle knot as a 3D arch. The importer caps
+/// density at 20,000, so 12 intervals per fiber fit the moving budget.
+pub fn initial_spans(out: [f32], ids: [u16]) -> SpanPlan {
+    let ids_count = ids.len()
+    let per_fiber = (knots - 1 + 1) / 2
+    let size = ids_count * per_fiber
+    let words = Vec.filled<u32>(2 * size, 0)
+    let centers = Vec.filled<f32>(3 * size, 0.0)
+    let ranges = Vec.filled<u32>(groups + 1, 0)
+    let index: u64 = 0
+    for g in 0..groups {
+        ranges[g] = index.to_u32()
+        let i = first_fiber(g)
+        while i < ids_count {
+            let j: u64 = 0
+            while j < knots - 1 {
+                let step = if j == 0 { 1u64 } else { 2u64 }
+                let p = i * knots + j
+                let left = 3 * p
+                let right = left + 3 * step
+                let bend: u32 = 0
+                for k in 0..3 {
+                    let middle = 0.5 * (out[left + k].to_f64() + out[right + k].to_f64())
+                    centers[index * 3 + k] = (middle - po_scalp_origin(k)).to_f32()
+                    let arch = if step == 2 { out[left + 3 + k].to_f64() - middle } else { 0.0 }
+                    let raw = po_js_round(arch * (pixels_per_metre * 511.0 / 4.0)).to_i64()
+                    let value = if raw < -511 { -511i64 } else if raw > 511 { 511i64 } else { raw }
+                    let masked = (value & 1023).to_u32()
+                    bend = (bend << 10) | masked
+                }
+                words[index * 2] = spatial_bend | (p.to_u32() << 10) | (step * fractions).to_u32()
+                words[index * 2 + 1] = bend
+                index += 1
+                j += step
+            }
+            i += groups
+        }
+    }
+    ranges[groups] = index.to_u32()
+    SpanPlan { token: 0, words, centers, ranges }
+}
+
+/// All plans partition the original fibers identically. A turn can interrupt
+/// a handoff at any point. Keep the already displayed groups and start the
+/// next handoff from their actual cumulative draw counts.
+pub struct SpanTransition {
+    pub active: Vec<u64>
+    pub plans: Vec<SpanPlan>
+    pub target_token: Option<u64>
+    ranges: Vec<u32>
+    pub origin: u64
+    pub done: u64
+    pub start: f64
+    pub duration: f64
+}
+
+pub fn SpanTransition.new() -> SpanTransition {
+    SpanTransition {
+        active: Vec.filled<u64>(groups, 0),
+        plans: Vec.new(),
+        target_token: .None,
+        ranges: Vec.filled<u32>(groups + 1, 0),
+        origin: 0,
+        done: 0,
+        start: 0.0,
+        duration: 0.0
+    }
+}
+
+pub fn strand_transition() -> SpanTransition {
+    SpanTransition.new()
+}
+
+pub fn SpanTransition.pending(transition: SpanTransition) -> bool {
+    transition.done < groups
+}
+
+pub fn SpanTransition.advance(mut transition: SpanTransition, plan: SpanPlan, now: f64, ms: f64) -> bool {
+    let is_new = transition.target_token != .Some(plan.token)
+    if is_new {
+        transition.duration = if transition.target_token.is_some() { ms } else { 0.0 }
+        if transition.target_token.is_some() {
+            transition.ranges[0] = 0
+            for i in 0..groups {
+                let active_token = transition.active[i]
+                let plan_index: u64 = 0
+                let found = false
+                for p in 0..transition.plans.len() {
+                    if transition.plans[p].token == active_token {
+                        plan_index = p
+                        found = true
+                    }
+                }
+                if found {
+                    let r = transition.plans[plan_index].ranges
+                    let start_value = transition.ranges[i]
+                    let increase = r[i + 1] - r[i]
+                    transition.ranges[i + 1] = start_value + increase
+                } else {
+                    transition.ranges[i + 1] = transition.ranges[i]
+                }
+            }
+            transition.origin = swap_origin(transition.ranges, plan.ranges)
+        }
+        transition.target_token = .Some(plan.token)
+        transition.start = now
+        transition.done = 0
+        let exists = false
+        for p in 0..transition.plans.len() {
+            if transition.plans[p].token == plan.token {
+                exists = true
+            }
+        }
+        if !exists {
+            transition.plans.push(plan.clone())
+        }
+    }
+    let end: u64 = if transition.duration != 0.0 && ms != 0.0 {
+        let raw = (groups.to_f64() * (now - transition.start) / transition.duration).floor()
+        if raw <= transition.done.to_f64() {
+            return false
+        }
+        if raw >= groups.to_f64() { groups } else { raw.to_u64() }
+    } else {
+        groups
+    }
+    if end <= transition.done {
+        return false
+    }
+    while transition.done < end {
+        let slot = (transition.origin + transition.done) % groups
+        transition.active[slot] = transition.target_token ?? 0
+        transition.done += 1
+    }
+    true
+}
+
+pub fn SpanTransition.target_plan(transition: SpanTransition) -> Option<SpanPlan> {
+    if transition.target_token is .Some(token) {
+        for p in 0..transition.plans.len() {
+            if transition.plans[p].token == token {
+                return .Some(transition.plans[p].clone())
+            }
+        }
+    }
+    .None
+}
+
+pub fn SpanTransition.plan_for(transition: SpanTransition, token: u64) -> Option<SpanPlan> {
+    for p in 0..transition.plans.len() {
+        if transition.plans[p].token == token {
+            return .Some(transition.plans[p].clone())
+        }
+    }
+    .None
+}
+
+pub fn SpanTransition.total_spans(transition: SpanTransition) -> u64 {
+    let total: u64 = 0
+    for g in 0..groups {
+        let token = transition.active[g]
+        for p in 0..transition.plans.len() {
+            if transition.plans[p].token == token {
+                let r = transition.plans[p].ranges
+                total += (r[g + 1] - r[g]).to_u64()
+            }
+        }
+    }
+    total
+}
+
+pub struct PreviewFibers {
+    pub ids: Vec<u16>
+    pub inner: Option<Vec<u8>>
+    pub times: Option<Vec<f32>>
+}
+
+pub struct PreviewOrder {
+    pub transition: SpanTransition
+    pub fibers: PreviewFibers
+    pub guide_samples: u64
+    pub keys: Vec<u16>
+    pub counts: Vec<u32>
+    pub guide_depth: Vec<f32>
+    pub words: Vec<u32>
+    pub indices: Option<Vec<u32>>
+    pub indices_rows: u64
+    pub stored_token: Option<u64>
+    pub texture_version: u64
+}
+
+pub fn preview_order(move fibers: PreviewFibers, guide_samples: u64) -> PreviewOrder {
+    let word_len = ((moving_budget + 1023) / 1024) * 2048
+    PreviewOrder {
+        transition: SpanTransition.new(),
+        fibers,
+        guide_samples,
+        keys: Vec.filled<u16>(moving_budget, 0),
+        counts: Vec.filled<u32>(16384, 0),
+        guide_depth: Vec.filled<f32>(guide_samples, 0.0),
+        words: Vec.filled<u32>(word_len, 0),
+        indices: .None,
+        indices_rows: 0,
+        stored_token: .None,
+        texture_version: 0
+    }
+}
+
+priv fn po_correction(offsets: Option<Vec<u8>>, slots: Option<Vec<u32>>, p: u64, x: f64, y: f64, z: f64) -> f64 {
+    if offsets is .Some(channels) {
+        let slot: i64 = if slots is .Some(directory) {
+            directory[p].to_i64() - 1
+        } else {
+            p.to_i64()
+        }
+        if slot < 0 {
+            return 0.0
+        }
+        let k = 4 * slot.to_u64()
+        return 0.001 * (x * (channels[k].to_f64() - 128.0) +
+            y * (channels[k + 1].to_f64() - 128.0) +
+            z * (channels[k + 2].to_f64() - 128.0))
+    }
+    0.0
+}
+
+priv fn po_displacement(times: [f32], has_times: bool, guide_depth: [f32], x: f64, y: f64, z: f64,
+    offsets: Option<Vec<u8>>, slots: Option<Vec<u32>>, first: u64, phase: u64, guide: u64) -> f64 {
+    let step = phase / fractions
+    let p = first + step
+    let t = (phase % fractions).to_f64() / fractions.to_f64()
+    let f: f64 = if has_times {
+        let base = times[p].to_f64()
+        if t != 0.0 { base + (times[p + 1].to_f64() - base) * t } else { base }
+    } else {
+        (p % knots).to_f64() + t
+    }
+    let j = f.to_i64()
+    let jf = j.to_f64()
+    let i = guide + j.to_u64()
+    let d = guide_depth[i].to_f64()
+    if jf != f {
+        d += (guide_depth[i + 1].to_f64() - d) * (f - jf)
+    }
+    if offsets is .Some(channels) {
+        let push = if t != 0.0 {
+            po_correction(offsets, slots, p, x, y, z) * (1.0 - t) +
+                po_correction(offsets, slots, p + 1, x, y, z) * t
+        } else {
+            po_correction(offsets, slots, p, x, y, z)
+        }
+        d += push
+    }
+    d
+}
+
+priv fn po_plan_index(transition: SpanTransition, token: u64) -> Option<u64> {
+    for p in 0..transition.plans.len() {
+        if transition.plans[p].token == token {
+            return .Some(p)
+        }
+    }
+    .None
+}
+
+priv fn po_sort_impl(mut order: PreviewOrder, direction: [f64], delta: Option<[f32]>,
+    contact: Option<Vec<u8>>, directory: Option<Vec<u32>>, indexed: bool) -> u64 fails { PlanError } {
+    let x = direction[0] * 2000.0
+    let y = direction[1] * 2000.0
+    let z = direction[2] * 2000.0
+    if delta is .Some(d) {
+        if d.len() < order.guide_depth.len() * 4 {
+            fail .InvalidGuideDelta
+        }
+        let n = order.guide_depth.len()
+        for i in 0..n {
+            let k = 4 * i
+            order.guide_depth[i] = (x * d[k].to_f64() + y * d[k + 1].to_f64() + z * d[k + 2].to_f64()).to_f32()
+        }
+    } else if contact.is_some() {
+        for i in 0..order.guide_depth.len() {
+            order.guide_depth[i] = 0.0
+        }
+    }
+    for i in 0..order.counts.len() {
+        order.counts[i] = 0
+    }
+    let size: u64 = 0
+    let previous: i64 = -1
+    let end_depth: f64 = 0.0
+    let has_times = order.fibers.times.is_some()
+    let times_view: [f32] = if order.fibers.times is .Some(ts) { ts } else { [] }
+    let ids = order.fibers.ids
+    for g in 0..groups {
+        let token = order.transition.active[g]
+        let plan_idx = po_plan_index(order.transition, token) ?? {
+            fail .MissingPlan
+        }
+        let start_range = order.transition.plans[plan_idx].ranges[g].to_u64()
+        let end_range = order.transition.plans[plan_idx].ranges[g + 1].to_u64()
+        let j = start_range
+        while j < end_range {
+            let code = order.transition.plans[plan_idx].words[2 * j]
+            let p = ((code & (spatial_bend - 1)) >> 10).to_u64()
+            let fiber = p / knots
+            let i3 = 3 * j
+            let cx = order.transition.plans[plan_idx].centers[i3].to_f64()
+            let cy = order.transition.plans[plan_idx].centers[i3 + 1].to_f64()
+            let cz = order.transition.plans[plan_idx].centers[i3 + 2].to_f64()
+            let d = 4096.5 + x * cx + y * cy + z * cz
+            if delta.is_some() || contact.is_some() {
+                let start = ((code >> 6) & 15).to_u64()
+                let guide = ids[fiber].to_u64() * knots
+                let phase = p * fractions + start
+                let steps = (code & 63).to_u64()
+                let left_depth = if previous == phase.to_i64() {
+                    end_depth
+                } else {
+                    po_displacement(times_view, has_times, order.guide_depth, x, y, z, contact, directory, p, start, guide)
+                }
+                previous = (phase + steps).to_i64()
+                end_depth = po_displacement(times_view, has_times, order.guide_depth, x, y, z, contact, directory, p, start + steps, guide)
+                d += 0.5 * (left_depth + end_depth)
+            }
+            let clamped = if d < 0.0 { 0.0 } else if d > 8191.0 { 8191.0 } else { d }
+            let layer: i64 = if order.fibers.inner is .Some(vals) {
+                if fiber < vals.len() && vals[fiber] != 0 { 0 } else { 1 }
+            } else { 1 }
+            let bin = ((clamped.to_i64() << 1) | layer).to_u64()
+            order.keys[size] = bin.to_u16()
+            order.counts[bin] += 1
+            size += 1
+            if size > moving_budget {
+                fail .StrandBudgetExceeded
+            }
+            j += 1
+        }
+    }
+    let first: u64 = 0
+    for i in 0..order.counts.len() {
+        let n = order.counts[i].to_u64()
+        order.counts[i] = first.to_u32()
+        first += if indexed { n } else { 2 * n }
+    }
+    if indexed {
+        let indices_out = order.indices.take().unwrap_or(Vec.new<u32>())
+        if indices_out.len() < size {
+            fail .MissingPlan
+        }
+        for idx in 0..size {
+            let bin = order.keys[idx].to_u64()
+            let slot = order.counts[bin].to_u64()
+            indices_out[slot] = idx.to_u32()
+            order.counts[bin] += 1
+        }
+        order.indices = .Some(indices_out)
+        return size
+    }
+    order.stored_token = .None
+    let idx: u64 = 0
+    for g in 0..groups {
+        let token = order.transition.active[g]
+        let plan_idx = po_plan_index(order.transition, token) ?? {
+            fail .MissingPlan
+        }
+        let start_range = order.transition.plans[plan_idx].ranges[g].to_u64()
+        let end_range = order.transition.plans[plan_idx].ranges[g + 1].to_u64()
+        let j = start_range
+        while j < end_range {
+            let bin = order.keys[idx].to_u64()
+            let slot = order.counts[bin].to_u64()
+            order.counts[bin] += 2
+            order.words[slot] = order.transition.plans[plan_idx].words[2 * j]
+            order.words[slot + 1] = order.transition.plans[plan_idx].words[2 * j + 1]
+            idx += 1
+            j += 1
+        }
+    }
+    order.texture_version += 1
+    size
+}
+
+pub fn PreviewOrder.sort(mut order: PreviewOrder, direction: [f64], delta: Option<[f32]>,
+    contact: Option<Vec<u8>>, directory: Option<Vec<u32>>) -> u64 fails { PlanError } {
+    po_sort_impl(mut order, direction, delta, contact, directory, false)?
+}
+
+pub fn PreviewOrder.sort_view(mut order: PreviewOrder, direction: [f64]) -> u64 fails { PlanError } {
+    let token = order.transition.target_token ?? {
+        fail .MissingPlan
+    }
+    if order.transition.pending() {
+        fail .PendingMixedStrandPlan
+    }
+    if order.stored_token != .Some(token) {
+        let plan_idx = po_plan_index(order.transition, token) ?? {
+            fail .MissingPlan
+        }
+        let plan_word_len = order.transition.plans[plan_idx].words.len()
+        let rows = (plan_word_len + 2047) / 2048
+        if order.indices_rows != rows || order.indices.is_none() {
+            order.indices = .Some(Vec.filled<u32>(rows * 1024, 0))
+            order.indices_rows = rows
+        }
+        if plan_word_len > order.words.len() {
+            fail .InvalidPlanWords
+        }
+        for i in 0..plan_word_len {
+            order.words[i] = order.transition.plans[plan_idx].words[i]
+        }
+        order.texture_version += 1
+        order.stored_token = .Some(token)
+    }
+    po_sort_impl(mut order, direction, .None, .None, .None, true)?
+}
+
+pub fn PreviewOrder.direct(mut order: PreviewOrder) {
+    order.stored_token = .None
+}
+
+pub fn PreviewOrder.indices_view(order: PreviewOrder) -> Option<Vec<u32>> {
+    if order.stored_token.is_some() {
+        if order.indices is .Some(values) {
+            return .Some(values.clone())
+        }
+    }
+    .None
+}
+
+pub fn PreviewOrder.dispose(mut order: PreviewOrder) {
+    order.indices = .None
+    order.stored_token = .None
+}

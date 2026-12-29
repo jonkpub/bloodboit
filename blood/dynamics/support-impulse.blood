@@ -1,0 +1,255 @@
+// Port of src/dynamics/support-impulse.js
+namespace humanoit.dynamics
+
+@derive(Copy)
+pub struct SupportBody {
+    pub dt: f64
+    pub mass: f64
+    pub force: (f64, f64, f64)
+    pub speed: (f64, f64, f64)
+}
+
+@derive(Copy)
+pub struct Pace {
+    pub side: u8
+    pub air: f64
+    pub duration: f64
+    pub mismatch: f64
+    pub prior: u8
+    pub alternating: bool
+    pub complete: bool
+    pub from_air: bool
+    pub has_stance: bool
+    pub stance: f64
+    pub stance_time: f64
+    pub impulse: f64
+    pub load: Option<f64>
+    pub skew: f64
+}
+
+@derive(Copy)
+pub struct NormalSupport {
+    pub normal: f64
+    pub pace: Option<Pace>
+    pub deficit: f64
+    pub discarded: f64
+    pub speed: (f64, f64, f64)
+    pub slew: f64
+}
+
+priv fn clamp3(x: f64, lo: f64, hi: f64) -> f64 {
+    let a = if x < hi { x } else { hi }
+    if a > lo { a } else { lo }
+}
+
+priv fn smooth_range(a: f64, b: f64, x: f64) -> f64 {
+    let u = clamp3((x - a) / (b - a), 0.0, 1.0)
+    u * u * (3.0 - 2.0 * u)
+}
+
+priv fn truthy(x: f64) -> bool {
+    x != 0.0 && x == x
+}
+
+priv fn support_pulse(
+    last: NormalSupport,
+    dt: f64,
+    share: [f64; 2],
+    g: f64,
+    required: f64
+) -> Option<Pace> {
+    let side: u8 = if truthy(share[0]) {
+        1
+    } else if truthy(share[1]) {
+        2
+    } else {
+        0
+    }
+    if truthy(share[0]) && truthy(share[1]) {
+        return .None
+    }
+    let prev = last.pace
+    if side == 0 {
+        let air = (if prev is .Some(p) { p.air } else { 0.0 }) + dt
+        let duration = if prev is .Some(p) {
+            if p.has_stance { p.stance } else { p.duration }
+        } else {
+            0.0
+        }
+        let mismatch = (if prev is .Some(p) {
+            if truthy(p.air) { p.mismatch } else { 0.0 }
+        } else {
+            0.0
+        }) + dt * required.abs()
+        let prior = if prev is .Some(p) {
+            if p.side != 0 { p.side } else { p.prior }
+        } else {
+            0
+        }
+        let alternating = if prev is .Some(p) {
+            p.alternating && air < 0.9 * duration
+        } else {
+            false
+        }
+        let complete = if prev is .Some(p) {
+            if p.side != 0 { p.from_air } else { p.complete }
+        } else {
+            false
+        }
+        return .Some(Pace {
+            side: 0,
+            air,
+            duration,
+            mismatch,
+            prior,
+            alternating,
+            complete,
+            from_air: false,
+            has_stance: false,
+            stance: 0.0,
+            stance_time: 0.0,
+            impulse: 0.0,
+            load: .None,
+            skew: 0.0,
+        })
+    }
+    let from_air = if prev is .Some(p) {
+        if p.side == side { p.from_air } else { truthy(p.air) }
+    } else {
+        false
+    }
+    let stance_time: f64 = 0.0
+    let impulse: f64 = 0.0
+    let skew: f64 = 0.0
+    let stance: f64 = dt
+    if prev is .Some(p) {
+        if p.side == side {
+            stance_time = p.stance_time
+            impulse = p.impulse
+            skew = p.skew
+            stance += p.stance
+        } else if p.complete && p.prior != 0 && side != p.prior && p.air > 0.0
+            && p.air <= 0.35
+            && p.mismatch > 0.25 * g * p.air
+            && p.duration >= (if 4.0 * dt > 0.1 { 4.0 * dt } else { 0.1 })
+            && p.duration < 0.56
+            && p.air < 0.9 * p.duration
+        {
+            stance_time = p.duration
+            let raw = g * stance_time + last.deficit
+            let lo = 0.67 * g * stance_time
+            let hi = 2.0 * g * stance_time
+            impulse = clamp3(raw, lo, hi)
+            let speed = (last.speed.0 * last.speed.0 + last.speed.2 * last.speed.2).sqrt()
+            let fraction = 1.0 - g * stance_time / impulse
+            skew = 0.15 * clamp3(fraction, 0.0, 0.5) * smooth_range(0.0, 2.0, speed)
+        }
+    }
+    let load: Option<f64> = .None
+    if stance_time != 0.0 {
+        let begin = (stance - dt) / stance_time
+        let end = stance / stance_time
+        if begin < 1.0 - 1e-7 {
+            let a = (3.141592653589793 * begin).cos()
+            let end_c = if end < 1.0 { end } else { 1.0 }
+            let b = (3.141592653589793 * end_c).cos()
+            let integral = (a - b) * (1.0 + 0.5 * skew * (a + b))
+            load = .Some(0.5 * impulse * integral / dt)
+        }
+    }
+    .Some(Pace {
+        side,
+        air: 0.0,
+        duration: 0.0,
+        mismatch: 0.0,
+        prior: 0,
+        alternating: load.is_some(),
+        complete: false,
+        from_air,
+        has_stance: true,
+        stance,
+        stance_time,
+        impulse,
+        load,
+        skew,
+    })
+}
+
+/// Preserve the raw momentum rate for the ledger. The contact estimate
+/// cannot go negative, strike on an airborne frame or follow an arbitrary
+/// key discontinuity. Retain the unresolved vertical impulse per kg for
+/// short transitions. A long gap, lost stance or seek is NOT a landing.
+pub fn normal_support(
+    body: SupportBody,
+    contact: [f64; 2],
+    g: f64,
+    prior: Option<NormalSupport>
+) -> NormalSupport {
+    let last: Option<NormalSupport> = if truthy(body.dt) { prior } else { .None }
+    let requested = body.force.1 / body.mass
+    let bearing = if contact[0] > contact[1] { contact[0] } else { contact[1] }
+    if last is .None {
+        let raw = if requested > 0.0 { requested } else { 0.0 }
+        return NormalSupport {
+            normal: raw * body.mass * bearing,
+            pace: .None,
+            deficit: 0.0,
+            discarded: 0.0,
+            speed: body.speed,
+            slew: raw,
+        }
+    }
+    let previous = match last {
+        .Some(v) => v,
+        .None => NormalSupport {
+            normal: 0.0,
+            pace: .None,
+            deficit: 0.0,
+            discarded: 0.0,
+            speed: body.speed,
+            slew: 0.0,
+        },
+    }
+    let pace: Option<Pace> = if truthy(g) {
+        support_pulse(previous, body.dt, contact, g, requested)
+    } else {
+        .None
+    }
+    let slew: f64 = 0.0
+    if bearing > 0.0 {
+        let approach = 22.0 * g * body.dt
+        let recent = previous.slew
+        let aim = clamp3(
+            requested + previous.deficit / 0.080,
+            recent - approach,
+            recent + approach,
+        )
+        let fallback = clamp3(aim, 0.0, 3.5 * g)
+        if truthy(g) {
+            if pace is .Some(p) && p.load is .Some(v) {
+                slew = v
+            } else {
+                slew = fallback
+            }
+        } else {
+            slew = if requested > 0.0 { requested } else { 0.0 }
+        }
+    }
+    let load = slew * bearing
+    let pending = previous.deficit + body.dt * (requested - load)
+    let deficit: f64 = 0.0
+    if pace is .Some(p) && p.air > 0.35 {
+        deficit = 0.0
+    } else {
+        deficit = clamp3(pending, -0.15 * g, 0.28 * g)
+    }
+    let discarded = previous.discarded + body.mass * (pending - deficit)
+    NormalSupport {
+        normal: body.mass * load,
+        pace,
+        deficit,
+        discarded,
+        speed: body.speed,
+        slew,
+    }
+}

@@ -1,0 +1,763 @@
+// Port of mcp/server.mjs.
+namespace humanoit.mcp
+
+pub const PAIR_TOOL_DESCRIPTION: str = "Pair this MCP client with one enabled Humanoit tab using its short-lived code."
+
+@derive(Copy, Eq)
+pub enum GuideWaitKind {
+    Resource
+    BeardPrompt
+    HumanoitPrompt
+}
+
+pub struct GuideStore {
+    pub base: Vec<(str, str)>
+    pub fallback_hair_brief: str
+}
+
+pub struct OpenCall {
+    pub mcp_id: std.json.Value
+    pub bridge_id: str
+    pub progress_token: Option<std.json.Value>
+    pub progress_count: u64
+    pub cancelled: bool
+}
+
+pub enum PendingWait {
+    Pair { seq: u64, mcp_id: std.json.Value }
+    PairCatalog { seq: u64, mcp_id: std.json.Value }
+    Guide { seq: u64, mcp_id: std.json.Value, kind: GuideWaitKind, uri: str, guide_name: str }
+}
+
+pub struct ServerState {
+    pub bridge: BridgeState
+    pub guides: GuideStore
+    pub version: str
+    pub instructions: str
+    pub initialized: bool
+    pub debug: bool
+    pub open_calls: Vec<OpenCall>
+    pub waits: Vec<PendingWait>
+    pub next_seq: u64
+}
+
+pub struct ServerOutput {
+    pub outputs: Vec<str>
+    pub effects: Vec<BridgeEffect>
+    pub logs: Vec<str>
+}
+
+pub fn server_output() -> ServerOutput {
+    ServerOutput { outputs: Vec.new<str>(), effects: Vec.new<BridgeEffect>(), logs: Vec.new<str>() }
+}
+
+pub fn server_new(
+    origin: str,
+    default_port: u64,
+    tools: ToolTable,
+    fallback: Vec<CatalogTool>,
+    base_guides: Vec<(str, str)>,
+    fallback_hair_brief: str,
+    instructions: str,
+    version: str,
+    debug: bool,
+) -> ServerState fails { McpError } {
+    let bridge = bridge_new_with_discovery(origin, default_port, tools, fallback)?
+    ServerState {
+        bridge: bridge.clone(),
+        guides: GuideStore { base: base_guides.clone(), fallback_hair_brief: fallback_hair_brief.clone() },
+        version: version.clone(),
+        instructions: instructions.clone(),
+        initialized: false,
+        debug,
+        open_calls: Vec.new<OpenCall>(),
+        waits: Vec.new<PendingWait>(),
+        next_seq: 1,
+    }
+}
+
+pub fn server_new_with_bridge(bridge: BridgeState, base_guides: Vec<(str, str)>, fallback_hair_brief: str, instructions: str, version: str, debug: bool) -> ServerState {
+    ServerState {
+        bridge: bridge.clone(),
+        guides: GuideStore { base: base_guides.clone(), fallback_hair_brief: fallback_hair_brief.clone() },
+        version: version.clone(),
+        instructions: instructions.clone(),
+        initialized: false,
+        debug,
+        open_calls: Vec.new<OpenCall>(),
+        waits: Vec.new<PendingWait>(),
+        next_seq: 1,
+    }
+}
+
+pub fn is_profile_argument(value: str) -> bool {
+    if !value.starts_with("--profile=") { return false }
+    let rest = value[10..]
+    if rest.len() != 36 { return false }
+    for i in 0..36 {
+        let b = rest.byte(i)
+        if i == 8 || i == 13 || i == 18 || i == 23 {
+            if b != '-' { return false }
+            continue
+        }
+        if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) { return false }
+    }
+    true
+}
+
+pub fn client_identity(profile_arg: Option<str>, client_name: Option<str>) -> Option<str> {
+    if profile_arg is .Some(value) {
+        if is_profile_argument(value) { return .Some(value.clone()) }
+    }
+    if client_name is .Some(name) {
+        if !name.is_empty() { return .Some(name.clone()) }
+    }
+    .None
+}
+
+priv fn guide_base_get(guides: GuideStore, name: str) -> Option<str> {
+    for i in 0..guides.base.len() {
+        if guides.base[i].0 == name { return .Some(guides.base[i].1.clone()) }
+    }
+    .None
+}
+
+pub fn server_guide_names(state: ServerState) -> Vec<str> {
+    let names = Vec.new<str>()
+    for i in 0..state.guides.base.len() {
+        names.push(state.guides.base[i].0.clone())
+    }
+    if state.bridge.discovery_enabled {
+        if discovery_guides(state.bridge.discovery) is .Some(live) {
+            for i in 0..live.len() {
+                let key = live[i].0.clone()
+                if !names.contains(key.clone()) { names.push(key) }
+            }
+        }
+    }
+    names
+}
+
+pub fn server_read_guide_text(state: ServerState, name: str) -> Option<str> {
+    if state.bridge.discovery_enabled {
+        if discovery_guides(state.bridge.discovery) is .Some(live) {
+            for i in 0..live.len() {
+                if live[i].0 == name { return .Some(live[i].1.clone()) }
+            }
+        }
+    }
+    guide_base_get(state.guides, name)
+}
+
+priv fn live_hair_brief(state: ServerState) -> str {
+    if state.bridge.discovery_enabled {
+        if discovery_hair_brief(state.bridge.discovery) is .Some(value) { return value }
+    }
+    state.guides.fallback_hair_brief.clone()
+}
+
+pub fn pair_tool_schema() -> std.json.Value {
+    std.json.Value.parse(PAIR_TOOL_SCHEMA_JSON) ?? std.json.Value.Null
+}
+
+pub fn rpc_response(id: std.json.Value, result: std.json.Value) -> str {
+    let out = Vec.new<(str, std.json.Value)>()
+    out.push(("jsonrpc", std.json.Value.Str("2.0")))
+    out.push(("id", id.clone()))
+    out.push(("result", result.clone()))
+    std.json.Value.encode(json_object_from(out))
+}
+
+pub fn rpc_error(id: std.json.Value, code: i64, message: str) -> str {
+    let err = Vec.new<(str, std.json.Value)>()
+    err.push(("code", std.json.Value.from_i64(code)))
+    err.push(("message", std.json.Value.Str(message.clone())))
+    let out = Vec.new<(str, std.json.Value)>()
+    out.push(("jsonrpc", std.json.Value.Str("2.0")))
+    out.push(("id", id.clone()))
+    out.push(("error", json_object_from(err)))
+    std.json.Value.encode(json_object_from(out))
+}
+
+pub fn rpc_notification(method: str) -> str {
+    let out = Vec.new<(str, std.json.Value)>()
+    out.push(("jsonrpc", std.json.Value.Str("2.0")))
+    out.push(("method", std.json.Value.Str(method.clone())))
+    std.json.Value.encode(json_object_from(out))
+}
+
+pub fn rpc_progress_notification(token: std.json.Value, progress: u64, message: str) -> str {
+    let params = Vec.new<(str, std.json.Value)>()
+    params.push(("progressToken", token.clone()))
+    params.push(("progress", std.json.Value.from_u64(progress)))
+    params.push(("message", std.json.Value.Str(message.clone())))
+    let out = Vec.new<(str, std.json.Value)>()
+    out.push(("jsonrpc", std.json.Value.Str("2.0")))
+    out.push(("method", std.json.Value.Str("notifications/progress")))
+    out.push(("params", json_object_from(params)))
+    std.json.Value.encode(json_object_from(out))
+}
+
+pub fn tool_error_message(id: std.json.Value, message: str) -> str {
+    let content = std.buf.new<std.json.Value>()
+    let item_obj = Vec.new<(str, std.json.Value)>()
+    item_obj.push(("type", std.json.Value.Str("text")))
+    item_obj.push(("text", std.json.Value.Str(message.clone())))
+    content.push(json_object_from(item_obj))
+    let result = Vec.new<(str, std.json.Value)>()
+    result.push(("isError", std.json.Value.Bool(true)))
+    result.push(("content", std.json.Value.List(content)))
+    rpc_response(id, json_object_from(result))
+}
+
+pub fn tool_success_response(id: std.json.Value, response: std.json.Value) -> str {
+    let entries = json_entries(response) ?? []
+    let remaining_entries = Vec.new<(str, std.json.Value)>()
+    let image_value: Option<std.json.Value> = .None
+    for i in 0..entries.len() {
+        let key = entries[i].0.clone()
+        let field = entries[i].1.clone()
+        if key == "image" {
+            image_value = .Some(field)
+        } else {
+            remaining_entries.push((key, field))
+        }
+    }
+    let remaining = json_object_from(remaining_entries)
+    let content = std.buf.new<std.json.Value>()
+    let text_item = Vec.new<(str, std.json.Value)>()
+    text_item.push(("type", std.json.Value.Str("text")))
+    text_item.push(("text", std.json.Value.Str(std.json.Value.encode(remaining))))
+    content.push(json_object_from(text_item))
+    if image_value is .Some(image) {
+        if json_entries(image) is .Some(image_entries) {
+            let image_item = Vec.new<(str, std.json.Value)>()
+            image_item.push(("type", std.json.Value.Str("image")))
+            for j in 0..image_entries.len() {
+                image_item.push((image_entries[j].0.clone(), image_entries[j].1.clone()))
+            }
+            content.push(json_object_from(image_item))
+        }
+    }
+    let result = Vec.new<(str, std.json.Value)>()
+    result.push(("content", std.json.Value.List(content)))
+    result.push(("structuredContent", remaining))
+    rpc_response(id, json_object_from(result))
+}
+
+pub fn server_tools_result(state: ServerState) -> std.json.Value {
+    let list = std.buf.new<std.json.Value>()
+    let pair_tool = Vec.new<(str, std.json.Value)>()
+    pair_tool.push(("name", std.json.Value.Str("humanoit_pair")))
+    pair_tool.push(("description", std.json.Value.Str(PAIR_TOOL_DESCRIPTION.clone())))
+    pair_tool.push(("inputSchema", pair_tool_schema()))
+    list.push(json_object_from(pair_tool))
+    let tools = discovery_tools(state.bridge.discovery)
+    for i in 0..tools.len() {
+        list.push(catalog_tool_to_json(tools[i].clone()))
+    }
+    let out = Vec.new<(str, std.json.Value)>()
+    out.push(("tools", std.json.Value.List(list)))
+    json_object_from(out)
+}
+
+pub fn server_resources_result(state: ServerState) -> std.json.Value {
+    let names = server_guide_names(state)
+    let list = std.buf.new<std.json.Value>()
+    for i in 0..names.len() {
+        let name = names[i].clone()
+        let uri = "humanoit://${name}"
+        let item = Vec.new<(str, std.json.Value)>()
+        item.push(("name", std.json.Value.Str(name)))
+        item.push(("uri", std.json.Value.Str(uri)))
+        item.push(("mimeType", std.json.Value.Str("text/markdown")))
+        list.push(json_object_from(item))
+    }
+    let out = Vec.new<(str, std.json.Value)>()
+    out.push(("resources", std.json.Value.List(list)))
+    json_object_from(out)
+}
+
+pub fn server_prompts_result() -> std.json.Value {
+    let list = std.buf.new<std.json.Value>()
+    let beard = Vec.new<(str, std.json.Value)>()
+    beard.push(("name", std.json.Value.Str("beard")))
+    beard.push(("description", std.json.Value.Str("Fit and verify per-root beard and mustache density from front and profile photos")))
+    list.push(json_object_from(beard))
+    let hair = Vec.new<(str, std.json.Value)>()
+    hair.push(("name", std.json.Value.Str("hair")))
+    hair.push(("description", std.json.Value.Str("Fit an editable hairstyle from approved views")))
+    list.push(json_object_from(hair))
+    let guide = Vec.new<(str, std.json.Value)>()
+    guide.push(("name", std.json.Value.Str("humanoit")))
+    guide.push(("description", std.json.Value.Str("How to work with a paired editor")))
+    list.push(json_object_from(guide))
+    let out = Vec.new<(str, std.json.Value)>()
+    out.push(("prompts", std.json.Value.List(list)))
+    json_object_from(out)
+}
+
+pub fn prompt_result(text: str) -> std.json.Value {
+    let content = Vec.new<(str, std.json.Value)>()
+    content.push(("type", std.json.Value.Str("text")))
+    content.push(("text", std.json.Value.Str(text.clone())))
+    let message = Vec.new<(str, std.json.Value)>()
+    message.push(("role", std.json.Value.Str("user")))
+    message.push(("content", json_object_from(content)))
+    let messages = std.buf.new<std.json.Value>()
+    messages.push(json_object_from(message))
+    let out = Vec.new<(str, std.json.Value)>()
+    out.push(("messages", std.json.Value.List(messages)))
+    json_object_from(out)
+}
+
+pub fn resource_result(uri: str, text: str) -> std.json.Value {
+    let item = Vec.new<(str, std.json.Value)>()
+    item.push(("uri", std.json.Value.Str(uri.clone())))
+    item.push(("mimeType", std.json.Value.Str("text/markdown")))
+    item.push(("text", std.json.Value.Str(text.clone())))
+    let contents = std.buf.new<std.json.Value>()
+    contents.push(json_object_from(item))
+    let out = Vec.new<(str, std.json.Value)>()
+    out.push(("contents", std.json.Value.List(contents)))
+    json_object_from(out)
+}
+
+priv fn pair_success_message(state: ServerState, id: std.json.Value) -> str {
+    let response = Vec.new<(str, std.json.Value)>()
+    response.push(("connected", std.json.Value.Bool(true)))
+    if state.bridge.session_only {
+        response.push(("warning", std.json.Value.Str(SAVE_WARNING.clone())))
+    }
+    tool_success_response(id, json_object_from(response))
+}
+
+priv fn open_call_take(mut state: ServerState, bridge_id: str) -> Option<OpenCall> {
+    let kept = Vec.new<OpenCall>()
+    let found = Vec.new<OpenCall>()
+    for i in 0..state.open_calls.len() {
+        if state.open_calls[i].bridge_id == bridge_id {
+            found.push(state.open_calls[i].clone())
+        } else {
+            kept.push(state.open_calls[i].clone())
+        }
+    }
+    state.open_calls = kept
+    if found.len() > 0 { .Some(found[0].clone()) } else { .None }
+}
+
+priv fn resolve_pair_wait(mut state: ServerState, mut out: ServerOutput) {
+    let kept = Vec.new<PendingWait>()
+    let waiting_catalog = state.bridge.discovery_enabled && discovery_ready(state.bridge.discovery)
+    for i in 0..state.waits.len() {
+        let wait = state.waits[i].clone()
+        match wait {
+            .Pair { seq, mcp_id } => {
+                if waiting_catalog {
+                    kept.push(PendingWait.PairCatalog { seq, mcp_id: mcp_id.clone() })
+                } else {
+                    out.outputs.push(pair_success_message(state, mcp_id))
+                }
+            }
+            _ => kept.push(wait.clone()),
+        }
+    }
+    state.waits = kept
+}
+
+priv fn reject_pair_wait(mut state: ServerState, message: str, mut out: ServerOutput) {
+    let kept = Vec.new<PendingWait>()
+    for i in 0..state.waits.len() {
+        let wait = state.waits[i].clone()
+        match wait {
+            .Pair { mcp_id, .. } => {
+                out.outputs.push(tool_error_message(mcp_id, message))
+            }
+            _ => kept.push(wait.clone()),
+        }
+    }
+    state.waits = kept
+}
+
+priv fn resolve_ready_waits(mut state: ServerState, mut out: ServerOutput) {
+    let kept = Vec.new<PendingWait>()
+    for i in 0..state.waits.len() {
+        let wait = state.waits[i].clone()
+        match wait {
+            .PairCatalog { mcp_id, .. } => {
+                out.outputs.push(pair_success_message(state, mcp_id))
+            }
+            .Guide { mcp_id, kind, uri, guide_name, .. } => {
+                let text_opt = server_read_guide_text(state, guide_name)
+                if text_opt is .Some(text) {
+                    let result = if kind == .Resource {
+                        resource_result(uri, text)
+                    } else {
+                        prompt_result(text)
+                    }
+                    out.outputs.push(rpc_response(mcp_id, result))
+                } else {
+                    out.outputs.push(rpc_error(mcp_id, -32603, "Unknown Humanoit guide."))
+                }
+            }
+            _ => kept.push(wait.clone()),
+        }
+    }
+    state.waits = kept
+}
+
+pub fn server_apply_effects(mut state: ServerState, effects: Vec<BridgeEffect>, mut out: ServerOutput) {
+    for i in 0..effects.len() {
+        let effect = effects[i].clone()
+        match effect {
+            .DiscoveryNotify => {
+                if state.initialized {
+                    out.outputs.push(rpc_notification("notifications/tools/list_changed"))
+                    out.outputs.push(rpc_notification("notifications/resources/list_changed"))
+                }
+            }
+            .DiscoveryReady => {
+                resolve_ready_waits(mut state, mut out)
+            }
+            .CallProgress { request_id, message } => {
+                for j in 0..state.open_calls.len() {
+                    if state.open_calls[j].bridge_id == request_id {
+                        if !state.open_calls[j].cancelled {
+                            if state.open_calls[j].progress_token is .Some(token) {
+                                state.open_calls[j].progress_count += 1
+                                let count = state.open_calls[j].progress_count
+                                out.outputs.push(rpc_progress_notification(token, count, message))
+                            }
+                        }
+                        break
+                    }
+                }
+            }
+            .CallResolved { request_id, result_json } => {
+                let call = open_call_take(mut state, request_id) ?? continue
+                let value = json_value_parse(result_json) ?? std.json.Value.Null
+                out.outputs.push(tool_success_response(call.mcp_id, value))
+            }
+            .CallRejected { request_id, message } => {
+                let call = open_call_take(mut state, request_id) ?? continue
+                out.outputs.push(tool_error_message(call.mcp_id, message))
+            }
+            .PairResolved => {
+                resolve_pair_wait(mut state, mut out)
+            }
+            .PairRejected { message } => {
+                reject_pair_wait(mut state, message, mut out)
+            }
+            _ => out.effects.push(effect),
+        }
+    }
+}
+
+pub fn server_accept_connection(mut state: ServerState, now: u64) -> Option<u64> {
+    bridge_accept_connection(mut state.bridge, now)
+}
+
+pub fn server_verify_connection(state: ServerState, origin_header: str, host_header: str, url: str, client_count: u64) -> bool {
+    bridge_verify_connection(state.bridge, origin_header, host_header, url, client_count)
+}
+
+pub fn server_on_message(mut state: ServerState, conn_id: u64, binary: bool, byte_len: u64, packet_text: str, now: u64, catalog_id: str) -> ServerOutput {
+    let out = server_output()
+    let effects = bridge_on_message(mut state.bridge, conn_id, binary, byte_len, packet_text, now, catalog_id)
+    server_apply_effects(mut state, effects, mut out)
+    out
+}
+
+pub fn server_on_socket_close(mut state: ServerState, conn_id: u64, status: u16, now: u64) -> ServerOutput {
+    let out = server_output()
+    let effects = bridge_on_socket_close(mut state.bridge, conn_id, status, now)
+    server_apply_effects(mut state, effects, mut out)
+    out
+}
+
+pub fn server_tick(mut state: ServerState, now: u64) -> ServerOutput {
+    let out = server_output()
+    let effects = bridge_tick(mut state.bridge, now)
+    server_apply_effects(mut state, effects, mut out)
+    out
+}
+
+pub fn server_listener_error(mut state: ServerState, kind: ListenerError) -> ServerOutput {
+    let out = server_output()
+    let effects = bridge_listener_error(mut state.bridge, kind)
+    server_apply_effects(mut state, effects, mut out)
+    out
+}
+
+pub fn server_pair_or_call(
+    mut state: ServerState,
+    name: str,
+    input: std.json.Value,
+    mcp_id: std.json.Value,
+    progress_token: Option<std.json.Value>,
+    now: u64,
+    new_call_id: str,
+    mut out: ServerOutput,
+) {
+    if name == "humanoit_pair" {
+        let parsed = pair_input_parse(input) ?? {
+            out.outputs.push(tool_error_message(mcp_id, "Invalid pair request."))
+            return
+        }
+        let port = parsed.port ?? state.bridge.default_port
+        let started = try {
+            bridge_pair_start(mut state.bridge, parsed.code, false, port, .Start, now)?
+        } catch {
+            McpError { message } => {
+                out.outputs.push(tool_error_message(mcp_id, message))
+                return
+            }
+        }
+        let seq = state.next_seq
+        state.next_seq += 1
+        state.waits.push(PendingWait.Pair { seq, mcp_id: mcp_id.clone() })
+        server_apply_effects(mut state, started, mut out)
+        return
+    }
+    let started = try {
+        bridge_call_start(mut state.bridge, name, input, new_call_id, now, false)?
+    } catch {
+        McpError { message } => {
+            out.outputs.push(tool_error_message(mcp_id, message))
+            return
+        }
+    }
+    state.open_calls.push(OpenCall {
+        mcp_id: mcp_id.clone(),
+        bridge_id: new_call_id.clone(),
+        progress_token: progress_token.clone(),
+        progress_count: 0,
+        cancelled: false,
+    })
+    server_apply_effects(mut state, started.effects, mut out)
+}
+
+pub fn server_list_resources(mut state: ServerState) -> std.json.Value {
+    server_resources_result(state)
+}
+
+pub fn server_on_save_result(mut state: ServerState, ok: bool) -> ServerOutput {
+    let out = server_output()
+    let effects = bridge_on_save_result(mut state.bridge, ok)
+    server_apply_effects(mut state, effects, mut out)
+    out
+}
+
+pub fn server_restore(mut state: ServerState, store: PairedEditor, saved: Option<PairedRecord>, now: u64) -> ServerOutput {
+    let out = server_output()
+    let effects = bridge_restore(mut state.bridge, store, saved, now)
+    server_apply_effects(mut state, effects, mut out)
+    out
+}
+
+pub fn server_initialized(
+    mut state: ServerState,
+    profile_arg: Option<str>,
+    client_name: Option<str>,
+    store: Option<PairedEditor>,
+    saved: Option<PairedRecord>,
+    now: u64,
+) -> ServerOutput {
+    state.initialized = true
+    let out = server_output()
+    if client_identity(profile_arg, client_name) is .Some(_) {
+        if store is .Some(editor) {
+            let effects = bridge_restore(mut state.bridge, editor, saved, now)
+            server_apply_effects(mut state, effects, mut out)
+        }
+    }
+    out
+}
+
+pub fn server_shutdown(mut state: ServerState) -> ServerOutput {
+    let out = server_output()
+    let effects = bridge_public_close(mut state.bridge)
+    server_apply_effects(mut state, effects, mut out)
+    out
+}
+
+pub fn server_cancel(mut state: ServerState, request_id: std.json.Value) -> ServerOutput {
+    let out = server_output()
+    for i in 0..state.open_calls.len() {
+        if json_deep_equal(state.open_calls[i].mcp_id, request_id) {
+            state.open_calls[i].cancelled = true
+            let effects = bridge_call_cancel(mut state.bridge)
+            server_apply_effects(mut state, effects, mut out)
+            break
+        }
+    }
+    out
+}
+
+priv fn handle_read_resource(mut state: ServerState, uri: str, mcp_id: std.json.Value, mut out: ServerOutput) {
+    let names = server_guide_names(state)
+    let found = false
+    let guide_name = ""
+    for i in 0..names.len() {
+        let candidate = "humanoit://${names[i]}"
+        if uri == candidate {
+            guide_name = names[i].clone()
+            found = true
+            break
+        }
+    }
+    if !found {
+        out.outputs.push(rpc_error(mcp_id, -32603, "Unknown Humanoit guide."))
+        return
+    }
+    if state.bridge.discovery_enabled && discovery_ready(state.bridge.discovery) {
+        let seq = state.next_seq
+        state.next_seq += 1
+        state.waits.push(PendingWait.Guide { seq, mcp_id: mcp_id.clone(), kind: .Resource, uri: uri.clone(), guide_name })
+        return
+    }
+    let text = server_read_guide_text(state, guide_name) ?? {
+        out.outputs.push(rpc_error(mcp_id, -32603, "Unknown Humanoit guide."))
+        return
+    }
+    out.outputs.push(rpc_response(mcp_id, resource_result(uri, text)))
+}
+
+priv fn handle_get_prompt(mut state: ServerState, name: str, mcp_id: std.json.Value, mut out: ServerOutput) {
+    if name != "hair" && name != "beard" && name != "humanoit" {
+        out.outputs.push(rpc_error(mcp_id, -32603, "Unknown prompt."))
+        return
+    }
+    if name == "hair" {
+        out.outputs.push(rpc_response(mcp_id, prompt_result(live_hair_brief(state))))
+        return
+    }
+    let kind = if name == "beard" { GuideWaitKind.BeardPrompt } else { GuideWaitKind.HumanoitPrompt }
+    let guide_name = if name == "beard" { "beard" } else { "guide" }
+    if state.bridge.discovery_enabled && discovery_ready(state.bridge.discovery) {
+        let seq = state.next_seq
+        state.next_seq += 1
+        state.waits.push(PendingWait.Guide { seq, mcp_id: mcp_id.clone(), kind, uri: "", guide_name })
+        return
+    }
+    let text = server_read_guide_text(state, guide_name) ?? {
+        out.outputs.push(rpc_error(mcp_id, -32603, "Unknown Humanoit guide."))
+        return
+    }
+    out.outputs.push(rpc_response(mcp_id, prompt_result(text)))
+}
+
+pub fn server_handle_message(mut state: ServerState, message_text: str, now: u64, new_call_id: str, catalog_id: str) -> ServerOutput {
+    let out = server_output()
+    let value = json_value_parse(message_text) ?? {
+        out.outputs.push(rpc_error(std.json.Value.Null, -32700, "Parse error"))
+        return out
+    }
+    if !value.is_object() {
+        out.outputs.push(rpc_error(std.json.Value.Null, -32600, "Invalid Request"))
+        return out
+    }
+    let id_field = json_field(value, "id")
+    let has_id = id_field is .Some(_)
+    let mcp_id = id_field ?? std.json.Value.Null
+    let method_value = json_field(value, "method") ?? {
+        out.outputs.push(rpc_error(mcp_id, -32600, "Invalid Request"))
+        return out
+    }
+    let method = method_value.as_str() ?? {
+        out.outputs.push(rpc_error(mcp_id, -32600, "Invalid Request"))
+        return out
+    }
+    let params = json_field(value, "params") ?? json_object_from(Vec.new<(str, std.json.Value)>())
+    if method == "initialize" {
+        let requested = json_field(params, "protocolVersion") ?? std.json.Value.Null
+        let protocol = if requested.as_str() is .Some(s) { s } else { "2025-06-18" }
+        let tools_cap = Vec.new<(str, std.json.Value)>()
+        tools_cap.push(("listChanged", std.json.Value.Bool(true)))
+        let resources_cap = Vec.new<(str, std.json.Value)>()
+        resources_cap.push(("listChanged", std.json.Value.Bool(true)))
+        let capabilities = Vec.new<(str, std.json.Value)>()
+        capabilities.push(("tools", json_object_from(tools_cap)))
+        capabilities.push(("resources", json_object_from(resources_cap)))
+        capabilities.push(("prompts", json_object_from(Vec.new<(str, std.json.Value)>())))
+        let info = Vec.new<(str, std.json.Value)>()
+        info.push(("name", std.json.Value.Str("humanoit")))
+        info.push(("version", std.json.Value.Str(state.version.clone())))
+        let result = Vec.new<(str, std.json.Value)>()
+        result.push(("protocolVersion", std.json.Value.Str(protocol)))
+        result.push(("capabilities", json_object_from(capabilities)))
+        result.push(("serverInfo", json_object_from(info)))
+        result.push(("instructions", std.json.Value.Str(state.instructions.clone())))
+        if has_id { out.outputs.push(rpc_response(mcp_id, json_object_from(result))) }
+        return out
+    }
+    if method == "notifications/initialized" {
+        state.initialized = true
+        return out
+    }
+    if method == "notifications/cancelled" {
+        if json_field(params, "requestId") is .Some(request_id) {
+            let cancelled = server_cancel(mut state, request_id)
+            for i in 0..cancelled.outputs.len() { out.outputs.push(cancelled.outputs[i].clone()) }
+            for i in 0..cancelled.effects.len() { out.effects.push(cancelled.effects[i].clone()) }
+        }
+        return out
+    }
+    if !has_id { return out }
+    if method == "ping" {
+        out.outputs.push(rpc_response(mcp_id, json_object_from(Vec.new<(str, std.json.Value)>())))
+        return out
+    }
+    if method == "tools/list" {
+        out.outputs.push(rpc_response(mcp_id, server_tools_result(state)))
+        return out
+    }
+    if method == "resources/list" {
+        out.outputs.push(rpc_response(mcp_id, server_resources_result(state)))
+        return out
+    }
+    if method == "resources/templates/list" {
+        let result = Vec.new<(str, std.json.Value)>()
+        result.push(("resourceTemplates", std.json.Value.List(std.buf.new<std.json.Value>())))
+        out.outputs.push(rpc_response(mcp_id, json_object_from(result)))
+        return out
+    }
+    if method == "prompts/list" {
+        out.outputs.push(rpc_response(mcp_id, server_prompts_result()))
+        return out
+    }
+    if method == "resources/read" {
+        let uri = json_field(params, "uri") ?? std.json.Value.Null
+        let uri_text = uri.as_str() ?? ""
+        handle_read_resource(mut state, uri_text, mcp_id, mut out)
+        return out
+    }
+    if method == "prompts/get" {
+        let name = json_field(params, "name") ?? std.json.Value.Null
+        let name_text = name.as_str() ?? ""
+        handle_get_prompt(mut state, name_text, mcp_id, mut out)
+        return out
+    }
+    if method == "tools/call" {
+        let name_value = json_field(params, "name")
+        let name_present = if name_value is .Some(field) { field.as_str() is .Some(_) } else { false }
+        let name_text = if name_value is .Some(field) { field.as_str() ?? "" } else { "" }
+        if state.debug {
+            let log: str = "[humanoit] "
+            if name_present { log.push(name_text) } else { log.push("undefined") }
+            out.logs.push(log)
+        }
+        if !name_present {
+            out.outputs.push(tool_error_message(mcp_id, "Unknown editor command."))
+            return out
+        }
+        let input = json_field(params, "arguments") ?? json_object_from(Vec.new<(str, std.json.Value)>())
+        let progress_token: Option<std.json.Value> = if json_field(params, "_meta") is .Some(meta) {
+            if meta.is_object() { json_field(meta, "progressToken") } else { .None }
+        } else { .None }
+        server_pair_or_call(mut state, name_text, input, mcp_id, progress_token, now, new_call_id, mut out)
+        return out
+    }
+    out.outputs.push(rpc_error(mcp_id, -32601, "Method not found"))
+    out
+}

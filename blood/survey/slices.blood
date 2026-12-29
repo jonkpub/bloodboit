@@ -1,0 +1,581 @@
+// Port of src/survey/slices.js
+
+namespace humanoit.survey
+
+@derive(Copy)
+pub struct Vec3 {
+    pub x: f64
+    pub y: f64
+    pub z: f64
+}
+
+@derive(Copy, Eq)
+pub enum ProfileField { Level, Left, Right, Lo, Hi, Width, Depth, Girth }
+
+@derive(Copy, Eq)
+pub enum ContourKind { Semantic, IndexedLine, Axis, Circumference, Other }
+
+pub enum SurveyError {
+    InvalidSectionMeasurements
+    InvalidArmDepth
+    InvalidSurfaceControl(str)
+    InvalidNeckFit
+    IncompleteFootSection
+}
+
+pub fn SurveyError.message(e: SurveyError) -> str {
+    match e {
+        .InvalidSectionMeasurements => "Invalid body section measurements"
+        .InvalidArmDepth => "Invalid arm depth"
+        .InvalidSurfaceControl(id) => "Invalid surface control $id"
+        .InvalidNeckFit => "Invalid face neck fit"
+        .IncompleteFootSection => "Incomplete foot section"
+    }
+}
+
+pub struct SectionGroup {
+    pub vertices: Vec<u32>
+    pub edges: Vec<u32>
+}
+
+pub struct Sections {
+    pub torso: SectionGroup
+    pub leg: SectionGroup
+    pub foot: SectionGroup
+    pub arm: SectionGroup
+    pub hand: SectionGroup
+    pub head: SectionGroup
+}
+
+@derive(Copy)
+pub struct TapeSample {
+    pub a: u32
+    pub b: u32
+    pub c: u32
+    pub u: f64
+    pub v: f64
+    pub w: f64
+}
+
+pub struct ContourDef {
+    pub kind: ContourKind = .Other
+    pub vertices: Vec<u32> = []
+    pub normal: Option<Vec<f32>> = .None
+    pub anchors: Option<Vec<TapeSample>> = .None
+    pub weights: Vec<f64> = []
+}
+
+pub struct SurveyData {
+    pub anchor: Vec<f32> = []
+    pub triangles: Vec<u32> = []
+    pub vertex_count: u64 = 0
+    pub joint_ids: Vec<u32> = []
+    pub offsets: Vec<u32> = []
+    pub joint_names: Vec<str> = []
+    pub contours: Vec<ContourDef> = []
+    pub raw: Vec<f64> = []
+}
+
+pub struct RestState {
+    pub positions: Vec<f32> = []
+    pub joints: Vec<f32> = []
+    pub normals: Vec<f32> = []
+    pub raw: Vec<f64> = []
+    pub samples: Vec<Vec<TapeSample>> = []
+    pub values: Vec<f64> = []
+}
+
+pub struct Profile {
+    pub level: f64
+    pub left: f64
+    pub right: f64
+    pub lo: f64
+    pub hi: f64
+    pub width: f64
+    pub depth: f64
+    pub girth: f64
+    pub hull: Vec<(f64, f64)>
+}
+
+pub struct Frame {
+    pub u: Vec<f64>
+    pub v: Vec<f64>
+    pub s: Vec<f64>
+    pub x: Vec3
+    pub y: Vec3
+    pub normal: Vec3
+    pub edges: Vec<u32>
+}
+
+pub fn vec3(x: f64, y: f64, z: f64) -> Vec3 {
+    Vec3 { x, y, z }
+}
+
+pub fn axis_x() -> Vec3 { Vec3 { x: 1.0, y: 0.0, z: 0.0 } }
+pub fn axis_y() -> Vec3 { Vec3 { x: 0.0, y: 1.0, z: 0.0 } }
+pub fn zero3() -> Vec3 { Vec3 { x: 0.0, y: 0.0, z: 0.0 } }
+
+pub fn add(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z }
+}
+
+pub fn sub(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z }
+}
+
+pub fn mul(v: Vec3, s: f64) -> Vec3 {
+    Vec3 { x: v.x * s, y: v.y * s, z: v.z * s }
+}
+
+pub fn dot(a: Vec3, b: Vec3) -> f64 {
+    a.x * b.x + a.y * b.y + a.z * b.z
+}
+
+pub fn cross(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 {
+        x: a.y * b.z - a.z * b.y
+        y: a.z * b.x - a.x * b.z
+        z: a.x * b.y - a.y * b.x
+    }
+}
+
+pub fn length(v: Vec3) -> f64 {
+    dot(v, v).sqrt()
+}
+
+pub fn unit(v: Vec3) -> Vec3 {
+    mul(v, 1.0 / js_max(1e-10, length(v)))
+}
+
+pub fn dist(a: Vec3, b: Vec3) -> f64 {
+    length(sub(a, b))
+}
+
+pub fn mid(a: Vec3, b: Vec3) -> Vec3 {
+    mul(add(a, b), 0.5)
+}
+
+pub fn point(p: [f32], id: u64) -> Vec3 {
+    Vec3 {
+        x: p[3 * id].to_f64() * 1000.0
+        y: p[3 * id + 1].to_f64() * 1000.0
+        z: p[3 * id + 2].to_f64() * 1000.0
+    }
+}
+
+priv fn js_sign(x: f64) -> f64 {
+    if x > 0.0 { 1.0 } else if x < 0.0 { -1.0 } else { x }
+}
+
+priv fn falsy(x: f64) -> bool {
+    x == 0.0 || x.is_nan()
+}
+
+priv fn truthy(x: f64) -> bool {
+    !falsy(x)
+}
+
+priv fn js_max(a: f64, b: f64) -> f64 {
+    if a.is_nan() || b.is_nan() { 0.0 / 0.0 } else if b > a { b } else { a }
+}
+
+priv fn js_min(a: f64, b: f64) -> f64 {
+    if a.is_nan() || b.is_nan() { 0.0 / 0.0 } else if b < a { b } else { a }
+}
+
+priv fn clamp_f64(v: f64, lo: f64, hi: f64) -> f64 {
+    js_max(lo, js_min(hi, v))
+}
+
+priv fn smooth_step(a: f64, b: f64, x: f64) -> f64 {
+    let u = clamp_f64((x - a) / (b - a), 0.0, 1.0)
+    u * u * (3.0 - 2.0 * u)
+}
+
+priv fn is_arm_joint(name: str) -> bool {
+    name.starts_with("upperarm_") || name.starts_with("lowerarm_") ||
+    name.starts_with("elbow_") || name.starts_with("wrist_") ||
+    name.starts_with("hand_") || name.starts_with("thumb_") ||
+    name.starts_with("index_") || name.starts_with("middle_") ||
+    name.starts_with("ring_") || name.starts_with("pinky_")
+}
+
+priv fn mesh_normals(positions: [f32], triangles: [u32]) -> Vec<f32> {
+    let out = Vec.filled<f32>(positions.len(), 0.0)
+    let k: u64 = 0
+    while k < triangles.len() {
+        let i = 3 * triangles[k].to_u64()
+        let j = 3 * triangles[k + 1].to_u64()
+        let l = 3 * triangles[k + 2].to_u64()
+        let ax = positions[j].to_f64() - positions[i].to_f64()
+        let ay = positions[j + 1].to_f64() - positions[i + 1].to_f64()
+        let az = positions[j + 2].to_f64() - positions[i + 2].to_f64()
+        let bx = positions[l].to_f64() - positions[i].to_f64()
+        let by = positions[l + 1].to_f64() - positions[i + 1].to_f64()
+        let bz = positions[l + 2].to_f64() - positions[i + 2].to_f64()
+        let x = ay * bz - az * by
+        let y = az * bx - ax * bz
+        let z = ax * by - ay * bx
+        out[i] = (out[i].to_f64() + x).to_f32()
+        out[i + 1] = (out[i + 1].to_f64() + y).to_f32()
+        out[i + 2] = (out[i + 2].to_f64() + z).to_f32()
+        out[j] = (out[j].to_f64() + x).to_f32()
+        out[j + 1] = (out[j + 1].to_f64() + y).to_f32()
+        out[j + 2] = (out[j + 2].to_f64() + z).to_f32()
+        out[l] = (out[l].to_f64() + x).to_f32()
+        out[l + 1] = (out[l + 1].to_f64() + y).to_f32()
+        out[l + 2] = (out[l + 2].to_f64() + z).to_f32()
+        k += 3
+    }
+    let i: u64 = 0
+    while i < out.len() {
+        let x = out[i].to_f64()
+        let y = out[i + 1].to_f64()
+        let z = out[i + 2].to_f64()
+        let len = (x * x + y * y + z * z).sqrt()
+        let inv = if len != 0.0 && !len.is_nan() { 1.0 / len } else { 1.0 }
+        out[i] = (x * inv).to_f32()
+        out[i + 1] = (y * inv).to_f32()
+        out[i + 2] = (z * inv).to_f32()
+        i += 3
+    }
+    out
+}
+
+priv fn topology_arrays(n: u64, triangles: [u32]) -> (Vec<u32>, Vec<u32>) {
+    let offsets = Vec.filled<u32>(n + 1, 0)
+    let k: u64 = 0
+    while k < triangles.len() {
+        let v = triangles[k].to_u64()
+        offsets[v + 1] += 2
+        k += 1
+    }
+    let i: u64 = 1
+    while i <= n {
+        offsets[i] += offsets[i - 1]
+        i += 1
+    }
+    let neighbors = Vec.filled<u32>(offsets[n].to_u64(), 0)
+    let cursor = offsets.clone()
+    let t: u64 = 0
+    while t < triangles.len() {
+        let a = triangles[t]
+        let b = triangles[t + 1]
+        let c = triangles[t + 2]
+        neighbors[cursor[a].to_u64()] = b
+        cursor[a] += 1
+        neighbors[cursor[a].to_u64()] = c
+        cursor[a] += 1
+        neighbors[cursor[b].to_u64()] = c
+        cursor[b] += 1
+        neighbors[cursor[b].to_u64()] = a
+        cursor[b] += 1
+        neighbors[cursor[c].to_u64()] = a
+        cursor[c] += 1
+        neighbors[cursor[c].to_u64()] = b
+        cursor[c] += 1
+        t += 3
+    }
+    (offsets, neighbors)
+}
+
+priv fn name_index(names: [str], key: str) -> Option<u64> {
+    for i in 0..names.len() {
+        if names[i] == key { return .Some(i) }
+    }
+    .None
+}
+
+priv fn joint_offset(names: [str], key: str) -> i64 {
+    for i in 0..names.len() {
+        if names[i] == key { return (3 * i).to_i64() }
+    }
+    -3
+}
+
+priv fn joint_value(v: [f32], i: i64) -> f64 {
+    if i < 0 { return 0.0 / 0.0 }
+    let u = i.to_u64()
+    if u >= v.len() { return 0.0 / 0.0 }
+    v[u].to_f64()
+}
+
+priv fn finish_group(vertices: Vec<u32>, raw_edges: Vec<u32>, n: u64) -> SectionGroup {
+    let remap = Vec.filled<u32>(n, 0)
+    for i in 0..vertices.len() {
+        remap[vertices[i].to_u64()] = i.to_u32()
+    }
+    let edges = Vec.with_capacity<u32>(raw_edges.len())
+    for i in 0..raw_edges.len() {
+        edges.push(remap[raw_edges[i].to_u64()])
+    }
+    SectionGroup { vertices: vertices.clone(), edges }
+}
+
+pub fn sections(b: SurveyData) -> Sections {
+    let anchor = b.anchor
+    let triangles = b.triangles
+    let joint_ids = b.joint_ids
+    let offsets = b.offsets
+    let joint_names = b.joint_names
+    let n = anchor.len() / 3
+    let flags = Vec.filled<u8>(n, 0)
+    let tv = Vec.new<u32>()
+    let lv = Vec.new<u32>()
+    let fv = Vec.new<u32>()
+    let av = Vec.new<u32>()
+    let hv = Vec.new<u32>()
+    let hdv = Vec.new<u32>()
+    for i in 0..n {
+        let x = anchor[3 * i].to_f64()
+        let y = anchor[3 * i + 1].to_f64()
+        let o = offsets[i].to_u64()
+        let name = joint_names[joint_ids[o].to_u64()]
+        let arm = is_arm_joint(name)
+        let f: u8 = 0
+        if y > 0.69 && y < 1.38 && x.abs() < 0.265 && !arm {
+            f |= 1
+            tv.push(i.to_u32())
+        }
+        if x > 0.0 && y < 0.91 && x < 0.26 {
+            f |= 2
+            lv.push(i.to_u32())
+        }
+        if x > 0.0 && y < 0.155 {
+            f |= 4
+            fv.push(i.to_u32())
+        }
+        if x > 0.0 && arm {
+            f |= 8
+            av.push(i.to_u32())
+        }
+        if x > 0.0 && y < 1.11 && x > 0.31 && arm && !name.starts_with("thumb") {
+            f |= 16
+            hv.push(i.to_u32())
+        }
+        if y > 1.4 && x.abs() < 0.125 {
+            f |= 32
+            hdv.push(i.to_u32())
+        }
+        flags[i] = f
+    }
+    let te = Vec.new<u32>()
+    let le = Vec.new<u32>()
+    let fe = Vec.new<u32>()
+    let ae = Vec.new<u32>()
+    let he = Vec.new<u32>()
+    let hde = Vec.new<u32>()
+    let i: u64 = 0
+    while i < triangles.len() {
+        for k in 0..3 {
+            let a = triangles[i + k].to_u64()
+            let c = triangles[i + ((k + 1) % 3)].to_u64()
+            if a >= c { continue }
+            let mask = flags[a] & flags[c]
+            let au = a.to_u32()
+            let cu = c.to_u32()
+            if (mask & 1) != 0 { te.push(au); te.push(cu) }
+            if (mask & 2) != 0 { le.push(au); le.push(cu) }
+            if (mask & 4) != 0 { fe.push(au); fe.push(cu) }
+            if (mask & 8) != 0 { ae.push(au); ae.push(cu) }
+            if (mask & 16) != 0 { he.push(au); he.push(cu) }
+            if (mask & 32) != 0 { hde.push(au); hde.push(cu) }
+        }
+        i += 3
+    }
+    Sections {
+        torso: finish_group(tv, te, n)
+        leg: finish_group(lv, le, n)
+        foot: finish_group(fv, fe, n)
+        arm: finish_group(av, ae, n)
+        hand: finish_group(hv, he, n)
+        head: finish_group(hdv, hde, n)
+    }
+}
+
+priv fn turn(a: (f64, f64), b: (f64, f64), c: (f64, f64)) -> f64 {
+    (b.0 - a.0) * (c.1 - a.1) - (b.1 - a.1) * (c.0 - a.0)
+}
+
+priv fn build_profile(points: [(f64, f64)], level: f64) -> Option<Profile> {
+    if points.len() < 3 { return .None }
+    let pts = points.to_vec()
+    let i: u64 = 1
+    while i < pts.len() {
+        let key = pts[i]
+        let j = i
+        while j > 0 && (key.0 < pts[j - 1].0 || (key.0 == pts[j - 1].0 && key.1 < pts[j - 1].1)) {
+            pts[j] = pts[j - 1]
+            j -= 1
+        }
+        pts[j] = key
+        i += 1
+    }
+    let hull = Vec.new<(f64, f64)>()
+    let lo = 1.0 / 0.0
+    let hi = -1.0 / 0.0
+    for p in pts {
+        if p.1 < lo { lo = p.1 }
+        if p.1 > hi { hi = p.1 }
+        while hull.len() >= 2 && turn(hull[hull.len() - 2], hull[hull.len() - 1], p) <= 0.0 {
+            let _popped: (f64, f64) = hull.pop() catch { NotFound => (0.0f64, 0.0f64) }
+        }
+        hull.push(p)
+    }
+    let pivot = hull.len()
+    let k = pts.len() - 1
+    while k > 0 {
+        k -= 1
+        let p = pts[k]
+        while hull.len() > pivot && turn(hull[hull.len() - 2], hull[hull.len() - 1], p) <= 0.0 {
+            let _popped: (f64, f64) = hull.pop() catch { NotFound => (0.0f64, 0.0f64) }
+        }
+        hull.push(p)
+    }
+    let girth: f64 = 0.0
+    for i in 1..hull.len() {
+        let dx = hull[i].0 - hull[i - 1].0
+        let dy = hull[i].1 - hull[i - 1].1
+        girth += (dx * dx + dy * dy).sqrt()
+    }
+    let left = pts[0].0
+    let right = pts[pts.len() - 1].0
+    .Some(Profile {
+        level
+        left
+        right
+        lo
+        hi
+        width: right - left
+        depth: hi - lo
+        girth
+        hull
+    })
+}
+
+pub fn frame(group: SectionGroup, p: [f32], origin: Vec3, n: Vec3, across: Vec3) -> Frame {
+    let normal = unit(n)
+    let y = unit(cross(across, normal))
+    let x = unit(cross(normal, y))
+    let count = group.vertices.len()
+    let u = Vec.filled<f64>(count, 0.0)
+    let v = Vec.filled<f64>(count, 0.0)
+    let s = Vec.filled<f64>(count, 0.0)
+    for i in 0..count {
+        let k = group.vertices[i].to_u64() * 3
+        let a = p[k].to_f64() * 1000.0 - origin.x
+        let b = p[k + 1].to_f64() * 1000.0 - origin.y
+        let c = p[k + 2].to_f64() * 1000.0 - origin.z
+        u[i] = a * x.x + b * x.y + c * x.z
+        v[i] = a * y.x + b * y.y + c * y.z
+        s[i] = a * normal.x + b * normal.y + c * normal.z
+    }
+    Frame { u, v, s, x, y, normal, edges: group.edges.clone() }
+}
+
+priv fn sort_levels(levels: [f64]) -> Vec<f64> {
+    let order = levels.to_vec()
+    let i: u64 = 1
+    while i < order.len() {
+        let key = order[i]
+        let j = i
+        while j > 0 && key < order[j - 1] {
+            order[j] = order[j - 1]
+            j -= 1
+        }
+        order[j] = key
+        i += 1
+    }
+    order
+}
+
+pub fn Frame.sweep(f: Frame, levels: [f64]) -> Vec<Profile> {
+    let order = sort_levels(levels)
+    let result = Vec.new<Profile>()
+    if order.len() == 0 { return result }
+    let cuts: Vec<Vec<(f64, f64)>> = Vec.new()
+    for _ in 0..order.len() {
+        cuts.push(Vec.new<(f64, f64)>())
+    }
+    let e = f.edges
+    let last = order.len() - 1
+    let k: u64 = 0
+    while k < e.len() {
+        let a = e[k].to_u64()
+        let b = e[k + 1].to_u64()
+        let low = js_min(f.s[a], f.s[b])
+        let high = js_max(f.s[a], f.s[b])
+        if high <= order[0] || low > order[last] {
+            k += 2
+            continue
+        }
+        let first: u64 = 0
+        let end: u64 = order.len()
+        while first < end {
+            let m = (first + end) >> 1
+            if order[m] < low { first = m + 1 } else { end = m }
+        }
+        let i = first
+        while i < order.len() && order[i] < high {
+            let t = (order[i] - f.s[a]) / (f.s[b] - f.s[a])
+            cuts[i].push((f.u[a] + (f.u[b] - f.u[a]) * t, f.v[a] + (f.v[b] - f.v[a]) * t))
+            i += 1
+        }
+        k += 2
+    }
+    for i in 0..order.len() {
+        if build_profile(cuts[i], order[i]) is .Some(p) {
+            result.push(p)
+        }
+    }
+    result
+}
+
+pub fn Frame.cut(f: Frame, level: f64) -> Option<Profile> {
+    let levels: [f64] = [level]
+    let out = Frame.sweep(f, levels)
+    if out.len() > 0 { .Some(out[0].clone()) } else { .None }
+}
+
+pub fn Frame.run(f: Frame, a: f64, b: f64, count: u64) -> Vec<Profile> {
+    let levels = Vec.with_capacity<f64>(count + 1)
+    for i in 0..=count {
+        levels.push(a + ((b - a) * i.to_f64()) / count.to_f64())
+    }
+    Frame.sweep(f, levels)
+}
+
+priv fn profile_field_value(p: Profile, field: ProfileField) -> f64 {
+    match field {
+        .Level => p.level
+        .Left => p.left
+        .Right => p.right
+        .Lo => p.lo
+        .Hi => p.hi
+        .Width => p.width
+        .Depth => p.depth
+        .Girth => p.girth
+    }
+}
+
+pub fn extremum_index_values(values: [f64], sign: f64) -> Option<u64> {
+    if values.len() == 0 { return .None }
+    let best: u64 = 0
+    for i in 1..values.len() {
+        if sign * values[i] > sign * values[best] {
+            best = i
+        }
+    }
+    .Some(best)
+}
+
+pub fn extremum(rows: [Profile], field: ProfileField, sign: f64) -> Option<Profile> {
+    if rows.len() == 0 { return .None }
+    let best: u64 = 0
+    for i in 1..rows.len() {
+        if sign * profile_field_value(rows[i], field) > sign * profile_field_value(rows[best], field) {
+            best = i
+        }
+    }
+    .Some(rows[best].clone())
+}

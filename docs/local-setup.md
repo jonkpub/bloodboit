@@ -1,16 +1,20 @@
 # Local setup
 
-The local browser preview needs a private asset directory. It holds the character model and the material files. This page shows how to make that directory with one command.
+The full browser preview needs a private directory for the character model and materials. The [native CLI and public tests](blood.md#build) work without those files.
 
 ## Quick start
 
-From the repository root, run:
+First follow the [Blood toolchain requirements](blood.md#build). From the repository root, run:
 
 ```sh
 npm ci
+blood pkg fetch
+npm run build:blood
 npm run setup:local
 npm run dev
 ```
+
+Rebuild with `npm run build:blood` after changing Blood sources. The editor, workers and Companion load the resulting WebAssembly file.
 
 `npm run setup:local` does these steps:
 

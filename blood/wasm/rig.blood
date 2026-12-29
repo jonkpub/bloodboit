@@ -1,0 +1,993 @@
+// Typed-array batch bindings for humanoit.rig domain algorithms.
+namespace humanoit.wasm
+
+priv fn rig_write_error(message: str, mut out_message: [u8], mut out_status: [u32]) {
+    let bytes = std.bytes.of_str(message)
+    let n = if bytes.len() < out_message.len() { bytes.len() } else { out_message.len() }
+    for i in 0..n { out_message[i] = bytes[i] }
+    out_status[0] = 1
+    out_status[1] = n.to_u32()
+}
+
+priv fn rig_read_mat4(a: [f64], at: u64) -> humanoit.rig.Mat4 {
+    humanoit.rig.Mat4 {
+        e: [
+            a[at], a[at + 1], a[at + 2], a[at + 3],
+            a[at + 4], a[at + 5], a[at + 6], a[at + 7],
+            a[at + 8], a[at + 9], a[at + 10], a[at + 11],
+            a[at + 12], a[at + 13], a[at + 14], a[at + 15],
+        ],
+    }
+}
+
+priv fn rig_read_vec3(a: [f64], at: u64) -> humanoit.rig.Vec3 {
+    humanoit.rig.Vec3 { x: a[at], y: a[at + 1], z: a[at + 2] }
+}
+
+priv fn rig_decode(names: [u8], start: u64, end: u64) -> Option<str> {
+    if start > end || end > names.len() { return .None }
+    let value = std.text.from_utf8_slice(names[start..end]) catch { std.Malformed { .. } => return .None }
+    .Some(value.clone())
+}
+
+@export("humanoit_rig_compact_rows")
+pub fn rig_compact_rows(rows: [f64], n: u32, length: u32, mut used: [u8],
+                        mut index: [i32], mut packed: [f64], mut out_m: [u32]) -> bool {
+    if out_m.len() < 1 { return false }
+    let nn = n.to_u64()
+    let ll = length.to_u64()
+    if used.len() < ll || index.len() < ll { return false }
+    if ll == 0 {
+        if nn != 0 { return false }
+    } else {
+        if nn > rows.len() / ll { return false }
+        if nn > packed.len() / ll { return false }
+    }
+    let m = humanoit.rig.compact_rows(rows, nn, ll, mut used, mut index, mut packed)
+    out_m[0] = m.to_u32()
+    true
+}
+
+@export("humanoit_rig_best_four")
+pub fn rig_best_four(G: [f64], n: u32, mut w: [f64]) -> bool {
+    let nn = n.to_u64()
+    let square = nn * nn
+    if square > G.len() { return false }
+    humanoit.rig.best_four_into(G, nn, mut w)
+    true
+}
+
+@export("humanoit_rig_skin_sets")
+pub fn rig_skin_sets(weights: [f32], vertex_count: u32, set_count: u32,
+                     mut out_weights: [f32], mut out_message: [u8], mut out_status: [u32]) -> bool {
+    if out_status.len() < 2 || out_message.len() < 1 { return false }
+    let vc = vertex_count.to_u64()
+    let sc = set_count.to_u64()
+    if sc == 0 { return false }
+    let stride = vc * 4
+    if stride == 0 {
+        if weights.len() != 0 || out_weights.len() < 0 { return false }
+    } else {
+        if sc > weights.len() / stride { return false }
+        if sc * stride != weights.len() { return false }
+        if out_weights.len() < stride { return false }
+    }
+    let base_weights = if stride > 0 { weights[0..stride].to_vec() } else { [] }
+    let base_joints = Vec.filled<u32>(stride, 0)
+    let extras: Vec<humanoit.rig.SkinSet> = []
+    let k: u64 = 1
+    while k < sc {
+        let start = k * stride
+        let ew = if stride > 0 { weights[start..start + stride].to_vec() } else { [] }
+        extras.push(humanoit.rig.SkinSet { weights: move ew, joints: Vec.filled<u32>(stride, 0) })
+        k += 1
+    }
+    let geometry = humanoit.rig.SkinGeometry {
+        setup: false,
+        base_weights: move base_weights,
+        base_joints: move base_joints,
+        extras: move extras,
+    }
+    let outcome = try {
+        humanoit.rig.sets(mut geometry)?
+    } catch {
+        humanoit.rig.RigError { message } => {
+            rig_write_error(message, mut out_message, mut out_status)
+            return true
+        }
+    }
+    let count = outcome ?? 0
+    let copy_len = if out_weights.len() < stride { out_weights.len() } else { stride }
+    for i in 0..copy_len { out_weights[i] = geometry.base_weights[i] }
+    if count == 0 {
+        out_status[0] = 0
+        out_status[1] = 0
+        return true
+    }
+    out_status[0] = 0
+    out_status[1] = 0
+    true
+}
+
+@export("humanoit_rig_skin_patch_shader")
+pub fn rig_skin_patch_shader(shader: [u8], count: u32, mut out: [u8]) -> i32 {
+    let source = std.text.from_utf8_slice(shader) catch { std.Malformed { .. } => return -1 }
+    let patched = humanoit.rig.patch_vertex_shader(source, count.to_u64())
+    let bytes = std.bytes.of_str(patched)
+    if bytes.len() > 0x7fff_ffff { return -1 }
+    if out.len() >= bytes.len() {
+        for i in 0..bytes.len() { out[i] = bytes[i] }
+    }
+    bytes.len().to_i32()
+}
+
+@export("humanoit_rig_skin_transform")
+pub fn rig_skin_transform(weights: [f32], joints: [u32], set_count: u32, vertex_count: u32,
+                          vertex: u32, bones_world: [f64], bone_inverses: [f64],
+                          bind_matrix: [f64], bind_inverse: [f64], mut out_vec: [f64]) -> bool {
+    if out_vec.len() < 3 { return false }
+    if bind_matrix.len() < 16 || bind_inverse.len() < 16 { return false }
+    if bones_world.len() % 16 != 0 || bone_inverses.len() != bones_world.len() { return false }
+    let bone_count = bones_world.len() / 16
+    let vc = vertex_count.to_u64()
+    let sc = set_count.to_u64()
+    let v = vertex.to_u64()
+    if sc == 0 || vc == 0 || v >= vc { return false }
+    let stride = vc * 4
+    if sc > weights.len() / stride || sc * stride != weights.len() { return false }
+    if joints.len() != weights.len() { return false }
+    let k: u64 = 0
+    while k < sc {
+        let at_base = k * stride + v * 4
+        for c in 0..4 {
+            if joints[at_base + c].to_u64() >= bone_count { return false }
+        }
+        k += 1
+    }
+    let base_weights = weights[0..stride].to_vec()
+    let base_joints = joints[0..stride].to_vec()
+    let extras: Vec<humanoit.rig.SkinSet> = []
+    let s: u64 = 1
+    while s < sc {
+        let start = s * stride
+        extras.push(humanoit.rig.SkinSet {
+            weights: weights[start..start + stride].to_vec(),
+            joints: joints[start..start + stride].to_vec(),
+        })
+        s += 1
+    }
+    let geometry = humanoit.rig.SkinGeometry {
+        setup: true,
+        base_weights: move base_weights,
+        base_joints: move base_joints,
+        extras: move extras,
+    }
+    let worlds: Vec<humanoit.rig.Mat4> = []
+    let inverses: Vec<humanoit.rig.Mat4> = []
+    let b: u64 = 0
+    while b < bone_count {
+        worlds.push(rig_read_mat4(bones_world, b * 16))
+        inverses.push(rig_read_mat4(bone_inverses, b * 16))
+        b += 1
+    }
+    let pose = humanoit.rig.SkinPose {
+        bones_world: move worlds,
+        bone_inverses: move inverses,
+        bind_matrix: rig_read_mat4(bind_matrix, 0),
+        bind_matrix_inverse: rig_read_mat4(bind_inverse, 0),
+    }
+    let start_vec = humanoit.rig.v3(out_vec[0], out_vec[1], out_vec[2])
+    let result = humanoit.rig.apply_bone_transform(geometry, pose, v, start_vec)
+    out_vec[0] = result.x
+    out_vec[1] = result.y
+    out_vec[2] = result.z
+    true
+}
+
+@export("humanoit_rig_compact_glb")
+pub fn rig_compact_glb(bytes: [u8], flags: u32, mut out: [u8]) -> i32 {
+    let order_textures = (flags & 1) != 0
+    let posed = (flags & 2) != 0
+    let result = try {
+        humanoit.rig.compact_glb(bytes, humanoit.rig.CompactOptions { order_textures, posed })?
+    } catch {
+        humanoit.rig.RigError { .. } => return -1
+    }
+    if result.len() > 0x7fff_ffff { return -1 }
+    if out.len() >= result.len() {
+        for i in 0..result.len() { out[i] = result[i] }
+    }
+    result.len().to_i32()
+}
+
+@export("humanoit_rig_write_glb")
+pub fn rig_write_glb(json_bytes: [u8], bin: [u8], mut out: [u8]) -> i32 {
+    let parsed = try {
+        humanoit.rig.json_parse_bytes(json_bytes)?
+    } catch {
+        humanoit.rig.RigError { .. } => return -1
+    }
+    let result = humanoit.rig.write_glb(parsed, bin)
+    if result.len() > 0x7fff_ffff { return -1 }
+    if out.len() >= result.len() {
+        for i in 0..result.len() { out[i] = result[i] }
+    }
+    result.len().to_i32()
+}
+
+@export("humanoit_rig_decode_shapes")
+pub fn rig_decode_shapes(data: [u8], names_bytes: [u8], mut out: [u8]) -> i32 {
+    let parsed = try {
+        humanoit.rig.json_parse_bytes(names_bytes)?
+    } catch {
+        humanoit.rig.RigError { .. } => return -1
+    }
+    let names: Vec<str> = []
+    match parsed {
+        .Array(items) => {
+            for item in items {
+                match item {
+                    .Str(s) => names.push(s.clone()),
+                    _ => return -1,
+                }
+            }
+        }
+        _ => return -1,
+    }
+    let views = try {
+        humanoit.rig.decode_shapes(data, names)?
+    } catch {
+        humanoit.rig.RigError { .. } => return -1
+    }
+    let stride = humanoit.rig.SHAPE_STRIDE
+    if views.len() != names.len() { return -1 }
+    let total = views.len() * stride * 4
+    if total > 0x7fff_ffff { return -1 }
+    if out.len() >= total {
+        let vi: u64 = 0
+        for view in views {
+            if view.delta.len() != stride { return -1 }
+            let base = vi * stride * 4
+            let j: u64 = 0
+            while j < stride {
+                let bits = std.f32.to_bits(view.delta[j]).to_u64()
+                let at = base + 4 * j
+                out[at] = (bits & 255).to_u8()
+                out[at + 1] = ((bits >> 8) & 255).to_u8()
+                out[at + 2] = ((bits >> 16) & 255).to_u8()
+                out[at + 3] = ((bits >> 24) & 255).to_u8()
+                j += 1
+            }
+            vi += 1
+        }
+    }
+    total.to_i32()
+}
+
+@export("humanoit_rig_pose_raw")
+pub fn rig_pose_raw(raw_names: [u8], raw_offsets: [u32],
+                    channel_names: [u8], channel_offsets: [u32],
+                    amounts: [f64], amount: f64,
+                    mut out: [f32], mut out_message: [u8], mut out_status: [u32]) -> bool {
+    if out.len() < humanoit.rig.RAW_CONTROL_COUNT || out_status.len() < 2 || out_message.len() < 1 {
+        return false
+    }
+    if raw_offsets.len() < 1 || channel_offsets.len() < 1 { return false }
+    let raw_count = raw_offsets.len() - 1
+    let channel_count = channel_offsets.len() - 1
+    if amounts.len() != channel_count { return false }
+    if raw_offsets[raw_count].to_u64() > raw_names.len() ||
+       channel_offsets[channel_count].to_u64() > channel_names.len() { return false }
+    let controls: Vec<str> = []
+    let i: u64 = 0
+    while i < raw_count {
+        let start = raw_offsets[i].to_u64()
+        let end = raw_offsets[i + 1].to_u64()
+        if start > end || end > raw_names.len() { return false }
+        if rig_decode(raw_names, start, end) is .Some(name) {
+            controls.push(move name)
+        } else {
+            return false
+        }
+        i += 1
+    }
+    let channels: Vec<humanoit.rig.Channel> = []
+    let c: u64 = 0
+    while c < channel_count {
+        let start = channel_offsets[c].to_u64()
+        let end = channel_offsets[c + 1].to_u64()
+        if start > end || end > channel_names.len() { return false }
+        if rig_decode(channel_names, start, end) is .Some(name) {
+            channels.push(humanoit.rig.Channel { name: move name, amount: amounts[c] })
+        } else {
+            return false
+        }
+        c += 1
+    }
+    let outcome = try {
+        humanoit.rig.pose_raw(controls, channels, amount)?
+    } catch {
+        humanoit.rig.RigError { message } => {
+            rig_write_error(message, mut out_message, mut out_status)
+            return true
+        }
+    }
+    for i in 0..humanoit.rig.RAW_CONTROL_COUNT { out[i] = outcome[i] }
+    out_status[0] = 0
+    out_status[1] = 0
+    true
+}
+
+@export("humanoit_rig_requires_refit")
+pub fn rig_requires_refit(flags: u32) -> bool {
+    let has_source = (flags & 1) != 0
+    let source_fidelity = (flags & 2) != 0
+    let look_fidelity = (flags & 4) != 0
+    let project = humanoit.rig.RigShapeProject {
+        rig_shapes: if has_source {
+            .Some(humanoit.rig.RigShapeAttachment {
+                id: "",
+                face_fidelity: .Some(source_fidelity),
+            })
+        } else {
+            .None
+        },
+        look_face_fidelity: .Some(look_fidelity),
+    }
+    humanoit.rig.requires_refit(project)
+}
+
+@export("humanoit_rig_gzip_shapes")
+pub fn rig_gzip_shapes(data: [u8], mut out: [u8]) -> i32 {
+    let packed = std.compress.gzip.compress_level(data, 1)
+    if packed.len() > 0x7fff_ffff { return -1 }
+    if out.len() >= packed.len() {
+        for i in 0..packed.len() { out[i] = packed[i] }
+    }
+    packed.len().to_i32()
+}
+
+@export("humanoit_rig_alignment_fit")
+pub fn rig_alignment_fit(
+    bone_world: [f64], map: [i32], unique: [u32], count: u32,
+    space_root: [f64], space_model: [f64], space_frame: [f64],
+    skin_offsets: [u32], face_head: [f32], skin_ids: [u32], skin_weights: [f32], mask: [f32],
+    has_field: bool, field_offsets: [u32], field_ids: [u32], field_gains: [f32],
+    parents: [u32], mesh_positions: [f32],
+    mut out_world: [f64], mut out_ref: [f64], mut out_src: [f64],
+    mut out_dw: [f64], mut out_extra: [f64], mut out_correction: [f64],
+    mut out_parent: [i32], mut out_support: [i32], mut out_map: [i32],
+    mut out_unique: [u32], mut out_project: [f64],
+) -> bool {
+    if bone_world.len() % 16 != 0 || space_root.len() < 16 ||
+       space_model.len() < 16 || space_frame.len() < 16 { return false }
+    let nb = bone_world.len() / 16
+    let nn = count.to_u64()
+    if nn > nb { return false }
+    let m = map.len()
+    let u = unique.len()
+    if skin_offsets.len() < 1 || parents.len() < m { return false }
+    let face_count = skin_offsets.len() - 1
+    for i in 0..(face_count + 1) {
+        if i == 0 {
+            if skin_offsets[0] != 0 { return false }
+        } else {
+            if skin_offsets[i] < skin_offsets[i - 1] { return false }
+        }
+    }
+    if skin_offsets[face_count].to_u64() > skin_ids.len() ||
+       skin_offsets[face_count].to_u64() > skin_weights.len() { return false }
+    let head_end = if face_count < humanoit.rig.HEAD { face_count } else { humanoit.rig.HEAD }
+    if face_head.len() < head_end * 3 || mesh_positions.len() < head_end * 3 || mask.len() < head_end {
+        return false
+    }
+    let mv: u64 = 0
+    while mv < m {
+        let value = map[mv].to_i64()
+        if value < -1 || value >= nb.to_i64() { return false }
+        let parent_index = parents[mv].to_u64()
+        if parent_index >= m { return false }
+        mv += 1
+    }
+    let sv: u64 = 0
+    while sv < u {
+        let fi = unique[sv].to_u64()
+        if fi >= m { return false }
+        if has_field {
+            if fi + 1 >= field_offsets.len() { return false }
+            let start = field_offsets[fi].to_u64()
+            let end = field_offsets[fi + 1].to_u64()
+            if start > end || end > field_ids.len() || end > field_gains.len() { return false }
+            for j in start..end {
+                if field_ids[j].to_u64() >= m { return false }
+            }
+        }
+        sv += 1
+    }
+    let sj: u64 = 0
+    while sj < skin_ids.len() {
+        if skin_ids[sj].to_u64() >= m { return false }
+        sj += 1
+    }
+    if out_world.len() < nb * 16 || out_ref.len() < nb * 3 || out_src.len() < nb * 3 ||
+       out_dw.len() < nb || out_extra.len() < nb || out_correction.len() < nb * 3 ||
+       out_parent.len() < m || out_support.len() < m || out_map.len() < m ||
+       out_unique.len() < u || out_project.len() < 9 { return false }
+    let bones: Vec<humanoit.rig.AlignBone> = []
+    let bi: u64 = 0
+    while bi < nb {
+        bones.push(humanoit.rig.AlignBone {
+            position: humanoit.rig.v3_zero(),
+            quaternion: humanoit.rig.quat_identity(),
+            scale: humanoit.rig.v3(1.0, 1.0, 1.0),
+            matrix_world: rig_read_mat4(bone_world, bi * 16),
+        })
+        bi += 1
+    }
+    let map_vec: Vec<i64> = []
+    for value in map { map_vec.push(value.to_i64()) }
+    let unique_vec: Vec<u64> = []
+    for value in unique { unique_vec.push(value.to_u64()) }
+    let field_opt: Option<Vec<u32>> = if has_field { .Some(field_offsets.to_vec()) } else { .None }
+    let face = humanoit.rig.AlignFace {
+        skin_offsets: skin_offsets.to_vec(),
+        head: face_head.to_vec(),
+        skin_ids: skin_ids.to_vec(),
+        skin_weights: skin_weights.to_vec(),
+        mask: mask.to_vec(),
+        field_offsets: field_opt,
+        field_ids: field_ids.to_vec(),
+        field_gains: field_gains.to_vec(),
+        parents: parents.to_vec(),
+    }
+    let space = humanoit.rig.AlignSpace {
+        root: rig_read_mat4(space_root, 0),
+        model: rig_read_mat4(space_model, 0),
+        frame: rig_read_mat4(space_frame, 0),
+    }
+    let mesh = humanoit.rig.AlignMesh { positions: mesh_positions.to_vec() }
+    let inverses: Vec<humanoit.rig.Mat4> = []
+    bi = 0
+    while bi < nb {
+        inverses.push(humanoit.rig.mat4_identity())
+        bi += 1
+    }
+    let alignment = humanoit.rig.fit_displacements(
+        bones, map_vec, unique_vec, nn, space, face, mesh, inverses)
+    let wi: u64 = 0
+    while wi < nb {
+        let e = alignment.world[wi].e
+        for k in 0..16 { out_world[wi * 16 + k] = e[k] }
+        let r = alignment.ref_pts[wi]
+        let s = alignment.src_pts[wi]
+        out_ref[wi * 3] = r.x; out_ref[wi * 3 + 1] = r.y; out_ref[wi * 3 + 2] = r.z
+        out_src[wi * 3] = s.x; out_src[wi * 3 + 1] = s.y; out_src[wi * 3 + 2] = s.z
+        out_dw[wi] = alignment.dw[wi]
+        out_extra[wi] = alignment.extra[wi]
+        out_correction[wi * 3] = 0.0
+        out_correction[wi * 3 + 1] = 0.0
+        out_correction[wi * 3 + 2] = 0.0
+        wi += 1
+    }
+    for i in 0..m {
+        out_parent[i] = alignment.parent[i].to_i32()
+        out_support[i] = alignment.support[i].to_i32()
+        out_map[i] = alignment.map[i].to_i32()
+    }
+    for i in 0..u { out_unique[i] = alignment.unique[i].to_u32() }
+    for i in 0..9 { out_project[i] = alignment.project.e[i] }
+    true
+}
+
+@export("humanoit_rig_alignment_update")
+pub fn rig_alignment_update(
+    ref_pts: [f64], src_pts: [f64], dw: [f64], extra: [f64],
+    parent: [i32], support: [i32], map: [i32], unique: [u32], project: [f64],
+    count: u32, mut world: [f64], mut correction: [f64],
+    bone_xforms: [f64], bone_inverses: [f64],
+) -> bool {
+    if bone_inverses.len() % 16 != 0 || bone_xforms.len() % 10 != 0 { return false }
+    let nb = bone_inverses.len() / 16
+    if count.to_u64() > nb { return false }
+    if bone_xforms.len() / 10 != nb { return false }
+    if world.len() < nb * 16 || correction.len() < nb * 3 ||
+       ref_pts.len() < nb * 3 || src_pts.len() < nb * 3 ||
+       dw.len() < nb || extra.len() < nb || project.len() < 9 { return false }
+    let m = map.len()
+    if parent.len() < m || support.len() < m { return false }
+    for i in 0..m {
+        let p = parent[i]
+        if p < 0 || p.to_u64() >= nb { return false }
+        let s = support[i]
+        if s < -1 || (s >= 0 && s.to_u64() >= nb) { return false }
+        let k = map[i]
+        if k < 0 || k.to_u64() >= nb { return false }
+    }
+    for value in unique {
+        if value.to_u64() >= m { return false }
+    }
+    let bones: Vec<humanoit.rig.AlignBone> = []
+    let bi: u64 = 0
+    while bi < nb {
+        let o = bi * 10
+        bones.push(humanoit.rig.AlignBone {
+            position: humanoit.rig.v3(bone_xforms[o], bone_xforms[o + 1], bone_xforms[o + 2]),
+            quaternion: humanoit.rig.Quat {
+                x: bone_xforms[o + 3], y: bone_xforms[o + 4],
+                z: bone_xforms[o + 5], w: bone_xforms[o + 6],
+            },
+            scale: humanoit.rig.v3(bone_xforms[o + 7], bone_xforms[o + 8], bone_xforms[o + 9]),
+            matrix_world: humanoit.rig.mat4_identity(),
+        })
+        bi += 1
+    }
+    let world_vec: Vec<humanoit.rig.Mat4> = []
+    let correction_vec: Vec<humanoit.rig.Vec3> = []
+    let ref_vec: Vec<humanoit.rig.Vec3> = []
+    let src_vec: Vec<humanoit.rig.Vec3> = []
+    let dw_vec: Vec<f64> = []
+    let extra_vec: Vec<f64> = []
+    let inverses: Vec<humanoit.rig.Mat4> = []
+    bi = 0
+    while bi < nb {
+        world_vec.push(rig_read_mat4(world, bi * 16))
+        correction_vec.push(rig_read_vec3(correction, bi * 3))
+        ref_vec.push(rig_read_vec3(ref_pts, bi * 3))
+        src_vec.push(rig_read_vec3(src_pts, bi * 3))
+        dw_vec.push(dw[bi])
+        extra_vec.push(extra[bi])
+        inverses.push(rig_read_mat4(bone_inverses, bi * 16))
+        bi += 1
+    }
+    let parent_vec: Vec<i64> = []
+    let support_vec: Vec<i64> = []
+    let map_vec: Vec<i64> = []
+    for i in 0..m {
+        parent_vec.push(parent[i].to_i64())
+        support_vec.push(support[i].to_i64())
+        map_vec.push(map[i].to_i64())
+    }
+    let unique_vec: Vec<u64> = []
+    for value in unique { unique_vec.push(value.to_u64()) }
+    let alignment = humanoit.rig.Alignment {
+        world: world_vec,
+        ref_pts: ref_vec,
+        src_pts: src_vec,
+        dw: dw_vec,
+        extra: extra_vec,
+        correction: correction_vec,
+        parent: parent_vec,
+        support: support_vec,
+        map: map_vec,
+        unique: unique_vec,
+        count: count.to_u64(),
+        project: humanoit.rig.Mat3 { e: [
+            project[0], project[1], project[2],
+            project[3], project[4], project[5],
+            project[6], project[7], project[8],
+        ] },
+        bone_inverses: inverses,
+    }
+    humanoit.rig.update_corrections(mut alignment, bones)
+    bi = 0
+    while bi < nb {
+        let e = alignment.world[bi].e
+        for k in 0..16 { world[bi * 16 + k] = e[k] }
+        let c = alignment.correction[bi]
+        correction[bi * 3] = c.x
+        correction[bi * 3 + 1] = c.y
+        correction[bi * 3 + 2] = c.z
+        bi += 1
+    }
+    true
+}
+
+@export("humanoit_rig_alignment_apply")
+pub fn rig_alignment_apply(
+    world: [f64], correction: [f64], parent: [i32], map: [i32], unique: [u32],
+    mut positions: [f64],
+) -> bool {
+    if positions.len() % 3 != 0 { return false }
+    let nb = positions.len() / 3
+    if world.len() < nb * 16 || correction.len() < nb * 3 { return false }
+    let m = map.len()
+    if parent.len() < m { return false }
+    for i in 0..m {
+        let p = parent[i]
+        if p < 0 || p.to_u64() >= nb { return false }
+        let k = map[i]
+        if k < 0 || k.to_u64() >= nb { return false }
+    }
+    for value in unique {
+        if value.to_u64() >= m { return false }
+    }
+    let world_vec: Vec<humanoit.rig.Mat4> = []
+    let correction_vec: Vec<humanoit.rig.Vec3> = []
+    let bones: Vec<humanoit.rig.AlignBone> = []
+    let bi: u64 = 0
+    while bi < nb {
+        world_vec.push(rig_read_mat4(world, bi * 16))
+        correction_vec.push(rig_read_vec3(correction, bi * 3))
+        bones.push(humanoit.rig.AlignBone {
+            position: rig_read_vec3(positions, bi * 3),
+            quaternion: humanoit.rig.quat_identity(),
+            scale: humanoit.rig.v3(1.0, 1.0, 1.0),
+            matrix_world: humanoit.rig.mat4_identity(),
+        })
+        bi += 1
+    }
+    let parent_vec: Vec<i64> = []
+    let map_vec: Vec<i64> = []
+    for i in 0..m {
+        parent_vec.push(parent[i].to_i64())
+        map_vec.push(map[i].to_i64())
+    }
+    let unique_vec: Vec<u64> = []
+    for value in unique { unique_vec.push(value.to_u64()) }
+    let alignment = humanoit.rig.Alignment {
+        world: world_vec,
+        ref_pts: [],
+        src_pts: [],
+        dw: [],
+        extra: [],
+        correction: correction_vec,
+        parent: parent_vec,
+        support: [],
+        map: map_vec,
+        unique: unique_vec,
+        count: 0,
+        project: humanoit.rig.Mat3 { e: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0] },
+        bone_inverses: [],
+    }
+    humanoit.rig.apply_corrections(mut alignment, mut bones)
+    bi = 0
+    while bi < nb {
+        let p = bones[bi].position
+        positions[bi * 3] = p.x
+        positions[bi * 3 + 1] = p.y
+        positions[bi * 3 + 2] = p.z
+        bi += 1
+    }
+    true
+}
+
+@export("humanoit_rig_simplify_geometry")
+pub fn rig_simplify_geometry(
+    index: [u32], flags: u32,
+    values: [f32], offsets: [u32], lengths: [u32], item_sizes: [u32], interleaved: [u8],
+    attr_count: u32, position_index: i32,
+    morph_group_sizes: [u32],
+    group_count: u32, group_ranges: [u32],
+    ratio: f64, error: f64,
+    mut out_index: [u32], mut out_values: [f32], mut out_meta: [f64],
+) -> bool {
+    if out_meta.len() < 8 { return false }
+    let has_index = (flags & 1) != 0
+    let morph_relative = (flags & 2) != 0
+    let lock_border = (flags & 4) != 0
+    let ac = attr_count.to_u64()
+    let target_count: u64 = 0
+    for size in morph_group_sizes { target_count += size.to_u64() }
+    let desc_count = ac + target_count
+    if offsets.len() < desc_count || lengths.len() < desc_count ||
+       item_sizes.len() < desc_count || interleaved.len() < desc_count { return false }
+    let gc = group_count.to_u64()
+    if group_ranges.len() < gc * 2 { return false }
+    let total_items: u64 = 0
+    let d: u64 = 0
+    while d < desc_count {
+        let off = offsets[d].to_u64()
+        let len = lengths[d].to_u64()
+        if len > values.len() || off > values.len() - len { return false }
+        if item_sizes[d].to_u64() == 0 { return false }
+        total_items += item_sizes[d].to_u64()
+        d += 1
+    }
+    let vertices: u64 = 0
+    if position_index >= 0 && position_index.to_u64() < ac {
+        let pi = position_index.to_u64()
+        vertices = lengths[pi].to_u64() / item_sizes[pi].to_u64()
+    }
+    if total_items > 0 && total_items > 0x7fff_ffff / 4 { return false }
+    if vertices > 0 && total_items > out_values.len() / vertices { return false }
+    if has_index {
+        if index.len() % 3 != 0 { return false }
+        for id in index {
+            if id.to_u64() >= vertices { return false }
+        }
+    }
+    let attrs: Vec<humanoit.rig.Attribute> = []
+    let ai: u64 = 0
+    while ai < ac {
+        let off = offsets[ai].to_u64()
+        let len = lengths[ai].to_u64()
+        let values_vec = if len > 0 { values[off..off + len].to_vec() } else { [] }
+        let name = if position_index >= 0 && ai == position_index.to_u64() {
+            "position"
+        } else {
+            let s = "attr"
+            s.push_u64(ai)
+            s
+        }
+        attrs.push(humanoit.rig.Attribute {
+            name: move name,
+            item_size: item_sizes[ai].to_u64(),
+            normalized: false,
+            interleaved: interleaved[ai] != 0,
+            values: move values_vec,
+        })
+        ai += 1
+    }
+    let morph_groups: Vec<humanoit.rig.MorphGroup> = []
+    let target_desc = ac
+    let gi: u64 = 0
+    while gi < morph_group_sizes.len() {
+        let targets: Vec<humanoit.rig.Attribute> = []
+        let count_t = morph_group_sizes[gi].to_u64()
+        let ti: u64 = 0
+        while ti < count_t {
+            let off = offsets[target_desc].to_u64()
+            let len = lengths[target_desc].to_u64()
+            let values_vec = if len > 0 { values[off..off + len].to_vec() } else { [] }
+            targets.push(humanoit.rig.Attribute {
+                name: "",
+                item_size: item_sizes[target_desc].to_u64(),
+                normalized: false,
+                interleaved: interleaved[target_desc] != 0,
+                values: move values_vec,
+            })
+            target_desc += 1
+            ti += 1
+        }
+        let gname = "group"
+        gname.push_u64(gi)
+        morph_groups.push(humanoit.rig.MorphGroup { name: move gname, targets: move targets })
+        gi += 1
+    }
+    let groups: Vec<humanoit.rig.GeometryGroup> = []
+    let gk: u64 = 0
+    while gk < gc {
+        groups.push(humanoit.rig.GeometryGroup {
+            start: group_ranges[gk * 2].to_u64(),
+            count: group_ranges[gk * 2 + 1].to_u64(),
+            material_index: 0,
+        })
+        gk += 1
+    }
+    let geometry = humanoit.rig.Geometry {
+        attributes: move attrs,
+        index: if has_index { .Some(index.to_vec()) } else { .None },
+        morph_attributes: move morph_groups,
+        morph_targets_relative: morph_relative,
+        groups: move groups,
+        bounding_box: .None,
+        bounding_sphere: .None,
+    }
+    let outcome = try {
+        humanoit.rig.simplify_geometry(mut geometry, humanoit.rig.SimplifyOptions {
+            ratio, error, lock_border,
+        })?
+    } catch {
+        humanoit.rig.RigError { .. } => return false
+    }
+    out_meta[0] = if outcome.simplified { 1.0 } else { 0.0 }
+    out_meta[1] = outcome.triangles_before.to_f64()
+    out_meta[2] = outcome.triangles_after.to_f64()
+    out_meta[3] = outcome.vertices_before.to_f64()
+    out_meta[4] = outcome.vertices_after.to_f64()
+    out_meta[5] = outcome.error
+    out_meta[6] = 0.0
+    out_meta[7] = 0.0
+    if !outcome.simplified { return true }
+    let new_index = match geometry.index {
+        .Some(v) => v,
+        .None => return false,
+    }
+    if new_index.len() > out_index.len() { return false }
+    for i in 0..new_index.len() { out_index[i] = new_index[i] }
+    let unique = outcome.vertices_after
+    let at: u64 = 0
+    for attr in geometry.attributes {
+        let expect = unique * attr.item_size
+        if attr.values.len() != expect || at + expect > out_values.len() { return false }
+        for i in 0..expect { out_values[at + i] = attr.values[i] }
+        at += expect
+    }
+    for group in geometry.morph_attributes {
+        for target in group.targets {
+            let expect = unique * target.item_size
+            if target.values.len() != expect || at + expect > out_values.len() { return false }
+            for i in 0..expect { out_values[at + i] = target.values[i] }
+            at += expect
+        }
+    }
+    true
+}
+
+@export("humanoit_rig_game_reduce")
+pub fn rig_game_reduce(
+    names: [u8], name_offsets: [u32],
+    node_parent: [i32], node_xforms: [f64], node_is_bone: [u8],
+    rig_bones: [u32], segment_drivers: [i32],
+    mesh_meta: [u32], mesh_offsets: [u32],
+    skin_indices: [u32], skin_weights: [f32],
+    profile: [u8], preserve_twists: bool,
+    skeleton_id: u32, root_node: u32,
+    mut out_parent: [i32], mut out_xforms: [f64],
+    mut out_bones: [u32], mut out_names: [u8], mut out_name_offsets: [u32],
+    mut out_skin_indices: [u32], mut out_skin_weights: [f32],
+    mut out_message: [u8], mut out_status: [u32],
+) -> bool {
+    if out_status.len() < 4 || out_message.len() < 1 { return false }
+    let node_count = node_parent.len()
+    if name_offsets.len() != node_count + 1 || node_xforms.len() != node_count * 10 ||
+       node_is_bone.len() != node_count { return false }
+    if node_count == 0 || root_node.to_u64() >= node_count { return false }
+    if out_parent.len() < node_count || out_xforms.len() < node_count * 10 ||
+       out_bones.len() < rig_bones.len() || out_name_offsets.len() < rig_bones.len() + 1 ||
+       out_skin_indices.len() < skin_indices.len() || out_skin_weights.len() < skin_weights.len() {
+        return false
+    }
+    if name_offsets[node_count].to_u64() > names.len() { return false }
+    for i in 0..node_count {
+        if name_offsets[i] > name_offsets[i + 1] { return false }
+    }
+    for i in 0..node_count {
+        let p = node_parent[i].to_i64()
+        if p < -1 || p >= node_count.to_i64() || p == i.to_i64() { return false }
+    }
+    // Reject parent cycles before recursive world-matrix evaluation.
+    for i in 0..node_count {
+        let mut_cur = i.to_i64()
+        let mut_steps: u64 = 0
+        while mut_cur >= 0 {
+            let cur = mut_cur.to_u64()
+            if cur >= node_count { return false }
+            mut_cur = node_parent[cur].to_i64()
+            mut_steps += 1
+            if mut_steps > node_count { return false }
+        }
+    }
+    if rig_bones.len() != segment_drivers.len() { return false }
+    for bone in rig_bones {
+        if bone.to_u64() >= node_count { return false }
+    }
+    let m = mesh_offsets.len() - 1
+    if mesh_meta.len() != m * 5 { return false }
+    if mesh_offsets[0] != 0 { return false }
+    for i in 1..(m + 1) {
+        if mesh_offsets[i] < mesh_offsets[i - 1] ||
+           mesh_offsets[i].to_u64() > skin_indices.len() ||
+           mesh_offsets[i].to_u64() > skin_weights.len() { return false }
+    }
+    let profile_str = match rig_decode(profile, 0, profile.len()) {
+        .Some(s) => s,
+        .None => return false,
+    }
+    let nodes: Vec<humanoit.rig.GameNode> = []
+    for i in 0..node_count {
+        let start = name_offsets[i].to_u64()
+        let end = name_offsets[i + 1].to_u64()
+        let name = match rig_decode(names, start, end) {
+            .Some(s) => s,
+            .None => return false,
+        }
+        let o = i * 10
+        nodes.push(humanoit.rig.GameNode {
+            name: move name,
+            parent: node_parent[i].to_i64(),
+            position: humanoit.rig.v3(node_xforms[o], node_xforms[o + 1], node_xforms[o + 2]),
+            quaternion: humanoit.rig.Quat {
+                x: node_xforms[o + 3], y: node_xforms[o + 4],
+                z: node_xforms[o + 5], w: node_xforms[o + 6],
+            },
+            scale: humanoit.rig.v3(node_xforms[o + 7], node_xforms[o + 8], node_xforms[o + 9]),
+            world: humanoit.rig.mat4_identity(),
+            is_bone: node_is_bone[i] != 0,
+        })
+    }
+    let meshes: Vec<humanoit.rig.GameMesh> = []
+    for mi in 0..m {
+        let meta = mi * 5
+        let start = mesh_offsets[mi].to_u64()
+        let end = mesh_offsets[mi + 1].to_u64()
+        let indices: Vec<u32> = []
+        let weights: Vec<f32> = []
+        for k in start..end {
+            indices.push(skin_indices[k])
+            weights.push(skin_weights[k])
+        }
+        let morphs: Vec<Vec<f32>> = []
+        meshes.push(humanoit.rig.GameMesh {
+            skinned: mesh_meta[meta] != 0,
+            skeleton_id: mesh_meta[meta + 1].to_u64(),
+            geometry_id: mesh_meta[meta + 2].to_u64(),
+            skin_index_item_size: mesh_meta[meta + 3].to_u64(),
+            skin_weight_item_size: mesh_meta[meta + 4].to_u64(),
+            skin_indices: move indices,
+            skin_weights: move weights,
+            positions: [],
+            morph_deltas: move morphs,
+            bind_matrix: humanoit.rig.mat4_identity(),
+            bind_matrix_inverse: humanoit.rig.mat4_identity(),
+        })
+    }
+    let bones_vec: Vec<u64> = []
+    for value in rig_bones { bones_vec.push(value.to_u64()) }
+    let drivers_vec: Vec<i64> = []
+    for value in segment_drivers { drivers_vec.push(value.to_i64()) }
+    let scene = humanoit.rig.GameScene {
+        nodes: move nodes,
+        meshes: move meshes,
+        ultrahuman: .Some(humanoit.rig.UltrahumanMeta {}),
+    }
+    let rig = humanoit.rig.GameRig {
+        root: root_node.to_u64(),
+        bones: move bones_vec,
+        skeleton_id: skeleton_id.to_u64(),
+        bone_inverses: [],
+        segment_drivers: move drivers_vec,
+    }
+    let outcome = try {
+        humanoit.rig.reduce_game_rig(mut scene, mut rig, humanoit.rig.GameRigOptions {
+            profile: profile_str,
+            preserve_twists,
+        })?
+        true
+    } catch {
+        humanoit.rig.RigError { message } => {
+            rig_write_error(message, mut out_message, mut out_status)
+            out_status[2] = 0
+            out_status[3] = 0
+            false
+        }
+    }
+    if !outcome { return true }
+    for i in 0..node_count {
+        let node = scene.nodes[i]
+        out_parent[i] = node.parent.to_i32()
+        let o = i * 10
+        out_xforms[o] = node.position.x
+        out_xforms[o + 1] = node.position.y
+        out_xforms[o + 2] = node.position.z
+        out_xforms[o + 3] = node.quaternion.x
+        out_xforms[o + 4] = node.quaternion.y
+        out_xforms[o + 5] = node.quaternion.z
+        out_xforms[o + 6] = node.quaternion.w
+        out_xforms[o + 7] = node.scale.x
+        out_xforms[o + 8] = node.scale.y
+        out_xforms[o + 9] = node.scale.z
+    }
+    let kept = rig.bones
+    let name_at: u64 = 0
+    for i in 0..kept.len() {
+        let node_id = kept[i]
+        if node_id >= node_count || i >= out_bones.len() || i + 1 >= out_name_offsets.len() {
+            return false
+        }
+        out_bones[i] = node_id.to_u32()
+        out_name_offsets[i] = name_at.to_u32()
+        let bytes = std.bytes.of_str(scene.nodes[node_id].name)
+        if name_at + bytes.len() > out_names.len() { return false }
+        for k in 0..bytes.len() { out_names[name_at + k] = bytes[k] }
+        name_at += bytes.len()
+    }
+    out_name_offsets[kept.len()] = name_at.to_u32()
+    for mi in 0..scene.meshes.len() {
+        let start = mesh_offsets[mi].to_u64()
+        let end = mesh_offsets[mi + 1].to_u64()
+        let mesh = scene.meshes[mi]
+        if mesh.skin_indices.len() != end - start || mesh.skin_weights.len() != end - start {
+            return false
+        }
+        for k in start..end {
+            out_skin_indices[k] = mesh.skin_indices[k - start]
+            out_skin_weights[k] = mesh.skin_weights[k - start]
+        }
+    }
+    out_status[0] = 0
+    out_status[1] = kept.len().to_u32()
+    out_status[2] = name_at.to_u32()
+    out_status[3] = 0
+    true
+}

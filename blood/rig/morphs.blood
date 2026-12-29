@@ -1,0 +1,204 @@
+// Port of src/rig/morphs.js
+namespace humanoit.rig
+
+pub const SHAPE_VERSION: u64 = 1
+pub const SHAPE_HEADER: u64 = 16
+pub const SHAPE_TAG: u64 = 0x41524b31
+pub const RAW_CONTROL_COUNT: u64 = 263
+
+pub struct Channel {
+    pub name: str
+    pub amount: f64
+}
+
+pub struct PoseEntry {
+    pub name: str
+    pub channels: Vec<Channel>
+}
+
+pub struct ShapeView {
+    pub name: str
+    pub delta: Vec<f32>
+}
+
+pub struct RigShapeAttachment {
+    pub id: str
+    pub face_fidelity: Option<bool>
+}
+
+pub struct RigShapeProject {
+    pub rig_shapes: Option<RigShapeAttachment>
+    pub look_face_fidelity: Option<bool>
+}
+
+pub fn shape_file_bytes(num_poses: u64) -> u64 {
+    SHAPE_HEADER + 4 * SHAPE_STRIDE * num_poses
+}
+
+pub fn mapped_poses(default_poses: Vec<PoseEntry>, profile_only: bool, mapped: Option<Vec<PoseEntry>>) -> Vec<PoseEntry> fails { RigError } {
+    if !profile_only {
+        return default_poses.clone()
+    }
+    if mapped is .Some(entries) {
+        return entries.clone()
+    }
+    fail RigError { message: "Missing expression calibration. Update the browser character files." }
+}
+
+pub fn pose_raw(raw_controls: [str], channels: [Channel], amount: f64) -> Vec<f32> fails { RigError } {
+    let raw = Vec.filled<f32>(RAW_CONTROL_COUNT, 0.0)
+    for channel in channels {
+        let index: i64 = -1
+        for i in 0..raw_controls.len() {
+            if raw_controls[i] == channel.name {
+                index = i.to_i64()
+                break
+            }
+        }
+        if index < 0 {
+            let msg = "Missing mapped control "
+            msg.push(channel.name)
+            fail RigError { message: msg }
+        }
+        let value = channel.amount * amount
+        let clamped = if value < 0.0 { 0.0 } else if value > 1.0 { 1.0 } else { value }
+        if index.to_u64() < RAW_CONTROL_COUNT {
+            raw[index.to_u64()] = clamped.to_f32()
+        }
+    }
+    raw
+}
+
+priv fn put_u32_le_big(mut a: [u8], at: u64, v: u64) {
+    a[at] = ((v >> 24) & 255).to_u8()
+    a[at + 1] = ((v >> 16) & 255).to_u8()
+    a[at + 2] = ((v >> 8) & 255).to_u8()
+    a[at + 3] = (v & 255).to_u8()
+}
+
+priv fn word_be32(a: [u8], at: u64) -> u64 {
+    let b0 = a[at].to_u64()
+    let b1 = a[at + 1].to_u64()
+    let b2 = a[at + 2].to_u64()
+    let b3 = a[at + 3].to_u64()
+    (b0 << 24) | (b1 << 16) | (b2 << 8) | b3
+}
+
+pub fn fit_buffer(entries: [PoseEntry], raw_controls: [str], pose: [f32] -> Vec<f32>, progress: (u64, u64) -> ()) -> Vec<u8> fails { RigError } {
+    let zero = Vec.filled<f32>(RAW_CONTROL_COUNT, 0.0)
+    let neutral = pose(zero)
+    let total = shape_file_bytes(entries.len())
+    let buffer = Vec.filled<u8>(total, 0)
+    put_u32_le_big(mut buffer, 0, SHAPE_TAG)
+    put_u32_le(mut buffer, 4, SHAPE_VERSION)
+    put_u32_le(mut buffer, 8, entries.len())
+    put_u32_le(mut buffer, 12, SHAPE_STRIDE)
+    for i in 0..entries.len() {
+        let entry = entries[i]
+        let raw = pose_raw(raw_controls, entry.channels, 1.0)?
+        let posed = pose(raw)
+        let base = SHAPE_HEADER + 4 * i * SHAPE_STRIDE
+        let peak: f64 = 0.0
+        for j in 0..SHAPE_STRIDE {
+            let value = if j < posed.len() { posed[j] } else { 0.0 }
+            let neutral_value = if j < neutral.len() { neutral[j] } else { 0.0 }
+            let raw_delta = value.to_f64() - neutral_value.to_f64()
+            let stored: f32 = if raw_delta.abs() < 1e-6 { 0.0 } else { raw_delta.to_f32() }
+            let stored_bits = std.f32.to_bits(stored).to_u64()
+            put_u32_le(mut buffer, base + 4 * j, stored_bits)
+            let magnitude = stored.to_f64().abs()
+            if magnitude > peak { peak = magnitude }
+        }
+        if !peak.is_finite() || peak > 0.4 || peak < 0.000001 {
+            let msg = "Unstable pose "
+            msg.push(entry.name)
+            fail RigError { message: msg }
+        }
+        if i % 4 == 0 {
+            progress(i + 1, entries.len())
+        }
+    }
+    buffer
+}
+
+pub fn fitted_shapes(entries: [PoseEntry], raw_controls: [str], pose: [f32] -> Vec<f32>, progress: (u64, u64) -> ()) -> Vec<u8> fails { RigError } {
+    let buffer = fit_buffer(entries, raw_controls, pose, progress)?
+    std.compress.gzip.compress_level(buffer, 1)
+}
+
+priv fn shape_views(buffer: [u8], offset: u64, names: [str]) -> Vec<ShapeView> {
+    let views: Vec<ShapeView> = []
+    for i in 0..names.len() {
+        let base = offset + SHAPE_HEADER + 4 * i * SHAPE_STRIDE
+        let delta = Vec.filled<f32>(SHAPE_STRIDE, 0.0)
+        for j in 0..SHAPE_STRIDE {
+            let bits = word_le(buffer, base + 4 * j).to_u32()
+            delta[j] = std.f32.from_bits(bits)
+        }
+        views.push(ShapeView { name: names[i].clone(), delta })
+    }
+    views
+}
+
+pub fn transient_shapes(entries: [PoseEntry], raw_controls: [str], pose: [f32] -> Vec<f32>, progress: (u64, u64) -> ()) -> Vec<ShapeView> fails { RigError } {
+    let buffer = fit_buffer(entries, raw_controls, pose, progress)?
+    let names: Vec<str> = []
+    for entry in entries { names.push(entry.name.clone()) }
+    shape_views(buffer, 0, names)
+}
+
+pub fn decode_shapes(data: [u8], pose_names: [str]) -> Vec<ShapeView> fails { RigError } {
+    let expected = shape_file_bytes(pose_names.len())
+    let bad = "Incompatible expression shape data. Rebuild the local rig."
+    if data.len() < 32 || word_le(data, data.len() - 4) != expected {
+        fail RigError { message: bad }
+    }
+    let bin = try {
+        std.compress.gzip.decompress(data, expected)?
+    } catch {
+        _ => fail RigError { message: bad }
+    }
+    if bin.len() != expected || word_be32(bin, 0) != SHAPE_TAG ||
+        word_le(bin, 4) != SHAPE_VERSION || word_le(bin, 8) != pose_names.len() ||
+        word_le(bin, 12) != SHAPE_STRIDE {
+        fail RigError { message: bad }
+    }
+    let views = shape_views(bin, 0, pose_names)
+    for view in views {
+        for j in 0..view.delta.len() {
+            if !(view.delta[j].to_f64().abs() < 0.4) {
+                fail RigError { message: bad }
+            }
+        }
+    }
+    views
+}
+
+pub fn requires_refit(s: RigShapeProject) -> bool {
+    let source = match s.rig_shapes {
+        .Some(a) => a,
+        .None => return false,
+    }
+    let source_fidelity = match source.face_fidelity {
+        .Some(v) => v,
+        .None => false,
+    }
+    let look_fidelity = match s.look_face_fidelity {
+        .Some(v) => v,
+        .None => false,
+    }
+    source_fidelity != look_fidelity
+}
+
+pub fn load_rig_shapes(project: RigShapeProject, pose_names: [str], read: str -> Vec<u8>, refit: () -> Vec<ShapeView>) -> Option<Vec<ShapeView>> fails { RigError } {
+    let source = match project.rig_shapes {
+        .Some(a) => a,
+        .None => return .None,
+    }
+    let bytes = read(source.id)
+    let saved = decode_shapes(bytes, pose_names)?
+    if !requires_refit(project) {
+        return .Some(saved)
+    }
+    .Some(refit())
+}

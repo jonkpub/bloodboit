@@ -1,0 +1,280 @@
+// Port of the refinement helpers from src/dynamics/refine.js used by src/motion/preview-decode.js
+namespace humanoit.motion
+
+pub struct PreviewPatch {
+    pub mask: Vec<u8>
+    pub triangles: Vec<u32>
+    pub parents: Vec<u32>
+    pub base: u64
+    pub count: u64
+    pub positions: Vec<f32>
+    pub normals: Vec<f32>
+    pub weights: Vec<f32>
+    pub original: Vec<u32>
+    pub used: bool
+    pub normal_faces: Option<Vec<u32>>
+}
+
+pub struct CoarseFrame {
+    pub positions: Vec<f32>
+    pub normals: Vec<f32>
+}
+
+/// Area-weighted vertex normals matching math/mesh.js for a given output size.
+pub fn decode_normals(positions: [f32], triangles: [u32], out_len: u64) -> Vec<f32> {
+    let out = Vec.filled<f32>(out_len, 0.0)
+    let k: u64 = 0
+    while k + 2 < triangles.len() {
+        let ia = triangles[k].to_u64() * 3
+        let ib = triangles[k + 1].to_u64() * 3
+        let ic = triangles[k + 2].to_u64() * 3
+        if ia + 2 < positions.len() && ib + 2 < positions.len() && ic + 2 < positions.len() &&
+           ia + 2 < out.len() && ib + 2 < out.len() && ic + 2 < out.len() {
+            let ax = positions[ib].to_f64() - positions[ia].to_f64()
+            let ay = positions[ib + 1].to_f64() - positions[ia + 1].to_f64()
+            let az = positions[ib + 2].to_f64() - positions[ia + 2].to_f64()
+            let bx = positions[ic].to_f64() - positions[ia].to_f64()
+            let by = positions[ic + 1].to_f64() - positions[ia + 1].to_f64()
+            let bz = positions[ic + 2].to_f64() - positions[ia + 2].to_f64()
+            let x = ay * bz - az * by
+            let y = az * bx - ax * bz
+            let z = ax * by - ay * bx
+            out[ia] = (out[ia].to_f64() + x).to_f32()
+            out[ia + 1] = (out[ia + 1].to_f64() + y).to_f32()
+            out[ia + 2] = (out[ia + 2].to_f64() + z).to_f32()
+            out[ib] = (out[ib].to_f64() + x).to_f32()
+            out[ib + 1] = (out[ib + 1].to_f64() + y).to_f32()
+            out[ib + 2] = (out[ib + 2].to_f64() + z).to_f32()
+            out[ic] = (out[ic].to_f64() + x).to_f32()
+            out[ic + 1] = (out[ic + 1].to_f64() + y).to_f32()
+            out[ic + 2] = (out[ic + 2].to_f64() + z).to_f32()
+        }
+        k += 3
+    }
+    let i: u64 = 0
+    while i + 2 < out.len() {
+        let x = out[i].to_f64()
+        let y = out[i + 1].to_f64()
+        let z = out[i + 2].to_f64()
+        let sq = x * x + y * y + z * z
+        let len = if sq > 0.0 { sq.sqrt() } else { 1.0 }
+        let inv = 1.0 / len
+        out[i] = (x * inv).to_f32()
+        out[i + 1] = (y * inv).to_f32()
+        out[i + 2] = (z * inv).to_f32()
+        i += 3
+    }
+    out
+}
+
+priv fn active(i: u64, count: u64, mask: Vec<u8>) -> bool {
+    i >= count || mask[i] != 0
+}
+
+priv fn edge_key(a: u64, b: u64) -> u64 {
+    if a < b { a * 4294967296 + b } else { b * 4294967296 + a }
+}
+
+priv fn mid_point(a: u64, b: u64, count: u64, mut parents: Vec<u32>, mut edges: Map<u64, u64>) -> u64 {
+    let key = edge_key(a, b)
+    match edges.lookup(key) {
+        .Some(i) => i
+        .None => {
+            let i = count + parents.len() / 2
+            parents.push(a.to_u32())
+            parents.push(b.to_u32())
+            edges.insert(key, i)
+            i
+        }
+    }
+}
+
+priv fn emit_tri(a: u64, b: u64, c: u64, k: u64, mut out: Vec<u32>, mut first: bool, mut tail: Vec<u32>) {
+    if first {
+        out[k] = a.to_u32()
+        out[k + 1] = b.to_u32()
+        out[k + 2] = c.to_u32()
+        first = false
+    } else {
+        tail.push(a.to_u32())
+        tail.push(b.to_u32())
+        tail.push(c.to_u32())
+    }
+}
+
+priv fn split_tri(a0: u64, b0: u64, c0: u64, n: u64, count: u64, mask: Vec<u8>,
+                  k: u64, mut out: Vec<u32>, mut first: bool, mut tail: Vec<u32>,
+                  mut parents: Vec<u32>, mut edges: Map<u64, u64>) {
+    let a = a0
+    let b = b0
+    let c = c0
+    if n == 0 {
+        emit_tri(a, b, c, k, mut out, mut first, mut tail)
+        return
+    }
+    let x = active(a, count, mask)
+    let y = active(b, count, mask)
+    let z = active(c, count, mask)
+    if x && y && z {
+        let d = mid_point(a, b, count, mut parents, mut edges)
+        let e = mid_point(b, c, count, mut parents, mut edges)
+        let f = mid_point(c, a, count, mut parents, mut edges)
+        split_tri(a, d, f, n - 1, count, mask, k, mut out, mut first, mut tail, mut parents, mut edges)
+        split_tri(d, b, e, n - 1, count, mask, k, mut out, mut first, mut tail, mut parents, mut edges)
+        split_tri(f, e, c, n - 1, count, mask, k, mut out, mut first, mut tail, mut parents, mut edges)
+        split_tri(d, e, f, n - 1, count, mask, k, mut out, mut first, mut tail, mut parents, mut edges)
+    } else if (x && y) || (y && z) || (z && x) {
+        let pa = a
+        let pb = b
+        let pc = c
+        let na = if !x { pb } else if !y { pc } else { pa }
+        let nb = if !x { pc } else if !y { pa } else { pb }
+        let nc = if !x { pa } else if !y { pb } else { pc }
+        let d = mid_point(na, nb, count, mut parents, mut edges)
+        split_tri(na, d, nc, n - 1, count, mask, k, mut out, mut first, mut tail, mut parents, mut edges)
+        split_tri(d, nb, nc, n - 1, count, mask, k, mut out, mut first, mut tail, mut parents, mut edges)
+    } else {
+        emit_tri(a, b, c, k, mut out, mut first, mut tail)
+    }
+}
+
+pub fn subdivide(triangles: Vec<u32>, mask: Vec<u8>, levels: u64) -> (Vec<u32>, Vec<u32>) {
+    let count = mask.len()
+    let parents = Vec.new<u32>()
+    let edges = Map.new<u64, u64>()
+    let out = Vec.filled<u32>(triangles.len(), 0)
+    let tail = Vec.new<u32>()
+    let k: u64 = 0
+    while k + 2 < triangles.len() {
+        let a = triangles[k].to_u64()
+        let b = triangles[k + 1].to_u64()
+        let c = triangles[k + 2].to_u64()
+        if mask[a] == 0 && mask[b] == 0 && mask[c] == 0 {
+            out[k] = a.to_u32()
+            out[k + 1] = b.to_u32()
+            out[k + 2] = c.to_u32()
+        } else {
+            let first = true
+            split_tri(a, b, c, levels, count, mask, k, mut out, mut first, mut tail, mut parents, mut edges)
+        }
+        k += 3
+    }
+    let index = Vec.new<u32>()
+    for v in out { index.push(v) }
+    for v in tail { index.push(v) }
+    (index, parents)
+}
+
+pub fn create_patch(body: DecodeBody, mask: Vec<u8>, levels: u64) -> PreviewPatch fails { DecodeError } {
+    if levels != 1 && levels != 2 { fail .BadSubdivision }
+    let n = body.anchor.len() / 3
+    let (triangles, parents) = subdivide(body.triangles, mask, levels)
+    let count = n + parents.len() / 2
+    PreviewPatch {
+        mask: mask.clone()
+        triangles: triangles.clone()
+        parents: parents
+        base: n
+        count: count
+        positions: Vec.filled<f32>(3 * count, 0.0)
+        normals: Vec.filled<f32>(3 * count, 0.0)
+        weights: Vec.filled<f32>(count, 0.0)
+        original: body.triangles.clone()
+        used: false
+        normal_faces: .None
+    }
+}
+
+priv fn normal_faces(patch: PreviewPatch) -> (Vec<u32>, Option<Vec<u32>>, bool) {
+    if !patch.used {
+        return (patch.triangles.clone(), patch.normal_faces.clone(), true)
+    }
+    match patch.normal_faces.clone() {
+        .Some(f) => return (f.clone(), .Some(f), patch.used)
+        .None => {}
+    }
+    let faces = Vec.new<u32>()
+    let base = patch.base
+    let mask = patch.mask.clone()
+    let tri = patch.triangles.clone()
+    let k: u64 = 0
+    while k + 2 < tri.len() {
+        let a = tri[k]
+        let b = tri[k + 1]
+        let c = tri[k + 2]
+        if a.to_u64() < base && b.to_u64() < base && c.to_u64() < base &&
+           mask[a.to_u64()] == 0 && mask[b.to_u64()] == 0 && mask[c.to_u64()] == 0 {
+            k += 3
+            continue
+        }
+        faces.push(a)
+        faces.push(b)
+        faces.push(c)
+        k += 3
+    }
+    (faces.clone(), .Some(faces), patch.used)
+}
+
+priv fn normalize_at(mut v: Vec<f32>, k: u64) {
+    let x = v[k].to_f64()
+    let y = v[k + 1].to_f64()
+    let z = v[k + 2].to_f64()
+    let sq = x * x + y * y + z * z
+    let len = if sq > 0.0 { sq.sqrt() } else { 1.0 }
+    let inv = 1.0 / len
+    v[k] = (x * inv).to_f32()
+    v[k + 1] = (y * inv).to_f32()
+    v[k + 2] = (z * inv).to_f32()
+}
+
+pub fn finish_patch(mut patch: PreviewPatch, mut frame: CoarseFrame) -> Vec<f32> {
+    let n = if patch.positions.len() < frame.positions.len() { patch.positions.len() } else { frame.positions.len() }
+    for i in 0..n { frame.positions[i] = patch.positions[i] }
+    let (faces, nf, used) = normal_faces(patch)
+    patch.normal_faces = nf
+    patch.used = used
+    let shades = decode_normals(patch.positions.clone(), faces, patch.normals.len())
+    let coarse = decode_normals(frame.positions.clone(), patch.original.clone(), frame.normals.len())
+    let base = patch.base
+    let parents = patch.parents.clone()
+    let weights = patch.weights.clone()
+    let i = base
+    let j: u64 = 0
+    while i < patch.count {
+        let a = parents[j].to_u64()
+        let b = parents[j + 1].to_u64()
+        let wa = weights[a]
+        let wb = weights[b]
+        let w = if wa < wb { wa } else { wb }
+        weights[i] = w
+        if w != 1.0 {
+            let k = i * 3
+            let wf = w.to_f64()
+            for c in 0..3 {
+                let x = if a < base { coarse[a * 3 + c] } else { shades[a * 3 + c] }
+                let y = if b < base { coarse[b * 3 + c] } else { shades[b * 3 + c] }
+                shades[k + c] = (shades[k + c].to_f64() * wf +
+                    0.5 * (x.to_f64() + y.to_f64()) * (1.0 - wf)).to_f32()
+            }
+            normalize_at(mut shades, k)
+        }
+        i += 1
+        j += 2
+    }
+    for i in 0..base {
+        let w = weights[i]
+        if w == 1.0 { continue }
+        let k = i * 3
+        let wf = w.to_f64()
+        for c in 0..3 {
+            shades[k + c] = (coarse[k + c].to_f64() * (1.0 - wf) +
+                shades[k + c].to_f64() * wf).to_f32()
+        }
+        if w > 0.0 { normalize_at(mut shades, k) }
+    }
+    let m = if frame.normals.len() < shades.len() { frame.normals.len() } else { shades.len() }
+    for i in 0..m { frame.normals[i] = shades[i] }
+    patch.weights = weights
+    patch.normals = shades.clone()
+    shades
+}

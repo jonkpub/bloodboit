@@ -1,0 +1,123 @@
+// Port of src/head/fairing.js tests and synthetic edge cases.
+namespace humanoit.head
+
+priv fn fair_close(a: f64, b: f64, eps: f64) -> bool {
+    (a - b).abs() <= eps
+}
+
+priv fn fair_topology(n: u64, triangles: [u32]) -> (Vec<u32>, Vec<u32>) {
+    let offsets = Vec.filled<u32>(n + 1, 0)
+    for v in triangles {
+        offsets[v.to_u64() + 1] += 2
+    }
+    for i in 1..n + 1 {
+        offsets[i] += offsets[i - 1]
+    }
+    let cursor = offsets.clone()
+    let neighbors = Vec.filled<u32>(triangles.len() * 2, 0)
+    let faces = triangles.len() / 3
+    for face in 0..faces {
+        let start = 3 * face
+        for corner in 0..3 {
+            let v = triangles[start + corner]
+            let at = cursor[v].to_u64()
+            neighbors[at] = triangles[start + (corner + 1) % 3]
+            neighbors[at + 1] = triangles[start + (corner + 2) % 3]
+            cursor[v] += 2
+        }
+    }
+    (offsets, neighbors)
+}
+
+priv fn fair_mesh(n: u64, faces: Vec<u32>) -> HeadMesh {
+    let (offsets, neighbors) = fair_topology(n, faces.view_of())
+    let edges = hinges(offsets.view_of(), neighbors.view_of())
+    HeadMesh { n, faces: faces.clone(), offsets, neighbors, edges }
+}
+
+test "fairing: hinges finds one opposite pair per interior edge" {
+    let offsets: [u32] = [0, 4, 6, 10, 12]
+    let neighbors: [u32] = [1, 2, 2, 3, 2, 0, 0, 1, 3, 0, 0, 2]
+    let edges = hinges(offsets, neighbors)
+    assert edges.view_of() == [0u32, 2, 3, 1]
+    assert hinges([0u32], []).len() == 0
+}
+
+test "fairing: surface fairing matches the JS patch values and leaves isolated rows alone" {
+    let size: u64 = 5
+    let n = size * size
+    let p = Vec.filled<f64>(3 * n, 0.0)
+    let faces: Vec<u32> = []
+    for i in 0..n {
+        let x = i % size
+        let y = i / size
+        let k = 3 * i
+        p[k] = x.to_f64() * 0.01
+        p[k + 1] = y.to_f64() * 0.01
+        p[k + 2] = if i == 12 { 0.001 } else { 0.0 }
+        if x != 0 && y != 0 {
+            faces.push((i - size - 1).to_u32())
+            faces.push((i - size).to_u32())
+            faces.push(i.to_u32())
+            faces.push((i - size - 1).to_u32())
+            faces.push(i.to_u32())
+            faces.push((i - 1).to_u32())
+        }
+    }
+    let mesh = fair_mesh(n, faces)
+    assert mesh.edges.len() == 40 * 4
+    let ids: [u64; 5] = [7, 11, 12, 13, 17]
+    let rows: Vec<FairRow> = []
+    for id in ids {
+        rows.push(FairRow { id, mask: if id == 12 { 1.0 } else { 0.5 }, delta: Vec3.zero() })
+    }
+    fair_surface(p.view_of(), mesh, mut rows, 7.5)
+    assert fair_close(rows[0].delta.x, 7.1458197604006903e-8, 1e-12)
+    assert fair_close(rows[0].delta.y, -1.4291639520801378e-7, 1e-12)
+    assert fair_close(rows[0].delta.z, 0.0000042874918562404143, 1e-12)
+    assert fair_close(rows[1].delta.x, -1.4291639520801378e-7, 1e-12)
+    assert fair_close(rows[1].delta.y, 7.1458197604006903e-8, 1e-12)
+    assert fair_close(rows[2].delta.x, 0.0, 1e-12)
+    assert fair_close(rows[2].delta.y, 0.0, 1e-12)
+    assert fair_close(rows[2].delta.z, -0.00047531447494034590, 1e-12)
+    assert fair_close(rows[3].delta.x, 1.4291639520801741e-7, 1e-12)
+    assert fair_close(rows[4].delta.y, 1.4291639520801690e-7, 1e-12)
+    let isolated: Vec<FairRow> = [FairRow { id: 0, mask: 1.0, delta: Vec3.zero() }]
+    fair_surface(p.view_of(), mesh, mut isolated, 7.5)
+    assert isolated[0].delta.x == 0.0 && isolated[0].delta.y == 0.0 && isolated[0].delta.z == 0.0
+}
+
+test "fairing: flat patch has zero bend and empty rows are safe" {
+    let size: u64 = 5
+    let n = size * size
+    let p = Vec.filled<f64>(3 * n, 0.0)
+    let faces: Vec<u32> = []
+    for i in 0..n {
+        let x = i % size
+        let y = i / size
+        let k = 3 * i
+        p[k] = x.to_f64() * 0.01
+        p[k + 1] = y.to_f64() * 0.01
+        p[k + 2] = 0.0
+        if x != 0 && y != 0 {
+            faces.push((i - size - 1).to_u32())
+            faces.push((i - size).to_u32())
+            faces.push(i.to_u32())
+            faces.push((i - size - 1).to_u32())
+            faces.push(i.to_u32())
+            faces.push((i - 1).to_u32())
+        }
+    }
+    let mesh = fair_mesh(n, faces)
+    let rows: Vec<FairRow> = [
+        FairRow { id: 6, mask: 1.0, delta: Vec3.zero() },
+        FairRow { id: 12, mask: 1.0, delta: Vec3.zero() },
+    ]
+    fair_surface(p.view_of(), mesh, mut rows, 5.0)
+    for row in rows {
+        assert row.delta.x == 0.0 && row.delta.y == 0.0 && row.delta.z == 0.0
+    }
+    let empty: Vec<FairRow> = []
+    fair_surface(p.view_of(), mesh, mut empty, 5.0)
+    assert empty.len() == 0
+}

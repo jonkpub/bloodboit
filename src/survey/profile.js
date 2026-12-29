@@ -1,4 +1,4 @@
-import {smooth} from '../math/mesh.js'
+import {engine,input,output,invoke} from '../blood.js'
 
 export const profileOffsets={
   waistDepth:['Waist forward',-22,22],
@@ -10,34 +10,52 @@ export const profileOffsets={
   neckBlend:['Nape transition',-10,10]
 }
 
-const bell=(x,r)=>Math.exp(-((x/r)**2))
+const encoder=new TextEncoder()
+const ids=Object.keys(profileOffsets)
+
+function stringTable(names){
+  const encoded=new Array(names.length)
+  let size=0
+  for(let i=0;i<names.length;i++){
+    const value=encoder.encode(names[i])
+    encoded[i]=value
+    size+=value.length
+  }
+  const data=new Uint8Array(size),offsets=new Uint32Array(names.length+1)
+  let at=0
+  for(let i=0;i<names.length;i++){
+    offsets[i]=at
+    data.set(encoded[i],at)
+    at+=encoded[i].length
+  }
+  offsets[names.length]=at
+  return {data,offsets}
+}
+
 // Work in the unposed body. Use the same centerline field for skin and
 // joints, but keep the local rear surface corrections off the skeleton.
 export function profileField(data,rest,config){
-  if(!Object.keys(profileOffsets).some(id=>config[id]))return
-  function value(id){
-    const [,min,max]=profileOffsets[id]
-    return Number.isFinite(config[id])?Math.max(min,Math.min(max,config[id])):0
+  if(!ids.some(id=>config[id]))return
+  if(!data||!Array.isArray(data.jointNames)||!rest||!rest.joints)
+    throw RangeError('Invalid mesh dimensions or indices.')
+  const values=new Float64Array(ids.length)
+  for(let i=0;i<ids.length;i++){
+    const value=config[ids[i]]
+    values[i]=Number.isFinite(value)?value:0
   }
-  const waist=value('waistDepth'),arch=value('lumbarCurve')
-  const thigh=value('thighDepth'),seat=value('seatBlend')
-  const shoulder=value('shoulderDepth'),root=value('shoulderRoot'),nape=value('neckBlend')
-  const height=id=>rest.joints[3*data.jointNames.indexOf(id)+1]*1000
-  const hip=height('thigh_l'),leg=hip-height('calf_l'),trunk=height('neck_01')-hip
-  if(!(leg>100&&trunk>150))return
-  return (y,z,arm,ax,ay,joint)=>{
-    const core=1-arm
-    const up=(y-hip)/trunk,down=(hip-y)/leg
-    let dz=shoulder*arm
-    if(waist)dz+=waist*core*bell(up-.18,.15)
-    if(thigh)dz+=thigh*core*bell(down-.44,.22)
-    if(!joint){
-      const rear=smooth(4,-67,z)
-      if(arch)dz+=arch*rear*core*bell(up-.29,.21)
-      if(seat)dz-=seat*rear*core*bell(down-.30,.115)*smooth(.008,.07,ax)
-      if(nape)dz-=nape*rear*bell(ay-1.416,.052)*smooth(.16,.055,ax)
-      if(root)dz+=root*bell(ax-.16,.066)*bell(ay-1.355,.075)*Math.tanh((z+15)/40)
-    }
-    return dz
-  }
+  const names=stringTable(data.jointNames),out=new Float64Array(11)
+  invoke(
+    engine.humanoit_survey_profile_shift,
+    input(Uint8Array,names.data),
+    input(Uint32Array,names.offsets),
+    input(Float32Array,rest.joints),
+    input(Float64Array,values),
+    output(Float64Array,out)
+  )
+  if(!out[10])return
+  const waist=out[0],arch=out[1],thigh=out[2],seat=out[3],shoulder=out[4],
+    root=out[5],nape=out[6],hip=out[7],leg=out[8],trunk=out[9]
+  const evaluate=engine.humanoit_survey_profile_eval
+  return (y,z,arm,ax,ay,joint)=>
+    evaluate(waist,arch,thigh,seat,shoulder,root,nape,hip,leg,trunk,y,z,arm,ax,ay,joint?1:0)
 }

@@ -1,42 +1,42 @@
+import {engine,withBytes} from '../blood.js'
 import {packFetch} from '../platform/pack-reader.js'
 // Humanoit v1. An aligned, compressed set of typed arrays. See scripts/body/pack.py.
 const classes = { u8: Uint8Array, i16: Int16Array, u16: Uint16Array, u32: Uint32Array, f32: Float32Array }
 
+const messages = [
+  'Invalid Humanoit model archive',
+  'Truncated model archive',
+  'Invalid Humanoit model header',
+  'Invalid model header JSON',
+  'Invalid model table',
+  'Unsupported Humanoit model version',
+  'Malformed model table',
+  'Malformed model table',
+  'Unexpected MHR topology',
+  'Invalid gzip model archive',
+]
+
+function archiveError(code) {
+  return new Error(messages[-code] ?? messages[0])
+}
+
 function unpack(buffer) {
-  const view = new DataView(buffer)
-  if (view.getUint32(0) !== 0x464d5231) throw new Error('Invalid Humanoit model header')
-  const headerSize = view.getUint32(4, true)
-  if (headerSize > 1e6 || headerSize % 4 || headerSize + 8 >= view.byteLength)
-    throw new Error('Invalid model table')
+  // The model can be much larger than its one MB table. Only lend Blood
+  // the header and the backing length. Views preserve aliases and offsets.
+  if (buffer.byteLength > 0xffffffff) throw new Error('Invalid model table')
+  const prefix = new Uint8Array(buffer, 0, Math.min(buffer.byteLength, 1000008))
+  const headerSize = withBytes(prefix, (ptr, len) =>
+    engine.humanoit_body_archive_table(ptr, len, buffer.byteLength))
+  if (headerSize < 0) throw archiveError(headerSize)
   const json = JSON.parse(new TextDecoder().decode(new Uint8Array(buffer, 8, headerSize)))
-  if (json.format !== 1) throw new Error('Unsupported Humanoit model version')
-  const object = Object.create(null)
-  Object.assign(object, {
+  const object = Object.assign(Object.create(null), {
     source: json.source,
     jointNames: json.jointNames,
     parameterNames: json.parameterNames,
   })
   for (const [name, [kind, offset, count]] of Object.entries(json.arrays)) {
-    if (
-      !Object.hasOwn(classes, kind) ||
-      !Number.isSafeInteger(count) ||
-      count < 0 ||
-      !Number.isSafeInteger(offset) ||
-      offset < 0
-    )
-      throw new Error('Malformed model table')
     object[name] = new classes[kind](buffer, 8 + headerSize + offset, count)
   }
-  if (
-    object.base.length !== 73639 * 3 ||
-    object.weights.length !== 73639 * 8 ||
-    object.indices.length !== 147274 * 3 ||
-    object.poseScales.length !== 3000 ||
-    object.shapesScales.length !== 117 ||
-    object.parents.length !== 127 ||
-    object.uv.length !== object.baseIndex.length * 2
-  )
-    throw new Error('Unexpected MHR topology')
   return object
 }
 

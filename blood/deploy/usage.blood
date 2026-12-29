@@ -1,0 +1,767 @@
+// Port of deploy/usage.mjs (with the login and report pages from deploy/usage-page.mjs)
+
+namespace humanoit.deploy
+
+pub const USAGE_DAY_MS: i64 = 86400000
+pub const USAGE_SESSION_MS: i64 = 30 * USAGE_DAY_MS
+pub const USAGE_COOKIE_NAME: str = "__Secure-humanoit-usage"
+pub const USAGE_SITE: str = "https://humanoit.dev"
+
+@derive(Copy)
+pub enum UsageError {
+    InvalidPassword
+}
+
+pub fn usage_error_message(e: UsageError) -> str {
+    match e {
+        UsageError.InvalidPassword => "Expected a random 32-byte hex usage password."
+    }
+}
+
+@derive(Copy, Eq)
+pub enum UsageEvent {
+    Visit,
+    Ready,
+    Active
+}
+
+pub fn usage_event_parse(s: str) -> Option<UsageEvent> {
+    if s == "visit" { .Some(.Visit) }
+    else if s == "ready" { .Some(.Ready) }
+    else if s == "active" { .Some(.Active) }
+    else { .None }
+}
+
+pub fn usage_event_name(e: UsageEvent) -> str {
+    match e {
+        UsageEvent.Visit => "visit",
+        UsageEvent.Ready => "ready",
+        UsageEvent.Active => "active"
+    }
+}
+
+pub struct HttpHeader {
+    pub name: str
+    pub value: str
+}
+
+pub struct HttpRequest {
+    pub method: str
+    pub url: str
+    pub headers: Map<str, str>
+    pub remote_address: str
+    pub body: Vec<u8>
+}
+
+pub fn http_request(method: str, url: str) -> HttpRequest {
+    HttpRequest { method: method.clone(), url: url.clone(), headers: Map.new(), remote_address: "", body: Vec.new() }
+}
+
+pub fn HttpRequest.set_header(mut r: HttpRequest, name: str, value: str) {
+    r.headers.insert(usage_ascii_lower(name), value.clone())
+}
+
+pub fn HttpRequest.header(r: HttpRequest, name: str) -> Option<str> {
+    r.headers.get_cloned(usage_ascii_lower(name))
+}
+
+pub struct HttpResponse {
+    pub status: u16
+    pub headers: Vec<HttpHeader>
+    pub body: str
+}
+
+pub fn http_response(status: u16) -> HttpResponse {
+    HttpResponse { status, headers: Vec.new(), body: "" }
+}
+
+pub fn HttpResponse.set_header(mut r: HttpResponse, name: str, value: str) {
+    let lower = usage_ascii_lower(name)
+    let i: u64 = 0
+    while i < r.headers.len() {
+        if usage_ascii_lower(r.headers[i].name) == lower {
+            r.headers[i] = HttpHeader { name: name.clone(), value: value.clone() }
+            return
+        }
+        i += 1
+    }
+    r.headers.push(HttpHeader { name: name.clone(), value: value.clone() })
+}
+
+pub fn HttpResponse.header(r: HttpResponse, name: str) -> Option<str> {
+    let lower = usage_ascii_lower(name)
+    for h in r.headers {
+        if usage_ascii_lower(h.name) == lower { return .Some(h.value.clone()) }
+    }
+    .None
+}
+
+priv fn usage_ascii_lower(s: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        let c: u8 = if b >= 65 && b <= 90 { b + 32 } else { b }
+        if c < 128 { std.text.push_byte(mut out, c) } else { out.push(s[i..i + 1]) }
+        i += 1
+    }
+    out
+}
+
+priv fn usage_u64_str(n: u64) -> str {
+    let s = ""
+    std.text.push_u64(mut s, n)
+    s
+}
+
+priv fn usage_i64_str(n: i64) -> str {
+    let s = ""
+    std.text.push_i64(mut s, n)
+    s
+}
+
+priv fn usage_pad2(n: i64) -> str {
+    let s = ""
+    if n < 10 { s.push("0") }
+    std.text.push_i64(mut s, n)
+    s
+}
+
+priv fn usage_pad4(n: i64) -> str {
+    let s = ""
+    if n < 1000 { s.push("0") }
+    if n < 100 { s.push("0") }
+    if n < 10 { s.push("0") }
+    std.text.push_i64(mut s, n)
+    s
+}
+
+pub fn usage_day(now_ms: i64) -> i64 {
+    // JS Math.floor(now / dayMs).
+    if now_ms >= 0 { now_ms / USAGE_DAY_MS }
+    else { (now_ms - USAGE_DAY_MS + 1) / USAGE_DAY_MS }
+}
+
+pub fn usage_iso_day(day: i64) -> str {
+    let z = day + 719468
+    let era = if z >= 0 { z } else { z - 146096 } / 146097
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let y = yoe + era * 400
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }
+    let yy = if m <= 2 { y + 1 } else { y }
+    let out = usage_pad4(yy)
+    out.push("-")
+    out.push(usage_pad2(m))
+    out.push("-")
+    out.push(usage_pad2(d))
+    out
+}
+
+pub fn usage_cookie(token: str) -> str {
+    let out = USAGE_COOKIE_NAME
+    out.push("=")
+    out.push(token)
+    out.push("; Path=/usage/; Secure; HttpOnly; SameSite=Lax; Max-Age=")
+    if token.len() > 0 { out.push("2592000") } else { out.push("0") }
+    out
+}
+
+pub fn usage_digest(value: str) -> [u8; 32] {
+    let b = std.bytes.of_str(value)
+    std.crypto.sha256(b.view_of())
+}
+
+pub fn usage_digest_hex(value: str) -> str {
+    std.enc.hex_32(usage_digest(value))
+}
+
+pub fn usage_session_key(password: str, token: str) -> str {
+    let pb = std.bytes.of_str(password)
+    let tb = std.bytes.of_str(token)
+    std.enc.hex_str(std.crypto.hmac_sha256(pb.view_of(), tb.view_of()))
+}
+
+pub fn usage_is_password_hex(password: str) -> bool {
+    if password.len() != 64 { return false }
+    let i: u64 = 0
+    while i < password.len() {
+        let b = password.byte(i)
+        let ok = (b >= 48 && b <= 57) || (b >= 97 && b <= 102)
+        if !ok { return false }
+        i += 1
+    }
+    true
+}
+
+pub fn usage_is_uuid_v4(id: str) -> bool {
+    if id.len() != 36 { return false }
+    let i: u64 = 0
+    while i < 36 {
+        let b = id.byte(i)
+        if i == 8 || i == 13 || i == 18 || i == 23 {
+            if b != 45 { return false }
+        } else if i == 14 {
+            if b != 52 { return false }
+        } else if i == 19 {
+            if !(b == 56 || b == 57 || b == 97 || b == 98) { return false }
+        } else if !((b >= 48 && b <= 57) || (b >= 97 && b <= 102)) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+@derive(Copy, Eq)
+pub struct BrowserRecord {
+    pub visit: i64
+    pub ready: Option<i64>
+    pub active: Option<i64>
+}
+
+@derive(Copy, Eq)
+pub struct DailyCounters {
+    pub visitors: u64
+    pub new_visitors: u64
+    pub ready: u64
+    pub active: u64
+    pub new_active: u64
+}
+
+pub struct UsageStoreSnapshot {
+    pub browsers: Map<str, BrowserRecord>
+    pub daily: Map<i64, DailyCounters>
+    pub sessions: Map<str, i64>
+}
+
+pub struct UsageStore {
+    browsers: Map<str, BrowserRecord>
+    daily: Map<i64, DailyCounters>
+    sessions: Map<str, i64>
+}
+
+pub fn usage_store(now_ms: i64) -> UsageStore {
+    let s = UsageStore {
+        browsers: Map.new(),
+        daily: Map.new(),
+        sessions: Map.new()
+    }
+    usage_ensure_day(mut s, usage_day(now_ms))
+    s
+}
+
+pub fn usage_store_reopen(snapshot: UsageStoreSnapshot, now_ms: i64) -> UsageStore {
+    let s = UsageStore {
+        browsers: snapshot.browsers.clone(),
+        daily: snapshot.daily.clone(),
+        sessions: snapshot.sessions.clone()
+    }
+    usage_ensure_day(mut s, usage_day(now_ms))
+    s
+}
+
+pub fn UsageStore.close(move s: UsageStore) -> UsageStoreSnapshot {
+    UsageStoreSnapshot { browsers: s.browsers, daily: s.daily, sessions: s.sessions }
+}
+
+priv fn usage_ensure_day(mut s: UsageStore, day: i64) {
+    if !s.daily.contains(day) {
+        s.daily.insert(day, DailyCounters {
+            visitors: 0, new_visitors: 0, ready: 0, active: 0, new_active: 0
+        })
+    }
+}
+
+pub fn UsageStore.remember(mut s: UsageStore, key: str, now_ms: i64) {
+    let expired: Vec<str> = Vec.new()
+    for k in s.sessions.keys_view() {
+        let expires = s.sessions.get_cloned(k)
+        if expires is .Some(e) {
+            if e <= now_ms { expired.push(k.clone()) }
+        }
+    }
+    for k in expired { s.sessions.remove(k) }
+    s.sessions.insert(key.clone(), now_ms + USAGE_SESSION_MS)
+}
+
+pub fn UsageStore.valid(s: UsageStore, key: str, now_ms: i64) -> bool {
+    if s.sessions.get_cloned(key) is .Some(expires) {
+        expires > now_ms
+    } else {
+        false
+    }
+}
+
+pub fn UsageStore.forget(mut s: UsageStore, key: str) {
+    let _ = s.sessions.remove(key)
+}
+
+pub fn UsageStore.record(mut s: UsageStore, id: str, event: UsageEvent, now_ms: i64) {
+    let key = usage_digest_hex(id)
+    let day = usage_day(now_ms)
+    let previous = s.browsers.get_cloned(key.clone())
+    if previous is .Some(p) {
+        let same = match event {
+            UsageEvent.Visit => p.visit == day,
+            UsageEvent.Ready => p.ready == .Some(day),
+            UsageEvent.Active => p.active == .Some(day)
+        }
+        if same { return }
+    }
+    let prev_visit: Option<i64> = .None
+    let prev_ready: Option<i64> = .None
+    let prev_active: Option<i64> = .None
+    let has_prev: bool = false
+    if previous is .Some(p) {
+        has_prev = true
+        prev_visit = .Some(p.visit)
+        prev_ready = p.ready
+        prev_active = p.active
+    }
+    let ready: Option<i64> = if event != .Visit { .Some(day) } else { prev_ready }
+    let active: Option<i64> = if event == .Active { .Some(day) } else { prev_active }
+    s.browsers.insert(key, BrowserRecord { visit: day, ready, active })
+    usage_ensure_day(mut s, day)
+    let row = s.daily.get_cloned(day) ?? DailyCounters {
+        visitors: 0, new_visitors: 0, ready: 0, active: 0, new_active: 0
+    }
+    let visitors = row.visitors
+    if prev_visit != .Some(day) { visitors += 1 }
+    let new_visitors = row.new_visitors
+    if !has_prev { new_visitors += 1 }
+    let ready_count = row.ready
+    if ready == .Some(day) && prev_ready != .Some(day) { ready_count += 1 }
+    let active_count = row.active
+    if active == .Some(day) && prev_active != .Some(day) { active_count += 1 }
+    let new_active = row.new_active
+    if active == .Some(day) && prev_active.is_none() { new_active += 1 }
+    s.daily.insert(day, DailyCounters {
+        visitors,
+        new_visitors,
+        ready: ready_count,
+        active: active_count,
+        new_active
+    })
+}
+
+pub struct DailyReport {
+    pub day: str
+    pub visitors: u64
+    pub new_visitors: u64
+    pub returning_visitors: u64
+    pub ready: u64
+    pub active: u64
+    pub new_active: u64
+    pub returning_active: u64
+}
+
+@derive(Copy)
+pub struct PeriodCounts {
+    pub visitors: u64
+    pub ready: u64
+    pub active: u64
+}
+
+pub struct UsageReport {
+    pub daily: Vec<DailyReport>
+    pub week: PeriodCounts
+    pub month: PeriodCounts
+    pub all: PeriodCounts
+}
+
+priv fn usage_range(s: UsageStore, since_day: i64) -> PeriodCounts {
+    let visitors: u64 = 0
+    let ready: u64 = 0
+    let active: u64 = 0
+    for b in s.browsers.values_view() {
+        if b.visit >= since_day {
+            visitors += 1
+            if b.ready is .Some(r) { if r >= since_day { ready += 1 } }
+            if b.active is .Some(a) { if a >= since_day { active += 1 } }
+        }
+    }
+    PeriodCounts { visitors, ready, active }
+}
+
+pub fn UsageStore.report(s: UsageStore, now_ms: i64) -> UsageReport {
+    let end = usage_day(now_ms)
+    let start = end
+    for day in s.daily.keys_view() {
+        if day < start { start = day }
+    }
+    let daily: Vec<DailyReport> = Vec.new()
+    let d = end
+    while d >= start {
+        let row = s.daily.get_cloned(d) ?? DailyCounters {
+            visitors: 0, new_visitors: 0, ready: 0, active: 0, new_active: 0
+        }
+        daily.push(DailyReport {
+            day: usage_iso_day(d),
+            visitors: row.visitors,
+            new_visitors: row.new_visitors,
+            returning_visitors: row.visitors - row.new_visitors,
+            ready: row.ready,
+            active: row.active,
+            new_active: row.new_active,
+            returning_active: row.active - row.new_active
+        })
+        if d == start { break }
+        d -= 1
+    }
+    UsageReport {
+        daily,
+        week: usage_range(s, end - 6),
+        month: usage_range(s, end - 29),
+        all: usage_range(s, 0)
+    }
+}
+
+pub struct UsageRateLimiter {
+    max: u64
+    counts: Map<str, u64>
+    until_ms: i64
+}
+
+pub fn usage_limit(max: u64) -> UsageRateLimiter {
+    UsageRateLimiter { max, counts: Map.new(), until_ms: 0 }
+}
+
+pub fn usage_limit_allow(mut limiter: UsageRateLimiter, req: HttpRequest, now_ms: i64) -> bool {
+    if now_ms >= limiter.until_ms {
+        limiter.counts.clear()
+        limiter.until_ms = now_ms + 60000
+    }
+    let header_ip = req.header("x-real-ip") ?? ""
+    let ip = if header_ip.len() > 0 { header_ip } else { req.remote_address.clone() }
+    let count = limiter.counts.get_cloned(ip.clone()) ?? 0
+    if count >= limiter.max || limiter.counts.len() >= 16384 { return false }
+    limiter.counts.insert(ip, count + 1)
+    true
+}
+
+pub fn usage_read_body(body: [u8], max_bytes: u64) -> Option<str> {
+    if body.len() > max_bytes { return .None }
+    .Some(std.text.from_utf8_lossy(body))
+}
+
+priv fn usage_first_eq(seg: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < seg.len() {
+        if seg.byte(i) == 61 { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+priv fn usage_hex_value(b: u8) -> Option<u8> {
+    if b >= 48 && b <= 57 { .Some(b - 48) }
+    else if b >= 65 && b <= 70 { .Some(b - 55) }
+    else if b >= 97 && b <= 102 { .Some(b - 87) }
+    else { .None }
+}
+
+pub fn usage_form_decode(raw: str) -> str {
+    let bytes: Vec<u8> = Vec.new()
+    let i: u64 = 0
+    while i < raw.len() {
+        let b = raw.byte(i)
+        if b == 43 {
+            bytes.push(32)
+            i += 1
+        } else if b == 37 && i + 2 < raw.len() {
+            let hi = usage_hex_value(raw.byte(i + 1))
+            let lo = usage_hex_value(raw.byte(i + 2))
+            if hi is .Some(h) && lo is .Some(l) {
+                bytes.push(h * 16 + l)
+                i += 3
+            } else {
+                bytes.push(b)
+                i += 1
+            }
+        } else {
+            bytes.push(b)
+            i += 1
+        }
+    }
+    std.text.from_utf8_lossy(bytes.view_of())
+}
+
+pub fn usage_form_password(raw: str) -> str {
+    for seg in raw.split("&") {
+        let eq = usage_first_eq(seg)
+        let key_part = if eq is .Some(at) { seg[0..at].clone() } else { seg.clone() }
+        let val_part = if eq is .Some(at) { seg[at + 1..seg.len()].clone() } else { "" }
+        if usage_form_decode(key_part) == "password" {
+            return usage_form_decode(val_part)
+        }
+    }
+    ""
+}
+
+pub fn usage_activity_parse(raw: str) -> Option<(str, UsageEvent)> {
+    let doc = try { std.json.Doc.parse(raw)? } catch { std.json.Bad { .. } => return .None }
+    let root = doc.root()
+    if !root.is_object() { return .None }
+    let fields: Map<str, std.json.DocNode> = Map.new()
+    let it = root.fields()
+    while it.next(root) is .Some(f) {
+        fields.insert(f.key_str(), f.value)
+    }
+    if fields.len() != 2 { return .None }
+    let event_node = fields.get_cloned("event")
+    let id_node = fields.get_cloned("id")
+    let event_text: Option<str> = match event_node { .Some(en) => en.as_str(), .None => Option.None }
+    let id_text: Option<str> = match id_node { .Some(inner) => inner.as_str(), .None => Option.None }
+    if event_text is .None || id_text is .None { return .None }
+    let es = event_text.unwrap_or("")
+    let event = usage_event_parse(es)
+    if event is .None { return .None }
+    let ev = event.unwrap_or(UsageEvent.Visit)
+    let id = id_text.unwrap_or("")
+    if !usage_is_uuid_v4(id) { return .None }
+    .Some((id, ev))
+}
+
+pub struct UsageRoutesConfig {
+    pub file: str
+    pub password: str
+    pub now_ms: i64
+}
+
+pub struct UsageRoutes {
+    password: str
+    expected: Vec<u8>
+    store: UsageStore
+    take: UsageRateLimiter
+    login_attempt: UsageRateLimiter
+}
+
+pub fn usage_routes(config: UsageRoutesConfig) -> Option<UsageRoutes> fails { UsageError } {
+    if config.file.len() == 0 || config.password.len() == 0 { return .None }
+    if !usage_is_password_hex(config.password) { fail .InvalidPassword }
+    let digest = usage_digest(config.password)
+    let expected: Vec<u8> = Vec.new()
+    for b in digest { expected.push(b) }
+    .Some(UsageRoutes {
+        password: config.password.clone(),
+        expected,
+        store: usage_store(config.now_ms),
+        take: usage_limit(240),
+        login_attempt: usage_limit(8)
+    })
+}
+
+pub fn usage_routes_from_snapshot(config: UsageRoutesConfig, snapshot: UsageStoreSnapshot) -> Option<UsageRoutes> fails { UsageError } {
+    if config.file.len() == 0 || config.password.len() == 0 { return .None }
+    if !usage_is_password_hex(config.password) { fail .InvalidPassword }
+    let digest = usage_digest(config.password)
+    let expected: Vec<u8> = Vec.new()
+    for b in digest { expected.push(b) }
+    .Some(UsageRoutes {
+        password: config.password.clone(),
+        expected,
+        store: usage_store_reopen(snapshot, config.now_ms),
+        take: usage_limit(240),
+        login_attempt: usage_limit(8)
+    })
+}
+
+pub fn UsageRoutes.close(move r: UsageRoutes) -> UsageStoreSnapshot {
+    r.store.close()
+}
+
+priv fn usage_initial_response() -> HttpResponse {
+    let res = http_response(200)
+    res.set_header("Cache-Control", "private, no-store")
+    res.set_header("X-Content-Type-Options", "nosniff")
+    res.set_header("Referrer-Policy", "same-origin")
+    res.set_header("X-Robots-Tag", "noindex, nofollow")
+    res.set_header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
+    res
+}
+
+priv fn usage_done(status: u16) -> HttpResponse {
+    let res = usage_initial_response()
+    res.status = status
+    res
+}
+
+priv fn usage_login_response(status: u16, message: str) -> HttpResponse {
+    let res = usage_initial_response()
+    res.status = status
+    res.set_header("Content-Type", "text/html; charset=utf-8")
+    res.body = usage_login(message)
+    res
+}
+
+priv fn usage_cookie_from_request(req: HttpRequest) -> Option<str> {
+    if req.header("cookie") is .Some(cookie) {
+        for part in cookie.split(";") {
+            let trimmed = part.trim()
+            if trimmed.starts_with("__Secure-humanoit-usage=") {
+                return .Some(trimmed["__Secure-humanoit-usage=".len()..trimmed.len()].clone())
+            }
+        }
+    }
+    .None
+}
+
+pub fn usage_routes_handle(mut routes: UsageRoutes, req: HttpRequest, now_ms: i64, fresh_token: str) -> HttpResponse {
+    if req.url == "/activity" {
+        if req.method == "HEAD" { return usage_done(204) }
+        if req.method != "POST" { return usage_done(405) }
+        if (req.header("origin") ?? "") != USAGE_SITE { return usage_done(403) }
+        if (req.header("dnt") ?? "") == "1" || (req.header("sec-gpc") ?? "") == "1" { return usage_done(204) }
+        if (req.header("content-type") ?? "") != "application/json" { return usage_done(415) }
+        if !usage_limit_allow(mut routes.take, req, now_ms) { return usage_done(429) }
+        let raw = usage_read_body(req.body.view_of(), 128)
+        if raw is .None { return usage_done(413) }
+        let parsed = usage_activity_parse(raw.unwrap_or(""))
+        if parsed is .None { return usage_done(400) }
+        let (id, event) = parsed.unwrap_or(("", UsageEvent.Visit))
+        routes.store.record(id, event, now_ms)
+        return usage_done(204)
+    }
+    let key: Option<str> = .None
+    let token = usage_cookie_from_request(req)
+    if token is .Some(t) {
+        if t.len() > 0 { key = .Some(usage_session_key(routes.password, t)) }
+    }
+    if req.url == "/usage/login" || req.url == "/usage/logout" {
+        if req.method != "POST" { return usage_done(405) }
+        if (req.header("origin") ?? "") != USAGE_SITE { return usage_done(403) }
+        if req.url == "/usage/logout" {
+            if key is .Some(k) { routes.store.forget(k) }
+            let res = usage_initial_response()
+            res.set_header("Set-Cookie", usage_cookie(""))
+            res.set_header("Location", "/usage/")
+            res.status = 303
+            return res
+        }
+        if !usage_limit_allow(mut routes.login_attempt, req, now_ms) {
+            return usage_login_response(429, "Too many attempts. Try again in a minute.")
+        }
+        let content_type = req.header("content-type") ?? ""
+        let media = content_type.split(";")[0]
+        if media != "application/x-www-form-urlencoded" { return usage_done(415) }
+        let raw = usage_read_body(req.body.view_of(), 512)
+        if raw is .None { return usage_done(413) }
+        let value = usage_form_password(raw.unwrap_or(""))
+        let computed = usage_digest(value)
+        let expected_arr: [u8; 32] = [0; 32]
+        let idx: u64 = 0
+        while idx < 32 {
+            expected_arr[idx] = routes.expected[idx]
+            idx += 1
+        }
+        if !std.crypto.ct_eq(expected_arr, computed) {
+            return usage_login_response(401, "Incorrect password.")
+        }
+        if key is .Some(k) { routes.store.forget(k) }
+        routes.store.remember(usage_session_key(routes.password, fresh_token), now_ms)
+        let res = usage_initial_response()
+        res.set_header("Set-Cookie", usage_cookie(fresh_token))
+        res.set_header("Location", "/usage/")
+        res.status = 303
+        return res
+    }
+    if req.url != "/usage/" && req.url != "/usage/daily.csv" && req.url != "/usage/report.json" {
+        return usage_done(404)
+    }
+    if req.method != "GET" { return usage_done(405) }
+    let valid = false
+    if key is .Some(k) { valid = routes.store.valid(k, now_ms) }
+    if !valid {
+        if req.url == "/usage/" { return usage_login_response(200, "") }
+        return usage_done(401)
+    }
+    let report = routes.store.report(now_ms)
+    if req.url == "/usage/daily.csv" {
+        let res = usage_initial_response()
+        res.set_header("Content-Disposition", "attachment; filename=\"humanoit-daily.csv\"")
+        res.set_header("Content-Type", "text/csv; charset=utf-8")
+        res.body = usage_daily_csv(report)
+        return res
+    }
+    if req.url == "/usage/report.json" {
+        let res = usage_initial_response()
+        res.set_header("Content-Type", "application/json")
+        res.body = usage_report_json(report)
+        return res
+    }
+    let res = usage_initial_response()
+    res.set_header("Content-Type", "text/html; charset=utf-8")
+    res.body = usage_page(report)
+    res
+}
+
+pub fn usage_daily_csv(report: UsageReport) -> str {
+    let out = "day,visitors,newVisitors,returningVisitors,ready,active,newActive,returningActive\r\n"
+    for d in report.daily {
+        out.push(d.day)
+        out.push(",")
+        std.text.push_u64(mut out, d.visitors)
+        out.push(",")
+        std.text.push_u64(mut out, d.new_visitors)
+        out.push(",")
+        std.text.push_u64(mut out, d.returning_visitors)
+        out.push(",")
+        std.text.push_u64(mut out, d.ready)
+        out.push(",")
+        std.text.push_u64(mut out, d.active)
+        out.push(",")
+        std.text.push_u64(mut out, d.new_active)
+        out.push(",")
+        std.text.push_u64(mut out, d.returning_active)
+        out.push("\r\n")
+    }
+    out
+}
+
+priv fn usage_push_period(mut out: str, p: PeriodCounts) {
+    out.push("{\"visitors\":")
+    std.text.push_u64(mut out, p.visitors)
+    out.push(",\"ready\":")
+    std.text.push_u64(mut out, p.ready)
+    out.push(",\"active\":")
+    std.text.push_u64(mut out, p.active)
+    out.push("}")
+}
+
+pub fn usage_report_json(report: UsageReport) -> str {
+    let out = "{\"daily\":["
+    let first = true
+    for d in report.daily {
+        if !first { out.push(",") }
+        first = false
+        out.push("{\"day\":\"")
+        out.push(d.day)
+        out.push("\",\"visitors\":")
+        std.text.push_u64(mut out, d.visitors)
+        out.push(",\"newVisitors\":")
+        std.text.push_u64(mut out, d.new_visitors)
+        out.push(",\"returningVisitors\":")
+        std.text.push_u64(mut out, d.returning_visitors)
+        out.push(",\"ready\":")
+        std.text.push_u64(mut out, d.ready)
+        out.push(",\"active\":")
+        std.text.push_u64(mut out, d.active)
+        out.push(",\"newActive\":")
+        std.text.push_u64(mut out, d.new_active)
+        out.push(",\"returningActive\":")
+        std.text.push_u64(mut out, d.returning_active)
+        out.push("}")
+    }
+    out.push("],\"week\":")
+    usage_push_period(mut out, report.week)
+    out.push(",\"month\":")
+    usage_push_period(mut out, report.month)
+    out.push(",\"all\":")
+    usage_push_period(mut out, report.all)
+    out.push("}")
+    out
+}

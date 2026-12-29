@@ -1,0 +1,497 @@
+// Port of src/rig/sparse.js
+namespace humanoit.rig
+
+@derive(Copy)
+pub struct CompactOptions {
+    pub order_textures: bool = false
+    pub posed: bool = false
+}
+
+pub fn CompactOptions.default() -> CompactOptions {
+    CompactOptions { order_textures: false, posed: false }
+}
+
+pub struct GlbChunks {
+    pub json: Json
+    pub bin: Vec<u8>
+}
+
+pub fn align4(n: u64) -> u64 { ((n + 3) / 4) * 4 }
+
+priv fn word_le(a: [u8], at: u64) -> u64 {
+    let b0 = a[at].to_u64()
+    let b1 = a[at + 1].to_u64()
+    let b2 = a[at + 2].to_u64()
+    let b3 = a[at + 3].to_u64()
+    b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+}
+
+priv fn put_u32_le(mut a: [u8], at: u64, v: u64) {
+    a[at] = (v & 255).to_u8()
+    a[at + 1] = ((v >> 8) & 255).to_u8()
+    a[at + 2] = ((v >> 16) & 255).to_u8()
+    a[at + 3] = ((v >> 24) & 255).to_u8()
+}
+
+priv fn json_f32_le(a: [u8], at: u64) -> f64 {
+    let bits = word_le(a, at).to_u32()
+    std.f32.from_bits(bits).to_f64()
+}
+
+pub fn chunks(a: [u8]) -> GlbChunks fails { RigError } {
+    if a.len() < 20 {
+        fail RigError { message: "Invalid binary glTF output." }
+    }
+    let n = word_le(a, 12)
+    if n > a.len() || n + 28 > a.len() {
+        fail RigError { message: "Invalid binary glTF output." }
+    }
+    let start = n + 28
+    if word_le(a, 0) != 0x46546c67 || word_le(a, 4) != 2 || word_le(a, 8) != a.len() ||
+        word_le(a, 16) != 0x4e4f534a || word_le(a, start - 4) != 0x004e4942 ||
+        word_le(a, start - 8) + start != a.len() {
+        fail RigError { message: "Invalid binary glTF output." }
+    }
+    let json_bytes = a[20..20 + n]
+    let cursor = std.json.Cursor.new(json_bytes)
+    let parsed = try {
+        json_parse_cursor(mut cursor)?
+    } catch {
+        std.json.Bad { .. } => fail RigError { message: "Invalid binary glTF output." }
+    }
+    GlbChunks { json: parsed, bin: a[start..].to_vec() }
+}
+
+pub fn write_glb(json: Json, bin: [u8]) -> Vec<u8> {
+    let str = json_encode(json)
+    let str_bytes = std.bytes.of_str(str)
+    let n = align4(str_bytes.len())
+    let b = align4(bin.len())
+    let total = n + 28 + b
+    let out = Vec.filled<u8>(total, 0)
+    put_u32_le(mut out, 0, 0x46546c67)
+    put_u32_le(mut out, 4, 2)
+    put_u32_le(mut out, 8, total)
+    put_u32_le(mut out, 12, n)
+    put_u32_le(mut out, 16, 0x4e4f534a)
+    for i in 0..str_bytes.len() { out[20 + i] = str_bytes[i] }
+    let i = str_bytes.len()
+    while i < n {
+        out[20 + i] = 32
+        i += 1
+    }
+    put_u32_le(mut out, n + 20, b)
+    put_u32_le(mut out, n + 24, 0x004e4942)
+    for i in 0..bin.len() { out[28 + n + i] = bin[i] }
+    out
+}
+
+priv fn view_offset(v: Json) -> u64 {
+    json_obj_u64(v, "byteOffset") ?? 0
+}
+
+priv fn view_length(v: Json) -> u64 {
+    json_obj_u64(v, "byteLength") ?? 0
+}
+
+
+priv fn bytes_equal(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn order_images(images: Vec<Json>, mut views: Vec<Json>, mut contents: Vec<Vec<u8>>) -> Vec<Json> {
+    let ids: Vec<u64> = []
+    for image in images {
+        if json_obj_has(image, "bufferView") {
+            if json_obj_u64(image, "bufferView") is .Some(id) {
+                if !ids.contains(id) { ids.push(id) }
+            }
+        }
+    }
+    let slots = ids.clone()
+    slots.sort()
+    let entries_views: Vec<Json> = []
+    let entries_contents: Vec<Vec<u8>> = []
+    for id in ids {
+        entries_views.push(views[id].clone())
+        entries_contents.push(contents[id].clone())
+    }
+    for i in 0..slots.len() {
+        let slot = slots[i]
+        let ev = entries_views[i].clone()
+        let ec = entries_contents[i].clone()
+        std.mem.replace(mut views[slot], move ev)
+        std.mem.replace(mut contents[slot], move ec)
+    }
+    let out_images: Vec<Json> = []
+    for image in images {
+        if json_obj_has(image, "bufferView") {
+            if json_obj_u64(image, "bufferView") is .Some(id) {
+                let pos = ids.index_of(id) ?? 0
+                let next_image = json_obj_set(image.clone(), "bufferView", json_num_u64(slots[pos]))
+                out_images.push(move next_image)
+            } else {
+                out_images.push(image.clone())
+            }
+        } else {
+            out_images.push(image.clone())
+        }
+    }
+    out_images
+}
+
+priv fn alias_get(aliases: [(u64, u64)], i: u64) -> Option<u64> {
+    for pair in aliases {
+        if pair.0 == i { return .Some(pair.1) }
+    }
+    .None
+}
+
+priv fn alias_set(mut aliases: Vec<(u64, u64)>, key: u64, value: u64) {
+    for i in 0..aliases.len() {
+        if aliases[i].0 == key {
+            let pair = aliases[i]
+            pair.1 = value
+            aliases[i] = pair
+            return
+        }
+    }
+    aliases.push((key, value))
+}
+
+priv fn repack(move root: Json, move views: Vec<Json>, contents: Vec<Vec<u8>>, aliases: Vec<(u64, u64)>) -> Vec<u8> {
+    let n = views.len()
+    let size: u64 = 0
+    for i in 0..n {
+        if alias_get(aliases, i) is .Some(_) { continue }
+        let len = view_length(views[i])
+        let v = views[i].clone()
+        v = json_obj_set(move v, "byteOffset", json_num_u64(size))
+        std.mem.replace(mut views[i], move v)
+        size += align4(len)
+    }
+    for pair in aliases {
+        let target = views[pair.1].clone()
+        let off = view_offset(target)
+        let v = views[pair.0].clone()
+        v = json_obj_set(move v, "byteOffset", json_num_u64(off))
+        std.mem.replace(mut views[pair.0], move v)
+    }
+    let compact = Vec.filled<u8>(size, 0)
+    for i in 0..n {
+        if alias_get(aliases, i) is .Some(_) { continue }
+        let off = view_offset(views[i])
+        let arr = contents[i]
+        for j in 0..arr.len() {
+            if off + j < compact.len() { compact[off + j] = arr[j] }
+        }
+    }
+    let root2 = json_set_array_field(root, "bufferViews", views)
+    if json_object_get(root2, "buffers") is .Some(b0) {
+        if json_array_items(b0.clone()) is .Some(buffers) {
+            if buffers.len() > 0 {
+                let first = buffers[0].clone()
+                first = json_obj_set(move first, "byteLength", json_num_u64(size))
+                std.mem.replace(mut buffers[0], move first)
+                root2 = json_set_array_field(move root2, "buffers", buffers)
+            }
+        }
+    }
+    write_glb(root2, compact)
+}
+
+pub fn compact_glb(bytes: [u8], options: CompactOptions) -> Vec<u8> fails { RigError } {
+    let parsed = chunks(bytes)?
+    let root = parsed.json
+    let bin = parsed.bin
+    if !json_obj_has(root, "bufferViews") {
+        fail RigError { message: "Invalid binary glTF output." }
+    }
+    let views = json_get_array_field(root, "bufferViews") ?? []
+    let contents: Vec<Vec<u8>> = []
+    for v in views {
+        let off = view_offset(v)
+        let len = view_length(v)
+        if off + len > bin.len() {
+            fail RigError { message: "Invalid binary glTF output." }
+        }
+        contents.push(bin[off..off + len].to_vec())
+    }
+    let has_images = json_obj_has(root, "images")
+    let images: Vec<Json> = if has_images {
+        json_get_array_field(root, "images") ?? []
+    } else {
+        []
+    }
+    let current_root = root
+    let current_images = images
+    if options.order_textures && has_images && current_images.len() > 0 {
+        current_images = order_images(current_images, mut views, mut contents)
+        current_root = json_set_array_field(current_root, "images", current_images)
+    }
+    if options.posed {
+        return repack(move current_root, move views, contents, [])
+    }
+    let has_nodes = json_obj_has(current_root, "nodes")
+    let has_scenes = json_obj_has(current_root, "scenes")
+    let has_meshes = json_obj_has(current_root, "meshes")
+    let has_accessors = json_obj_has(current_root, "accessors")
+    let has_animations = json_obj_has(current_root, "animations")
+    let nodes: Vec<Json> = if has_nodes { json_get_array_field(current_root, "nodes") ?? [] } else { [] }
+    let scenes: Vec<Json> = if has_scenes { json_get_array_field(current_root, "scenes") ?? [] } else { [] }
+    let meshes: Vec<Json> = if has_meshes { json_get_array_field(current_root, "meshes") ?? [] } else { [] }
+    let accessors: Vec<Json> = if has_accessors { json_get_array_field(current_root, "accessors") ?? [] } else { [] }
+    let animations: Vec<Json> = if has_animations { json_get_array_field(current_root, "animations") ?? [] } else { [] }
+
+    if has_scenes && has_nodes {
+        let scene_idx = json_obj_u64(current_root, "scene") ?? 0
+        if scene_idx < scenes.len() {
+            let scene = scenes[scene_idx].clone()
+            let scene_nodes = json_get_array_field(scene, "nodes") ?? []
+            let scene_node_ids: Vec<u64> = []
+            for sn in scene_nodes {
+                if json_as_u64(sn) is .Some(v) { scene_node_ids.push(v) }
+            }
+            for id in scene_node_ids {
+                if id >= nodes.len() { continue }
+                let node = nodes[id].clone()
+                if json_obj_has(node, "matrix") || json_obj_has(node, "translation") ||
+                    json_obj_has(node, "rotation") || json_obj_has(node, "scale") ||
+                    !json_obj_has(node, "children") {
+                    continue
+                }
+                let children_json = json_get_array_field(node, "children") ?? []
+                let skins: Vec<u64> = []
+                let kept: Vec<Json> = []
+                for cj in children_json {
+                    let child_id = json_as_u64(cj) ?? 0
+                    let is_skin = false
+                    if child_id < nodes.len() {
+                        if json_obj_has_nonnull(nodes[child_id], "skin") { is_skin = true }
+                    }
+                    if is_skin {
+                        skins.push(child_id)
+                    } else {
+                        kept.push(cj.clone())
+                    }
+                }
+                if skins.len() == 0 { continue }
+                let updated = node.clone()
+                if kept.len() == 0 {
+                    updated = json_obj_remove(move updated, "children")
+                } else {
+                    updated = json_set_array_field(move updated, "children", kept)
+                }
+                std.mem.replace(mut nodes[id], move updated)
+                for skin in skins {
+                    scene_nodes.push(json_num_u64(skin))
+                }
+                let name = json_object_get(node, "name")
+                if name is .Some(n) {
+                    scene = json_obj_set(move scene, "name", n)
+                } else {
+                    scene = json_obj_remove(move scene, "name")
+                }
+            }
+            std.mem.replace(mut scenes[scene_idx], move scene)
+            // scene_nodes was rebuilt in the loop; rewrite from the live scene copy.
+            let final_scene = scenes[scene_idx].clone()
+            final_scene = json_set_array_field(move final_scene, "nodes", scene_nodes)
+            std.mem.replace(mut scenes[scene_idx], move final_scene)
+        }
+    }
+
+    let target_ids: Vec<u64> = []
+    for mesh in meshes {
+        if json_object_get(mesh, "primitives") is .Some(prims) {
+            if json_array_items(move prims) is .Some(prim_list) {
+                for primitive in prim_list {
+                    if json_object_get(primitive, "targets") is .Some(targets) {
+                        if json_array_items(move targets) is .Some(target_list) {
+                            for target in target_list {
+                                match target {
+                                    .Object(fields) => {
+                                        for f in fields {
+                                            if json_as_u64(f.value) is .Some(id) {
+                                                if !target_ids.contains(id) { target_ids.push(id) }
+                                            }
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let total_views_initial = views.len()
+    let sparse_values_added: u64 = 0
+    for id in target_ids {
+        if id >= accessors.len() { continue }
+        let a = accessors[id].clone()
+        let type_ok = false
+        if json_obj_str(a, "type") is .Some(t) {
+            if t == "VEC3" { type_ok = true }
+        }
+        if !type_ok { continue }
+        let component_ok = false
+        if json_obj_u64(a, "componentType") is .Some(c) {
+            if c == 5126 { component_ok = true }
+        }
+        if !component_ok { continue }
+        if json_obj_has(a, "byteOffset") {
+            let bo = json_obj_u64(a, "byteOffset")
+            if bo is .Some(bo_val) {
+                if bo_val != 0 { continue }
+            }
+        }
+        let k = json_obj_u64(a, "bufferView")
+        if k is .None { continue }
+        let k = k ?? 0
+        if k >= views.len() { continue }
+        let v = views[k].clone()
+        if json_obj_has(v, "byteStride") {
+            let stride = json_obj_u64(v, "byteStride") ?? 0
+            if stride != 0 && stride != 12 { continue }
+        }
+        let count = json_obj_u64(a, "count") ?? 0
+        let vlen = view_length(v)
+        if vlen != count * 12 { continue }
+        let data_off = view_offset(v)
+        let data_len = count * 12
+        if data_off + data_len > bin.len() { continue }
+        let active: u64 = 0
+        for i in 0..count {
+            let off = data_off + i * 12
+            let x = json_f32_le(bin, off)
+            let y = json_f32_le(bin, off + 4)
+            let z = json_f32_le(bin, off + 8)
+            if x != 0.0 || y != 0.0 || z != 0.0 { active += 1 }
+        }
+        if active == 0 { active = 1 }
+        let wide = count > 65535
+        let writer_bytes: u64 = if wide { 4 } else { 2 }
+        if active * (12 + writer_bytes) >= vlen { continue }
+        let indices_buf = Vec.filled<u8>(active * writer_bytes, 0)
+        let values_buf = Vec.filled<u8>(active * 12, 0)
+        let j: u64 = 0
+        for i in 0..count {
+            let off = data_off + i * 12
+            let x = json_f32_le(bin, off)
+            let y = json_f32_le(bin, off + 4)
+            let z = json_f32_le(bin, off + 8)
+            if x != 0.0 || y != 0.0 || z != 0.0 {
+                let out_at = j * writer_bytes
+                if wide {
+                    put_u32_le(mut indices_buf, out_at, i)
+                } else {
+                    let lo = (i & 255).to_u8()
+                    let hi = ((i >> 8) & 255).to_u8()
+                    indices_buf[out_at] = lo
+                    indices_buf[out_at + 1] = hi
+                }
+                let vo = j * 12
+                put_u32_le(mut values_buf, vo, word_le(bin, off))
+                put_u32_le(mut values_buf, vo + 4, word_le(bin, off + 4))
+                put_u32_le(mut values_buf, vo + 8, word_le(bin, off + 8))
+                j += 1
+            }
+        }
+        let values_view_id = views.len()
+        views.push(Json.Object([
+            JsonField { key: "buffer", value: json_num_u64(0) },
+            JsonField { key: "byteLength", value: json_num_u64(values_buf.len()) },
+        ]))
+        contents.push(values_buf)
+        views[k] = Json.Object([
+            JsonField { key: "buffer", value: json_num_u64(0) },
+            JsonField { key: "byteLength", value: json_num_u64(indices_buf.len()) },
+        ])
+        std.mem.replace(mut contents[k], move indices_buf)
+        let sparse = Json.Object([
+            JsonField { key: "count", value: json_num_u64(active) },
+            JsonField { key: "indices", value: Json.Object([
+                JsonField { key: "bufferView", value: json_num_u64(k) },
+                JsonField { key: "componentType", value: json_num_u64(if wide { 5125 } else { 5123 }) },
+            ]) },
+            JsonField { key: "values", value: Json.Object([
+                JsonField { key: "bufferView", value: json_num_u64(values_view_id) },
+            ]) },
+        ])
+        let updated = json_obj_set(a.clone(), "sparse", sparse)
+        updated = json_obj_remove(move updated, "bufferView")
+        updated = json_obj_remove(move updated, "byteOffset")
+        std.mem.replace(mut accessors[id], move updated)
+        sparse_values_added += 1
+    }
+    let _ = total_views_initial
+    let _ = sparse_values_added
+
+    let clock_keys: Vec<str> = []
+    let none_index: u64 = 18446744073709551615
+    let clock_views: Vec<u64> = []
+    let aliases: Vec<(u64, u64)> = []
+    for animation in animations {
+        if json_object_get(animation, "samplers") is .Some(sj) {
+            if json_array_items(move sj) is .Some(samplers) {
+                for sampler in samplers {
+                    let id = json_obj_u64(sampler, "input") ?? none_index
+                    if id >= accessors.len() { continue }
+                    let a = accessors[id].clone()
+                    let k = json_obj_u64(a, "bufferView")
+                    if k is .None { continue }
+                    let k = k ?? 0
+                    let count_raw = json_field_number_raw(a, "count")
+                    let min_raw = if json_object_get(a, "min") is .Some(m) { json_first_number_raw(m) } else { "" }
+                    let max_raw = if json_object_get(a, "max") is .Some(m) { json_first_number_raw(m) } else { "" }
+                    let key = ""
+                    key.push(count_raw)
+                    key.push("/")
+                    key.push(min_raw)
+                    key.push("/")
+                    key.push(max_raw)
+                    let earlier_slot = try {
+                        clock_keys.index_of(key)?
+                    } catch {
+                        std.NotFound { .. } => none_index
+                    }
+                    if earlier_slot == none_index {
+                        clock_keys.push(key)
+                        clock_views.push(k)
+                        continue
+                    }
+                    let earlier = clock_views[earlier_slot]
+                    if k != earlier && bytes_equal(contents[k], contents[earlier]) {
+                        alias_set(mut aliases, k, earlier)
+                    }
+                }
+            }
+        }
+    }
+
+    if has_images {
+        current_root = json_set_array_field(current_root, "images", current_images)
+    }
+    if has_nodes {
+        current_root = json_set_array_field(current_root, "nodes", nodes)
+    }
+    if has_scenes {
+        current_root = json_set_array_field(current_root, "scenes", scenes)
+    }
+    if has_meshes {
+        current_root = json_set_array_field(current_root, "meshes", meshes)
+    }
+    if has_accessors {
+        current_root = json_set_array_field(current_root, "accessors", accessors)
+    }
+    if has_animations {
+        current_root = json_set_array_field(current_root, "animations", animations)
+    }
+    repack(move current_root, move views, contents, aliases)
+}

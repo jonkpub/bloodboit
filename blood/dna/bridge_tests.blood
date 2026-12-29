@@ -1,0 +1,152 @@
+// Tests for the bridge-oriented additions in format.blood and geometry.blood.
+namespace humanoit.dna
+
+priv fn b_empty_archive() -> Archive {
+    Archive {
+        version: 1,
+        parts: Vec.new(),
+        counts: Vec.new(),
+        limits: Vec.new(),
+        joint_rules: Vec.new(),
+        faces: Vec.new(),
+        desc: Vec.new(),
+        bhvr: Vec.new(),
+        mlbh: Vec.new(),
+        rbfb: Vec.new(),
+        rbfe: Vec.new(),
+        jbmd: Vec.new(),
+        twsw: Vec.new(),
+        combined_def: Vec.new(),
+        body_def: Vec.new(),
+        combined_uv: Vec.new(),
+        body_uv: Vec.new(),
+        combined_topology: Vec.new(),
+        body_topology: Vec.new(),
+        body_index: Vec.new(),
+        ids: Vec.new(),
+        w: Vec.new(),
+        delta: Vec.new(),
+        seams: Vec.new(),
+        extra: Vec.new(),
+    }
+}
+
+test "format: directory_layout matches directory payload offsets" {
+    let values: Vec<(str, Vec<u8>)> = []
+    values.push(("desc", [1u8, 2, 3].to_vec()))
+    values.push(("defn", [4u8, 5].to_vec()))
+    values.push(("bhvr", [6u8].to_vec()))
+    values.push(("geom", [7u8, 8, 9, 10].to_vec()))
+    let parts: [(str, u32)] = [("desc", 0x10001u32), ("defn", 0x10001), ("bhvr", 0x10001), ("geom", 0x10001)]
+    let bytes = assemble(parts, values)?
+    let layout = directory_layout(bytes)?
+    assert layout.version == "2.5"
+    assert layout.entries.len() == 4
+    let first = layout.entries[0]
+    assert first.key == "desc" && first.revision == 0x10001
+    assert first.offset == 11 + 16 * 4 && first.size == 3
+    assert equal_bytes(bytes[first.offset..first.offset + first.size], [1, 2, 3])
+    let dir = directory(bytes)?
+    assert dir.layers.len() == 4
+    assert equal_bytes(dir.layers[3].payload, [7, 8, 9, 10])
+}
+
+test "format: descriptor_layout reports identity and settings offsets" {
+    let w = Writer.new()
+    w.text("Test")?
+    w.raw([9u8, 8, 7, 6, 5, 4])?
+    w.u32(1)?
+    w.text("k")?
+    w.text("v")?
+    w.u16(0)?
+    w.u16(0)?
+    w.u16(0)?
+    w.u16(2)?
+    w.u16(4)?
+    w.u16(4)?
+    w.u16(0)?
+    w.text("c")?
+    w.text("d")?
+    let bytes = w.result()
+    let layout = descriptor_layout(bytes, 4)?
+    let d = layout.descriptor
+    assert d.name == "Test" && d.meta.len() == 1
+    assert layout.identity_offset == 8
+    assert layout.identity_offset + 6 <= layout.settings_offset
+    assert equal_bytes(bytes[layout.identity_offset..layout.identity_offset + 6], [9, 8, 7, 6, 5, 4])
+    assert equal_bytes(bytes[layout.settings_offset..bytes.len()], d.settings)
+}
+
+test "geometry: wide transfer, normals and skin checks keep double precision" {
+    let ids: [u32] = [0, 1, 2]
+    let w: [f64] = [0.25, 0.25, 0.5]
+    let off: [f64] = [0.1, -0.2, 0.3]
+    let p: [f64] = [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0]
+    let out = transfer_frames_f64(ids, w, off, p)?
+    assert (out[0] - 0.35).abs() < 1e-12
+    assert (out[1] - 0.3).abs() < 1e-12
+    assert (out[2] - 0.3).abs() < 1e-12
+    let flat: [f64] = [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 2.0, 0.0, 0.0]
+    let bad = try {
+        let _x = transfer_frames_f64([0, 1, 2], [0.2, 0.3, 0.5], [0.0, 0.0, 0.0], flat)?
+        "ok"
+    } catch { DnaError { message } => message }
+    assert bad == "Body DNA · A driver triangle collapsed on the neutral mesh."
+
+    let pos: [f32] = [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0]
+    let wide_pos: [f64] = [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0]
+    let faces: [i32] = [0, 1, 2, -1]
+    let a = polygon_normals(pos, faces)?
+    let b = polygon_normals_f64(wide_pos, faces)?
+    assert a.len() == b.len()
+    for i in 0..a.len() {
+        assert (a[i].to_f64() - b[i].to_f64()).abs() < 1e-6
+    }
+    check_skin_f64([0u32, 1], [7u16], [0.9995], 1)?
+    let rejected = try {
+        check_skin_f64([0u32, 1], [7u16], [0.9985], 1)?
+        "ok"
+    } catch { DnaError { message } => message }
+    assert rejected == "Body DNA · Body weights must sum to one."
+}
+
+test "geometry: reduce_skin_parts and write_geometry_f64 expose direct domain checks" {
+    let rules: Vec<Vec<(u32, f64)>> = []
+    for i in 0..342 {
+        let targets: Vec<(u32, f64)> = []
+        targets.push((i.to_u32(), 1.0))
+        rules.push(targets)
+    }
+    let skin = Skin {
+        offsets: [0u32, 1, 2, 3].to_vec(),
+        joint_ids: [10u16, 11, 12].to_vec(),
+        weights: [1.0f32, 1.0, 1.0].to_vec()
+    }
+    let reduced = reduce_skin_parts(
+        [0u32, 1, 2, 0, 1, 2].to_vec(),
+        [0.5f32, 0.25, 0.25, 0.2, 0.3, 0.5].to_vec(),
+        rules, 8, [], skin, [0i64, 0]
+    )?
+    assert reduced.offsets.view_of() == [0, 3, 6]
+    assert reduced.joint_ids.view_of() == [10, 11, 12, 12, 11, 10]
+    assert (reduced.weights[0].to_f64() - 0.5).abs() < 1e-6
+    assert (reduced.weights[1].to_f64() - 0.25).abs() < 1e-6
+    assert (reduced.weights[2].to_f64() - 0.25).abs() < 1e-6
+    assert (reduced.weights[3].to_f64() - 0.5).abs() < 1e-6
+    assert (reduced.weights[4].to_f64() - 0.3).abs() < 1e-6
+    assert (reduced.weights[5].to_f64() - 0.2).abs() < 1e-6
+
+    let archive = b_empty_archive()
+    let rig = BodyRig { parents: Vec.new(), segment_drivers: .None }
+    let empty_skin = Skin { offsets: [0u32].to_vec(), joint_ids: Vec.new(), weights: Vec.new() }
+    let wrong_variant = try {
+        let _x = write_geometry_f64(rig, [], empty_skin, archive, "other")?
+        "ok"
+    } catch { DnaError { message } => message }
+    assert wrong_variant == "Body DNA · Select a combined or separate body mesh."
+    let wrong_rest = try {
+        let _x = write_geometry_f64(rig, [], empty_skin, archive, "combined")?
+        "ok"
+    } catch { DnaError { message } => message }
+    assert wrong_rest == "Body DNA · Expected 54,412 welded neutral positions."
+}

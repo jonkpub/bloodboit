@@ -1,0 +1,177 @@
+// Port of src/lips/registration.js
+//
+// Compensate for horizontal surface motion caused by pose, camera roll
+// and perspective foreshortening. Keep the observed top and bottom of
+// each strip as anchors so an inaccurate fit cannot sample the aperture.
+namespace humanoit.lips
+
+@derive(Copy)
+pub struct ViewAngles {
+    pub yaw: f64 = 0.0
+    pub pitch: f64 = 0.0
+    pub roll: f64 = 0.0
+}
+
+pub struct RegistrationBody {
+    pub anchor: Vec<f64>
+    pub engine: str
+}
+
+priv fn lip_at(anchor: [f64], ids: [u32], x_mm: f64) -> f64 {
+    let i: u64 = 0
+    while i < ids.len().saturating_sub(2) && anchor[ids[i + 1].to_u64() * 3] * 1000.0 < x_mm {
+        i += 1
+    }
+    let u = ids[i].to_u64() * 3
+    let v = ids[i + 1].to_u64() * 3
+    let denom = anchor[v] - anchor[u]
+    let t = clamp01((x_mm * 0.001 - anchor[u]) / denom)
+    let value = mix_f(anchor[u + 1], anchor[v + 1], t) * 1000.0 - 1600.0
+    value
+}
+
+priv fn lip_field(anchor: [f64], engine: str) -> Vec<f32> {
+    let upper: [u32] = [12104, 21062, 6163, 21063, 6155, 21059, 6151, 21057, 6094, 21039, 6096, 21058, 6099, 21040, 6089, 21037, 6085, 21036, 6087, 21038, 6093, 21053, 6137, 21052, 6139, 21056, 6133, 21051, 6135]
+    let lower: [u32] = [2878, 6130, 3104, 6126, 3103, 6128, 3087, 6103, 3088, 6158, 3122, 6161, 3091, 6107, 3092, 6116, 3093, 6123, 3094, 6120, 3100, 6115, 3096, 6110, 3097, 6146, 3107, 6143, 3108]
+    let values = Vec.filled<f32>(anchor.len(), 0.0)
+    let i: u64 = 0
+    while i < values.len() {
+        values[i] = -24.0
+        if engine == "epic" && i < 24049 * 3 {
+            let x = (anchor[i] * 1000.0).abs()
+            let y = anchor[i + 1] * 1000.0 - 1600.0
+            let z = anchor[i + 2] * 1000.0
+            if x < 36.0 && y <= -42.0 && y >= -88.0 && z >= 88.0 {
+                let top = lip_at(anchor, upper, x)
+                let bottom = lip_at(anchor, lower, x)
+                let seam = -63.55 - 0.04 * x - 0.52 * smooth_f(14.0, 25.0, x) + 0.24 * bell_f((x - 6.0) / 4.0)
+                let rise = y - seam
+                let span = if rise > 0.0 { top - seam } else { seam - bottom }
+                values[i] = min_f(min_f(top - y, y - bottom), 25.5 - x).to_f32()
+                values[i + 1] = clamp_f(rise / max_f(1.3, span), -2.0, 2.0).to_f32()
+                values[i + 2] = smooth_f(113.0 - 0.023 * x * x, 123.0 - 0.023 * x * x, z).to_f32()
+            }
+        }
+        i += 3
+    }
+    values
+}
+
+priv fn project_point(positions: [f64], i: u64, cy: f64, sy: f64, cp: f64, sp: f64, cr: f64, sr: f64) -> f64 {
+    let x = positions[i]
+    let y = positions[i + 1]
+    let z = positions[i + 2]
+    cr * (cy * x - sy * z) + sr * (cp * y + sp * (sy * x + cy * z))
+}
+
+priv fn min_f(a: f64, b: f64) -> f64 {
+    if a < b { a } else { b }
+}
+
+priv fn max_f(a: f64, b: f64) -> f64 {
+    if a > b { a } else { b }
+}
+
+/// Register one normalized 512x256 RGBA chart to the observed pose.
+pub fn register_chart(chart: [u8], body: RegistrationBody, positions: [f64], view: ViewAngles) -> Vec<u8> {
+    let field = lip_field(body.anchor, body.engine)
+    let yaw = view.yaw
+    let pitch = view.pitch
+    let roll = view.roll
+    let cy = yaw.cos()
+    let sy = yaw.sin()
+    let cp = pitch.cos()
+    let sp = pitch.sin()
+    let cr = roll.cos()
+    let sr = roll.sin()
+    let left = project_point(positions, 3 * 12074, cy, sy, cp, sp, cr, sr)
+    let span = project_point(positions, 3 * 6135, cy, sy, cp, sp, cr, sr) - left
+    if !(span > 0.012) {
+        return chart.to_vec()
+    }
+    let nx: f64 = 32.0
+    let ny: f64 = 16.0
+    let grid = 33 * 17
+    let offsets = Vec.filled<f32>(grid, 0.0)
+    let weights = Vec.filled<f32>(grid, 0.0)
+    let i: u64 = 0
+    while i < field.len() {
+        let fx = field[i].to_f64()
+        let fy = field[i + 1].to_f64()
+        let fz = field[i + 2].to_f64()
+        if !(fx < -0.5 || fz < 0.55 || fy.abs() > 1.1) {
+            let u = 0.5 + body.anchor[i] / 0.0508
+            let v = 0.5 - 0.5 * fy
+            let delta = clamp_f((project_point(positions, i, cy, sy, cp, sp, cr, sr) - left) / span - u, -0.16, 0.16)
+            let xc = nx * u
+            let yc = ny * v
+            let x_start_f = (xc - 4.0).ceil()
+            let y_start_f = (yc - 4.0).ceil()
+            let x_max = min_f(nx, xc + 4.0)
+            let y_max = min_f(ny, yc + 4.0)
+            let x: u64 = if x_start_f < 0.0 { 0 } else { x_start_f.to_u64() }
+            while x.to_f64() <= x_max {
+                let y: u64 = if y_start_f < 0.0 { 0 } else { y_start_f.to_u64() }
+                while y.to_f64() <= y_max {
+                    let dx = xc - x.to_f64()
+                    let dy = yc - y.to_f64()
+                    let weight = fz * (-0.29 * (dx * dx + dy * dy)).exp()
+                    let j = y * 33 + x
+                    offsets[j] = (offsets[j].to_f64() + delta * weight).to_f32()
+                    weights[j] = (weights[j].to_f64() + weight).to_f32()
+                    y += 1
+                }
+                x += 1
+            }
+        }
+        i += 3
+    }
+    let j: u64 = 0
+    while j < offsets.len() {
+        offsets[j] = (offsets[j].to_f64() / max_f(1.0, weights[j].to_f64())).to_f32()
+        j += 1
+    }
+    let result = Vec.filled<u8>(chart.len(), 0)
+    let y: u64 = 0
+    while y < 256 {
+        let v = (y.to_f64() + 0.5) * ny / 256.0
+        let row = v.floor()
+        let dy = v - row
+        let row_u = row.to_u64()
+        let x: u64 = 0
+        while x < 512 {
+            let u = (x.to_f64() + 0.5) * nx / 512.0
+            let col = u.floor()
+            let dx = u - col
+            let col_u = col.to_u64()
+            let ii = row_u * 33 + col_u
+            let jj = ii + 33
+            let delta = mix_f(
+                mix_f(offsets[ii].to_f64(), offsets[ii + 1].to_f64(), dx),
+                mix_f(offsets[jj].to_f64(), offsets[jj + 1].to_f64(), dx),
+                dy
+            )
+            let edge_weight = clamp_f(min_f(u, 32.0 - u) / 4.0, 0.0, 1.0)
+            let s = clamp_f(x.to_f64() + delta * 512.0 * edge_weight, 0.0, 511.0)
+            let a = s.floor()
+            let a_u = a.to_u64()
+            let k = 4 * (a_u + y * 512)
+            let r = 4 * (x + y * 512)
+            let next = if a_u == 511 { 0 } else { 4 }
+            let c: u64 = 0
+            while c < 3 {
+                let value = mix_f(
+                    chart[k + c].to_f64(),
+                    chart[k + c + next].to_f64(),
+                    s - a
+                )
+                result[r + c] = round_clamp_byte(value)
+                c += 1
+            }
+            result[r + 3] = 255
+            x += 1
+        }
+        y += 1
+    }
+    result
+}

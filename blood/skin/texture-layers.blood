@@ -1,0 +1,488 @@
+// Port of src/skin/texture-layers.js
+//
+// One render-target-free array atlas is shared by chest, garment, foot and
+// expression maps. Canvas drawing and GPU textures are host boundaries; the
+// layout, index order, fitted-field resampling and uniform state are pure.
+namespace humanoit.skin
+
+pub struct LayerError {
+    pub message: str
+}
+
+@derive(Copy)
+pub struct LayerImage {
+    pub width: u64
+    pub height: u64
+}
+
+@derive(Copy)
+pub struct LayerAttachment {
+    pub collar: bool = false
+}
+
+pub struct LayerDraw {
+    pub key: str
+    pub x: u64
+    pub y: u64
+    pub width: u64
+    pub height: u64
+}
+
+pub struct LayerSlicePlan {
+    pub index: u64
+    pub pixel_offset: u64
+    pub fill_black: bool
+    pub layer: Option<LayerDraw>
+    pub charts: Vec<LayerDraw>
+}
+
+pub struct LayerPlan {
+    pub layers: Vec<str>
+    pub charts: Vec<str>
+    pub chart_size: u64
+    pub regional_size: u64
+    pub size: u64
+    pub grid: u64
+    pub depth: u64
+    pub pixel_len: u64
+    pub indices: Map<str, u64>
+    pub mask_key: Option<str>
+    pub mask: Option<u64>
+    pub regional: bool
+    pub alpha: bool
+    pub slices: Vec<LayerSlicePlan>
+}
+
+/// Host texture identity: id is the JavaScript object identity token.
+pub struct AtlasMap {
+    pub id: u64
+    pub size: u64
+    pub depth: u64
+    pub data: Vec<u8>
+}
+
+/// Host field identity: id is compared like a JavaScript object reference.
+pub struct AtlasField {
+    pub id: u64
+    pub bytes: Vec<u8>
+}
+
+pub struct AppendedField {
+    pub map: AtlasMap
+    pub disposed_base: Option<u64>
+}
+
+pub struct LayerSelection {
+    pub map: Option<AtlasMap>
+    pub indices: Map<str, i64>
+    pub regional: Option<bool>
+    pub mask: Option<i64>
+}
+
+pub struct LayerUniforms {
+    pub collar_layer: i64
+    pub custom_layers: Option<u64>
+    pub foot_layer: i64
+    pub custom_chest: (i64, i64, i64)
+    pub custom_knit: (i64, i64, i64)
+    pub custom_collar: (i64, i64)
+    pub custom_blend: f64
+}
+
+pub struct LayerController {
+    pub uniforms: LayerUniforms
+    pub current: LayerSelection
+    pub extra: Option<AtlasField>
+    pub combined: Option<AtlasMap>
+    pub disposed: Vec<u64>
+    pub next_combined_id: u64
+}
+
+pub fn chest_keys() -> Vec<str> {
+    let list = Vec.with_capacity<str>(3)
+    list.push("BaseColor")
+    list.push("Normal")
+    list.push("Cavity")
+    list
+}
+
+pub fn fabric_keys() -> Vec<str> {
+    let list = Vec.with_capacity<str>(3)
+    list.push("BaseColor")
+    list.push("Normal")
+    list.push("Mask")
+    list
+}
+
+pub fn layer_slots() -> Vec<str> {
+    let slots = Vec.with_capacity<str>(8)
+    for key in chest_keys() { slots.push(std.text.concat("mapChest", key)) }
+    let fabric = fabric_keys()
+    for key in fabric.view_of() { slots.push(std.text.concat("mapBodyUnderwear", key)) }
+    for i in 0..2 { slots.push(std.text.concat("mapChestUnderwear", fabric[i].clone())) }
+    slots
+}
+
+pub fn LayerSelection.empty() -> LayerSelection {
+    LayerSelection {
+        map: .None
+        indices: Map.new<str, i64>()
+        regional: .None
+        mask: .None
+    }
+}
+
+priv fn layer_index(selection: LayerSelection, key: str) -> i64 {
+    selection.indices.lookup(key) ?? -1
+}
+
+priv fn atlas_identity(map: Option<AtlasMap>) -> Option<u64> {
+    match map {
+        .None => .None
+        .Some(item) => .Some(item.id)
+    }
+}
+
+pub fn build_layers(items: Map<str, LayerImage>, max_size: u64,
+                     attachments: Map<str, LayerAttachment>) -> Option<LayerPlan> {
+    let layers = Vec.new<str>()
+    for slot in layer_slots() {
+        if items.contains(slot) { layers.push(slot.clone()) }
+    }
+    let charts = Vec.new<str>()
+    for slot in posed_slots() {
+        if items.contains(slot) { charts.push(slot.clone()) }
+    }
+    if layers.is_empty() && charts.is_empty() { return .None }
+    let chart_size: u64 = 0
+    for key in charts.view_of() {
+        if items.lookup(key) is .Some(item) && item.width > chart_size { chart_size = item.width }
+    }
+    // Leave room for the fitted 2K field even when the only uploaded
+    // image is a small brush mask. Enabling that field is a live toggle.
+    let regional = if layers.is_empty() {
+        2048
+    } else {
+        let largest: u64 = 0
+        for key in layers.view_of() {
+            if items.lookup(key) is .Some(item) {
+                let side = if item.width > item.height { item.width } else { item.height }
+                if side > largest { largest = side }
+            }
+        }
+        largest
+    }
+    let combined = if chart_size > regional { chart_size } else { regional }
+    let capped = if max_size < 2048 { max_size } else { 2048 }
+    let size = if capped < combined { capped } else { combined }
+    // Small expression charts share slices on projects with large regional
+    // maps. A full set of 24 charts should not require 24 additional 2K layers.
+    let grid: u64 = 1
+    while chart_size != 0 && grid < 4 && size % (2 * grid) == 0 && size >= chart_size * grid * 2 {
+        grid *= 2
+    }
+    let per_slice = grid * grid
+    let chart_slices = if charts.is_empty() { 0 } else { (charts.len() + per_slice - 1) / per_slice }
+    let depth = layers.len() + chart_slices
+    let pixel_len = size * size * 4 * depth
+    let mask_key: Option<str> = .None
+    for key in layers.view_of() {
+        if key.starts_with("mapChest") {
+            if attachments.lookup(key) is .Some(attachment) && attachment.collar {
+                mask_key = .Some(key.clone())
+                break
+            }
+        }
+    }
+    let indices: Map<str, u64> = Map.new()
+    let slices = Vec.with_capacity<LayerSlicePlan>(depth)
+    for i in 0..depth {
+        let pixel_offset = i * size * size * 4
+        if i < layers.len() {
+            let key = layers[i].clone()
+            indices.insert(key.clone(), i)
+            let fill = mask_key.is_none() && !charts.is_empty()
+            let draw = LayerDraw { key, x: 0, y: 0, width: size, height: size }
+            slices.push(LayerSlicePlan {
+                index: i
+                pixel_offset
+                fill_black: fill
+                layer: .Some(draw)
+                charts: Vec.new<LayerDraw>()
+            })
+        } else {
+            let w = size / grid
+            let draws = Vec.new<LayerDraw>()
+            let slice_chart = i - layers.len()
+            let j: u64 = 0
+            while j < per_slice {
+                let at = slice_chart * per_slice + j
+                if at >= charts.len() { break }
+                let key = charts[at].clone()
+                indices.insert(key.clone(), i * per_slice + j)
+                draws.push(LayerDraw {
+                    key
+                    x: (j % grid) * w
+                    y: (j / grid) * w
+                    width: w
+                    height: w
+                })
+                j += 1
+            }
+            slices.push(LayerSlicePlan {
+                index: i
+                pixel_offset
+                fill_black: false
+                layer: .None
+                charts: draws
+            })
+        }
+    }
+    let mask: Option<u64> = match mask_key {
+        .None => .None,
+        .Some(key) => indices.lookup(key)
+    }
+    .Some(LayerPlan {
+        layers
+        charts
+        chart_size
+        regional_size: regional
+        size
+        grid
+        depth
+        pixel_len
+        indices
+        mask_key
+        mask
+        regional: !layers.is_empty()
+        alpha: mask_key.is_some() || !charts.is_empty()
+        slices
+    })
+}
+
+pub fn append_field(base: Option<AtlasMap>, field: [u8], new_id: u64)
+    -> AppendedField fails { LayerError } {
+    let field_len = field.len()
+    if field_len == 0 || field_len % 4 != 0 {
+        fail LayerError { message: "Invalid fitted field" }
+    }
+    let quarter = field_len / 4
+    let source = std.u64.isqrt(quarter)
+    if source * source * 4 != field_len {
+        fail LayerError { message: "Invalid fitted field" }
+    }
+    let Some(base_map) = base else {
+        let pixels = Vec.with_capacity<u8>(field_len)
+        for i in 0..field_len { pixels.push(field[i]) }
+        return AppendedField {
+            map: AtlasMap { id: new_id, size: source, depth: 1, data: pixels }
+            disposed_base: .None
+        }
+    }
+    let size = base_map.size
+    let depth = base_map.depth
+    let expected_base = size * size * 4 * depth
+    if base_map.data.len() != expected_base || size == 0 {
+        fail LayerError { message: "Invalid fitted field" }
+    }
+    let length = size * size * 4 * (depth + 1)
+    let pixels = Vec.filled<u8>(length, 0)
+    let old_len = base_map.data.len()
+    for i in 0..old_len { pixels[i] = base_map.data[i] }
+    if size == source {
+        for i in 0..field_len { pixels[old_len + i] = field[i] }
+    } else {
+        let at = Vec.filled<u64>(size, 0)
+        for i in 0..size {
+            at[i] = ((i.to_f64() + 0.5) * source.to_f64() / size.to_f64()).floor().to_u64()
+        }
+        let k = old_len
+        for y in 0..size {
+            let row = source * at[y]
+            for x in 0..size {
+                let src = 4 * (row + at[x])
+                pixels[k] = field[src]
+                pixels[k + 1] = field[src + 1]
+                pixels[k + 2] = field[src + 2]
+                pixels[k + 3] = field[src + 3]
+                k += 4
+            }
+        }
+    }
+    AppendedField {
+        map: AtlasMap { id: new_id, size, depth: depth + 1, data: pixels }
+        disposed_base: .Some(base_map.id)
+    }
+}
+
+pub fn create_layers() -> LayerController {
+    LayerController {
+        uniforms: LayerUniforms {
+            collar_layer: -1
+            custom_layers: .None
+            foot_layer: -1
+            custom_chest: (-1, -1, -1)
+            custom_knit: (-1, -1, -1)
+            custom_collar: (-1, -1)
+            custom_blend: 0.0
+        }
+        current: LayerSelection.empty()
+        extra: .None
+        combined: .None
+        disposed: Vec.new<u64>()
+        next_combined_id: 1
+    }
+}
+
+priv fn clone_field(field: AtlasField) -> AtlasField {
+    let bytes = Vec.with_capacity<u8>(field.bytes.len())
+    for i in 0..field.bytes.len() { bytes.push(field.bytes[i]) }
+    AtlasField { id: field.id, bytes }
+}
+
+priv fn same_field(a: Option<AtlasField>, b: Option<AtlasField>) -> bool {
+    match a {
+        .None => b is .None,
+        .Some(left) => match b {
+            .None => false,
+            .Some(right) => left.id == right.id
+        }
+    }
+}
+
+priv fn dispose_combined(mut c: LayerController) {
+    let old = c.combined
+    if old is .Some(texture) {
+        c.disposed.push(texture.id)
+    }
+    c.combined = .None
+}
+
+priv fn bind_extra(mut c: LayerController) -> () fails { LayerError } {
+    dispose_combined(mut c)
+    let current_map = c.current.map
+    let Some(field) = c.extra else {
+        c.uniforms.custom_layers = match current_map {
+            .None => .None,
+            .Some(map) => .Some(map.id)
+        }
+        c.uniforms.foot_layer = -1
+        return
+    }
+    let next_id = c.next_combined_id
+    let appended = append_field(current_map, field.bytes.view_of(), next_id)?
+    c.next_combined_id += 1
+    if appended.disposed_base is .Some(base_id) {
+        c.disposed.push(base_id)
+    }
+    let depth = appended.map.depth
+    c.uniforms.custom_layers = .Some(next_id)
+    c.uniforms.foot_layer = depth.to_i64() - 1
+    c.combined = .Some(appended.map)
+}
+
+priv fn fill_ids(mut c: LayerController) {
+    let slots = layer_slots()
+    let ids = Vec.filled<i64>(8, -1)
+    for i in 0..8 {
+        let key = slots[i].clone()
+        ids[i] = layer_index(c.current, key)
+    }
+    c.uniforms.custom_chest = (ids[0], ids[1], ids[2])
+    c.uniforms.custom_knit = (ids[3], ids[4], ids[5])
+    c.uniforms.custom_collar = (ids[6], ids[7])
+}
+
+pub fn LayerController.use(mut c: LayerController, move next: LayerSelection) -> () fails { LayerError } {
+    let old_identity = atlas_identity(c.current.map)
+    let new_identity = atlas_identity(next.map)
+    if old_identity != new_identity {
+        if old_identity is .Some(id) { c.disposed.push(id) }
+    }
+    c.current = next
+    c.uniforms.collar_layer = match c.current.mask {
+        .None => -1
+        .Some(value) => value
+    }
+    bind_extra(mut c)?
+    fill_ids(mut c)
+}
+
+pub fn LayerController.update(mut c: LayerController, strength: f64, field: Option<AtlasField>)
+    -> () fails { LayerError } {
+    if !same_field(c.extra, field) {
+        dispose_combined(mut c)
+        c.extra = match field {
+            .None => .None,
+            .Some(value) => .Some(clone_field(value))
+        }
+        bind_extra(mut c)?
+    }
+    let enabled = match c.current.map {
+        .None => false,
+        .Some(_) => match c.current.regional {
+            .Some(false) => false,
+            .Some(true) | .None => true
+        }
+    }
+    c.uniforms.custom_blend = if enabled { strength } else { 0.0 }
+}
+
+pub fn LayerController.dispose(mut c: LayerController) -> () fails { LayerError } {
+    c.extra = .None
+    c.use(LayerSelection.empty())?
+}
+
+pub fn layer_glsl() -> str {
+    let text = """
+uniform highp sampler2DArray customLayers;
+uniform vec3 customChest,customKnit;
+uniform vec2 customCollar;
+uniform float customBlend,collarLayer;
+vec3 layerRGB(vec2 st,vec2 dx,vec2 dy,float layer){
+  return textureGrad(customLayers,vec3(st,layer),dx,dy).rgb;
+}
+vec3 layerN(vec3 n){
+  vec3 t=n*2.-1.;
+  return normalize(vec3(t.x,t.y*customGreen,max(.001,t.z)));
+}
+void customDetail(inout vec3 color,inout float cavity,inout CustomChannels c,float collar){
+  if(customBlend<=0.)return;
+  vec2 st=vec2(vTileUV.x*2.,1.-vTileUV.y);
+  vec2 dx=dFdx(st),dy=dFdy(st);
+  if(st.x>=1.)return;
+  float chest=customBlend*collar;
+  if(chest>0.){
+    if(customChest.x>=0.)color=mix(color,sRGBTransferEOTF(vec4(layerRGB(st,dx,dy,customChest.x),1.)).rgb,chest);
+    if(customChest.y>=0.){
+      c.ts=normalize(mix(c.ts,layerN(layerRGB(st,dx,dy,customChest.y)),chest));
+      c.normalAmount=mix(c.normalAmount,1.,chest);
+    }
+    if(customChest.z>=0.)cavity=mix(cavity,layerRGB(st,dx,dy,customChest.z).r,chest);
+  }
+}
+// Underlayer maps can modulate the garment and its relief. The fitted panel's
+// silhouette and opacity are independent of the imported mask.
+void customFabric(inout vec3 cloth,inout CustomChannels c,float suit,float collar){
+  if(customBlend<=0.)return;
+  vec2 st=vec2(vTileUV.x*2.,1.-vTileUV.y);
+  vec2 dx=dFdx(st),dy=dFdy(st);
+  bool face=st.x<1.;
+  vec2 ids=face?customCollar:customKnit.xy;
+  float k=customBlend;
+  if(face)k*=collar;
+  else {
+    st.x-=1.;
+    if(customKnit.z>=0.)k*=layerRGB(st,dx,dy,customKnit.z).r;
+  }
+  if(suit*k<=0.)return;
+  if(ids.x>=0.)cloth=mix(cloth,sRGBTransferEOTF(vec4(layerRGB(st,dx,dy,ids.x),1.)).rgb,k);
+  if(ids.y>=0.){
+    c.clothDirection=layerN(layerRGB(st,dx,dy,ids.y));
+    c.clothNormal=k;
+  }
+}
+"""
+
+    "\n${text}\n"
+}

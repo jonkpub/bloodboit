@@ -1,0 +1,120 @@
+// Port of src/survey/profile.js
+
+namespace humanoit.survey
+
+pub struct ProfileControl {
+    pub id: str
+    pub label: str
+    pub min: f64
+    pub max: f64
+}
+
+@derive(Copy)
+pub struct ProfileConfig {
+    pub waist_depth: f64 = 0.0
+    pub lumbar_curve: f64 = 0.0
+    pub thigh_depth: f64 = 0.0
+    pub seat_blend: f64 = 0.0
+    pub shoulder_depth: f64 = 0.0
+    pub shoulder_root: f64 = 0.0
+    pub neck_blend: f64 = 0.0
+}
+
+pub struct ProfileShift {
+    pub waist: f64
+    pub arch: f64
+    pub thigh: f64
+    pub seat: f64
+    pub shoulder: f64
+    pub root: f64
+    pub nape: f64
+    pub hip: f64
+    pub leg: f64
+    pub trunk: f64
+}
+
+pub fn profile_offsets() -> Vec<ProfileControl> {
+    let out = Vec.new<ProfileControl>()
+    out.push(ProfileControl { id: "waistDepth", label: "Waist forward", min: -22.0, max: 22.0 })
+    out.push(ProfileControl { id: "lumbarCurve", label: "Lumbar arch", min: -14.0, max: 14.0 })
+    out.push(ProfileControl { id: "thighDepth", label: "Upper thigh forward", min: -20.0, max: 20.0 })
+    out.push(ProfileControl { id: "seatBlend", label: "Seat to thigh", min: -12.0, max: 12.0 })
+    out.push(ProfileControl { id: "shoulderDepth", label: "Shoulder forward", min: -16.0, max: 16.0 })
+    out.push(ProfileControl { id: "shoulderRoot", label: "Shoulder attachment", min: -10.0, max: 12.0 })
+    out.push(ProfileControl { id: "neckBlend", label: "Nape transition", min: -10.0, max: 10.0 })
+    out
+}
+
+priv fn bell2(x: f64, r: f64) -> f64 {
+    let d = x / r
+    (-(d * d)).exp()
+}
+
+priv fn clamped(value: f64, lo: f64, hi: f64) -> f64 {
+    if value.is_finite() { clamp_f64(value, lo, hi) } else { 0.0 }
+}
+
+priv fn joint_height_mm(joints: [f32], names: [str], key: str) -> f64 {
+    if name_index(names, key) is .Some(index) {
+        let i = 3 * index + 1
+        if i < joints.len() { return joints[i].to_f64() * 1000.0 }
+    }
+    0.0 / 0.0
+}
+
+pub fn profile_shift(data: SurveyData, rest: RestState, waist_raw: f64, arch_raw: f64,
+    thigh_raw: f64, seat_raw: f64, shoulder_raw: f64, root_raw: f64, nape_raw: f64) -> Option<ProfileShift> {
+    let waist = clamped(waist_raw, -22.0, 22.0)
+    let arch = clamped(arch_raw, -14.0, 14.0)
+    let thigh = clamped(thigh_raw, -20.0, 20.0)
+    let seat = clamped(seat_raw, -12.0, 12.0)
+    let shoulder = clamped(shoulder_raw, -16.0, 16.0)
+    let root = clamped(root_raw, -10.0, 12.0)
+    let nape = clamped(nape_raw, -10.0, 10.0)
+    let names = data.joint_names
+    let joints = rest.joints
+    let hip = joint_height_mm(joints, names, "thigh_l")
+    let leg = hip - joint_height_mm(joints, names, "calf_l")
+    let trunk = joint_height_mm(joints, names, "neck_01") - hip
+    if !(leg > 100.0 && trunk > 150.0) { return .None }
+    .Some(ProfileShift { waist, arch, thigh, seat, shoulder, root, nape, hip, leg, trunk })
+}
+
+pub fn profile_field(data: SurveyData, rest: RestState, config: ProfileConfig) -> Option<ProfileShift> {
+    let any = truthy(config.waist_depth) || truthy(config.lumbar_curve) ||
+        truthy(config.thigh_depth) || truthy(config.seat_blend) ||
+        truthy(config.shoulder_depth) || truthy(config.shoulder_root) ||
+        truthy(config.neck_blend)
+    if !any { return .None }
+    profile_shift(data, rest, config.waist_depth, config.lumbar_curve, config.thigh_depth,
+        config.seat_blend, config.shoulder_depth, config.shoulder_root, config.neck_blend)
+}
+
+pub fn ProfileShift.eval(f: ProfileShift, y: f64, z: f64, arm: f64, ax: f64, ay: f64, joint: bool) -> f64 {
+    let core = 1.0 - arm
+    let up = (y - f.hip) / f.trunk
+    let down = (f.hip - y) / f.leg
+    let dz_value = f.shoulder * arm
+    if truthy(f.waist) {
+        dz_value += f.waist * core * bell2(up - 0.18, 0.15)
+    }
+    if truthy(f.thigh) {
+        dz_value += f.thigh * core * bell2(down - 0.44, 0.22)
+    }
+    if !joint {
+        let rear = smooth_step(4.0, -67.0, z)
+        if truthy(f.arch) {
+            dz_value += f.arch * rear * core * bell2(up - 0.29, 0.21)
+        }
+        if truthy(f.seat) {
+            dz_value -= f.seat * rear * core * bell2(down - 0.30, 0.115) * smooth_step(0.008, 0.07, ax)
+        }
+        if truthy(f.nape) {
+            dz_value -= f.nape * rear * bell2(ay - 1.416, 0.052) * smooth_step(0.16, 0.055, ax)
+        }
+        if truthy(f.root) {
+            dz_value += f.root * bell2(ax - 0.16, 0.066) * bell2(ay - 1.355, 0.075) * ((z + 15.0) / 40.0).tanh()
+        }
+    }
+    dz_value
+}

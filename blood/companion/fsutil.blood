@@ -1,0 +1,160 @@
+// Port of companion/pairing.mjs, companion/native.mjs (paths/env), companion/update.mjs and
+// companion/unpack.mjs filesystem and path boundary helpers.
+namespace humanoit.companion
+
+pub fn env_get(env: [(str, str)], key: str) -> Option<str> {
+    let i: u64 = 0
+    while i < env.len() {
+        if env[i].0 == key { return .Some(env[i].1.clone()) }
+        i += 1
+    }
+    .None
+}
+
+pub fn env_has(env: [(str, str)], key: str) -> bool {
+    match env_get(env, key) {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+pub fn system_env() -> Vec<(str, str)> needs { std.sys.Env } {
+    std.sys.Env.vars()
+}
+
+pub fn now_ms() -> u64 needs { std.sys.Clock } {
+    let ns = std.sys.Clock.wall().ns
+    if ns <= 0 { 0 } else { ns.to_u64() / 1_000_000 }
+}
+
+pub fn random_hex(n: u64) -> str needs { std.sys.Random } fails { std.os.Errno } {
+    let bytes = std.sys.Random.bytes(n)?
+    std.enc.hex_str(bytes)
+}
+
+pub fn remove_tree_quiet(path: str) needs { std.sys.Fs } {
+    std.sys.Fs.remove_tree(path) catch { std.sys.IoError { .. } => return }
+}
+
+pub fn parent_or(path: str, fallback: str) -> str {
+    try { std.path.parent(path)? } catch { std.NotFound { .. } => fallback.clone() }
+}
+
+pub fn make_private_dir(path: str, mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if path.is_empty() || path == "/" || path == "." { return }
+    let parent = parent_or(path, "")
+    if !parent.is_empty() && parent != path {
+        make_private_dir(parent, mode)?
+    }
+    try {
+        std.sys.Fs.create_dir_mode(path, mode)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind == std.sys.IoKind.Exists {
+                let st = std.sys.Fs.lstat(path)?
+                if st.kind != std.sys.FileKind.Dir {
+                    fail std.sys.io(.Exists, path)
+                }
+            } else {
+                fail std.sys.io(kind, path)
+            }
+        }
+    }
+}
+
+pub fn write_new_file(path: str, bytes: [u8], mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, mode)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, bytes)?
+}
+
+pub fn write_file_bytes(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write(path, bytes.to_vec())?
+}
+
+pub fn write_file_mode(path: str, bytes: [u8], mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Truncate, mode)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, bytes)?
+}
+
+pub fn read_file_bytes(path: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.read(path)?
+}
+
+pub fn path_join2(base: str, child: str) -> str {
+    std.path.join(base, child)
+}
+
+/// Split a slash-separated relative name and join each part with the host separator.
+pub fn join_rel(base: str, rel: str) -> str {
+    let out = base.clone()
+    let start: u64 = 0
+    let i: u64 = 0
+    while i <= rel.len() {
+        let end = i == rel.len()
+        if end || rel.byte(i) == 47 {
+            if i > start {
+                let part = rel[start..i].clone()
+                out = std.path.join(out, part)
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+    out
+}
+
+pub fn path_exists(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.exists(path)?
+}
+
+pub fn basename_in(flavor: std.path.PathFlavor, path: str) -> str {
+    try { std.path.file_name_in(flavor, path)? } catch { std.NotFound { .. } => path.clone() }
+}
+
+pub fn dirname_in(flavor: std.path.PathFlavor, path: str) -> str {
+    let p = try { std.path.parent_in(flavor, path)? } catch { std.NotFound { .. } => "." }
+    if p.is_empty() { "." } else { p }
+}
+
+pub fn join_in(flavor: std.path.PathFlavor, base: str, child: str) -> str {
+    let joined = std.path.join_in(flavor, base, child)
+    match flavor {
+        .Windows => std.path.normalize_in(flavor, joined),
+        .Posix => joined,
+    }
+}
+
+pub fn join_many3(flavor: std.path.PathFlavor, a: str, b: str, c: str) -> str {
+    std.path.join_in(flavor, std.path.join_in(flavor, a, b), c)
+}
+
+pub fn is_windows_platform(platform: str) -> bool {
+    platform == "win32"
+}
+
+pub fn is_absolute_root(value: str, platform: str) -> bool {
+    if platform == "win32" {
+        if value.len() >= 3 {
+            let c = value.byte(0)
+            let letter = (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+            let sep = value.byte(2) == 92 || value.byte(2) == 47
+            if letter && value.byte(1) == 58 && sep { return true }
+        }
+        if value.len() >= 2 {
+            let s0 = value.byte(0)
+            let s1 = value.byte(1)
+            let slash0 = s0 == 92 || s0 == 47
+            let slash1 = s1 == 92 || s1 == 47
+            if slash0 && slash1 { return true }
+        }
+        false
+    } else {
+        value.starts_with("/")
+    }
+}
+
+pub fn has_windows_prefix(value: str) -> bool {
+    is_absolute_root(value, "win32")
+}
