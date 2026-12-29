@@ -1,0 +1,471 @@
+// Port of src/state/face.js
+namespace humanoit.normals
+
+@derive(std.Json)
+pub struct FaceRegion {
+    pub ids: Vec<u32> = []
+    pub border: Option<Vec<u32>> = .None
+    pub index: u64 = 0
+}
+
+@derive(std.Json)
+pub struct FaceDb {
+    pub mean: Vec<f32> = []
+    pub origins: Vec<f32> = []
+    pub patches: Vec<FaceRegion> = []
+}
+
+@derive(std.Json)
+pub struct FaceArchivePatch {
+    pub scale: f64 = 1.0
+    pub center: Vec<f32> = []
+    pub quaternion: Vec<f64> = []
+    pub weights: Vec<f32> = []
+    pub offsets: Vec<f32> = []
+}
+
+@derive(std.Json)
+pub struct FaceArchiveState {
+    pub version: u32 = 2
+    pub patches: Vec<FaceArchivePatch> = []
+    pub points: Vec<f32> = []
+    pub markers: Vec<u32> = []
+    pub factor: f64 = 1.0
+    pub symmetry: bool = true
+    pub evaluate_body: bool = true
+    pub orientation: u8 = 0
+    pub normals: Vec<f32> = []
+    pub lods: Vec<u32> = []
+}
+
+pub struct FaceArchiveData {
+    pub version: u32 = 3
+    pub patches: Vec<FaceArchivePatch> = []
+    pub points: Vec<f32> = []
+    pub evaluated: Vec<f32> = []
+    pub markers: Vec<u32> = []
+    pub factor: f64 = 1.0
+    pub symmetry: bool = true
+    pub evaluate_body: bool = true
+    pub orientation: u8 = 0
+}
+
+@derive(std.Json)
+pub struct DecodedFacePatch {
+    pub translation: Vec<f64>
+    pub rotation: Vec<f64>
+    pub scale: f64
+    pub weights: Vec<f32>
+    pub unit: f64
+    pub offsets: Vec<f32>
+}
+
+@derive(std.Json)
+pub struct DecodedFace {
+    pub id: str
+    pub patches: Vec<DecodedFacePatch>
+    pub markers: Vec<u32>
+    pub archive: bool
+}
+
+pub struct DetailPatch {
+    pub unit: f64 = 1.0
+    pub offsets: Vec<f32> = []
+}
+
+pub struct DetailEntry {
+    pub patch: DetailPatch
+    pub amount: f64 = 1.0
+}
+
+pub struct FaceEditState {
+    pub scale: f64 = 1.0
+    pub translation: Vec<f64> = []
+    pub quaternion: Vec<f64> = []
+    pub weights: Vec<f32> = []
+    pub details: Vec<DetailEntry> = []
+}
+
+@derive(Copy)
+pub struct Landmark {
+    pub vertex: u32 = 0
+}
+
+pub struct NormalWrapper {
+    pub normals: Vec<f32> = []
+    pub lods: Vec<u32> = []
+}
+
+pub struct FaceImport {
+    pub id: str
+    pub head: FaceSettings
+    pub name: str
+    pub decoded: DecodedFace
+}
+
+pub enum FaceExport {
+    PreserveOriginal,
+    Written { state: FaceArchiveState }
+}
+
+priv fn fd_f32_at(values: [f32], index: u64) -> f32 {
+    if index < values.len() { values[index] } else { std.f32.from_bits(0x7fc00000) }
+}
+
+priv fn fd_f64_at(values: [f64], index: u64) -> f64 {
+    if index < values.len() { values[index] } else { std.f64.NAN }
+}
+
+priv fn fd_equal_f32(a: [f32], b: [f32]) -> bool {
+    if a.len() != b.len() { return false }
+    let i: u64 = 0
+    while i < a.len() {
+        if a[i] != b[i] { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn fd_equal_u32(a: [u32], b: [u32]) -> bool {
+    if a.len() != b.len() { return false }
+    let i: u64 = 0
+    while i < a.len() {
+        if a[i] != b[i] { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn fd_valid_face_id(id: str) -> bool {
+    if id.len() != 68 || !id.starts_with("dna:") { return false }
+    let i: u64 = 4
+    while i < id.len() {
+        let c = id.byte(i)
+        let digit = c >= '0' && c <= '9'
+        let lower = c >= 'a' && c <= 'f'
+        if !(digit || lower) { return false }
+        i += 1
+    }
+    true
+}
+
+pub fn expand_offsets(patch_region: FaceRegion, offsets: [f32]) -> Vec<f32> fails { NormalError } {
+    let values = Vec.filled<f32>(patch_region.ids.len() * 3, 0.0)
+    if offsets.len() == 0 { return values }
+    let .Some(border) = patch_region.border else { return offsets.to_vec() }
+    let mut_cursor: u64 = 0
+    let i: u64 = 0
+    while i < border.len() {
+        if border[i] == 0 {
+            let k: u64 = 0
+            while k < 3 {
+                values[3 * i + k] = if mut_cursor < offsets.len() { offsets[mut_cursor] } else { std.f32.from_bits(0x7fc00000) }
+                mut_cursor += 1
+                k += 1
+            }
+        }
+        i += 1
+    }
+    if mut_cursor != offsets.len() { fail NormalError.IncompatibleSculptOffsets }
+    i = 0
+    while i < border.len() {
+        if border[i] != 0 {
+            let at = 3 * (border[i].to_u64() - 1)
+            let k: u64 = 0
+            while k < 3 {
+                values[3 * i + k] = if at + k < values.len() { values[at + k] } else { 0.0 }
+                k += 1
+            }
+        }
+        i += 1
+    }
+    values
+}
+
+pub fn archive_offsets(border: Option<Vec<u32>>, offsets: [f32]) -> Vec<f32> {
+    let .Some(b) = border else { return offsets.to_vec() }
+    let count: u64 = 0
+    for v in b {
+        if v == 0 { count += 3 }
+    }
+    let result = Vec.filled<f32>(count, 0.0)
+    let mut_cursor: u64 = 0
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] == 0 {
+            let k: u64 = 0
+            while k < 3 {
+                result[mut_cursor] = if 3 * i + k < offsets.len() { offsets[3 * i + k] } else { std.f32.from_bits(0x7fc00000) }
+                mut_cursor += 1
+                k += 1
+            }
+        }
+        i += 1
+    }
+    result
+}
+
+pub fn decode_face(db: FaceDb, id: str, s: FaceArchiveState) -> DecodedFace fails { NormalError } {
+    if !fd_valid_face_id(id) { fail NormalError.InvalidFaceIdentifier }
+    if s.markers.len() > 512 { fail NormalError.FaceMarkersLimit }
+    if s.factor < 0.0 || s.factor > 2.0 { fail NormalError.FaceDetailScale }
+    let patches: Vec<DecodedFacePatch> = []
+    let i: u64 = 0
+    while i < s.patches.len() {
+        let patch = s.patches[i]
+        let translation: Vec<f64> = []
+        let k: u64 = 0
+        while k < 3 {
+            let center = if k < patch.center.len() { patch.center[k].to_f64() } else { std.f64.NAN }
+            let origin = if 3 * i + k < db.origins.len() { db.origins[3 * i + k].to_f64() } else { std.f64.NAN }
+            translation.push((center - origin) * 10.0)
+            k += 1
+        }
+        let q = quat_normalize(quat_from_array(patch.quaternion, 0))
+        let e = euler_zyx_from_quat(q)
+        let rotation: Vec<f64> = [e[0] * 180.0 / std.f64.PI, e[1] * 180.0 / std.f64.PI, e[2] * 180.0 / std.f64.PI]
+        if i >= db.patches.len() { fail NormalError.InvalidFaceArchive }
+        let patch_region = db.patches[i].clone()
+        let offsets = expand_offsets(patch_region, patch.offsets)?
+        patches.push(DecodedFacePatch {
+            translation,
+            rotation,
+            scale: patch.scale,
+            weights: patch.weights.clone(),
+            unit: 1.0,
+            offsets,
+        })
+        i += 1
+    }
+    DecodedFace { id: id.clone(), patches, markers: s.markers.clone(), archive: true }
+}
+
+pub fn encode_face(
+    db: FaceDb,
+    states: Vec<FaceEditState>,
+    delta: [f32],
+    landmarks: [Landmark],
+    h: FaceSettings,
+    geometry: ([FaceEditState], f64) -> Vec<f32>,
+) -> FaceArchiveData fails { NormalError } {
+    let evaluated = Vec.filled<f32>(db.mean.len(), 0.0)
+    let i: u64 = 0
+    while i < db.mean.len() {
+        let d = if i < delta.len() { delta[i].to_f64() } else { std.f64.NAN }
+        evaluated[i] = (db.mean[i].to_f64() + d).to_f32()
+        i += 1
+    }
+    let symmetry = h.symmetry
+    let markers: Vec<u32> = []
+    for m in landmarks { markers.push(m.vertex) }
+    let factor = f64_max(0.0, f64_min(2.0, h.detail_scale))
+    let matrices: Vec<Vec<f64>> = []
+    for st in states {
+        let q = quat_from_array(st.quaternion, 0)
+        matrices.push(matrix4_make_rotation(q))
+    }
+    let patches: Vec<FaceArchivePatch> = []
+    i = 0
+    while i < states.len() {
+        if i >= db.patches.len() { fail NormalError.InvalidFaceArchive }
+        let st = states[i]
+        let center = Vec.filled<f32>(st.translation.len(), 0.0)
+        let k: u64 = 0
+        while k < st.translation.len() {
+            let origin = if 3 * i + k < db.origins.len() { db.origins[3 * i + k].to_f64() } else { std.f64.NAN }
+            center[k] = (st.translation[k] * 0.1 + origin).to_f32()
+            k += 1
+        }
+        let offsets = Vec.filled<f32>(db.patches[i].ids.len() * 3, 0.0)
+        for detail in st.details {
+            let w = detail.amount * detail.patch.unit
+            let dk: u64 = 0
+            while dk < offsets.len() {
+                let source = if dk < detail.patch.offsets.len() { detail.patch.offsets[dk].to_f64() } else { std.f64.NAN }
+                offsets[dk] = (offsets[dk].to_f64() + w * source).to_f32()
+                dk += 1
+            }
+        }
+        let q = quat_from_array(st.quaternion, 0)
+        patches.push(FaceArchivePatch {
+            scale: st.scale,
+            center,
+            quaternion: quat_to_vec(q),
+            weights: st.weights.clone(),
+            offsets,
+        })
+        i += 1
+    }
+    let projected = geometry(states, factor)
+    let projected_bad: bool = false
+    for v in projected {
+        if !v.is_finite() { projected_bad = true }
+    }
+    if projected_bad { fail NormalError.InvalidFaceProjection }
+    let mut_mismatch = false
+    let di: u64 = 0
+    while di < delta.len() {
+        if di < projected.len() {
+            if (delta[di].to_f64() - projected[di].to_f64()).abs() > 2e-6 { mut_mismatch = true }
+        }
+        di += 1
+    }
+    if mut_mismatch {
+        if factor < 0.001 {
+            for patch in mut patches {
+                let ok: u64 = 0
+                while ok < patch.offsets.len() {
+                    patch.offsets[ok] = (patch.offsets[ok].to_f64() * factor).to_f32()
+                    ok += 1
+                }
+            }
+            factor = 1.0
+        }
+        for patch_region in db.patches {
+            let index = patch_region.index
+            if index >= patches.len() || index >= matrices.len() { fail NormalError.InvalidFaceArchive }
+            let m = matrices[index]
+            let inv = 1.0 / (patches[index].scale * factor)
+            let ri: u64 = 0
+            while ri < patch_region.ids.len() {
+                let kk = patch_region.ids[ri].to_u64() * 3
+                let dx = fd_f32_at(delta, kk).to_f64() - fd_f32_at(projected, kk).to_f64()
+                let dy = fd_f32_at(delta, kk + 1).to_f64() - fd_f32_at(projected, kk + 1).to_f64()
+                let dz = fd_f32_at(delta, kk + 2).to_f64() - fd_f32_at(projected, kk + 2).to_f64()
+                let ox = ri * 3
+                let cur0 = patches[index].offsets[ox].to_f64()
+                let cur1 = patches[index].offsets[ox + 1].to_f64()
+                let cur2 = patches[index].offsets[ox + 2].to_f64()
+                patches[index].offsets[ox] = (cur0 + (dx * m[0] + dy * m[1] + dz * m[2]) * inv).to_f32()
+                patches[index].offsets[ox + 1] = (cur1 + (dx * m[4] + dy * m[5] + dz * m[6]) * inv).to_f32()
+                patches[index].offsets[ox + 2] = (cur2 + (dx * m[8] + dy * m[9] + dz * m[10]) * inv).to_f32()
+                ri += 1
+            }
+        }
+    }
+    let actual: Vec<FaceEditState> = []
+    let ai: u64 = 0
+    while ai < states.len() {
+        if ai >= db.patches.len() || ai >= patches.len() { fail NormalError.InvalidFaceArchive }
+        let patch_region = db.patches[ai].clone()
+        let archived = archive_offsets(patch_region.border, patches[ai].offsets)
+        patches[ai].offsets = archived.clone()
+        let offsets = expand_offsets(patch_region, archived)?
+        let copied = states[ai].clone()
+        copied.details = [DetailEntry { patch: DetailPatch { unit: 1.0, offsets }, amount: 1.0 }]
+        actual.push(copied)
+        ai += 1
+    }
+    let unscaled = geometry(actual, 1.0)
+    for v in unscaled {
+        if !v.is_finite() { fail NormalError.InvalidFaceProjection }
+    }
+    let points = Vec.filled<f32>(db.mean.len(), 0.0)
+    let pi: u64 = 0
+    while pi < db.mean.len() {
+        let u = if pi < unscaled.len() { unscaled[pi].to_f64() } else { std.f64.NAN }
+        points[pi] = (db.mean[pi].to_f64() + u).to_f32()
+        pi += 1
+    }
+    FaceArchiveData {
+        version: 3,
+        patches,
+        points,
+        evaluated,
+        markers,
+        factor,
+        symmetry,
+        evaluate_body: true,
+        orientation: 0,
+    }
+}
+
+pub fn import_creator_face(db: FaceDb, s: FaceArchiveState, hash: str,
+                           metadata: CreatorMetadata, known: [SourceName]) -> FaceImport fails { NormalError } {
+    if metadata.id is .Some(id) && id != hash { fail NormalError.FaceDigestMismatch }
+    let id = std.text.concat("dna:", hash)
+    let decoded = decode_face(db, id, s)?
+    let head = face_settings(id)
+    head.symmetry = s.symmetry
+    head.detail_scale = s.factor
+    let found = original_name_from(hash, "face", known)
+    let source: Option<str> = if found is .Some(name) && name.len() > 0 { .Some(name) } else { .None }
+    let name = if source is .Some(name) {
+        name.clone()
+    } else if metadata.name is .Some(name) {
+        let stripped = strip_extension(name)
+        if stripped.len() > 0 { stripped.clone() } else { "Imported face" }
+    } else {
+        "Imported face"
+    }
+    FaceImport { id, head, name, decoded }
+}
+
+pub fn export_creator_face(
+    h: FaceSettings,
+    data: FaceArchiveData,
+    source_bytes: Option<Vec<u8>>,
+    load_original: (str) -> Result<Option<Vec<u8>>, NormalError>,
+    read_original: ([u8]) -> Result<FaceArchiveState, NormalError>,
+    wrapper: NormalWrapper,
+    initial_model_vertices: Option<Vec<f32>>,
+) -> FaceExport fails { NormalError } {
+    let original: Option<Vec<u8>> = if source_bytes is .Some(src) {
+        .Some(src.clone())
+    } else {
+        load_original(h.preset.clone())?
+    }
+    let mut_data = data.clone()
+    if original is .Some(original_bytes) {
+        let base = read_original(original_bytes)?
+        let initial = if initial_model_vertices is .Some(v) { v.clone() } else { fail NormalError.InvalidExportFace }
+        if fd_equal_f32(mut_data.evaluated, initial) &&
+           mut_data.factor == base.factor &&
+           mut_data.symmetry == base.symmetry &&
+           fd_equal_u32(mut_data.markers, base.markers) {
+            let a = base.normals
+            let c = wrapper.normals
+            let squared: f64 = 0.0
+            if a.len() == c.len() {
+                let i: u64 = 0
+                while i < a.len() {
+                    let d = a[i].to_f64() - c[i].to_f64()
+                    squared += d * d
+                    i += 1
+                }
+            }
+            let norm_close = if base.orientation == 0 && a.len() == c.len() {
+                let length = (squared * 3.0 / a.len().to_f64()).sqrt()
+                length < 5e-5
+            } else { false }
+            if norm_close { return .PreserveOriginal }
+            let state = FaceArchiveState {
+                version: base.version,
+                patches: base.patches.clone(),
+                points: base.points.clone(),
+                markers: base.markers.clone(),
+                factor: base.factor,
+                symmetry: base.symmetry,
+                evaluate_body: base.evaluate_body,
+                orientation: 0,
+                normals: wrapper.normals.clone(),
+                lods: wrapper.lods.clone(),
+            }
+            return .Written { state }
+        }
+        mut_data.evaluate_body = base.evaluate_body
+    }
+    let state = FaceArchiveState {
+        version: mut_data.version,
+        patches: mut_data.patches.clone(),
+        points: mut_data.points.clone(),
+        markers: mut_data.markers.clone(),
+        factor: mut_data.factor,
+        symmetry: mut_data.symmetry,
+        evaluate_body: mut_data.evaluate_body,
+        orientation: mut_data.orientation,
+        normals: wrapper.normals.clone(),
+        lods: wrapper.lods.clone(),
+    }
+    .Written { state }
+}

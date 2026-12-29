@@ -1,0 +1,181 @@
+// Port of src/platform/linear-png.js
+namespace humanoit.platform
+
+// Write raw linear texels without a canvas color transform, alpha
+// premultiplication or a PNG profile. Accept grayscale and RGB, 8 or 16 bits per channel.
+@derive(Copy, Eq)
+pub enum LinearPngError {
+    InvalidTexture
+}
+
+pub fn LinearPngError.message(e: LinearPngError) -> str {
+    match e {
+        .InvalidTexture => "Invalid linear texture."
+    }
+}
+
+priv fn lp_crc_table() -> Vec<u32> {
+    let table = Vec.with_capacity<u32>(256)
+    let i: u32 = 0
+    while i < 256 {
+        let c = i
+        let j: u64 = 0
+        while j < 8 {
+            let low = c & 1
+            if low == 1 {
+                c = (c >> 1) ^ 0xedb88320
+            } else {
+                c = c >> 1
+            }
+            j += 1
+        }
+        table.push(c)
+        i += 1
+    }
+    table
+}
+
+priv fn lp_push_u32_be(mut out: Vec<u8>, value: u32) {
+    out.push(((value >> 24) & 255).to_u8())
+    out.push(((value >> 16) & 255).to_u8())
+    out.push(((value >> 8) & 255).to_u8())
+    out.push((value & 255).to_u8())
+}
+
+priv fn lp_chunk(mut out: Vec<u8>, table: [u32], name: str, data: [u8]) {
+    lp_push_u32_be(mut out, data.len().to_u32())
+    out.push(name.byte(0))
+    out.push(name.byte(1))
+    out.push(name.byte(2))
+    out.push(name.byte(3))
+    for byte in data {
+        out.push(byte)
+    }
+    let crc: u32 = 0xffffffff
+    let i: u64 = 0
+    while i < 4 {
+        let b = name.byte(i)
+        crc = (crc >> 8) ^ table[((crc ^ b.to_u32()) & 255).to_u64()]
+        i += 1
+    }
+    for byte in data {
+        crc = (crc >> 8) ^ table[((crc ^ byte.to_u32()) & 255).to_u64()]
+    }
+    lp_push_u32_be(mut out, 0xffffffff ^ crc)
+}
+
+priv fn lp_png(compressed: [u8], width: u64, height: u64, channels: u64, bits: u64) -> Vec<u8> fails { LinearPngError } {
+    if width > 0xffffffff || height > 0xffffffff {
+        fail LinearPngError.InvalidTexture
+    }
+    let table = lp_crc_table()
+    let out = Vec.with_capacity<u8>(8 + 3 * 12 + 13 + compressed.len())
+    for sig in [137u8, 80, 78, 71, 13, 10, 26, 10] {
+        out.push(sig)
+    }
+    let header = Vec.filled<u8>(13, 0)
+    let w = width.to_u32()
+    let h = height.to_u32()
+    header[0] = ((w >> 24) & 255).to_u8()
+    header[1] = ((w >> 16) & 255).to_u8()
+    header[2] = ((w >> 8) & 255).to_u8()
+    header[3] = (w & 255).to_u8()
+    header[4] = ((h >> 24) & 255).to_u8()
+    header[5] = ((h >> 16) & 255).to_u8()
+    header[6] = ((h >> 8) & 255).to_u8()
+    header[7] = (h & 255).to_u8()
+    header[8] = bits.to_u8()
+    header[9] = if channels == 1 { 0 } else { 2 }
+    lp_chunk(mut out, table, "IHDR", header)
+    lp_chunk(mut out, table, "IDAT", compressed)
+    let empty: Vec<u8> = []
+    lp_chunk(mut out, table, "IEND", empty)
+    out
+}
+
+priv fn lp_checked_dimensions(width: u64, height: u64, channels: u64) -> bool {
+    if width < 1 || height < 1 || (channels != 1 && channels != 3) {
+        return false
+    }
+    if height > std.u64.MAX / width {
+        return false
+    }
+    let rows = width * height
+    if rows > std.u64.MAX / channels {
+        return false
+    }
+    true
+}
+
+pub fn linear_png(pixels: [u8], width: u64, height: u64, channels: u64) -> Vec<u8> fails { LinearPngError } {
+    if !lp_checked_dimensions(width, height, channels) {
+        fail .InvalidTexture
+    }
+    let total = width * height * channels
+    if pixels.len() != total {
+        fail .InvalidTexture
+    }
+    let stride = width * channels
+    if height > std.u64.MAX / (stride + 1) {
+        fail .InvalidTexture
+    }
+    let rows = Vec.filled<u8>((stride + 1) * height, 0)
+    let y: u64 = 0
+    while y < height {
+        let src = y * stride
+        let dst = y * (stride + 1) + 1
+        let x: u64 = 0
+        while x < stride {
+            rows[dst + x] = pixels[src + x]
+            x += 1
+        }
+        y += 1
+    }
+    let compressed = std.compress.deflate.deflate_zlib_level(rows, 4)
+    lp_png(compressed, width, height, channels, 8)?
+}
+
+// Render sparse high-precision maps in horizontal strips. Only one strip
+// needs both native and PNG (network order) copies in memory at a time.
+// The caller's fill callback is modeled by a full logical pixel array whose
+// strips of 64 source rows are encoded in the same order.
+pub fn linear_png_strips(size: u64, channels: u64, bits: u64, pixels: [u16]) -> Vec<u8> fails { LinearPngError } {
+    if !lp_checked_dimensions(size, size, channels) || (bits != 8 && bits != 16) {
+        fail .InvalidTexture
+    }
+    let expected = size * size * channels
+    if pixels.len() != expected {
+        fail .InvalidTexture
+    }
+    let lines: u64 = 64
+    let n = size * channels
+    let stride = n * bits / 8 + 1
+    if size > std.u64.MAX / stride {
+        fail .InvalidTexture
+    }
+    let rows = Vec.with_capacity<u8>(stride * size)
+    let y: u64 = 0
+    while y < size {
+        let end = if y + lines < size { y + lines } else { size }
+        let count = end - y
+        let j: u64 = 0
+        while j < count {
+            rows.push(0)
+            let i: u64 = 0
+            while i < n {
+                let value = pixels[(y + j) * n + i]
+                if bits == 16 {
+                    rows.push((value >> 8).to_u8())
+                    rows.push((value & 255).to_u8())
+                } else {
+                    rows.push((value & 255).to_u8())
+                }
+                i += 1
+            }
+            j += 1
+        }
+        y = end
+    }
+    let compressed = std.compress.deflate.deflate_zlib_level(rows, 1)
+    lp_png(compressed, size, size, channels, bits)?
+}

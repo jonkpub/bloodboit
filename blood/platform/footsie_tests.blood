@@ -1,0 +1,177 @@
+// Port of src/platform/footsie.js
+// Tests for the port of src/platform/footsie.js
+namespace humanoit.platform
+
+priv fn fst_table_get(value: TableValue, key: str) -> Option<TableValue> {
+    match value {
+        .Object(entries) => {
+            let i: u64 = 0
+            while i < entries.len() {
+                if entries[i].key == key {
+                    return .Some(entries[i].value.clone())
+                }
+                i += 1
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+priv fn fst_value_get(value: FootsieValue, key: str) -> Option<FootsieValue> {
+    match value {
+        .Object(entries) => {
+            let i: u64 = 0
+            while i < entries.len() {
+                if entries[i].key == key {
+                    return .Some(entries[i].value.clone())
+                }
+                i += 1
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+priv fn fst_error_code(name: str, mode: FootsieHostMode, has_file: bool, aborted: bool) -> i64 {
+    let status: i64 = 0
+    let _ = try {
+        let _ = footsie_read_plan(name, mode, has_file, aborted)?
+        status = 0
+    } catch {
+        e => {
+            match e {
+                .UnknownInput => status = 1,
+                .Aborted => status = 2,
+                .Unavailable => status = 3,
+                .ExpectedMetadata => status = 4,
+                .InvalidMetadata => status = 5,
+                .Incomplete => status = 6,
+                .InvalidView => status = 7,
+            }
+        }
+    }
+    status
+}
+
+test "footsie inputs resolve keys pins and host read plans" {
+    assert footsie_key_for("take01-loop.json") == .Some("Addons/footsie2/take01-loop.json")
+    assert footsie_key_for("../take01-loop.json") == .None
+    assert footsie_key_for("missing.bin") == .None
+    assert footsie_expected_hash("Addons/footsie2/take01-loop.json", 725) ==
+        .Some("6ad45daa68663b134a51958691cefb9785501021b10c651b9162775a322585a8")
+    assert footsie_expected_hash("Addons/footsie2/take01-loop.json", 610) ==
+        .Some("ee42fe6c8a8efa640c6b7a3ad4a50fbe0b6dba1e916a28e89daed79949f2c138")
+    assert footsie_expected_hash("Addons/footsie2/take01-loop.json", 999) == .None
+    assert fst_error_code("missing", .Browser, false, false) == 1
+    assert fst_error_code("../take01-loop.json", .Browser, false, true) == 1
+    assert fst_error_code("take01-loop.json", .Browser, false, true) == 2
+    let node = footsie_read_plan("take01-loop.json", .Node, false, false)?
+    let direct = footsie_read_plan("take01-loop.json", .DirectLibrary, false, false)?
+    let browser = footsie_read_plan("take01-loop.json", .Browser, true, false)?
+    match browser {
+        .PackFetch { url, key } => {
+            assert url == "/footsie2/take01-loop.json"
+            assert key == "Addons/footsie2/take01-loop.json"
+        },
+        _ => assert false,
+    }
+    let bytes: Vec<u8> = Vec.filled<u8>(725, 7)
+    assert footsie_complete_read(node, true, move bytes, false)?.len() == 725
+    let direct_bytes: Vec<u8> = Vec.filled<u8>(3, 1)
+    assert footsie_complete_read(direct, true, move direct_bytes, false)?.len() == 3
+    let short: Vec<u8> = Vec.filled<u8>(1, 1)
+    let pack_short = (try { footsie_complete_read(browser, true, move short, false)? }).is_err()
+    assert pack_short
+    let ok_bytes: Vec<u8> = Vec.filled<u8>(725, 2)
+    let accepted: Result<Vec<u8>, FootsieError> = .Ok(ok_bytes)
+    assert has_footsie(accepted)
+    let rejected: Result<Vec<u8>, FootsieError> = .Err(FootsieError.Unavailable)
+    assert !has_footsie(rejected)
+}
+
+test "footsie metadata and typed views decode with exact bounds" {
+    let bad_name = (try { footsie_json("take01-loop.bin", [123u8, 125])? }).is_err()
+    assert bad_name
+    let json_bytes = std.bytes.of_str("{\"fps\":24}")
+    let parsed = footsie_json("take01-loop.json", json_bytes)?
+    match fst_table_get(parsed, "fps").unwrap_or(.Null) {
+        .Num(n) => assert n == 24.0,
+        _ => assert false,
+    }
+    let spec_text = "{\"length\":8,\"a\":[\"f4\",0,1],\"b\":[\"u1\",4,4],\"nested\":{\"c\":[\"u2\",0,2]}}"
+    let spec_bytes = std.bytes.of_str(spec_text)
+    let bin: Vec<u8> = []
+    let i: u8 = 0
+    while i < 8 {
+        bin.push(i)
+        i += 1
+    }
+    let decoded = footsie_data("fit", spec_bytes, bin)?
+    match fst_value_get(decoded, "a").unwrap_or(.Null) {
+        .Typed { kind, offset, length } => {
+            assert kind == "f4" && offset == 0 && length == 1
+        },
+        _ => assert false,
+    }
+    match fst_value_get(decoded, "b").unwrap_or(.Null) {
+        .Typed { kind, offset, length } => {
+            assert kind == "u1" && offset == 4 && length == 4
+        },
+        _ => assert false,
+    }
+    let nested = fst_value_get(decoded, "nested").unwrap_or(.Null)
+    match fst_value_get(nested, "c").unwrap_or(.Null) {
+        .Typed { kind, offset, length } => {
+            assert kind == "u2" && offset == 0 && length == 2
+        },
+        _ => assert false,
+    }
+    let unmatched = std.bytes.of_str("{\"length\":9}")
+    let incomplete = try { let _ = footsie_data("fit", unmatched, bin.clone())?; false } catch {
+        e => e == FootsieError.Incomplete
+    }
+    assert incomplete
+    let misaligned = std.bytes.of_str("{\"length\":8,\"a\":[\"f4\",1,1]}")
+    let bad_view = try { let _ = footsie_data("fit", misaligned, bin.clone())?; false } catch {
+        e => e == FootsieError.InvalidView
+    }
+    assert bad_view
+    let overflow = std.bytes.of_str("{\"length\":8,\"a\":[\"f4\",4,2]}")
+    let over = try { let _ = footsie_data("fit", overflow, bin.clone())?; false } catch {
+        e => e == FootsieError.InvalidView
+    }
+    assert over
+}
+
+test "foot binding prefers a parsed binding and falls back to fit data" {
+    let fit_spec_text = "{\"length\":4,\"a\":[\"u1\",0,4]}"
+    let fit_spec = parse_table("fit.json", fit_spec_text)?
+    let bin: Vec<u8> = []
+    bin.push(1)
+    bin.push(2)
+    bin.push(3)
+    bin.push(4)
+    let binding_bytes = std.bytes.of_str("{\"topology\":42}")
+    let direct = foot_binding(true, .Some(binding_bytes.clone()), fit_spec, bin)?
+    match fst_value_get(direct, "topology").unwrap_or(.Null) {
+        .Num(n) => assert n == 42.0,
+        _ => assert false,
+    }
+    let fallback = foot_binding(false, .None, fit_spec, bin)?
+    match fst_value_get(fallback, "a").unwrap_or(.Null) {
+        .Typed { kind, length, .. } => assert kind == "u1" && length == 4,
+        _ => assert false,
+    }
+    let broken_binding = std.bytes.of_str("{invalid")
+    let fallback2 = foot_binding(false, .Some(broken_binding), fit_spec, bin)?
+    match fst_value_get(fallback2, "a").unwrap_or(.Null) {
+        .Typed { kind, .. } => assert kind == "u1",
+        _ => assert false,
+    }
+    let missing_direct = (try {
+        let _ = foot_binding(true, .None, fit_spec, bin)?
+    }).is_err()
+    assert missing_direct
+}

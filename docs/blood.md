@@ -15,7 +15,14 @@ WebAssembly engine also requires LLVM’s `wasm-ld`.
 The compiler and linker must be on `PATH`, or set `BLOOD_CC` and
 `BLOOD_WASM_LD` to the corresponding executables. On macOS the linker is
 distributed separately from Apple's Clang. The web toolchain needs Node
-22.12 or newer. Run these commands at the repository root:
+22.12 or newer.
+
+If a newer compiler reports a minimum checkout pin, select the installed
+compiler for this project only. For example, in a POSIX shell use
+`export BLOOD_TOOLCHAIN=0.0.25` before these commands. Use a separate
+shell for Bloodshot, which has its own compiler pin.
+
+Run these commands at the repository root:
 
 ```sh
 blood --version
@@ -38,7 +45,8 @@ npm run packages:audit
 npm run licenses:check
 ```
 
-`build:blood` builds both the CLI and `output/blood/humanoit.wasm`. Rebuild
+`build:blood` builds the CLI, the [native MCP server](#native-mcp-server)
+and `output/blood/humanoit.wasm`. Rebuild
 after editing the Blood sources. A missing engine will prevent initialization.
 Serve `.wasm` as `application/wasm`. The app loads the module on the main
 thread and in workers. Node loads it from a file URL. `npm run build`
@@ -103,6 +111,39 @@ when the argument is omitted. The command router rejects unknown operations
 and inputs larger than 32,000,000 bytes. Performance-sensitive mesh operations
 use the typed WebAssembly exports directly.
 
+## Native MCP server
+
+`npm run build:mcp` builds `output/humanoit-mcp`. Use the usual **AI
+assistant (MCP)** instructions in the editor. Existing client configurations
+still point to `mcp/server.mjs` with the editor origin and optional
+`--profile` argument. Keep that entry point: the Blood process expects a
+private stream of events from the Node host.
+
+Blood handles MCP requests, tool and resource discovery, pairing, saved
+profiles and the connection state. Node supplies the WebSocket listener,
+timers and schema checks. The editor still grants permissions.
+
+| `HUMANOIT_MCP_ENGINE` | Behavior |
+| --- | --- |
+| `auto` (default) | Use the local Blood executable when present. A missing executable selects the bundled SDK. |
+| `native` | Require the Blood executable. |
+| `sdk` | Use the SDK implementation for compatibility testing. |
+
+A broken executable fails visibly in automatic mode. Local Apple silicon
+Companion builds include the native executable when built on Apple silicon
+with the binary present. The macOS packager checks its architecture. Intel
+Mac, Windows and hosted command-line bundles keep the portable SDK. Building
+from source does not update an already installed Companion.
+
+```sh
+npm run build:blood
+node --test tests/platform/blood-mcp.test.mjs tests/companion/package.test.mjs
+```
+
+These tests use a synthetic loopback editor, a temporary profile and a
+staged copy outside the checkout. See [the browser and MCP guide](browser-and-mcp.md)
+for setup and reconnection.
+
 ## Code map
 
 The [workspace](../workspace.blood) pins the compiler. The [lockfile](../package.lock)
@@ -120,13 +161,16 @@ changing a shared library.
 | `math/`, `body/`, `character/` | Mesh operations, body controls, fitted origins, morphs, age, expression calibration, skin weights and subdivision. |
 | `state/`, `dna/`, `rig/` | Binary state and scan records, DNA validation and geometry, pose channels, influences and export preparation. |
 | `survey/`, `skirt/`, `lips/` | Measurement sections and contours, skirt fitting, lip maps, fitting and registration. |
+| `bodysolver/` | Native body assembly, rig and pose evaluation; the browser calls the region and landmark functions through typed arrays. |
+| `normals/`, `posercontact/` | Normal calibration and pose contact. The live editor delegates centering, seeded displacement fields and plane distance to Blood. |
+| `assets/`, `platform/`, `ik/`, `starter/` | Managed Python target metadata, hairstyle filenames, pose IDs and accessory defaults. The packages also expose other operations to native clients. |
+| `mcp/`, `mcpio/` | MCP protocol, pairing, saved profiles, discovery and native event processing. |
 | `locations/` | Cross-platform file locations used by the CLI, browser tooling and Companion. |
 
 Other workspace packages contain tested Blood implementations with integration
 still in progress. `hair/`, `head/`, `skin/`, `dynamics/` and `motion/` cover
 strand selection, head surfaces, appearance, contact and preview data.
-`companion/`, `services/`, `deploy/` and `mcp/` contain host and protocol
-logic. The existing JavaScript hosts still run the application, WebGL renderer,
+`companion/`, `services/` and `deploy/` contain host and release logic. The existing JavaScript hosts still run the application, WebGL renderer,
 network listeners, filesystem integrations and release scripts. A package
 passing its unit tests does not establish end-to-end parity.
 

@@ -84,7 +84,9 @@ JSON or a 32 MiB GLB and rejects duplicate and unknown recipe fields.
 
 ## In a Blood project
 
-Use Blood 0.0.25. The [hands package](../blood/hands/package.blood) has no
+Use Blood 0.0.25. If your compiler rejects the checkout pin, [select the
+matching toolchain](blood.md#build) in a shell dedicated to the exported
+project. The [hands package](../blood/hands/package.blood) has no
 host capabilities or external dependencies. Unpack `hand_study.zip` in a
 new directory. From its `native/` folder:
 
@@ -139,7 +141,8 @@ the landmarks are reference points, without a skinning rig or keyframes.
 
 ## In Bloodshot
 
-Use a configured Bloodshot checkout and its own pinned compiler. The film
+Use a configured Bloodshot checkout and its own pinned compiler. Open a
+fresh shell if you set `BLOOD_TOOLCHAIN` for Bloodboit. The film
 uses Bloodshot's `Geometry3D.glb` loader and has no Bloodboit package
 dependency. Copy the ZIP's `bloodshot/src/examples/studies/` pair into the
 matching directory in Bloodshot. Alternatively, from the Bloodboit root

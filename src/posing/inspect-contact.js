@@ -1,3 +1,4 @@
+import {engine,invoke,input,output} from '../blood.js'
 import {BufferAttribute,BufferGeometry,Matrix4,Triangle,Vector3} from 'three'
 import {MeshBVH} from 'three-mesh-bvh'
 
@@ -65,9 +66,16 @@ function separation(source,target,crossed,best){
 export function inspectContact(patch,other=0){
   if(!patch||other==null)return null
   if(typeof other==='number'){
-    let low=Infinity
-    for(const i of patch.index.array)low=Math.min(low,patch.attributes.position.getY(i))
-    return {distance:low-other,sampled:false}
+    const {position}=patch.attributes
+    let points=position.array
+    if(position.itemSize!==3||position.normalized||position.isInterleavedBufferAttribute){
+      points=new Float64Array(3*position.count)
+      for(let i=0;i<position.count;i++)points[3*i+1]=position.getY(i)
+    }
+    const result=new Float64Array(1)
+    invoke(engine.humanoit_contact_plane,input(Float64Array,points),input(Uint32Array,patch.index.array),
+      other,output(Float64Array,result))
+    return {distance:result[0],sampled:false}
   }
   const a=tree(patch),b=tree(other)
   const crossed=a.boundsTree.bvhcast(b.boundsTree,new Matrix4(),{

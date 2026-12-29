@@ -1,0 +1,112 @@
+// Port of src/platform/hairstyles.js
+// Tests for the port of src/platform/hairstyles.js
+namespace humanoit.platform
+
+test "hairstyle names and previews reject unsafe paths" {
+    assert HAIRSTYLES_FOLDER == "Hairstyles"
+    assert hairstyle_preview("Test 01 · Երևան & #1.HAIR") == "Test 01 · Երևան & #1.jpg"
+    assert hairstyle_preview("plain.txt") == "plain.txt"
+    let good = "Test 01 · Երևան & #1.HAIR"
+    assert valid_hairstyle(good)
+    assert valid_hairstyle("Waves.hair")
+    assert !valid_hairstyle("../out.hair")
+    assert !valid_hairstyle("A\\b.hair")
+    assert !valid_hairstyle("A/b.hair")
+    assert !valid_hairstyle("CON.hair")
+    assert !valid_hairstyle("com1.hair")
+    assert !valid_hairstyle("lpt9.hair")
+    assert !valid_hairstyle(".private.hair")
+    assert !valid_hairstyle("stray.jpg")
+    assert !valid_hairstyle("a.hair\0")
+    assert !valid_hairstyle(" lead.hair")
+    let long = "x".repeat(251)
+    long.push(".hair")
+    assert !valid_hairstyle(long)
+    assert hairstyle_limit(true) == 512000
+    assert hairstyle_limit(false) == 130_000_000
+}
+
+test "hairstyle bytes and metadata checks preserve status codes" {
+    let jpg: Vec<u8> = []
+    jpg.push(255)
+    jpg.push(216)
+    jpg.push(255)
+    jpg.push(217)
+    assert hairstyle_bytes(move jpg, true)?.len() == 4
+    let bad_jpg: Vec<u8> = []
+    bad_jpg.push(1)
+    bad_jpg.push(2)
+    let preview_status = try { let _ = hairstyle_bytes(move bad_jpg, true)?; 0 } catch { e => e.status }
+    assert preview_status == 400
+    let archive: Vec<u8> = []
+    archive.push(80)
+    archive.push(75)
+    archive.push(3)
+    archive.push(4)
+    archive.push(0)
+    assert hairstyle_bytes(move archive, false)?.len() == 5
+    let bad_archive: Vec<u8> = []
+    bad_archive.push(80)
+    bad_archive.push(75)
+    bad_archive.push(3)
+    bad_archive.push(5)
+    let archive_status = try { let _ = hairstyle_bytes(move bad_archive, false)?; 0 } catch { e => e.status }
+    assert archive_status == 400
+
+    let missing_status = try { check_hairstyle(.None, .None)?; 0 } catch { e => e.status }
+    assert missing_status == 404
+    let huge = HairstyleStats { size: 130_000_001, version: "1", updated: 1.0 }
+    let big_status = try { check_hairstyle(.Some(huge), .Some("1"))?; 0 } catch { e => e.status }
+    assert big_status == 413
+    let style = HairstyleStats { size: 500, version: "1", updated: 1.0 }
+    check_hairstyle(.Some(style), .Some("1"))?
+    let changed_status = try {
+        let other = HairstyleStats { size: 500, version: "1", updated: 1.0 }
+        check_hairstyle(.Some(other), .Some("2"))?
+        0
+    } catch { e => e.status }
+    assert changed_status == 409
+    assert hairstyle_changed().status == 409
+}
+
+test "hairstyle rows sort by recency then filename and hide missing previews" {
+    let names = ["B.hair", "A.HAIR", "../bad.hair", "Zero.hair", "Huge.hair", "C.hair"]
+    let entries: Vec<HairstyleInspectEntry> = []
+    entries.push(HairstyleInspectEntry { name: "B.hair", stats: .Some(HairstyleStats { size: 100, version: "b", updated: 5.0 }) })
+    entries.push(HairstyleInspectEntry { name: "A.HAIR", stats: .Some(HairstyleStats { size: 50, version: "a", updated: 5.0 }) })
+    entries.push(HairstyleInspectEntry { name: "A.jpg", stats: .Some(HairstyleStats { size: 40, version: "t", updated: 1.0 }) })
+    entries.push(HairstyleInspectEntry { name: "Zero.hair", stats: .Some(HairstyleStats { size: 0, version: "z", updated: 9.0 }) })
+    entries.push(HairstyleInspectEntry { name: "Huge.hair", stats: .Some(HairstyleStats { size: 130_000_001, version: "h", updated: 9.0 }) })
+    entries.push(HairstyleInspectEntry { name: "C.hair", stats: .Some(HairstyleStats { size: 70, version: "c", updated: 7.0 }) })
+    entries.push(HairstyleInspectEntry { name: "C.jpg", stats: .Some(HairstyleStats { size: 512001, version: "t", updated: 1.0 }) })
+    let rows = hairstyle_rows(names, entries, .Some("folder-1"))
+    assert rows.len() == 3
+    assert rows[0].file == "C.hair"
+    assert rows[0].has_thumbnail == false
+    assert rows[0].folder_id == .Some("folder-1")
+    assert rows[1].file == "A.HAIR"
+    assert rows[1].name == "A"
+    assert rows[1].has_thumbnail == true
+    assert rows[2].file == "B.hair"
+    assert rows[2].updated == 5.0
+    let plain = hairstyle_rows(["B.hair"], entries, .None)
+    assert plain[0].folder_id == .None
+}
+
+test "hairstyle names follow editor trim and case rules across Unicode scripts" {
+    assert !valid_hairstyle("\u{feff}Waves.hair")
+    assert !valid_hairstyle("\u{00a0}Waves.hair")
+    assert !valid_hairstyle("\u{2000}Waves.hair")
+    assert !valid_hairstyle("\u{3000}Waves.hair")
+    assert valid_hairstyle("髪型.HAIR")
+    assert valid_hairstyle("\u{200b}髪型.hair")
+}
+
+test "header validation uses the full size without reading payload bytes" {
+    let ok = request("hairstyle.header", r#"{"header":[80,75,3,4],"size":130000000,"preview":false}"#) ?? ""
+    assert std.json.Cursor.new(ok).field("status")?.as_u64()? == 200
+    let large = request("hairstyle.header", r#"{"header":[],"size":512001,"preview":true}"#) ?? ""
+    assert std.json.Cursor.new(large).field("status")?.as_u64()? == 413
+    let short = request("hairstyle.header", r#"{"header":[255,216],"size":1,"preview":true}"#) ?? ""
+    assert std.json.Cursor.new(short).field("status")?.as_u64()? == 400
+}

@@ -1,0 +1,518 @@
+// Port of services/safe-hair.mjs
+namespace humanoit.assets
+
+pub const HAIR_SERVICE_PORTRAIT_ERROR: str = "Choose a JPEG or PNG portrait."
+pub const HAIR_SERVICE_UNKNOWN_JOB: str = "Unknown or expired SAFE-Hair job. Choose the portrait again."
+pub const HAIR_SERVICE_BUSY: str = "A SAFE-Hair solve is already running. Wait for it to finish."
+pub const HAIR_SERVICE_MISSING_RUNTIME: str = "Install the local SAFE-Hair runtime or set HUMANOIT_SAFE_HAIR_HOME."
+pub const HAIR_SERVICE_TIMEOUT: str = "The local SAFE-Hair solve timed out."
+pub const HAIR_SERVICE_JOB_LIMIT: u64 = 4
+
+@derive(Eq)
+pub struct HairSolveStatus {
+    pub stage: str
+    pub message: str
+    pub iteration: Option<i64> = .None
+}
+
+pub struct HairSolveEvents {
+    pub rejection: Option<str> = .None
+    pub status: Option<HairSolveStatus> = .None
+    pub edge: Option<f64> = .None
+}
+
+pub enum HairSolveProcessDecision {
+    Ready { edge: Option<f64> }
+    Timeout { message: str }
+    Rejected { message: str }
+    WorkerFailed
+}
+
+pub struct HairServiceJob {
+    pub task: str
+    pub hash: str
+    pub status: HairSolveStatus
+    pub bytes: Option<HairStrandRecord> = .None
+    pub error: Option<str> = .None
+}
+
+pub struct HairServiceState {
+    pub jobs: Vec<HairServiceJob>
+    pub active: bool
+    pub next_task: u64
+    pub setup_available: bool
+    pub setup_installing: bool
+    pub lifetime_aborted: bool
+}
+
+pub struct HairServiceInput {
+    pub key_count: u64
+    pub image: Option<str>
+}
+
+pub enum HairServiceStartDecision {
+    Error { message: str }
+    Existing { task: str }
+    Accepted { state: HairServiceState, task: str, hash: str }
+}
+
+pub enum HairServiceFailKind {
+    SolveError
+    Generic
+}
+
+pub enum HairServicePollOutcome {
+    Error { message: str }
+    Status { status: HairSolveStatus }
+    Bytes { record: HairStrandRecord, legacy_only: bool }
+}
+
+pub struct HairServiceSetupStatusView {
+    pub state: str
+    pub backend: Option<str>
+    pub notice: Option<str>
+    pub pigment: u8
+}
+
+@derive(std.Json)
+pub struct HairServiceStartView {
+    pub ok: bool
+    pub task: str
+    pub error: str
+}
+
+@derive(std.Json)
+pub struct HairServicePollView {
+    pub ok: bool
+    pub kind: str
+    pub error: str
+    pub stage: str
+    pub message: str
+    pub hasIteration: bool
+    pub iteration: i64
+    pub legacyOnly: bool
+    pub length: u64
+    pub edgePresent: bool
+    pub edge: f64
+    pub n: u32
+    pub steps: u32
+    pub hasPigment: bool
+    pub color: str
+    pub bytesBase64: str
+}
+
+@derive(std.Json)
+pub struct HairServiceProcessView {
+    pub kind: str
+    pub message: str
+    pub hasEdge: bool
+    pub edge: f64
+}
+
+@derive(std.Json)
+pub struct HairServiceLineView {
+    pub stage: str
+    pub message: str
+    pub rejection: str
+    pub hasEdge: bool
+    pub edge: f64
+}
+
+pub fn hair_service_sha256_hex(bytes: [u8]) -> str {
+    std.enc.hex_str(std.crypto.sha256(bytes))
+}
+
+pub fn hair_service_state() -> HairServiceState {
+    HairServiceState {
+        jobs: Vec.new<HairServiceJob>(),
+        active: false,
+        next_task: 1,
+        setup_available: false,
+        setup_installing: false,
+        lifetime_aborted: false,
+    }
+}
+
+priv fn hair_service_parse_line_inner(line: str) -> Option<HairSolveEvents> fails { std.json.Bad } {
+    let cursor = std.json.Cursor.new(line)
+    let .Some(doc) = cursor.next_doc()? else { return .None }
+    if !cursor.at_end() { return .None }
+    if !(doc.kind()? is .Object) { return .None }
+    let stage = doc.opt_str("stage")?
+    let message = doc.opt_str("message")?
+    let stage_text = match stage {
+        .Some(value) => value,
+        .None => return .None,
+    }
+    let message_text = match message {
+        .Some(value) => value,
+        .None => return .None,
+    }
+    let mut_iteration: Option<i64> = .None
+    if doc.get_field("iteration")? is .Some(field) {
+        if field.kind()? is .Number {
+            let value = field.as_f64()?
+            if value.is_finite() && std.f64.floor(value) == value &&
+               value >= -9007199254740991.0 && value <= 9007199254740991.0 {
+                mut_iteration = .Some(value.to_i64())
+            }
+        }
+    }
+    let mut_edge: Option<f64> = .None
+    if doc.get_field("edge")? is .Some(field) {
+        if field.kind()? is .Number {
+            let value = field.as_f64()?
+            if value.is_finite() { mut_edge = .Some(value) }
+        }
+    }
+    if stage_text == "error" {
+        return .Some(HairSolveEvents {
+            rejection: .Some(message_text.clone()),
+            status: .None,
+            edge: mut_edge,
+        })
+    }
+    .Some(HairSolveEvents {
+        rejection: .None,
+        status: .Some(HairSolveStatus {
+            stage: stage_text.clone(),
+            message: message_text.clone(),
+            iteration: mut_iteration,
+        }),
+        edge: mut_edge,
+    })
+}
+
+pub fn hair_service_handle_line(events: HairSolveEvents, line: str) -> HairSolveEvents {
+    let parsed = hair_service_parse_line_inner(line) catch {
+        std.json.Bad { .. } => return events.clone(),
+    }
+    match parsed {
+        .Some(event) => {
+            let next = events.clone()
+            if event.rejection is .Some(rejection) {
+                next.rejection = .Some(rejection.clone())
+            }
+            if event.status is .Some(status) {
+                next.status = .Some(status.clone())
+            }
+            if event.edge is .Some(edge) {
+                next.edge = .Some(edge)
+            }
+            next
+        }
+        .None => events,
+    }
+}
+
+pub fn hair_service_process_result(
+    events: HairSolveEvents,
+    failed: bool,
+    killed: bool,
+) -> HairSolveProcessDecision {
+    if failed {
+        if killed { return .Timeout { message: HAIR_SERVICE_TIMEOUT.clone() } }
+        if events.rejection is .Some(message) {
+            return .Rejected { message: message.clone() }
+        }
+        return .WorkerFailed
+    }
+    .Ready { edge: events.edge }
+}
+
+pub fn hair_service_start(
+    state: HairServiceState,
+    input: HairServiceInput,
+    platform: str,
+    arch: str,
+) -> HairServiceStartDecision {
+    if input.key_count != 1 {
+        return .Error { message: HAIR_SERVICE_PORTRAIT_ERROR.clone() }
+    }
+    let portrait_result = try hair_package_read_portrait(input.image)
+    if portrait_result.is_err() {
+        let message = match portrait_result.err() {
+            .Some(error) => hair_package_error_message(error),
+            .None => hair_package_error_message(.InvalidPortrait),
+        }
+        return .Error { message }
+    }
+    let raw = portrait_result.ok() ?? Vec.new<u8>()
+    let hash = hair_service_sha256_hex(raw)
+    for job in state.jobs {
+        if job.hash == hash && job.error is .None {
+            return .Existing { task: job.task.clone() }
+        }
+    }
+    if state.active {
+        return .Error { message: HAIR_SERVICE_BUSY.clone() }
+    }
+    if !state.setup_available {
+        return .Error { message: HAIR_SERVICE_MISSING_RUNTIME.clone() }
+    }
+    let next = state.clone()
+    if next.jobs.len() >= HAIR_SERVICE_JOB_LIMIT {
+        let kept = Vec.new<HairServiceJob>()
+        for i in 1..next.jobs.len() {
+            kept.push(next.jobs[i].clone())
+        }
+        next.jobs = kept
+    }
+    let task = "safe-hair-job-${next.next_task}"
+    next.next_task += 1
+    next.active = true
+    next.jobs.push(HairServiceJob {
+        task: task.clone(),
+        hash: hash.clone(),
+        status: HairSolveStatus { stage: "loading", message: "Reading the portrait", iteration: .None },
+        bytes: .None,
+        error: .None,
+    })
+    .Accepted { state: next, task, hash }
+}
+
+pub fn hair_service_complete(
+    state: HairServiceState,
+    task: str,
+    record: HairStrandRecord,
+) -> HairServiceState {
+    let next = state.clone()
+    next.active = false
+    for i in 0..next.jobs.len() {
+        if next.jobs[i].task == task {
+            next.jobs[i].bytes = .Some(record.clone())
+        }
+    }
+    next
+}
+
+pub fn hair_service_fail(
+    state: HairServiceState,
+    task: str,
+    kind: HairServiceFailKind,
+    message: str,
+) -> HairServiceState {
+    let next = state.clone()
+    next.active = false
+    for i in 0..next.jobs.len() {
+        if next.jobs[i].task == task {
+            match kind {
+                .SolveError => next.jobs[i].error = .Some(message.clone()),
+                .Generic => {
+                    let status_message = next.jobs[i].status.message.ascii_lower_str()
+                    next.jobs[i].error = .Some("SAFE-Hair failed while ${status_message}. Check the local runtime.")
+                }
+            }
+        }
+    }
+    next
+}
+
+pub fn hair_service_poll(
+    state: HairServiceState,
+    task: str,
+    pigment_is_one: bool,
+) -> HairServicePollOutcome {
+    let found: Option<HairServiceJob> = .None
+    for job in state.jobs {
+        if job.task == task { found = .Some(job.clone()) }
+    }
+    let job = match found {
+        .Some(value) => value,
+        .None => return .Error { message: HAIR_SERVICE_UNKNOWN_JOB.clone() },
+    }
+    if job.error is .Some(message) {
+        return .Error { message: message.clone() }
+    }
+    if job.bytes is .Some(record) {
+        if record.has_pigment && record.legacy_size > 0 && !pigment_is_one {
+            let truncated = record.clone()
+            let raw = Vec.new<u8>()
+            raw.push_bytes(record.bytes[0..record.legacy_size])
+            truncated.bytes = raw
+            truncated.has_pigment = false
+            truncated.pigment = .None
+            truncated.legacy_size = 0
+            return .Bytes { record: truncated, legacy_only: true }
+        }
+        return .Bytes { record: record.clone(), legacy_only: false }
+    }
+    .Status { status: job.status.clone() }
+}
+
+pub fn hair_service_busy(state: HairServiceState) -> bool {
+    state.active || state.setup_installing
+}
+
+pub fn hair_service_available(state: HairServiceState) -> bool {
+    state.setup_available
+}
+
+pub fn hair_service_setup_status(status: HairSetupStatus) -> HairServiceSetupStatusView {
+    if status.state == "ready" {
+        return HairServiceSetupStatusView {
+            state: status.state.clone(),
+            backend: status.backend.clone(),
+            notice: .Some(HAIR_PACKAGE_NOTICE.clone()),
+            pigment: 1,
+        }
+    }
+    HairServiceSetupStatusView {
+        state: status.state.clone(),
+        backend: status.backend.clone(),
+        notice: .None,
+        pigment: 0,
+    }
+}
+
+pub fn hair_service_close(state: HairServiceState) -> HairServiceState {
+    let next = state.clone()
+    next.lifetime_aborted = true
+    next
+}
+
+priv fn hair_service_poll_view(record: HairStrandRecord, legacy_only: bool) -> HairServicePollView {
+    let color = match record.pigment {
+        .Some(info) => info.color.clone(),
+        .None => "",
+    }
+    HairServicePollView {
+        ok: true,
+        kind: "bytes",
+        error: "",
+        stage: "",
+        message: "",
+        hasIteration: false,
+        iteration: 0,
+        legacyOnly: legacy_only,
+        length: record.bytes.len(),
+        edgePresent: record.edge.is_some(),
+        edge: record.edge ?? 0.0,
+        n: record.n,
+        steps: record.steps,
+        hasPigment: record.has_pigment,
+        color,
+        bytesBase64: std.enc.base64_str(record.bytes, .Standard),
+    }
+}
+
+priv fn hair_service_status_view(status: HairSolveStatus) -> HairServicePollView {
+    HairServicePollView {
+        ok: true,
+        kind: "status",
+        error: "",
+        stage: status.stage.clone(),
+        message: status.message.clone(),
+        hasIteration: status.iteration.is_some(),
+        iteration: status.iteration ?? 0,
+        legacyOnly: false,
+        length: 0,
+        edgePresent: false,
+        edge: 0.0,
+        n: 0,
+        steps: 0,
+        hasPigment: false,
+        color: "",
+        bytesBase64: "",
+    }
+}
+
+priv fn hair_service_error_view(message: str) -> HairServicePollView {
+    HairServicePollView {
+        ok: false,
+        kind: "error",
+        error: message.clone(),
+        stage: "",
+        message: "",
+        hasIteration: false,
+        iteration: 0,
+        legacyOnly: false,
+        length: 0,
+        edgePresent: false,
+        edge: 0.0,
+        n: 0,
+        steps: 0,
+        hasPigment: false,
+        color: "",
+        bytesBase64: "",
+    }
+}
+
+priv fn hair_service_request(operation: str, request: std.json.Cursor) -> Option<str> fails { std.json.Bad } {
+    if !(request.kind()? is .Object) { return .None }
+    if operation == "line" {
+        let line = request.opt_str("line")? ?? ""
+        let event = hair_service_handle_line(HairSolveEvents {}, line)
+        let status_opt = event.status.clone()
+        let stage = match status_opt.clone() {
+            .Some(status) => status.stage.clone(),
+            .None => "",
+        }
+        let message = match status_opt {
+            .Some(status) => status.message.clone(),
+            .None => "",
+        }
+        let rejection = event.rejection.clone() ?? ""
+        let edge = event.edge ?? 0.0
+        return .Some(std.json.encode(HairServiceLineView {
+            stage,
+            message,
+            rejection,
+            hasEdge: event.edge.is_some(),
+            edge,
+        }))
+    }
+    if operation == "process_result" {
+        let failed = request.opt_bool("failed")? ?? false
+        let killed = request.opt_bool("killed")? ?? false
+        let rejection = request.opt_str("rejection")?
+        let edge = request.opt_f64("edge")?
+        let events = HairSolveEvents { rejection, status: .None, edge }
+        let decision = hair_service_process_result(events, failed, killed)
+        let (kind, message) = match decision {
+            .Ready { .. } => ("ready", ""),
+            .Timeout { message } => ("timeout", message),
+            .Rejected { message } => ("rejected", message),
+            .WorkerFailed => ("worker_failed", ""),
+        }
+        return .Some(std.json.encode(HairServiceProcessView {
+            kind,
+            message,
+            hasEdge: edge.is_some(),
+            edge: edge ?? 0.0,
+        }))
+    }
+    if operation == "start" {
+        let fields = request
+        let key_count: u64 = 0
+        while fields.next_field()? is .Some(_) { key_count += 1 }
+        let mut_image: Option<str> = .None
+        if request.get_field("image")? is .Some(field) {
+            if field.kind()? is .Str {
+                mut_image = .Some(field.as_str()?.clone())
+            }
+        }
+        let state = hair_service_state()
+        state.setup_available = true
+        let decision = hair_service_start(
+            state,
+            HairServiceInput { key_count, image: mut_image },
+            "darwin",
+            "arm64",
+        )
+        match decision {
+            .Accepted { task, .. } => return .Some(std.json.encode(HairServiceStartView { ok: true, task, error: "" })),
+            .Existing { task } => return .Some(std.json.encode(HairServiceStartView { ok: true, task, error: "" })),
+            .Error { message } => return .Some(std.json.encode(HairServiceStartView { ok: false, task: "", error: message })),
+        }
+    } else {
+        .None
+    }
+}
+
+pub fn safe_hair_service_request_json(operation: str, input: [u8]) -> Option<str> {
+    let cursor = std.json.Cursor.new(input)
+    let .Some(doc) = cursor.next_doc() ?? .None else { return .None }
+    if !cursor.at_end() { return .None }
+    hair_service_request(operation, doc) ?? .None
+}

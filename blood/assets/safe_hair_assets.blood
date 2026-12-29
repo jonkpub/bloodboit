@@ -1,0 +1,635 @@
+// Port of services/safe-hair-assets.mjs
+namespace humanoit.assets
+
+// These URLs, byte counts and hashes are shipped with the Companion. The
+// browser supplies neither source URLs nor filenames. No models ship in the app.
+
+pub struct HairAsset {
+    pub publisher: str
+    pub path: str
+    pub url: str
+    pub bytes: u64
+    pub sha256: str
+    pub start: u64
+    pub compressed: u64
+    pub archiveBytes: u64
+}
+
+pub struct HairAssetTerm {
+    pub name: str
+    pub url: str
+    pub note: str
+}
+
+pub struct HairFileState {
+    pub is_file: bool
+    pub size: u64
+    pub digest: Option<str> = .None
+}
+
+pub struct HairAssetProgress {
+    pub message: str
+    pub bytes: u64
+    pub total_bytes: u64
+}
+
+pub struct HairDownloadRequest {
+    pub url: str
+    pub headers: Vec<(str, str)>
+}
+
+pub struct HairResponseHead {
+    pub status: u32
+    pub content_range: Option<str> = .None
+    pub content_length: Option<str> = .None
+}
+
+pub struct HairUrlParts {
+    pub scheme: str
+    pub username: str
+    pub password: str
+    pub host: str
+    pub port: str
+    pub pathname: str
+}
+
+pub struct HairInstallState {
+    pub done: u64
+    pub index: u64
+    pub attempts: u64
+}
+
+pub enum HairAttemptDecision {
+    Aborted
+    Rethrow
+    InstallError { message: str }
+    Retry { message: str, delay_ms: u64 }
+    Fail { message: str }
+}
+
+pub enum HairRedirectDecision {
+    Allow
+    Reject
+}
+
+pub enum HairResponseDecision {
+    Ok
+    PublisherUnavailable
+    AssetError { message: str }
+}
+
+pub enum HairTransferDecision {
+    Ok
+    Error { message: str }
+}
+
+@derive(std.Json)
+pub struct HairAssetView {
+    pub publisher: str
+    pub path: str
+    pub url: str
+    pub bytes: u64
+    pub sha256: str
+    pub start: u64
+    pub compressed: u64
+    pub archiveBytes: u64
+    pub transferSize: u64
+    pub label: str
+}
+
+@derive(std.Json)
+pub struct HairAssetManifestView {
+    pub count: u64
+    pub bytes: u64
+    pub assets: Vec<HairAssetView>
+}
+
+@derive(std.Json)
+pub struct HairAssetTermView {
+    pub name: str
+    pub url: str
+    pub note: str
+}
+
+@derive(std.Json)
+pub struct HairAssetTermsView {
+    pub terms: Vec<HairAssetTermView>
+}
+
+@derive(std.Json)
+pub struct HairRedirectView {
+    pub allowed: bool
+}
+
+@derive(std.Json)
+pub struct HairRequestHeaderView {
+    pub name: str
+    pub value: str
+}
+
+@derive(std.Json)
+pub struct HairRequestView {
+    pub url: str
+    pub headers: Vec<HairRequestHeaderView>
+}
+
+@derive(std.Json)
+pub struct HairResponseView {
+    pub status: str
+    pub message: str
+}
+
+@derive(std.Json)
+pub struct HairVerifyAssetView {
+    pub label: str
+    pub hasSize: bool
+    pub verified: bool
+}
+
+@derive(std.Json)
+pub struct HairRetryView {
+    pub decision: str
+    pub message: str
+    pub delayMs: u64
+}
+
+pub fn hair_assets() -> Vec<HairAsset> {
+    hair_asset_manifest()
+}
+
+pub fn hair_asset_terms() -> Vec<HairAssetTerm> {
+    hair_asset_terms_manifest()
+}
+
+pub fn hair_asset_transfer_size(asset: HairAsset) -> u64 {
+    if asset.compressed != 0 { asset.compressed } else { asset.bytes }
+}
+
+pub fn hair_asset_bytes() -> u64 {
+    let total: u64 = 0
+    for asset in hair_asset_manifest() {
+        total += hair_asset_transfer_size(asset)
+    }
+    total
+}
+
+pub fn hair_asset_by_path(path: str) -> Option<HairAsset> {
+    for asset in hair_asset_manifest() {
+        if asset.path == path { return .Some(asset.clone()) }
+    }
+    .None
+}
+
+pub fn hair_asset_count_for_publisher(publisher: str) -> u64 {
+    let count: u64 = 0
+    for asset in hair_asset_manifest() {
+        if asset.publisher == publisher { count += 1 }
+    }
+    count
+}
+
+pub fn hair_asset_bytes_for_publisher(publisher: str) -> u64 {
+    let total: u64 = 0
+    for asset in hair_asset_manifest() {
+        if asset.publisher == publisher { total += hair_asset_transfer_size(asset) }
+    }
+    total
+}
+
+pub fn hair_asset_first_url_for_publisher(publisher: str) -> Option<str> {
+    for asset in hair_asset_manifest() {
+        if asset.publisher == publisher { return .Some(asset.url.clone()) }
+    }
+    .None
+}
+
+pub fn hair_asset_host(url: str) -> str {
+    match hair_asset_parse_url(url) {
+        .Some(parts) => parts.host,
+        .None => "",
+    }
+}
+
+pub fn hair_asset_label(asset: HairAsset) -> str {
+    if asset.compressed != 0 { return "the USC-HairSalon template inputs" }
+    if asset.path.starts_with("model/") { return "SAFE-Hair source files" }
+    if asset.path.starts_with("features/") { return "DINOv2 source files" }
+    if asset.path.starts_with("assets/face-parsing/") { return "the face parsing model" }
+    if asset.path.ends_with(".task") { return "the face landmark model" }
+    if asset.path.ends_with(".npz") { return "the curl library" }
+    "the SAFE-Hair model"
+}
+
+pub fn hair_asset_sha256_hex(bytes: [u8]) -> str {
+    std.enc.hex_str(std.crypto.sha256(bytes))
+}
+
+pub fn hair_asset_has_size(asset: HairAsset, state: Option<HairFileState>) -> bool {
+    match state {
+        .Some(info) => info.is_file && info.size == asset.bytes,
+        .None => false,
+    }
+}
+
+pub fn hair_asset_verified(asset: HairAsset, state: Option<HairFileState>) -> bool {
+    if !hair_asset_has_size(asset, state) { return false }
+    match state {
+        .Some(info) => match info.digest {
+            .Some(digest) => digest == asset.sha256,
+            .None => false,
+        },
+        .None => false,
+    }
+}
+
+pub fn hair_assets_have_sizes(states: Vec<Option<HairFileState>>) -> bool {
+    let assets = hair_asset_manifest()
+    if states.len() != assets.len() { return false }
+    for i in 0..assets.len() {
+        if !hair_asset_has_size(assets[i], states[i].clone()) { return false }
+    }
+    true
+}
+
+pub fn hair_assets_verify_states(states: Vec<Option<HairFileState>>) -> bool {
+    let assets = hair_asset_manifest()
+    if states.len() != assets.len() { return false }
+    for i in 0..assets.len() {
+        if !hair_asset_verified(assets[i], states[i].clone()) { return false }
+    }
+    true
+}
+
+pub fn hair_asset_parent_chain(asset: HairAsset) -> Vec<str> {
+    let parts = asset.path.split("/")
+    let out = Vec.new<str>()
+    if parts.len() <= 1 { return out }
+    for i in 0..parts.len() - 1 {
+        out.push(parts[i].clone())
+    }
+    out
+}
+
+pub fn hair_install_start() -> HairInstallState {
+    HairInstallState { done: 0, index: 0, attempts: 0 }
+}
+
+pub fn hair_install_current(state: HairInstallState) -> Option<HairAsset> {
+    let assets = hair_asset_manifest()
+    if state.index >= assets.len() { return .None }
+    let asset = assets[state.index].clone()
+    .Some(asset)
+}
+
+pub fn hair_install_advance(state: HairInstallState) -> HairInstallState {
+    let assets = hair_asset_manifest()
+    if state.index >= assets.len() {
+        return HairInstallState { done: state.done, index: state.index, attempts: 0 }
+    }
+    let done = state.done + hair_asset_transfer_size(assets[state.index])
+    HairInstallState { done, index: state.index + 1, attempts: 0 }
+}
+
+pub fn hair_install_retry(state: HairInstallState) -> HairInstallState {
+    HairInstallState { done: state.done, index: state.index, attempts: state.attempts + 1 }
+}
+
+pub fn hair_install_check_progress(asset: HairAsset, done: u64) -> HairAssetProgress {
+    let name = hair_asset_label(asset)
+    HairAssetProgress {
+        message: "Checking ${name}",
+        bytes: done,
+        total_bytes: hair_asset_bytes(),
+    }
+}
+
+pub fn hair_install_download_progress(asset: HairAsset, done: u64, offset: u64) -> HairAssetProgress {
+    let name = hair_asset_label(asset)
+    HairAssetProgress {
+        message: "Downloading ${name}",
+        bytes: done + offset,
+        total_bytes: hair_asset_bytes(),
+    }
+}
+
+pub fn hair_install_final_progress(done: u64) -> HairAssetProgress {
+    HairAssetProgress {
+        message: "Verified SAFE-Hair assets",
+        bytes: done,
+        total_bytes: hair_asset_bytes(),
+    }
+}
+
+pub fn hair_install_link_error() -> str {
+    "Unexpected SAFE-Hair package link."
+}
+
+pub fn hair_install_rejects_link(real_path: str, expected_path: str) -> bool {
+    real_path != expected_path
+}
+
+pub fn hair_install_attempt_error(
+    asset: HairAsset,
+    attempt: u64,
+    aborted: bool,
+    has_code_and_syscall: bool,
+    asset_error_message: Option<str>,
+) -> HairAttemptDecision {
+    let name = hair_asset_label(asset)
+    if aborted { return .Aborted }
+    if has_code_and_syscall { return .Rethrow }
+    match asset_error_message {
+        .Some(detail) => return .InstallError { message: "Could not install ${name}. ${detail}" },
+        .None => {}
+    }
+    if attempt == 2 {
+        return .Fail { message: "Could not download ${name}. Check your connection and retry." }
+    }
+    .Retry { message: "Retrying ${name}", delay_ms: 1000 * (attempt + 1) }
+}
+
+pub fn hair_asset_parse_url(raw: str) -> Option<HairUrlParts> {
+    let scheme_end = raw.find("://") catch { std.NotFound { .. } => return .None }
+    let scheme = raw[0..scheme_end]
+    let rest_start = scheme_end + 3
+    let rest = raw[rest_start..raw.len()]
+    let authority_end = rest.len()
+    for i in 0..rest.len() {
+        let b = rest.byte(i)
+        if b == 47u8 || b == 63u8 || b == 35u8 {
+            authority_end = i
+            break
+        }
+    }
+    let authority = rest[0..authority_end]
+    let pathname = rest[authority_end..rest.len()]
+    let at_pos: Option<u64> = .None
+    for i in 0..authority.len() {
+        if authority.byte(i) == 64u8 { at_pos = .Some(i) }
+    }
+    let userinfo = ""
+    let hostport = authority
+    if at_pos is .Some(pos) {
+        userinfo = authority[0..pos]
+        hostport = authority[pos + 1..authority.len()]
+    }
+    let username = userinfo
+    let password = ""
+    for i in 0..userinfo.len() {
+        if userinfo.byte(i) == 58u8 {
+            username = userinfo[0..i]
+            password = userinfo[i + 1..userinfo.len()]
+            break
+        }
+    }
+    // Reject malformed IPv6/bracket hosts rather than guessing.
+    let host = hostport
+    let port = ""
+    for i in 0..hostport.len() {
+        if hostport.byte(i) == 58u8 {
+            host = hostport[0..i]
+            port = hostport[i + 1..hostport.len()]
+            break
+        }
+    }
+    .Some(HairUrlParts {
+        scheme: "${scheme}:",
+        username: username.clone(),
+        password: password.clone(),
+        host: host.clone(),
+        port: port.clone(),
+        pathname: pathname.clone(),
+    })
+}
+
+priv fn hair_asset_hex16(text: str) -> bool {
+    if text.len() != 16 { return false }
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        let digit = (b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 102u8)
+        if !digit { return false }
+    }
+    true
+}
+
+priv fn hair_asset_companion_path(pathname: str) -> bool {
+    let prefix = "/companion/humanoit-companion-cli-"
+    if !pathname.starts_with(prefix) || !pathname.ends_with(".zip") { return false }
+    let start = prefix.len()
+    if pathname.len() <= start + 4 { return false }
+    hair_asset_hex16(pathname[start..pathname.len() - 4])
+}
+
+pub fn hair_asset_allowed_redirect(original_url: str, candidate_url: str) -> bool {
+    let original = match hair_asset_parse_url(original_url) {
+        .Some(value) => value,
+        .None => return false,
+    }
+    let candidate = match hair_asset_parse_url(candidate_url) {
+        .Some(value) => value,
+        .None => return false,
+    }
+    if candidate.scheme != "https:" || !candidate.username.is_empty() ||
+       !candidate.password.is_empty() || !candidate.port.is_empty() {
+        return false
+    }
+    if candidate.host == original.host { return true }
+    if original.host == "humanoit.dev" && hair_asset_companion_path(original.pathname) {
+        return candidate.host == "t3.storageapi.dev" || candidate.host.ends_with(".t3.storageapi.dev")
+    }
+    if original.host == "www.dropbox.com" {
+        return candidate.host == "dl.dropboxusercontent.com" ||
+            candidate.host.ends_with(".dl.dropboxusercontent.com")
+    }
+    original.host == "huggingface.co" && candidate.host.ends_with(".hf.co")
+}
+
+pub fn hair_asset_redirect_decision(original_url: str, candidate_url: str) -> HairRedirectDecision {
+    if hair_asset_allowed_redirect(original_url, candidate_url) { .Allow } else { .Reject }
+}
+
+pub fn hair_asset_range_header(asset: HairAsset) -> Option<str> {
+    if asset.compressed == 0 { return .None }
+    let end = asset.start + asset.compressed - 1
+    .Some("bytes=${asset.start}-${end}")
+}
+
+pub fn hair_asset_download_request(asset: HairAsset) -> HairDownloadRequest {
+    let headers = Vec.new<(str, str)>()
+    headers.push(("accept-encoding", "identity"))
+    match hair_asset_range_header(asset) {
+        .Some(range) => headers.push(("range", range)),
+        .None => {}
+    }
+    HairDownloadRequest { url: asset.url.clone(), headers }
+}
+
+priv fn hair_asset_length_matches(text: str, transfer: u64) -> bool {
+    let trimmed = text.trim()
+    if trimmed.is_empty() { return false }
+    let value = std.num.parse_f64(trimmed) catch {
+        std.Malformed { .. } => return false,
+    }
+    value == transfer.to_f64()
+}
+
+pub fn hair_asset_response_decision(asset: HairAsset, head: HairResponseHead) -> HairResponseDecision {
+    let has_range = asset.compressed != 0
+    let valid = false
+    if has_range {
+        let end = asset.start + asset.compressed - 1
+        let expected = "bytes ${asset.start}-${end}/${asset.archiveBytes}"
+        match head.content_range {
+            .Some(value) => valid = head.status == 206 && value == expected,
+            .None => {}
+        }
+    } else {
+        valid = head.status == 200
+    }
+    let length_matches = match head.content_length {
+        .Some(text) => hair_asset_length_matches(text, hair_asset_transfer_size(asset)),
+        .None => true,
+    }
+    if valid && length_matches { return .Ok }
+    if head.status >= 500 { return .PublisherUnavailable }
+    .AssetError { message: "Unexpected download response (HTTP ${head.status})." }
+}
+
+pub fn hair_asset_transfer_error(
+    asset: HairAsset,
+    transferred: u64,
+    written: u64,
+    digest: str,
+) -> Option<str> {
+    let max = hair_asset_transfer_size(asset)
+    if transferred > max { return .Some("Download exceeded expected size.") }
+    if written > asset.bytes { return .Some("File exceeded expected size.") }
+    if transferred != max || written != asset.bytes || digest != asset.sha256 {
+        return .Some("Size or SHA-256 verification failed.")
+    }
+    .None
+}
+
+pub fn hair_asset_transfer_decision(
+    asset: HairAsset,
+    transferred: u64,
+    written: u64,
+    digest: str,
+) -> HairTransferDecision {
+    match hair_asset_transfer_error(asset, transferred, written, digest) {
+        .Some(message) => .Error { message },
+        .None => .Ok,
+    }
+}
+
+priv fn hair_assets_request(operation: str, request: std.json.Cursor) -> Option<str> fails { std.json.Bad } {
+    if !(request.kind()? is .Object) { return .None }
+    if operation == "manifest" {
+        let rows = Vec.new<HairAssetView>()
+        for asset in hair_asset_manifest() {
+            rows.push(HairAssetView {
+                publisher: asset.publisher.clone(),
+                path: asset.path.clone(),
+                url: asset.url.clone(),
+                bytes: asset.bytes,
+                sha256: asset.sha256.clone(),
+                start: asset.start,
+                compressed: asset.compressed,
+                archiveBytes: asset.archiveBytes,
+                transferSize: hair_asset_transfer_size(asset),
+                label: hair_asset_label(asset),
+            })
+        }
+        return .Some(std.json.encode(HairAssetManifestView {
+            count: rows.len(),
+            bytes: hair_asset_bytes(),
+            assets: rows,
+        }))
+    }
+    if operation == "terms" {
+        let rows = Vec.new<HairAssetTermView>()
+        for term in hair_asset_terms_manifest() {
+            rows.push(HairAssetTermView { name: term.name.clone(), url: term.url.clone(), note: term.note.clone() })
+        }
+        return .Some(std.json.encode(HairAssetTermsView { terms: rows }))
+    }
+    if operation == "redirect" {
+        let original = request.opt_str("original")? ?? ""
+        let candidate = request.opt_str("url")? ?? ""
+        if original.is_empty() || candidate.is_empty() { return .None }
+        return .Some(std.json.encode(HairRedirectView {
+            allowed: hair_asset_allowed_redirect(original, candidate),
+        }))
+    }
+    if operation == "download_request" {
+        let path = request.opt_str("path")? ?? ""
+        let .Some(asset) = hair_asset_by_path(path) else { return .None }
+        let plan = hair_asset_download_request(asset)
+        let headers = Vec.new<HairRequestHeaderView>()
+        for pair in plan.headers {
+            headers.push(HairRequestHeaderView { name: pair.0.clone(), value: pair.1.clone() })
+        }
+        return .Some(std.json.encode(HairRequestView { url: plan.url, headers }))
+    }
+    if operation == "response" {
+        let path = request.opt_str("path")? ?? ""
+        let .Some(asset) = hair_asset_by_path(path) else { return .None }
+        let status = request.opt_u64("status")? ?? 200
+        let head = HairResponseHead {
+            status: status.to_u32(),
+            content_range: request.opt_str("contentRange")?,
+            content_length: request.opt_str("contentLength")?,
+        }
+        match hair_asset_response_decision(asset, head) {
+            .Ok => return .Some(std.json.encode(HairResponseView { status: "ok", message: "" })),
+            .PublisherUnavailable => return .Some(std.json.encode(HairResponseView {
+                status: "publisher_unavailable",
+                message: "Publisher unavailable.",
+            })),
+            .AssetError { message } => return .Some(std.json.encode(HairResponseView {
+                status: "asset_error",
+                message,
+            })),
+        }
+    }
+    if operation == "verify" {
+        let path = request.opt_str("path")? ?? ""
+        let .Some(asset) = hair_asset_by_path(path) else { return .None }
+        let state: Option<HairFileState> = if request.opt_bool("exists")? ?? false {
+            .Some(HairFileState {
+                is_file: request.opt_bool("isFile")? ?? true,
+                size: request.opt_u64("size")? ?? 0,
+                digest: request.opt_str("digest")?,
+            })
+        } else { .None }
+        return .Some(std.json.encode(HairVerifyAssetView {
+            label: hair_asset_label(asset),
+            hasSize: hair_asset_has_size(asset, state),
+            verified: hair_asset_verified(asset, state),
+        }))
+    }
+    if operation == "attempt_error" {
+        let path = request.opt_str("path")? ?? ""
+        let .Some(asset) = hair_asset_by_path(path) else { return .None }
+        let attempt = request.opt_u64("attempt")? ?? 0
+        let aborted = request.opt_bool("aborted")? ?? false
+        let io_error = request.opt_bool("ioError")? ?? false
+        let detail = request.opt_str("detail")?
+        match hair_install_attempt_error(asset, attempt, aborted, io_error, detail) {
+            .Aborted => return .Some(std.json.encode(HairRetryView { decision: "aborted", message: "", delayMs: 0 })),
+            .Rethrow => return .Some(std.json.encode(HairRetryView { decision: "rethrow", message: "", delayMs: 0 })),
+            .InstallError { message } => return .Some(std.json.encode(HairRetryView { decision: "install_error", message, delayMs: 0 })),
+            .Retry { message, delay_ms } => return .Some(std.json.encode(HairRetryView { decision: "retry", message, delayMs: delay_ms })),
+            .Fail { message } => return .Some(std.json.encode(HairRetryView { decision: "fail", message, delayMs: 0 })),
+        }
+    } else {
+        .None
+    }
+}
+
+pub fn safe_hair_assets_request_json(operation: str, input: [u8]) -> Option<str> {
+    let cursor = std.json.Cursor.new(input)
+    let .Some(doc) = cursor.next_doc() ?? .None else { return .None }
+    if !cursor.at_end() { return .None }
+    hair_assets_request(operation, doc) ?? .None
+}

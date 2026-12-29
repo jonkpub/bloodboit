@@ -1,0 +1,342 @@
+// Port of src/platform/pack-reader.js
+namespace humanoit.platform
+
+pub const PACK_INIT_TYPE: str = "humanoit-pack-init"
+pub const PACK_REQUEST_TYPE: str = "humanoit-pack-read"
+
+@derive(Eq)
+pub enum PackReadError {
+    ExpectedLocal
+    CannotRead
+    Aborted
+}
+
+pub fn PackReadError.message(e: PackReadError) -> str {
+    match e {
+        .ExpectedLocal => "Expected a local package file.",
+        .CannotRead => "Cannot read the local character package.",
+        .Aborted => "AbortError",
+    }
+}
+
+pub struct PackHeader {
+    pub name: str
+    pub value: str,
+}
+
+pub struct PackResponse {
+    pub bytes: Vec<u8>
+    pub status: u64
+    pub headers: Vec<PackHeader>,
+}
+
+pub struct PackReply {
+    pub bytes: Vec<u8>
+    pub status: u64
+    pub headers: Vec<PackHeader>,
+}
+
+pub struct PageReaderState {
+    pub tables: Option<str>
+    pub images: Vec<ImageEntry>,
+}
+
+pub struct ImageEntry {
+    pub path: str
+    pub url: str,
+}
+
+pub struct PackState {
+    pub available: Option<Vec<str>>
+    pub local: Option<PageReaderState>,
+}
+
+pub struct PackUrl {
+    pub origin: str
+    pub pathname: str
+    pub username: bool
+    pub password: bool
+    pub search: bool
+    pub hash: bool,
+}
+
+pub enum PackFetchAction {
+    Fetch { url: str }
+    LocalRead { path: str }
+}
+
+pub struct PackInit {
+    pub tables: Option<str>,
+}
+
+pub struct AttachPackPlan {
+    pub install_listener: bool
+    pub init: Option<PackInit>,
+}
+
+pub enum PackPortPost {
+    None
+    Null
+    Reply(PackReply)
+}
+
+pub struct PackEventOutcome {
+    pub consumed: bool
+    pub port_closed: bool
+    pub posted: PackPortPost,
+}
+
+pub struct WorkerPackAccept {
+    pub tables: Option<str>
+    pub install_reader: bool,
+}
+
+pub fn PackState.new() -> PackState {
+    PackState { available: .None, local: .None }
+}
+
+pub fn set_package_inventory(mut state: PackState, keys: [str]) {
+    let set: Vec<str> = []
+    for key in keys {
+        if !set.contains(key) {
+            set.push(key.clone())
+        }
+    }
+    state.available = .Some(set)
+}
+
+pub fn add_package_files(mut state: PackState, keys: [str]) {
+    if state.available is .Some(_) {
+        let current = state.available.clone()
+        let .Some(existing) = current else { return }
+        for key in keys {
+            if !existing.contains(key) {
+                existing.push(key.clone())
+            }
+        }
+        state.available = .Some(existing)
+    }
+}
+
+pub fn has_package_file(state: PackState, key: str) -> bool {
+    if state.available is .None {
+        return true
+    }
+    let .Some(set) = state.available else { return true }
+    set.contains(key)
+}
+
+pub fn use_page_reader(mut state: PackState, reader: PageReaderState) {
+    state.local = .Some(reader.clone())
+}
+
+pub fn page_tables(state: PackState) -> Option<str> {
+    let .Some(reader) = state.local else { return .None }
+    reader.tables.clone()
+}
+
+// Resolve a URL against the page location. Relative URLs inherit the origin
+// and resolve from the location directory without network access.
+priv fn pr_find(s: str, needle: str) -> Option<u64> {
+    if s.contains(needle) {
+        .Some(s.find(needle) ?? 0)
+    } else {
+        .None
+    }
+}
+
+priv fn pr_find_from(s: str, needle: str, from: u64) -> Option<u64> {
+    if from <= s.len() && s[from..s.len()].contains(needle) {
+        .Some(from + (s[from..s.len()].find(needle) ?? 0))
+    } else {
+        .None
+    }
+}
+
+priv fn pr_rfind(s: str, needle: str) -> Option<u64> {
+    if s.contains(needle) {
+        .Some(s.rfind(needle) ?? 0)
+    } else {
+        .None
+    }
+}
+
+pub fn pack_resolve_url(url: str, location_origin: str, location_href: str) -> PackUrl {
+    let origin = location_origin.clone()
+    let path = ""
+    let raw_rest = url.clone()
+    let has_scheme = url.starts_with("http://") || url.starts_with("https://")
+    let username = false
+    let password = false
+    if has_scheme {
+        let sep = pr_find(url, "://") ?? 0
+        let after = sep + 3
+        let slash = pr_find_from(url, "/", after) ?? url.len()
+        let authority = url[after..slash]
+        let at = pr_find(authority, "@") ?? authority.len()
+        let host = if at < authority.len() { authority[at + 1..authority.len()] } else { authority }
+        origin = ""
+        origin.push(url[0..after])
+        origin.push(host)
+        if at < authority.len() {
+            username = true
+            let userinfo = authority[0..at]
+            if userinfo.contains(":") {
+                password = true
+            }
+        }
+        raw_rest = url[slash..url.len()].clone()
+    } else if url.starts_with("//") {
+        let proto = pr_find(location_origin, "://") ?? 0
+        let scheme = location_origin[0..proto + 1]
+        let after = 2
+        let slash = pr_find_from(url, "/", after) ?? url.len()
+        let authority = url[after..slash]
+        origin = ""
+        origin.push(scheme)
+        origin.push("//")
+        origin.push(url[after..slash])
+        let at = authority.find("@") ?? authority.len()
+        if at < authority.len() {
+            username = true
+            if authority[0..at].contains(":") {
+                password = true
+            }
+        }
+        raw_rest = url[slash..url.len()].clone()
+    } else if url.starts_with("/") {
+        raw_rest = url.clone()
+    } else {
+        // Resolve relative to the directory of the location pathname.
+        let scheme_sep = pr_find(location_href, "://") ?? 0
+        let host_start = scheme_sep + 3
+        let path_slash = pr_find_from(location_href, "/", host_start) ?? location_href.len()
+        let path_href = if path_slash < location_href.len() {
+            location_href[path_slash..location_href.len()].clone()
+        } else {
+            "/"
+        }
+        let loc_slash = pr_rfind(path_href, "/") ?? 0
+        raw_rest = ""
+        raw_rest.push(path_href[0..loc_slash].clone())
+        raw_rest.push("/")
+        raw_rest.push(url)
+    }
+    let hash_pos = pr_find(raw_rest, "#")
+    let has_hash = hash_pos is .Some(pos) && pos + 1 < raw_rest.len()
+    let before_hash = if hash_pos is .Some(pos) { raw_rest[0..pos].clone() } else { raw_rest.clone() }
+    let query_pos = pr_find(before_hash, "?")
+    let has_search = query_pos is .Some(pos) && pos + 1 < before_hash.len()
+    let path_part = if query_pos is .Some(pos) { before_hash[0..pos].clone() } else { before_hash.clone() }
+    if path_part.is_empty() {
+        path = "/"
+    } else if path_part.starts_with("/") {
+        path = path_part.clone()
+    } else {
+        path = "/"
+        path.push(path_part)
+    }
+    PackUrl { origin, pathname: path, username, password, search: has_search, hash: has_hash }
+}
+
+pub fn pack_fetch_action(state: PackState, profile_only: bool, url: str, method: Option<str>,
+        location_origin: str, location_href: str, migrated: Option<str>) -> PackFetchAction fails { PackReadError } {
+    if state.local is .None {
+        if !profile_only {
+            return .Fetch { url: url.clone() }
+        }
+        let file = pack_resolve_url(url, location_origin, location_href)
+        if file.origin == location_origin && migrated is .Some(path) {
+            return .Fetch { url: path.clone() }
+        }
+        return .Fetch { url: url.clone() }
+    }
+    let file = pack_resolve_url(url, location_origin, location_href)
+    let bad_method = if method is .Some(m) { m != "GET" } else { false }
+    if file.origin != location_origin || file.username || file.password || file.search || file.hash ||
+        bad_method {
+        fail .ExpectedLocal
+    }
+    let path = ""
+    if file.pathname.len() > 0 {
+        path.push(file.pathname[1..file.pathname.len()])
+    }
+    .LocalRead { path }
+}
+
+pub fn pack_image(local: Option<PageReaderState>, migrated: Option<str>, path: str, url: str) -> str {
+    if migrated is .Some(value) {
+        return value.clone()
+    }
+    let .Some(reader) = local else { return url.clone() }
+    for image in reader.images {
+        if image.path == path {
+            return image.url.clone()
+        }
+    }
+    "data:,"
+}
+
+pub fn attach_pack_plan(is_web: bool, profile_only: bool, local: Option<PageReaderState>) -> AttachPackPlan {
+    if !is_web || profile_only {
+        return AttachPackPlan { install_listener: false, init: .None }
+    }
+    let has_reader = local is .Some(reader) && true
+    let tables: Option<str> = if local is .Some(reader) { reader.tables.clone() } else { .None }
+    AttachPackPlan {
+        install_listener: has_reader,
+        init: .Some(PackInit { tables }),
+    }
+}
+
+pub fn pack_read_event(local: Option<PageReaderState>, event_type: str, port_present: bool,
+        read_result: Result<PackResponse, PackReadError>) -> PackEventOutcome {
+    let _ = local
+    if event_type != PACK_REQUEST_TYPE {
+        return PackEventOutcome { consumed: false, port_closed: false, posted: .None }
+    }
+    if !port_present {
+        return PackEventOutcome { consumed: true, port_closed: false, posted: .None }
+    }
+    match read_result {
+        .Ok(response) => PackEventOutcome {
+            consumed: true,
+            port_closed: true,
+            posted: .Reply(PackReply {
+                bytes: response.bytes.clone(),
+                status: response.status,
+                headers: response.headers.clone(),
+            }),
+        },
+        .Err(_) => PackEventOutcome { consumed: true, port_closed: true, posted: .Null },
+    }
+}
+
+pub fn pack_from_page_request(path: str, aborted: bool) -> Result<str, PackReadError> {
+    if aborted {
+        return .Err(PackReadError.Aborted)
+    }
+    .Ok(path.clone())
+}
+
+pub fn pack_from_page_message(data: Option<PackResponse>) -> Result<PackResponse, PackReadError> {
+    match data {
+        .Some(response) => .Ok(response.clone()),
+        .None => .Err(PackReadError.CannotRead),
+    }
+}
+
+pub fn worker_pack_enabled(is_web: bool, profile_only: bool, dedicated_worker: bool) -> bool {
+    is_web && !profile_only && dedicated_worker
+}
+
+pub fn worker_pack_accept(event_type: str, tables: Option<str>) -> Option<WorkerPackAccept> {
+    if event_type != PACK_INIT_TYPE {
+        return .None
+    }
+    let install_reader = match tables {
+        .Some(_) => true,
+        .None => false,
+    }
+    .Some(WorkerPackAccept { tables: tables.clone(), install_reader })
+}

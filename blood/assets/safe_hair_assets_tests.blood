@@ -1,0 +1,176 @@
+// Port of services/safe-hair-assets.mjs
+namespace humanoit.assets
+
+priv fn sha_digits(s: str) -> bool {
+    if s.len() != 64 { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if !((b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 102u8)) { return false }
+    }
+    true
+}
+
+test "safe hair asset manifest pins local paths, archive spans and transfer totals" {
+    let assets = hair_assets()
+    assert assets.len() == 47
+    assert hair_asset_bytes() == 1166715243
+    let paths = Vec.new<str>()
+    for asset in assets {
+        paths.push(asset.path.clone())
+        assert asset.path.starts_with("assets/") || asset.path.starts_with("features/") ||
+            asset.path.starts_with("model/") || asset.path.starts_with("template/")
+        assert !asset.path.contains("..")
+        assert sha_digits(asset.sha256)
+        assert asset.bytes > 0
+        assert asset.url.starts_with("https://")
+        if asset.compressed != 0 {
+            assert asset.url.starts_with("https://www.dropbox.com/")
+            assert asset.start > 0 && asset.compressed > 0
+            assert asset.start + asset.compressed < 22000000
+            assert asset.archiveBytes == 3451499650
+        } else if asset.path.ends_with(".task") {
+            assert asset.url.starts_with("https://storage.googleapis.com/mediapipe-models/")
+            assert asset.url.ends_with("/1/face_landmarker.task")
+        } else {
+            assert asset.url.starts_with("https://raw.githubusercontent.com/") ||
+                asset.url.starts_with("https://huggingface.co/")
+        }
+        assert asset.bytes != 0
+    }
+    let unique = Set.new<str>()
+    for path in paths { unique.insert(path.clone()) }
+    assert unique.len() == paths.len()
+    for wanted in [
+        "assets/safehair_hair20k.pt", "assets/curl_bank.npz",
+        "assets/face-parsing/model.safetensors", "assets/face_landmarker.task",
+        "features/dinov2/LICENSE", "features/dinov2/models/vision_transformer.py",
+        "model/source/SAFE-Hair/scripts/build_template.py",
+        "model/source/SAFE-Hair/safe_hair/wild.py",
+        "template/raw/head_model.obj", "template/raw/strands00001.data",
+        "template/raw/strands00002.data",
+    ] { assert hair_asset_by_path(wanted) is .Some(_) }
+    assert hair_asset_by_path("assets/usc_template.npz") is .None
+    assert hair_asset_count_for_publisher("USC-HairSalon") == 3
+    assert hair_asset_bytes_for_publisher("USC-HairSalon") == 21584772
+    let landmark = hair_asset_by_path("assets/face_landmarker.task") ?? hair_asset_manifest()[0].clone()
+    assert hair_asset_host(landmark.url) == "storage.googleapis.com"
+    let terms = hair_asset_terms()
+    assert terms.len() == 6
+    for term in terms { assert term.url.starts_with("https://") }
+    assert terms[0].note.contains("Internal noncommercial")
+}
+
+test "safe hair downloads accept only reviewed HTTPS publisher redirects" {
+    let original = "https://www.dropbox.com/s/gsutznb4z58hm93/hairstyles.zip?dl=1"
+    for target in [
+        "http://www.dropbox.com/plain", "https://www.dropbox.com.example.com/",
+        "https://127.0.0.1/", "https://www.dropbox.com:9090/",
+    ] { assert !hair_asset_allowed_redirect(original, target) }
+    assert hair_asset_allowed_redirect(original, "https://cdn.dl.dropboxusercontent.com/test")
+    assert hair_asset_allowed_redirect("https://huggingface.co/a/b", "https://cdn.hf.co/x")
+    assert !hair_asset_allowed_redirect("https://huggingface.co/a/b", "https://example.com/x")
+    let cli = "https://humanoit.dev/companion/humanoit-companion-cli-0123456789abcdef.zip"
+    assert hair_asset_allowed_redirect(cli, "https://t3.storageapi.dev/a")
+    assert hair_asset_allowed_redirect(cli, "https://abc.t3.storageapi.dev/a")
+    assert !hair_asset_allowed_redirect(cli, "https://attacker.example/a")
+    assert hair_asset_redirect_decision(original, "https://cdn.dl.dropboxusercontent.com/x") is .Allow
+    assert hair_asset_redirect_decision(original, "http://www.dropbox.com/x") is .Reject
+}
+
+test "safe hair geometry requests require exact ranges and publisher responses" {
+    let asset = hair_asset_by_path("template/raw/head_model.obj") ?? hair_asset_manifest()[0].clone()
+    assert asset.start == 654 && asset.compressed == 391895 && asset.bytes == 2017536
+    assert hair_asset_range_header(asset) == .Some("bytes=654-392548")
+    let request = hair_asset_download_request(asset)
+    assert request.headers.len() == 2
+    assert request.headers[0] == ("accept-encoding", "identity")
+    assert request.headers[1] == ("range", "bytes=654-392548")
+    let other = hair_asset_by_path("assets/curl_bank.npz") ?? asset.clone()
+    assert hair_asset_range_header(other) is .None
+    assert hair_asset_download_request(other).headers.len() == 1
+    let range = "bytes 654-392548/3451499650"
+    let head = HairResponseHead { status: 206, content_range: .Some(range.clone()), content_length: .Some("391895") }
+    assert hair_asset_response_decision(asset, head) is .Ok
+    assert hair_asset_response_decision(asset, HairResponseHead { status: 200, content_range: .None, content_length: .None }) is .AssetError { .. }
+    assert hair_asset_response_decision(asset, HairResponseHead { status: 206, content_range: .Some("bytes 0-1/2"), content_length: .None }) is .AssetError { .. }
+    assert hair_asset_response_decision(asset, HairResponseHead { status: 206, content_range: .Some(range.clone()), content_length: .Some("391896") }) is .AssetError { .. }
+    assert hair_asset_response_decision(asset, HairResponseHead { status: 503, content_range: .None, content_length: .None }) is .PublisherUnavailable
+    let plain = hair_asset_response_decision(other, HairResponseHead { status: 200, content_range: .None, content_length: .Some("24427667") })
+    assert plain is .Ok
+}
+
+test "safe hair transfer limits and digest checks never publish partial files" {
+    let asset = hair_asset_by_path("template/raw/head_model.obj") ?? hair_asset_manifest()[0].clone()
+    assert hair_asset_transfer_error(asset, asset.compressed, asset.bytes, asset.sha256) is .None
+    assert hair_asset_transfer_error(asset, asset.compressed + 1, asset.bytes, asset.sha256) == .Some("Download exceeded expected size.")
+    assert hair_asset_transfer_error(asset, asset.compressed, asset.bytes + 1, asset.sha256) == .Some("File exceeded expected size.")
+    assert hair_asset_transfer_error(asset, asset.compressed, asset.bytes, "bad") == .Some("Size or SHA-256 verification failed.")
+    assert hair_asset_transfer_decision(asset, asset.compressed, asset.bytes, "bad") is .Error { .. }
+    assert hair_asset_transfer_decision(asset, asset.compressed, asset.bytes, asset.sha256) is .Ok
+    let state = HairFileState { is_file: true, size: asset.bytes, digest: .Some(asset.sha256.clone()) }
+    assert hair_asset_has_size(asset, .Some(state.clone()))
+    assert hair_asset_verified(asset, .Some(state))
+    let wrong = HairFileState { is_file: true, size: asset.bytes, digest: .Some("wrong") }
+    assert hair_asset_has_size(asset, .Some(wrong.clone())) && !hair_asset_verified(asset, .Some(wrong))
+    assert !hair_asset_has_size(asset, .None)
+}
+
+test "safe hair asset labels, progress and retry transitions match setup behavior" {
+    assert hair_asset_label(hair_asset_by_path("template/raw/head_model.obj") ?? hair_asset_manifest()[0].clone()) == "the USC-HairSalon template inputs"
+    assert hair_asset_label(hair_asset_by_path("model/source/SAFE-Hair/safe_hair/wild.py") ?? hair_asset_manifest()[0].clone()) == "SAFE-Hair source files"
+    assert hair_asset_label(hair_asset_by_path("features/dinov2/LICENSE") ?? hair_asset_manifest()[0].clone()) == "DINOv2 source files"
+    assert hair_asset_label(hair_asset_by_path("assets/face-parsing/config.json") ?? hair_asset_manifest()[0].clone()) == "the face parsing model"
+    assert hair_asset_label(hair_asset_by_path("assets/face_landmarker.task") ?? hair_asset_manifest()[0].clone()) == "the face landmark model"
+    assert hair_asset_label(hair_asset_by_path("assets/curl_bank.npz") ?? hair_asset_manifest()[0].clone()) == "the curl library"
+    assert hair_asset_label(hair_asset_by_path("assets/safehair_hair20k.pt") ?? hair_asset_manifest()[0].clone()) == "the SAFE-Hair model"
+    let first = hair_asset_manifest()[0].clone()
+    let checking = hair_install_check_progress(first, 0)
+    assert checking.message == "Checking the USC-HairSalon template inputs"
+    assert checking.total_bytes == 1166715243 && checking.bytes == 0
+    let downloading = hair_install_download_progress(first, 0, 391895)
+    assert downloading.bytes == 391895
+    let final = hair_install_final_progress(hair_asset_bytes())
+    assert final.message == "Verified SAFE-Hair assets" && final.bytes == 1166715243
+    let state = hair_install_start()
+    assert hair_install_current(state) is .Some(_)
+    let touched = hair_asset_parent_chain(first)
+    assert touched.len() == 2
+    assert touched[0] == "template" && touched[1] == "raw"
+    assert hair_install_rejects_link("/a/b", "/a/b") == false
+    assert hair_install_rejects_link("/a/link", "/a/real")
+    let mut_less = hair_install_advance(hair_install_retry(state))
+    assert mut_less.attempts == 0 && mut_less.done == first.compressed && mut_less.index == 1
+    assert hair_install_retry(state).attempts == 1
+    let aborted = hair_install_attempt_error(first, 0, true, false, .None)
+    assert aborted is .Aborted
+    let rethrow = hair_install_attempt_error(first, 0, false, true, .None)
+    assert rethrow is .Rethrow
+    let asset_error = hair_install_attempt_error(first, 0, false, false, .Some("Unexpected download response"))
+    let .InstallError { message } = asset_error else { assert false; return }
+    assert message == "Could not install the USC-HairSalon template inputs. Unexpected download response"
+    let retry = hair_install_attempt_error(first, 0, false, false, .None)
+    let .Retry { message: retry_msg, delay_ms } = retry else { assert false; return }
+    assert retry_msg == "Retrying the USC-HairSalon template inputs"
+    assert delay_ms == 1000
+    let retry2 = hair_install_attempt_error(first, 1, false, false, .None)
+    let .Retry { delay_ms: delay2, .. } = retry2 else { assert false; return }
+    assert delay2 == 2000
+    let failed = hair_install_attempt_error(first, 2, false, false, .None)
+    let .Fail { message: fail_msg } = failed else { assert false; return }
+    assert fail_msg == "Could not download the USC-HairSalon template inputs. Check your connection and retry."
+}
+
+test "safe hair assets request JSON returns manifest and validates responses" {
+    let manifest = request("safe_hair_assets.summary", "{}") ?? ""
+    assert std.json.Cursor.new(manifest).field("count")?.as_u64()? == 47
+    assert std.json.Cursor.new(manifest).field("bytes")?.as_u64()? == 1166715243
+    let redirect = request("safe_hair_assets.redirect", "{\"original\":\"https://www.dropbox.com/s/x?dl=1\",\"url\":\"https://cdn.dl.dropboxusercontent.com/x\"}") ?? ""
+    assert std.json.Cursor.new(redirect).field("allowed")?.as_bool()?
+    let response = request("safe_hair_assets.response", "{\"path\":\"template/raw/head_model.obj\",\"status\":200}") ?? ""
+    assert std.json.Cursor.new(response).field("status")?.as_str()? == "asset_error"
+    let verify = request("safe_hair_assets.verify", "{\"path\":\"assets/curl_bank.npz\",\"exists\":true,\"size\":24427667}") ?? ""
+    assert std.json.Cursor.new(verify).field("hasSize")?.as_bool()?
+    assert !(std.json.Cursor.new(verify).field("verified")?.as_bool()?)
+    assert request("safe_hair_assets.summary", "{} {}").is_none()
+    assert request("safe_hair_assets.verify", "{\"path\":\"missing\"}").is_none()
+}

@@ -1,0 +1,803 @@
+// Port of src/posing/ik.js
+namespace humanoit.ik
+
+pub fn free_move(id: str) -> bool {
+    id == "root" || id == "pelvis" || id == "c_root"
+}
+
+priv fn opposite_side(side: str) -> str {
+    if side == "l" { "r" } else { "l" }
+}
+
+pub fn paired_joint(id: str) -> str {
+    let result = id.clone()
+    if result.ends_with("_l") {
+        result = "${result[0..result.len() - 2]}_r"
+    } else if result.ends_with("_r") {
+        result = "${result[0..result.len() - 2]}_l"
+    }
+    if result.starts_with("l_") {
+        result = "r_${result[2..]}"
+    } else if result.starts_with("r_") {
+        result = "l_${result[2..]}"
+    }
+    result
+}
+
+pub fn reflect_vector(v: Vec3) -> Vec3 {
+    Vec3.new(-v.x, v.y, v.z)
+}
+
+priv fn is_vertebra(id: str) -> bool {
+    id == "spine_01" || id == "spine_02" || id == "spine_03" || id == "spine_04" || id == "spine_05"
+        || id == "neck_01" || id == "neck_02"
+        || id == "c_spine0" || id == "c_spine1" || id == "c_spine2" || id == "c_spine3"
+        || id == "c_neck"
+}
+
+priv fn is_hip_joint(id: str) -> bool {
+    id == "thigh_l" || id == "thigh_r" || id == "l_upleg" || id == "r_upleg"
+}
+
+priv fn is_lift_joint(id: str) -> bool {
+    id == "calf_l" || id == "calf_r" || id == "foot_l" || id == "foot_r"
+        || id == "l_lowleg" || id == "r_lowleg" || id == "l_foot" || id == "r_foot"
+}
+
+priv fn supports_twist(start: str) -> bool {
+    if start == "pelvis" || start == "root" { return true }
+    if start == "thigh_l" || start == "thigh_r" { return true }
+    if start == "calf_l" || start == "calf_r" { return true }
+    if start == "foot_l" || start == "foot_r" { return true }
+    if start == "l_upleg" || start == "r_upleg" { return true }
+    if start == "l_lowleg" || start == "r_lowleg" { return true }
+    if start == "l_foot" || start == "r_foot" { return true }
+    false
+}
+
+priv fn find_chain_start(start: str) -> Option<[str; 3]> {
+    if start == "thigh_l" { return .Some(["thigh_l", "calf_l", "foot_l"]) }
+    if start == "upperarm_l" { return .Some(["upperarm_l", "lowerarm_l", "hand_l"]) }
+    if start == "l_upleg" { return .Some(["l_upleg", "l_lowleg", "l_foot"]) }
+    if start == "l_uparm" { return .Some(["l_uparm", "l_lowarm", "l_wrist"]) }
+    if start == "thigh_r" { return .Some(["thigh_r", "calf_r", "foot_r"]) }
+    if start == "upperarm_r" { return .Some(["upperarm_r", "lowerarm_r", "hand_r"]) }
+    if start == "r_upleg" { return .Some(["r_upleg", "r_lowleg", "r_foot"]) }
+    if start == "r_uparm" { return .Some(["r_uparm", "r_lowarm", "r_wrist"]) }
+    .None
+}
+
+priv fn find_chain_for_joint(id: str) -> Option<[str; 3]> {
+    if id == "calf_l" || id == "foot_l" { return .Some(["thigh_l", "calf_l", "foot_l"]) }
+    if id == "lowerarm_l" || id == "hand_l" { return .Some(["upperarm_l", "lowerarm_l", "hand_l"]) }
+    if id == "l_lowleg" || id == "l_foot" { return .Some(["l_upleg", "l_lowleg", "l_foot"]) }
+    if id == "l_lowarm" || id == "l_wrist" { return .Some(["l_uparm", "l_lowarm", "l_wrist"]) }
+    if id == "calf_r" || id == "foot_r" { return .Some(["thigh_r", "calf_r", "foot_r"]) }
+    if id == "lowerarm_r" || id == "hand_r" { return .Some(["upperarm_r", "lowerarm_r", "hand_r"]) }
+    if id == "r_lowleg" || id == "r_foot" { return .Some(["r_upleg", "r_lowleg", "r_foot"]) }
+    if id == "r_lowarm" || id == "r_wrist" { return .Some(["r_uparm", "r_lowarm", "r_wrist"]) }
+    .None
+}
+
+pub struct Channel {
+    pub id: str
+    pub world: Quat
+    pub local: Quat
+    pub preset: Vec3
+    pub base: Vec3
+}
+
+pub fn channel(body: Body, model: Model, state: PoseState, i: i64) -> Option<Channel> {
+    if i < 0 || i.to_u64() >= body.joint_names.len() { return .None }
+    let k = i.to_u64()
+    if 4 * k + 3 >= model.rotations.len() || 3 * k + 2 >= model.pose_euler.len() { return .None }
+    let id = body.joint_names[k].clone()
+    let world = Quat.from_array(model.rotations, 4 * k).normalized()
+    let initial = Quat.set_from_euler_zyx(model.pose_euler[3 * k], model.pose_euler[3 * k + 1], model.pose_euler[3 * k + 2])
+    let local = initial.multiply(world.conjugate())
+    let base_arr = state.angle(id)
+    let base = Vec3.new(base_arr[0], base_arr[1], base_arr[2])
+    let preset = Vec3.new(
+        model.pose_euler[3 * k] * DEG - base.x,
+        model.pose_euler[3 * k + 1] * DEG - base.y,
+        model.pose_euler[3 * k + 2] * DEG - base.z,
+    )
+    .Some(Channel { id, world, local, preset, base })
+}
+
+priv fn offset_cost(a: Vec3, b: Vec3) -> f64 {
+    let dx = wrap_360(a.x - b.x)
+    let dy = wrap_360(a.y - b.y)
+    let dz = wrap_360(a.z - b.z)
+    dx * dx + dy * dy + dz * dz
+}
+
+pub fn Channel.write(ch: Channel, mut angles: Map<str, [f64; 3]>, motion: Quat, parent: Quat) {
+    let q = ch.local.multiply(parent.conjugate()).multiply(motion).multiply(ch.world)
+    let e = q.to_euler_zyx()
+    let a = Vec3.new(
+        wrap_360(e.x * DEG - ch.preset.x),
+        wrap_360(e.y * DEG - ch.preset.y),
+        wrap_360(e.z * DEG - ch.preset.z),
+    )
+    let b = Vec3.new(
+        wrap_360((e.x + PI) * DEG - ch.preset.x),
+        wrap_360((PI - e.y) * DEG - ch.preset.y),
+        wrap_360((e.z + PI) * DEG - ch.preset.z),
+    )
+    let result = if offset_cost(a, ch.base) <= offset_cost(b, ch.base) { a } else { b }
+    if result.x.abs() > 1e-6 || result.y.abs() > 1e-6 || result.z.abs() > 1e-6 {
+        angles.insert(ch.id.clone(), [result.x, result.y, result.z])
+    } else {
+        let _ = angles.remove(ch.id.clone())
+    }
+}
+
+pub fn mirror_rotation(body: Body, model: Model, mut state: PoseState, id: str, values: Vec3) {
+    let other = paired_joint(id)
+    let i = body.index_of(id)
+    let j = body.index_of(other)
+    if other == id || j < 0 || i < 0 { return }
+    let base = state.angle(id)
+    let base_v = Vec3.new(base[0], base[1], base[2])
+    let ik = i.to_u64()
+    let from_q = Quat.set_from_euler_zyx(model.pose_euler[3 * ik], model.pose_euler[3 * ik + 1], model.pose_euler[3 * ik + 2])
+    let to_q = Quat.set_from_euler_zyx(
+        model.pose_euler[3 * ik] + (values.x - base_v.x) / DEG,
+        model.pose_euler[3 * ik + 1] + (values.y - base_v.y) / DEG,
+        model.pose_euler[3 * ik + 2] + (values.z - base_v.z) / DEG,
+    )
+    let world = Quat.from_array(model.rotations, 4 * ik).normalized()
+    let motion0 = world.multiply(from_q.conjugate()).multiply(to_q).multiply(world.conjugate())
+    let motion = Quat.new(motion0.x, -motion0.y, -motion0.z, motion0.w)
+    let ch = channel(body, model, state, j)
+    if ch is .Some(target) {
+        target.write(mut state.angles, motion, Quat.identity())
+    }
+}
+
+pub fn ground_height(body: Body, model: Model, state: PoseState) -> f64 {
+    if body.joint_names.len() == 0 || model.joints.len() < 2 || model.rest_joints.len() < 2 { return 0.0 }
+    let root = body.joint_names[0]
+    let y = match state.translations.lookup(root) {
+        .Some(t) => t[1],
+        .None => 0.0,
+    }
+    model.joints[1] - model.rest_joints[1] - y
+}
+
+pub struct BoneTwistOp {
+    pub apply_axis: Vec3
+    pub apply_channel: Channel
+    pub paired_axis: Option<Vec3>
+    pub paired_channel: Option<Channel>
+    pub initial: Map<str, [f64; 3]>
+    pub ground: Option<f64>
+    pub height: f64
+    pub supports: bool
+    pub keep_root_height: bool
+}
+
+priv fn roll_for(body: Body, model: Model, state: PoseState, start: str, end: str) -> Option<(Vec3, Channel)> {
+    let i = body.index_of(start)
+    let j = body.index_of(end)
+    if i < 0 || j < 0 { return .None }
+    let ui = i.to_u64()
+    let uj = j.to_u64()
+    if 3 * ui + 2 >= model.joints.len() || 3 * uj + 2 >= model.joints.len() { return .None }
+    let pa = Vec3.from_array(model.joints, 3 * ui)
+    let pb = Vec3.from_array(model.joints, 3 * uj)
+    let axis0 = pb.sub(pa)
+    if axis0.length_sq() < 1e-12 { return .None }
+    let axis = axis0.normalized()
+    let ch = channel(body, model, state, i)
+    match ch {
+        .Some(value) => .Some((axis, value)),
+        .None => .None,
+    }
+}
+
+pub fn bone_twist(body: Body, model: Model, state: PoseState, start: str, end: str, mirror: bool) -> Option<BoneTwistOp> {
+    let .Some((axis, ch)) = roll_for(body, model, state, start, end) else { return .None }
+    let other = paired_joint(start)
+    let paired: Option<(Vec3, Channel)> = if mirror && other != start {
+        roll_for(body, model, state, other, paired_joint(end))
+    } else {
+        .None
+    }
+    let paired_axis: Option<Vec3> = match paired {
+        .Some((paxis, _)) => .Some(paxis),
+        .None => .None,
+    }
+    let paired_channel: Option<Channel> = match paired {
+        .Some((_, pch)) => .Some(pch),
+        .None => .None,
+    }
+    .Some(BoneTwistOp {
+        apply_axis: axis,
+        apply_channel: ch,
+        paired_axis,
+        paired_channel,
+        initial: state.angles.clone(),
+        ground: state.pose_ground,
+        height: ground_height(body, model, state),
+        supports: supports_twist(start),
+        keep_root_height: state.keep_root_height,
+    })
+}
+
+pub fn BoneTwistOp.apply(op: BoneTwistOp, mut state: PoseState, amount: f64) {
+    state.angles = op.initial.clone()
+    if op.supports && op.ground is .None && !op.keep_root_height {
+        if amount != 0.0 {
+            state.pose_ground = .Some(op.height)
+        } else {
+            state.pose_ground = .None
+        }
+    }
+    if amount == 0.0 { return }
+    op.apply_channel.write(mut state.angles, Quat.set_from_axis_angle(op.apply_axis, amount / DEG), Quat.identity())
+    if op.paired_channel is .Some(pch) {
+        let paxis = match op.paired_axis {
+            .Some(value) => value,
+            .None => op.apply_axis,
+        }
+        pch.write(mut state.angles, Quat.set_from_axis_angle(paxis, -amount / DEG), Quat.identity())
+    }
+}
+
+priv fn ik_reach(start: Vec3, delta: Vec3, normal: Option<Vec3>, lo: f64, hi: f64) -> Vec3 {
+    let depth = match normal {
+        .Some(n) => n.scale(start.dot(n)),
+        .None => Vec3.zero(),
+    }
+    let v = start.add(delta).sub(depth)
+    let depth_sq = depth.length_sq()
+    let radius_min = std.num.max(0.0, lo * lo - depth_sq).sqrt()
+    let radius_max = std.num.max(0.0, hi * hi - depth_sq).sqrt()
+    let r = clamp_js(v.length(), radius_min, radius_max)
+    if v.length_sq() < 1e-14 { v = start.sub(depth) }
+    v.set_length(r).add(depth)
+}
+
+priv fn ik_aim(link: Vec3, delta: Vec3, normal: Option<Vec3>, pole: Vec3, hinge: Vec3, eye: Option<Vec3>, leg: bool) -> Vec3 {
+    let length = link.length()
+    let flat = ik_reach(link, delta, normal, length, length)
+    let inv_length = if length == 0.0 { 0.0 } else { 1.0 / length }
+    let inward = -delta.dot(link) * inv_length
+    let view = match eye {
+        .Some(e) => e.normalized(),
+        .None => match normal {
+            .Some(n) => n,
+            .None => Vec3.new(0.0, 0.0, 1.0),
+        },
+    }
+    let target = link.add(delta)
+    let ray = match eye {
+        .Some(e) => e.sub(delta).normalized(),
+        .None => view,
+    }
+    let depth = target.dot(ray)
+    let near = target.add_scaled(ray, -depth)
+    let radius2 = length * length - near.length_sq()
+    let bend = pole.dot(view)
+    let start_depth = link.dot(view)
+    let hanging = leg && link.y < -0.7 * length && bend.abs() > 0.45
+    let bent = !hanging && start_depth.abs() > 0.22 * length
+    if hinge.dot(view).abs() > 0.8 || (!bent && bend.abs() < 0.45) {
+        let normal_vec = match normal {
+            .Some(n) => n,
+            .None => return flat,
+        }
+        if inward <= 0.0 { return flat }
+        let tangent = delta.project_on_plane(link).length()
+        let weight = clamp_js(1.0 - 2.0 * tangent / inward, 0.0, 1.0)
+        if weight == 0.0 { return flat }
+        let forward = pole.project_on_plane(normal_vec).normalized()
+        let arc = (1.0 - inward / length).clamp(-1.0, 1.0).acos()
+        let pivot = link.project_on_plane(normal_vec)
+        let axis = pivot.cross(forward).normalized()
+        if axis.length_sq() == 0.0 { return flat }
+        let lifted = pivot.apply_axis_angle(axis, arc).sub(pivot)
+        return ik_reach(link, delta.lerp(lifted, weight), normal, length, length)
+    }
+    let sign = sign_js(if bent { start_depth } else { bend })
+    let hit = if radius2 > 0.0 {
+        near.add_scaled(ray, sign * radius2.sqrt())
+    } else {
+        near.set_length(length)
+    }
+    let side = sign * start_depth
+    let transition = std.num.max(0.06 * length, -side * 0.5)
+    let mix = if side > 0.05 * length { 1.0 } else { clamp_js(inward / transition, 0.0, 1.0) }
+    flat.lerp(hit, mix).set_length(length)
+}
+
+pub struct LimbSolver {
+    pub hip: Channel
+    pub knee: Channel
+    pub ankle: Channel
+    pub upper: Vec3
+    pub lower: Vec3
+    pub span: Vec3
+    pub u: f64
+    pub l: f64
+    pub hinge: Vec3
+    pub pole: Vec3
+    pub max_bend: f64
+    pub min_reach: f64
+    pub middle: bool
+    pub leg: bool
+    pub normal: Option<Vec3>
+    pub view: Option<View>
+}
+
+pub fn make_limb(body: Body, model: Model, state: PoseState, names: [str; 3], id: str,
+                  normal: Option<Vec3>, view: Option<View>) -> Option<LimbSolver> {
+    let i0 = body.index_of(names[0])
+    let i1 = body.index_of(names[1])
+    let i2 = body.index_of(names[2])
+    if i0 < 0 || i1 < 0 || i2 < 0 { return .None }
+    let .Some(hip) = channel(body, model, state, i0) else { return .None }
+    let .Some(knee) = channel(body, model, state, i1) else { return .None }
+    let .Some(ankle) = channel(body, model, state, i2) else { return .None }
+    let a = Vec3.from_array(model.joints, 3 * i0.to_u64())
+    let b = Vec3.from_array(model.joints, 3 * i1.to_u64())
+    let c = Vec3.from_array(model.joints, 3 * i2.to_u64())
+    let upper = b.sub(a)
+    let span = c.sub(a)
+    let lower = span.sub(upper)
+    let u = upper.length()
+    let l = lower.length()
+    let sign = match state.engine {
+        .Epic => 1.0,
+        .Momentum => -1.0,
+    }
+    let leg = names[0].contains("thigh") || names[0].contains("upleg")
+    let hinge = Vec3.new(0.0, 0.0, 1.0).apply_quat(knee.world).scale(sign)
+    let pole = hinge.cross(upper).normalized()
+    let max_bend = std.num.max(148.0 / DEG, upper.angle_to(lower))
+    let min_reach = (u * u + l * l + 2.0 * u * l * max_bend.cos()).sqrt()
+    let middle = id == names[1]
+    .Some(LimbSolver {
+        hip, knee, ankle, upper, lower, span, u, l, hinge, pole, max_bend, min_reach,
+        middle, leg, normal, view,
+    })
+}
+
+priv fn limb_view_flags(view: Option<View>) -> (bool, Option<Vec3>) {
+    match view {
+        .None => (false, .None),
+        .Some(v) => (v.fixed, v.eye),
+    }
+}
+
+priv fn limb_steer(solver: LimbSolver, delta: Vec3) -> Vec3 {
+    let (fixed, eye) = limb_view_flags(solver.view)
+    if fixed || (solver.normal is .None && delta.y.abs() < 1e-9) {
+        ik_reach(solver.upper, delta, solver.normal, solver.u, solver.u)
+    } else {
+        ik_aim(solver.upper, delta, solver.normal, solver.pole, solver.hinge, eye, solver.leg)
+    }
+}
+
+pub fn LimbSolver.apply(solver: LimbSolver, mut angles: Map<str, [f64; 3]>, delta: Vec3, parent: Quat) {
+    let top: Quat = Quat.identity()
+    let bottom: Quat = Quat.identity()
+    if solver.middle {
+        let target0 = limb_steer(solver, delta)
+        let limit = (if solver.leg { 100.0 } else { 135.0 }) / DEG
+        let target = if target0.angle_to(solver.upper) > limit {
+            let low0 = 0.0
+            let high0 = 1.0
+            let low = low0
+            let high = high0
+            for _ in 0..16 {
+                let t = (low + high) / 2.0
+                let sample = limb_steer(solver, delta.scale(t))
+                if sample.angle_to(solver.upper) > limit {
+                    high = t
+                } else {
+                    low = t
+                }
+            }
+            limb_steer(solver, delta.scale(low))
+        } else {
+            target0
+        }
+        top = Quat.swing(solver.upper, target)
+        let axis = solver.hinge.apply_quat(top)
+        let rest = solver.lower.apply_quat(top)
+        let goal = solver.lower.add_scaled(solver.upper.sub(target), 0.2)
+        let cross_at = axis.cross(target)
+        let initial = rest.dot(cross_at).atan2(rest.dot(target))
+        let bend = clamp_js(goal.dot(cross_at).atan2(goal.dot(target)), -solver.max_bend, std.num.max(0.0, initial))
+        bottom = Quat.set_from_axis_angle(axis, bend - initial).multiply(top)
+    } else {
+        let target = ik_reach(solver.span, delta, solver.normal, solver.min_reach, solver.u + solver.l)
+        let distance = target.length()
+        let safe_distance = if distance == 0.0 { 1e-12 } else { distance }
+        let axis = target.normalized()
+        let along = (solver.u * solver.u - solver.l * solver.l + distance * distance) / (2.0 * safe_distance)
+        let height = std.num.max(0.0, solver.u * solver.u - along * along).sqrt()
+        let steer = Quat.swing(solver.span, target)
+        let bend0 = solver.upper.project_on_plane(solver.span)
+        let natural = solver.pole.project_on_plane(solver.span).normalized()
+        let flex = bend0.dot(natural)
+        let lateral = bend0.add_scaled(natural, -flex)
+        let bend = if bend0.length() < solver.u * 0.18 && height > bend0.length() {
+            let forward = std.num.max(0.0, height * height - lateral.length_sq()).sqrt()
+            let mix = clamp_js((height - bend0.length()) / (solver.u * 0.08), 0.0, 1.0)
+            bend0.lerp(lateral.add_scaled(natural, forward), mix)
+        } else {
+            bend0
+        }
+        let bend = if bend.length_sq() < 1e-12 { natural } else { bend }
+        let next = axis.scale(along).add_scaled(bend.normalized().apply_quat(steer), height)
+        top = Quat.swing(solver.upper, next)
+        bottom = Quat.swing(solver.lower, target.sub(next))
+    }
+    solver.hip.write(mut angles, top, parent)
+    solver.knee.write(mut angles, bottom, top)
+    solver.ankle.write(mut angles, Quat.identity(), bottom)
+}
+
+priv struct HipLeg {
+    solver: LimbSolver
+    span: Vec3
+    length: f64
+}
+
+pub struct HipDragOp {
+    pub paired: bool
+    pub root: str
+    pub inverse: Quat
+    pub pivot: Vec3
+    pub fixed: Vec3
+    pub across: Vec3
+    pub pelvis: Channel
+    pub far: Channel
+    pub leg0: HipLeg
+    pub leg1: HipLeg
+    pub angles: Map<str, [f64; 3]>
+    pub moves: Map<str, [f64; 3]>
+    pub shift: Vec3
+    pub normal: Option<Vec3>
+}
+
+pub fn make_hip_drag(body: Body, model: Model, state: PoseState, id: str, normal: Option<Vec3>, paired: bool) -> Option<HipDragOp> {
+    let other = paired_joint(id)
+    let id_index = body.index_of(id)
+    let other_index = body.index_of(other)
+    if id_index < 0 || other_index < 0 { return .None }
+    let ui = id_index.to_u64()
+    if ui >= body.parents.len() { return .None }
+    let p = body.parents[ui]
+    if p < 0 || p.to_u64() >= body.joint_names.len() || p.to_u64() >= body.parents.len() { return .None }
+    let up = p.to_u64()
+    let root = body.joint_names[up].clone()
+    let parent = body.parents[up]
+    let inverse = if parent < 0 {
+        Quat.identity()
+    } else {
+        Quat.from_array(model.rotations, 4 * parent.to_u64()).normalized().conjugate()
+    }
+    let pivot = Vec3.from_array(model.joints, 3 * up)
+    let fixed = Vec3.from_array(model.joints, 3 * other_index.to_u64())
+    let across = Vec3.from_array(model.joints, 3 * ui).sub(fixed)
+    let .Some(pelvis) = channel(body, model, state, p) else { return .None }
+    let .Some(far) = channel(body, model, state, other_index) else { return .None }
+    let .Some(chain0) = find_chain_start(id) else { return .None }
+    let .Some(chain1) = find_chain_start(other) else { return .None }
+    let .Some(solver0) = make_limb(body, model, state, chain0, chain0[2], .None, .None) else { return .None }
+    let .Some(solver1) = make_limb(body, model, state, chain1, chain1[2], .None, .None) else { return .None }
+    let a0 = Vec3.from_array(model.joints, 3 * body.index_of(chain0[0]).to_u64())
+    let b0 = Vec3.from_array(model.joints, 3 * body.index_of(chain0[1]).to_u64())
+    let c0 = Vec3.from_array(model.joints, 3 * body.index_of(chain0[2]).to_u64())
+    let a1 = Vec3.from_array(model.joints, 3 * body.index_of(chain1[0]).to_u64())
+    let b1 = Vec3.from_array(model.joints, 3 * body.index_of(chain1[1]).to_u64())
+    let c1 = Vec3.from_array(model.joints, 3 * body.index_of(chain1[2]).to_u64())
+    let leg0 = HipLeg { solver: solver0, span: c0.sub(a0), length: a0.distance_to(b0) + b0.distance_to(c0) }
+    let leg1 = HipLeg { solver: solver1, span: c1.sub(a1), length: a1.distance_to(b1) + b1.distance_to(c1) }
+    let moves = state.translations.clone()
+    let shift = match moves.lookup(root) {
+        .Some(t) => Vec3.new(t[0], t[1], t[2]),
+        .None => Vec3.zero(),
+    }
+    .Some(HipDragOp {
+        paired, root, inverse, pivot, fixed, across, pelvis, far, leg0, leg1,
+        angles: state.angles.clone(), moves, shift, normal,
+    })
+}
+
+priv fn hip_project_move(leg: HipLeg, shift_vec: Vec3) -> Vec3 {
+    let target0 = leg.span.sub(shift_vec)
+    let target1 = Vec3.new(0.0, target0.y, target0.z)
+    let limit = std.num.max(0.0, leg.length * leg.length - leg.span.x * leg.span.x).sqrt()
+    let target = target1.clamp_length(0.0, limit)
+    let next = leg.span.sub(target)
+    Vec3.new(0.0, next.y, next.z)
+}
+
+pub fn HipDragOp.apply(op: HipDragOp, mut state: PoseState, delta: Vec3) {
+    state.angles = op.angles.clone()
+    state.translations = op.moves.clone()
+    let shift_vec = delta
+    if op.paired {
+        shift_vec = Vec3.new(0.0, shift_vec.y, shift_vec.z)
+        if op.normal is .Some(n) {
+            let plane = Vec3.new(0.0, n.y, n.z)
+            if plane.length_sq() > 1e-10 { shift_vec = shift_vec.project_on_plane(plane) }
+        }
+        shift_vec = shift_vec.clamp_length(0.0, op.leg0.length * 0.55)
+        for _ in 0..3 {
+            shift_vec = hip_project_move(op.leg0, shift_vec)
+            shift_vec = hip_project_move(op.leg1, shift_vec)
+        }
+        if shift_vec.length_sq() < 1e-14 { return }
+        op.leg0.solver.apply(mut state.angles, shift_vec.neg(), Quat.identity())
+        op.leg1.solver.apply(mut state.angles, shift_vec.neg(), Quat.identity())
+    } else {
+        let axis = op.across.add(shift_vec)
+        if axis.dot(op.across) <= 0.0 {
+            axis = axis.project_on_plane(op.across).add_scaled(op.across, 0.01)
+        }
+        if axis.angle_to(op.across) < 1e-7 { return }
+        let rotation0 = Quat.swing(op.across, axis)
+        let angle = rotation0.angle_to(Quat.identity())
+        let rotation = if angle > 35.0 / DEG {
+            rotation0.slerp(Quat.identity(), 1.0 - (35.0 / DEG) / angle)
+        } else {
+            rotation0
+        }
+        let pivot_offset = op.pivot.sub(op.fixed)
+        shift_vec = pivot_offset.apply_quat(rotation).sub(pivot_offset)
+        op.pelvis.write(mut state.angles, rotation, Quat.identity())
+        op.far.write(mut state.angles, Quat.identity(), rotation)
+        let across_offset = op.across.apply_quat(rotation).sub(op.across)
+        op.leg0.solver.apply(mut state.angles, across_offset.neg(), rotation)
+    }
+    let final_move = Vec3.new(shift_vec.x, 0.0, shift_vec.z)
+    let local = final_move.apply_quat(op.inverse).add(op.shift)
+    if local.length_sq() > 1e-14 {
+        state.translations.insert(op.root.clone(), [
+            clamp_js(local.x, -4.0, 4.0),
+            clamp_js(local.y, -4.0, 4.0),
+            clamp_js(local.z, -4.0, 4.0),
+        ])
+    }
+}
+
+pub struct TorsoLink {
+    pub joint: Channel
+    pub bone: Vec3
+    pub limit: f64
+}
+
+pub struct TorsoOp {
+    pub links: Vec<TorsoLink>
+    pub span: Vec3
+}
+
+pub fn make_torso(body: Body, model: Model, state: PoseState, index: i64) -> Option<TorsoOp> {
+    let links_rev: Vec<TorsoLink> = Vec.new()
+    let i = index
+    while links_rev.len() < 4 {
+        if i < 0 { break }
+        let ui = i.to_u64()
+        if ui >= body.parents.len() || ui >= body.joint_names.len() { break }
+        let p = body.parents[ui]
+        if p < 0 { break }
+        let up = p.to_u64()
+        if up >= body.joint_names.len() { break }
+        if !is_vertebra(body.joint_names[up]) { break }
+        let .Some(joint) = channel(body, model, state, p) else { break }
+        let bone = Vec3.from_array(model.joints, 3 * ui).sub(Vec3.from_array(model.joints, 3 * up))
+        let limit = (if body.joint_names[up].contains("neck") { 23.0 } else { 12.0 }) / DEG
+        links_rev.push(TorsoLink { joint, bone, limit })
+        i = p
+    }
+    if links_rev.len() == 0 { return .None }
+    let links: Vec<TorsoLink> = Vec.new()
+    let k = links_rev.len()
+    while k > 0 {
+        k -= 1
+        links.push(TorsoLink { joint: links_rev[k].joint.clone(), bone: links_rev[k].bone, limit: links_rev[k].limit })
+    }
+    let span = Vec3.zero()
+    for link in links {
+        span = span.add(link.bone)
+    }
+    .Some(TorsoOp { links, span })
+}
+
+pub fn TorsoOp.apply(op: TorsoOp, mut angles: Map<str, [f64; 3]>, delta: Vec3) {
+    let goal = op.span.add(delta)
+    let n = op.links.len().to_f64()
+    let step = Quat.swing(op.span, goal).slerp(Quat.identity(), 1.0 - 1.0 / n)
+    let rotations: Vec<Quat> = Vec.filled<Quat>(op.links.len(), Quat.identity())
+    for _ in 0..6 {
+        let tip = Vec3.zero()
+        let world = Quat.identity()
+        for i in 0..op.links.len() {
+            let q0 = rotations[i].premultiply(step)
+            let angle = q0.angle_to(Quat.identity())
+            let q = if angle > op.links[i].limit {
+                q0.slerp(Quat.identity(), 1.0 - op.links[i].limit / angle)
+            } else {
+                q0
+            }
+            rotations[i] = q
+            world = world.multiply(q)
+            tip = tip.add(op.links[i].bone.apply_quat(world))
+        }
+        step = Quat.swing(tip, goal).slerp(Quat.identity(), 1.0 - 1.0 / n)
+        if step.angle_to(Quat.identity()) < 1e-5 { break }
+    }
+    let world = Quat.identity()
+    for i in 0..op.links.len() {
+        let parent = world
+        world = world.multiply(rotations[i])
+        op.links[i].joint.write(mut angles, world, parent)
+    }
+}
+
+pub struct ParentLinkSolver {
+    pub parent: Channel
+    pub link: Vec3
+    pub length: f64
+    pub limit: f64
+    pub normal: Option<Vec3>
+}
+
+pub enum AngleSolver {
+    Limb(LimbSolver)
+    Torso(TorsoOp)
+    Parent(ParentLinkSolver)
+}
+
+pub fn AngleSolver.apply(solver: AngleSolver, mut angles: Map<str, [f64; 3]>, delta: Vec3, parent: Quat) {
+    match solver {
+        .Limb(limb) => limb.apply(mut angles, delta, parent),
+        .Torso(torso) => torso.apply(mut angles, delta),
+        .Parent(link) => link.apply(mut angles, delta),
+    }
+}
+
+pub fn ParentLinkSolver.apply(solver: ParentLinkSolver, mut angles: Map<str, [f64; 3]>, delta: Vec3) {
+    if solver.length <= 1e-6 { return }
+    let target = ik_reach(solver.link, delta, solver.normal, solver.length, solver.length)
+    let motion0 = Quat.swing(solver.link, target)
+    let angle = motion0.angle_to(Quat.identity())
+    let motion = if angle > solver.limit {
+        motion0.slerp(Quat.identity(), 1.0 - solver.limit / angle)
+    } else {
+        motion0
+    }
+    solver.parent.write(mut angles, motion, Quat.identity())
+}
+
+pub fn make_solve_for(body: Body, model: Model, state: PoseState, id: str,
+                      normal: Option<Vec3>, view: Option<View>) -> Option<AngleSolver> {
+    match find_chain_for_joint(id) {
+        .Some(chain) => {
+            let limb = make_limb(body, model, state, chain, id, normal, view)
+            match limb {
+                .Some(value) => return .Some(.Limb(value)),
+                .None => return .None,
+            }
+        }
+        .None => {}
+    }
+    let i = body.index_of(id)
+    if i < 0 { return .None }
+    let p = body.control_frame(i)
+    if p < 0 || p == i { return .None }
+    let fixed = match view {
+        .Some(v) => v.fixed,
+        .None => false,
+    }
+    if !fixed && (is_vertebra(id) || id == "head" || id == "c_head") {
+        match make_torso(body, model, state, i) {
+            .Some(torso) => return .Some(.Torso(torso)),
+            .None => {}
+        }
+    }
+    let .Some(parent) = channel(body, model, state, p) else { return .None }
+    let point_i = Vec3.from_array(model.joints, 3 * i.to_u64())
+    let point_p = Vec3.from_array(model.joints, 3 * p.to_u64())
+    let link = point_i.sub(point_p)
+    let length = link.length()
+    let parent_name = body.joint_names[p.to_u64()]
+    let limit = (if free_move(parent_name) { 12.0 } else { 45.0 }) / DEG
+    .Some(.Parent(ParentLinkSolver { parent, link, length, limit, normal }))
+}
+
+pub struct PoseDragOp {
+    pub hip: bool
+    pub initial: Map<str, [f64; 3]>
+    pub ground: Option<f64>
+    pub height: f64
+    pub lift: bool
+    pub hip_op: Option<HipDragOp>
+    pub solver: Option<AngleSolver>
+    pub mirror: Option<AngleSolver>
+}
+
+pub fn make_pose_drag(body: Body, model: Model, state: PoseState, id: str,
+                      normal: Option<Vec3>, view: Option<View>) -> Option<PoseDragOp> {
+    let hip = is_hip_joint(id)
+    let paired = match view {
+        .Some(v) => match v.mirror {
+            .Some(value) => value,
+            .None => state.pose_mirror,
+        },
+        .None => state.pose_mirror,
+    }
+    if free_move(id) { return .None }
+    let hip_op: Option<HipDragOp> = if hip {
+        make_hip_drag(body, model, state, id, normal, paired)
+    } else {
+        .None
+    }
+    if hip && hip_op is .None { return .None }
+    let main: Option<AngleSolver> = if hip {
+        .None
+    } else {
+        make_solve_for(body, model, state, id, normal, view)
+    }
+    if !hip && main is .None { return .None }
+    let other = paired_joint(id)
+    let mirror: Option<AngleSolver> = if !hip && paired && other != id && body.index_of(other) >= 0 {
+        let reflected: Option<Vec3> = match normal {
+            .Some(n) => .Some(Vec3.new(-n.x, n.y, n.z)),
+            .None => .None,
+        }
+        let mirror_view: Option<View> = match view {
+            .Some(v) => match v.eye {
+                .Some(e) => .Some(View { fixed: v.fixed, eye: .Some(Vec3.new(-e.x, e.y, e.z)), mirror: v.mirror }),
+                .None => .Some(v),
+            },
+            .None => .None,
+        }
+        make_solve_for(body, model, state, other, reflected, mirror_view)
+    } else {
+        .None
+    }
+    let lift = is_lift_joint(id) && !state.keep_root_height
+    let height = ground_height(body, model, state)
+    .Some(PoseDragOp {
+        hip,
+        initial: state.angles.clone(),
+        ground: state.pose_ground,
+        height,
+        lift,
+        hip_op,
+        solver: main,
+        mirror,
+    })
+}
+
+pub fn PoseDragOp.apply(op: PoseDragOp, mut state: PoseState, delta: Vec3) {
+    state.pose_ground = op.ground
+    if op.hip {
+        if op.hip_op is .Some(hip) {
+            hip.apply(mut state, delta)
+        }
+        if delta.length_sq() >= 1e-14 {
+            state.pose_ground = .None
+        }
+        return
+    }
+    state.angles = op.initial.clone()
+    if delta.length_sq() < 1e-14 { return }
+    if op.solver is .Some(solver) {
+        solver.apply(mut state.angles, delta, Quat.identity())
+    }
+    if op.mirror is .Some(reflected) {
+        reflected.apply(mut state.angles, reflect_vector(delta), Quat.identity())
+    }
+    if op.lift && op.ground is .None {
+        state.pose_ground = .Some(op.height)
+    }
+}

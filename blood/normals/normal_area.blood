@@ -1,0 +1,318 @@
+// Port of src/state/normal-area.js
+namespace humanoit.normals
+
+pub const LOCAL_LOADS: u64 = 16
+pub const EXTENDED_LOADS: u64 = 64
+const MAX_TERMS: u64 = 20
+
+@derive(Copy, Eq, Show)
+pub struct Site {
+    pub id: u64
+    pub x: f64
+    pub y: f64
+    pub z: f64
+}
+
+@derive(Eq, Show)
+pub struct AreaResult {
+    pub sizes: Vec<u8>
+    pub neighbors: Vec<u16>
+}
+
+priv fn na_lookup_pair(keys: [u64], vals: [u64], key: u64) -> Option<u64> {
+    let i: u64 = 0
+    while i < keys.len() {
+        if keys[i] == key { return .Some(vals[i]) }
+        i += 1
+    }
+    .None
+}
+
+
+priv fn na_response(ids: [u64], fields: [f64], observed: [f32]) -> Option<Vec<Site>> {
+    let kk = observed.len() / 3
+    let m = std.num.min(kk, std.num.min(ids.len(), MAX_TERMS))
+    let residual = Vec.filled<f64>(3 * kk, 0.0)
+    let i: u64 = 0
+    while i < observed.len() {
+        residual[i] = observed[i].to_f64()
+        i += 1
+    }
+    let basis = Vec.filled<f64>(MAX_TERMS * kk, 0.0)
+    let r = Vec.filled<f64>(MAX_TERMS * MAX_TERMS, 0.0)
+    let y = Vec.filled<f64>(MAX_TERMS * 3, 0.0)
+    let pivots: Vec<u64> = []
+    let scale: f64 = 0.0
+    i = 0
+    while i < observed.len() {
+        let v = observed[i].to_f64()
+        scale += v * v
+        i += 1
+    }
+    if !(scale > 0.0) { return .None }
+    let t: u64 = 0
+    while t < m {
+        let score: f64 = 0.0
+        let found = false
+        let best_id: u64 = 0
+        for j in ids {
+            let a: f64 = 0.0
+            let b: f64 = 0.0
+            let c: f64 = 0.0
+            let ii: u64 = 0
+            while ii < kk {
+                let f = fields[j * kk + ii]
+                a += f * residual[3 * ii]
+                b += f * residual[3 * ii + 1]
+                c += f * residual[3 * ii + 2]
+                ii += 1
+            }
+            let s = a * a + b * b + c * c
+            if s > score {
+                score = s
+                best_id = j
+                found = true
+            }
+        }
+        if !found { return .None }
+        let mut_pivot = false
+        for pv in pivots {
+            if pv == best_id { mut_pivot = true }
+        }
+        if mut_pivot { return .None }
+        pivots.push(best_id)
+        let col = t * kk
+        let ci: u64 = 0
+        while ci < kk {
+            basis[col + ci] = fields[best_id * kk + ci]
+            ci += 1
+        }
+        let j_prev: u64 = 0
+        while j_prev < t {
+            let dot: f64 = 0.0
+            let bi: u64 = 0
+            while bi < kk {
+                dot += basis[j_prev * kk + bi] * basis[col + bi]
+                bi += 1
+            }
+            r[j_prev * m + t] = dot
+            bi = 0
+            while bi < kk {
+                basis[col + bi] -= dot * basis[j_prev * kk + bi]
+                bi += 1
+            }
+            j_prev += 1
+        }
+        let sq: f64 = 0.0
+        let si: u64 = 0
+        while si < kk {
+            let v = basis[col + si]
+            sq += v * v
+            si += 1
+        }
+        if sq < 1e-10 { return .None }
+        let norm = sq.sqrt()
+        r[t * m + t] = norm
+        let ni: u64 = 0
+        while ni < kk {
+            let f = basis[col + ni] / norm
+            basis[col + ni] = f
+            let axis: u64 = 0
+            while axis < 3 {
+                y[3 * t + axis] += f * residual[3 * ni + axis]
+                axis += 1
+            }
+            ni += 1
+        }
+        let error: f64 = 0.0
+        let ei: u64 = 0
+        while ei < kk {
+            let axis: u64 = 0
+            while axis < 3 {
+                residual[3 * ei + axis] -= basis[col + ei] * y[3 * t + axis]
+                let d = residual[3 * ei + axis]
+                error += d * d
+                axis += 1
+            }
+            ei += 1
+        }
+        if error > scale * 1e-12 {
+            t += 1
+            continue
+        }
+        let out: Vec<Site> = []
+        let step: u64 = 0
+        while step <= t {
+            let jj = t - step
+            let axis: u64 = 0
+            while axis < 3 {
+                let l = jj + 1
+                while l <= t {
+                    y[3 * jj + axis] -= r[jj * m + l] * y[3 * l + axis]
+                    l += 1
+                }
+                y[3 * jj + axis] /= r[jj * m + jj]
+                axis += 1
+            }
+            let dx = y[3 * jj]
+            let dy = y[3 * jj + 1]
+            let dz = y[3 * jj + 2]
+            if dx * dx + dy * dy + dz * dz > scale * 1e-12 {
+                out.push(Site { id: pivots[jj], x: dx, y: dy, z: dz })
+            }
+            step += 1
+        }
+        return .Some(out)
+    }
+    .None
+}
+
+priv fn na_orient(points: [f64], observed: [Site]) -> Option<Vec<u64>> {
+    if observed.len() < 3 { return .None }
+    let ids: Vec<u64> = []
+    for o in observed { ids.push(o.id) }
+    let next_keys: Vec<u64> = []
+    let next_vals: Vec<u64> = []
+    let prev_keys: Vec<u64> = []
+    let prev_vals: Vec<u64> = []
+    for o in observed {
+        let best = std.f64.INFINITY
+        let has_from = false
+        let has_to = false
+        let from_id: u64 = 0
+        let to_id: u64 = 0
+        for a in ids {
+            if a == o.id { continue }
+            for b in ids {
+                if b == o.id || a == b { continue }
+                let dx = points[3 * b] - points[3 * a] - o.x
+                let dy = points[3 * b + 1] - points[3 * a + 1] - o.y
+                let dz = points[3 * b + 2] - points[3 * a + 2] - o.z
+                let d = dx * dx + dy * dy + dz * dz
+                if d < best {
+                    best = d
+                    from_id = a
+                    to_id = b
+                    has_from = true
+                    has_to = true
+                }
+            }
+        }
+        if best > 1e-8 * (o.x * o.x + o.y * o.y + o.z * o.z) { return .None }
+        if !has_from || !has_to { return .None }
+        next_keys.push(o.id)
+        next_vals.push(to_id)
+        prev_keys.push(o.id)
+        prev_vals.push(from_id)
+    }
+    let row: Vec<u64> = [ids[0]]
+    let k: u64 = 0
+    while k < row.len() {
+        let a = row[k]
+        let .Some(b) = na_lookup_pair(next_keys, next_vals, a) else { return .None }
+        let prev = na_lookup_pair(prev_keys, prev_vals, b)
+        if !(prev is .Some(v) && v == a) { return .None }
+        if b == row[0] {
+            if row.len() == ids.len() {
+                return .Some(row)
+            } else {
+                return .None
+            }
+        }
+        if row.len() == ids.len() { return .None }
+        row.push(b)
+        k += 1
+    }
+    .None
+}
+
+priv fn na_build_fields(vertex_count: u64, k: u64) -> Vec<f64> {
+    let fields = Vec.filled<f64>(vertex_count * k, 0.0)
+    let t: u64 = 0
+    while t < k {
+        let f = displacement(vertex_count, (2 + t).to_i64())
+        let j: u64 = 0
+        while j < vertex_count {
+            fields[j * k + t] = f[j]
+            j += 1
+        }
+        t += 1
+    }
+    fields
+}
+
+pub fn fit_areas(rest: [f64], strain: [f32], tests: [u8], count: u64) -> AreaResult fails { NormalError } {
+    if tests.len() != count { fail NormalError.InvalidNormalStrain }
+    let sum_tests: u64 = 0
+    let i: u64 = 0
+    while i < tests.len() {
+        if tests[i] != LOCAL_LOADS && tests[i] != EXTENDED_LOADS {
+            fail NormalError.InvalidNormalStrain
+        }
+        sum_tests += tests[i].to_u64()
+        i += 1
+    }
+    if strain.len() != 3 * sum_tests { fail NormalError.InvalidNormalStrain }
+    i = 0
+    while i < strain.len() {
+        if !strain[i].is_finite() { fail NormalError.InvalidNormalStrain }
+        i += 1
+    }
+    if rest.len() != 3 * count { fail NormalError.InvalidNormalStrain }
+    i = 0
+    while i < rest.len() {
+        if !rest[i].is_finite() { fail NormalError.InvalidNormalStrain }
+        i += 1
+    }
+    let rest_count = rest.len() / 3
+    let tree = nf_build_tree(rest)
+    let fields_local: Vec<f64> = []
+    let fields_extended: Vec<f64> = []
+    let sizes = Vec.filled<u8>(count, 0)
+    let sites: Vec<u16> = []
+    let vertex: u64 = 0
+    let cursor: u64 = 0
+    while vertex < count {
+        let loads = tests[vertex].to_u64()
+        let end = cursor + 3 * loads
+        let observed = strain[cursor..end]
+        let use_local = loads == LOCAL_LOADS
+        if use_local {
+            if fields_local.len() == 0 { fields_local = na_build_fields(rest_count, LOCAL_LOADS) }
+        } else {
+            if fields_extended.len() == 0 { fields_extended = na_build_fields(rest_count, EXTENDED_LOADS) }
+        }
+        let candidates: Vec<u64> = if use_local {
+            [LOCAL_LOADS]
+        } else {
+            [LOCAL_LOADS, EXTENDED_LOADS, 256, 1024]
+        }
+        let row_found: Option<Vec<u64>> = .None
+        let ci: u64 = 0
+        while ci < candidates.len() {
+            let n = candidates[ci]
+            let near = nf_query_tree(tree, rest, rest, vertex * 3, n, vertex.to_i64())
+            let response: Option<Vec<Site>> = if use_local {
+                na_response(near, fields_local, observed)
+            } else {
+                na_response(near, fields_extended, observed)
+            }
+            if response is .Some(observed_sites) {
+                if na_orient(rest, observed_sites) is .Some(row) {
+                    row_found = .Some(row)
+                    break
+                }
+            }
+            if rest_count <= 1 || n >= rest_count - 1 { break }
+            ci += 1
+        }
+        let .Some(row) = row_found else {
+            fail NormalError.UnresolvedNormalResponse { index: vertex }
+        }
+        sizes[vertex] = row.len().to_u8()
+        for site in row { sites.push(site.to_u16()) }
+        cursor = end
+        vertex += 1
+    }
+    AreaResult { sizes, neighbors: sites }
+}

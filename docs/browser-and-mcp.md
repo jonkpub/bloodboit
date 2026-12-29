@@ -25,6 +25,8 @@ flowchart LR
 
 After pairing, the MCP bridge asks the authenticated tab for a catalog of tools, JSON schemas and guides. The tab validates inputs and outputs and enforces control, capture and project permissions. The bridge forwards commands over the existing connection. No feature code runs from the catalog. When the editor reconnects, the bridge refreshes the catalog and signals the client to refresh its tool and resource lists. Older bridges continue to use their built-in tools. Bundled guides remain available offline and before pairing.
 
+The [source launcher](blood.md#native-mcp-server) uses the native Blood server when it is built. The editor supplies the same pairing command for either engine. Keep the script path, origin and profile together when reconnecting.
+
 ## Try it locally
 
 1. [Build the Blood engine](blood.md#build) with Node 22.12 or newer, then run `npm run dev`. Open [the local editor](http://localhost:5848/editor) in desktop Chrome or Edge.

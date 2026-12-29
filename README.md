@@ -24,7 +24,8 @@ The editor runs Blood code through WebAssembly. A native executable uses the sam
 | Create, inspect and edit projects, change a pose, undo edits and validate GLB files | [Native CLI](docs/blood.md#work-with-local-files) |
 | Load and save project archives, recover drafts, manage history and preview edits | [Browser editor](src/app/) with the [Blood engine](blood/) |
 | Apply character controls, morph shapes, calculate skin weights, read DNA and rig data, and run measurement, skirt and lip tools | [WebAssembly bindings](blood/wasm/) |
-| Render with Three.js, interact with browser storage, connect to Companion and use MCP | Existing JavaScript hosts, with parts of their logic in Blood |
+| Pair an assistant with the editor, list tools and restore saved profiles | [Native Blood MCP server](docs/blood.md#native-mcp-server) with a Node host and portable SDK fallback |
+| Render with Three.js, interact with browser storage and connect to Companion | JavaScript hosts with shared Blood libraries |
 
 The [porting guide](docs/blood.md#code-map) distinguishes live integrations from libraries still being connected. Full feature parity remains unverified. Character packages are installed separately.
 
@@ -92,7 +93,8 @@ The local browser preview opens Petite in desktop Chrome or Edge without Compani
 ## Run locally
 
 Use **Node.js 22.12 or newer**, [Blood 0.0.25, Clang and `wasm-ld`](docs/blood.md#build).
-To build the browser editor and run the public tests without downloading a character:
+If your compiler requires a newer checkout pin, [select Blood 0.0.25 for this workspace](docs/blood.md#build).
+To build the CLI, MCP server and browser editor, then run the public tests without downloading a character:
 
 ```sh
 npm ci

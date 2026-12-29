@@ -1,0 +1,140 @@
+// Port of src/posing/solver-data.js
+namespace humanoit.ik
+
+pub struct SolverDriver {
+    pub joint: u64
+    pub radius: f64
+    pub cut: f64
+    pub normalize: bool
+    pub axis: u64
+    pub poses: Vec<u64>
+    pub quats: Vec<f64>
+}
+
+pub struct SolverTwist {
+    pub twist_joints: Vec<u64>
+    pub twist_weights: Vec<f64>
+    pub swing_joints: Vec<u64>
+    pub swing_weights: Vec<f64>
+}
+
+pub struct SolverPredictor {
+    pub rows: u64
+    pub cols: u64
+    pub rank: u64
+    pub encoder: Vec<f64>
+    pub decoder: Vec<f64>
+    pub reference: Option<Vec<f64>>
+    pub bias: Option<Vec<f64>>
+    pub center: Option<Vec<f64>>
+}
+
+pub struct PackedSolver {
+    pub drivers: Vec<SolverDriver>
+    pub twists: Vec<(u64, SolverTwist)>
+    pub count: u64
+    pub packed: str
+    pub predictor: Option<SolverPredictor>
+}
+
+pub struct SolverData {
+    pub drivers: Vec<SolverDriver>
+    pub twists: Vec<(u64, SolverTwist)>
+    pub count: u64
+    pub rows: Vec<u16>
+    pub columns: Vec<u16>
+    pub basis: Vec<f32>
+    pub packed: str
+    pub predictor: Option<SolverPredictor>
+}
+
+@derive(Eq)
+pub enum SolverSource {
+    Packed
+    Worker
+    Direct
+}
+
+@derive(Eq)
+pub enum SolverLoadRequestKind {
+    DecodePacked
+    WorkerPose
+    ReadComponent
+}
+
+pub struct SolverLoadRequest {
+    pub kind: SolverLoadRequestKind
+    pub component: str
+    pub packed: Option<PackedSolver>
+}
+
+@derive(Eq)
+pub enum SolverLoadError {
+    Decode(DecodeError)
+    HostUnavailable
+}
+
+/// Mirror the original load choice: packed tables when not direct, a synchronous
+/// worker pose component inside a dedicated worker, otherwise an awaited read.
+pub fn solver_source(direct: bool, in_worker: bool) -> SolverSource {
+    if !direct { .Packed } else if in_worker { .Worker } else { .Direct }
+}
+
+pub fn solver_load_request(source: SolverSource, packed: Option<PackedSolver>) -> Option<SolverLoadRequest> {
+    match source {
+        .Packed => match packed {
+            .Some(value) => .Some(SolverLoadRequest {
+                kind: .DecodePacked,
+                component: "posing/solver-data.js",
+                packed: .Some(value.clone()),
+            }),
+            .None => .None,
+        },
+        .Worker => .Some(SolverLoadRequest {
+            kind: .WorkerPose,
+            component: "pose",
+            packed: .None,
+        }),
+        .Direct => .Some(SolverLoadRequest {
+            kind: .ReadComponent,
+            component: "pose",
+            packed: .None,
+        }),
+    }
+}
+
+pub fn unpack_solver_data(input: PackedSolver) -> Result<SolverData, DecodeError> {
+    let decoded = decode_solver(input.count, input.packed)?
+    .Ok(SolverData {
+        drivers: input.drivers.clone(),
+        twists: input.twists.clone(),
+        count: decoded.count,
+        rows: decoded.rows,
+        columns: decoded.columns,
+        basis: decoded.basis,
+        packed: decoded.packed,
+        predictor: input.predictor.clone(),
+    })
+}
+
+/// Execute the typed request. Worker/read variants need the host component
+/// provided after its asynchronous read completes; missing data is an error.
+pub fn solver_perform(request: SolverLoadRequest, host_component: Option<SolverData>) -> Result<SolverData, SolverLoadError> {
+    match request.kind {
+        .DecodePacked => match request.packed {
+            .Some(packed) => match unpack_solver_data(packed) {
+                .Ok(data) => .Ok(data),
+                .Err(error) => .Err(.Decode(error)),
+            },
+            .None => .Err(.HostUnavailable),
+        },
+        .WorkerPose => match host_component {
+            .Some(data) => .Ok(data.clone()),
+            .None => .Err(.HostUnavailable),
+        },
+        .ReadComponent => match host_component {
+            .Some(data) => .Ok(data.clone()),
+            .None => .Err(.HostUnavailable),
+        },
+    }
+}

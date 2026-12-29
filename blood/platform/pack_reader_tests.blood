@@ -1,0 +1,149 @@
+// Port of src/platform/pack-reader.js
+// Tests for the port of src/platform/pack-reader.js
+namespace humanoit.platform
+
+priv fn prt_reader() -> PageReaderState {
+    let images: Vec<ImageEntry> = []
+    images.push(ImageEntry { path: "/stockings/fold.png", url: "blob:one" })
+    PageReaderState { tables: .Some("{\"tables\":true}"), images }
+}
+
+priv fn prt_fetch_rejects(state: PackState, url: str, method: Option<str>) -> bool {
+    (try {
+        let _ = pack_fetch_action(state, false, url, method, "https://editor.test",
+            "https://editor.test/editor", .None)?
+    }).is_err()
+}
+
+test "package inventory, local reader and image selection follow page rules" {
+    let state = PackState.new()
+    assert has_package_file(state, "anything") == true
+    set_package_inventory(mut state, ["Skin/a.bin", "Skin/a.bin"])
+    assert has_package_file(state, "Skin/a.bin")
+    assert !has_package_file(state, "Skin/b.bin")
+    add_package_files(mut state, ["Skin/b.bin", "Skin/a.bin"])
+    assert has_package_file(state, "Skin/b.bin")
+    assert state.available == .Some(["Skin/a.bin", "Skin/b.bin"])
+    assert page_tables(state).is_none()
+    use_page_reader(mut state, prt_reader())
+    assert page_tables(state) == .Some("{\"tables\":true}")
+    assert pack_image(state.local, .Some("migrated"), "/stockings/fold.png", "http://remote") == "migrated"
+    assert pack_image(state.local, .None, "/stockings/fold.png", "http://remote") == "blob:one"
+    assert pack_image(state.local, .None, "/missing.png", "http://remote") == "data:,"
+    assert pack_image(.None, .None, "/stockings/fold.png", "http://remote") == "http://remote"
+}
+
+test "pack fetch validates local origins, methods, queries and profile migration" {
+    let empty = PackState.new()
+    match pack_fetch_action(empty, false, "https://outside.test/x", .None, "https://editor.test",
+        "https://editor.test/editor", .None)? {
+        .Fetch { url } => assert url == "https://outside.test/x",
+        _ => assert false,
+    }
+    match pack_fetch_action(empty, true, "/epic/form-v1.bin", .None, "https://editor.test",
+        "https://editor.test/editor", .Some("/library/pin"))? {
+        .Fetch { url } => assert url == "/library/pin",
+        _ => assert false,
+    }
+    match pack_fetch_action(empty, true, "https://outside.test/x", .None, "https://editor.test",
+        "https://editor.test/editor", .Some("/library/pin"))? {
+        .Fetch { url } => assert url == "https://outside.test/x",
+        _ => assert false,
+    }
+    let local_state = PackState.new()
+    use_page_reader(mut local_state, prt_reader())
+    match pack_fetch_action(local_state, false, "/epic/form-v1.bin", .Some("GET"),
+        "https://editor.test", "https://editor.test/editor", .None)? {
+        .LocalRead { path } => assert path == "epic/form-v1.bin",
+        _ => assert false,
+    }
+    match pack_fetch_action(local_state, false, "/api/humanoit/grooms", .None,
+        "https://editor.test", "https://editor.test/editor", .None)? {
+        .LocalRead { path } => assert path == "api/humanoit/grooms",
+        _ => assert false,
+    }
+    assert prt_fetch_rejects(local_state, "https://outside.test/epic/form-v1.bin", .None)
+    assert prt_fetch_rejects(local_state, "/epic/form-v1.bin", .Some("POST"))
+    assert prt_fetch_rejects(local_state, "/api/humanoit/grooms?file=private", .None)
+    assert prt_fetch_rejects(local_state, "https://user:pass@editor.test/x", .None)
+    assert prt_fetch_rejects(local_state, "/x#frag", .None)
+    let resolved = pack_resolve_url("/api/humanoit/grooms?file=private#x", "https://editor.test",
+        "https://editor.test/editor")
+    assert resolved.origin == "https://editor.test"
+    assert resolved.pathname == "/api/humanoit/grooms"
+    assert resolved.search && resolved.hash && !resolved.username && !resolved.password
+    let outside = pack_resolve_url("https://user:pass@outside.test/a", "https://editor.test",
+        "https://editor.test/editor")
+    assert outside.origin == "https://outside.test" && outside.username && outside.password
+    let relative = pack_resolve_url("epic/form-v1.bin", "https://editor.test", "https://editor.test/editor")
+    assert relative.origin == "https://editor.test" && relative.pathname == "/epic/form-v1.bin"
+}
+
+test "pack events, replies and worker init expose explicit transitions" {
+    let local = prt_reader()
+    let plan = attach_pack_plan(true, false, .Some(local.clone()))
+    assert plan.install_listener
+    match plan.init {
+        .Some(init) => assert init.tables == .Some("{\"tables\":true}"),
+        _ => assert false,
+    }
+    assert !attach_pack_plan(false, false, .Some(local.clone())).install_listener
+    assert attach_pack_plan(true, true, .Some(local.clone())).init.is_none()
+    let plain = attach_pack_plan(true, false, .None)
+    assert !plain.install_listener
+    match plain.init {
+        .Some(init) => assert init.tables.is_none(),
+        _ => assert false,
+    }
+
+    let response = PackResponse {
+        bytes: Vec.filled<u8>(2, 9),
+        status: 200,
+        headers: Vec.new<PackHeader>(),
+    }
+    let wrong = pack_read_event(.None, "other", true, .Ok(response.clone()))
+    assert !wrong.consumed && wrong.posted is .None
+    let no_port = pack_read_event(.None, PACK_REQUEST_TYPE, false, .Ok(response.clone()))
+    assert no_port.consumed && !no_port.port_closed && no_port.posted is .None
+    let replied = pack_read_event(.None, PACK_REQUEST_TYPE, true, .Ok(response.clone()))
+    assert replied.consumed && replied.port_closed
+    match replied.posted {
+        .Reply(reply) => assert reply.status == 200 && reply.bytes.len() == 2,
+        _ => assert false,
+    }
+    let failed = pack_read_event(.None, PACK_REQUEST_TYPE, true, .Err(PackReadError.CannotRead))
+    assert failed.consumed && failed.port_closed && failed.posted is .Null
+
+    match pack_from_page_request("epic/form-v1.bin", false) {
+        .Ok(path) => assert path == "epic/form-v1.bin",
+        .Err(_) => assert false,
+    }
+    match pack_from_page_request("epic/form-v1.bin", true) {
+        .Err(e) => assert e == PackReadError.Aborted,
+        .Ok(_) => assert false,
+    }
+    match pack_from_page_message(.None) {
+        .Err(e) => assert e == PackReadError.CannotRead,
+        .Ok(_) => assert false,
+    }
+    match pack_from_page_message(.Some(response)) {
+        .Ok(value) => assert value.status == 200,
+        .Err(_) => assert false,
+    }
+
+    assert worker_pack_enabled(true, false, true)
+    assert !worker_pack_enabled(true, true, true)
+    assert !worker_pack_enabled(false, false, true)
+    assert worker_pack_accept("other", .Some("t")).is_none()
+    match worker_pack_accept(PACK_INIT_TYPE, .Some("t")) {
+        .Some(accepted) => assert accepted.install_reader && accepted.tables == .Some("t"),
+        .None => assert false,
+    }
+    match worker_pack_accept(PACK_INIT_TYPE, .None) {
+        .Some(accepted) => assert !accepted.install_reader && accepted.tables.is_none(),
+        .None => assert false,
+    }
+    assert PackReadError.ExpectedLocal.message() == "Expected a local package file."
+    assert PackReadError.CannotRead.message() == "Cannot read the local character package."
+    assert PackReadError.Aborted.message() == "AbortError"
+}

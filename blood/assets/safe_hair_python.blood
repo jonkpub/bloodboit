@@ -1,0 +1,515 @@
+// Port of services/safe-hair-python.mjs
+namespace humanoit.assets
+
+pub const HAIR_PY_LOCK_ARM64: str = "6cd59fd55dbb1e0a9de41e8934bcc366eed7e47367b7a530c26f060b56f830d3"
+pub const HAIR_PY_LOCK_X64: str = "d21d1e87a7f9df66885381b1d096bd6333bb45435f1abcbf4cd3c569c006431c"
+pub const HAIR_PY_LOCK_WIN_X64: str = "f3a62fc4963c0c0b44724b73f92be54c336a837587d02f89007dab6e587658d9"
+pub const HAIR_PY_LOCK_WIN_CUDA: str = "1b698a4da88c79eef01e3b879bc183b7a416d88a98d1d9181c3786b08477036c"
+pub const HAIR_PY_BACKEND_CODE: str = "import platform, torch; print('cuda' if torch.cuda.is_available() else 'metal' if platform.machine() == 'arm64' and torch.backends.mps.is_available() else 'cpu')"
+pub const HAIR_PY_CUDA_PROGRAM: str = "nvidia-smi.exe"
+pub const HAIR_PY_CUDA_ARGS_QUERY: str = "--query-gpu=driver_version,compute_cap"
+pub const HAIR_PY_CUDA_ARGS_FORMAT: str = "--format=csv,noheader,nounits"
+pub const HAIR_PY_BACKEND_ERROR: str = "Unable to identify the local compute backend."
+
+pub struct HairPythonTarget {
+    pub archive: str
+    pub size: u64
+    pub sha256: str
+    pub wheels: str
+    pub download: u64
+}
+
+pub struct HairPythonRevision {
+    pub version: str
+    pub python_version: str
+    pub target: HairPythonTarget
+    pub locks: Vec<str>
+}
+
+pub struct HairPythonPlan {
+    pub python: str
+    pub lock: str
+    pub requirements: str
+    pub message: str
+    pub windows_libraries: Vec<(str, str)>
+    pub backend_args: Vec<str>
+}
+
+pub struct HairPythonExec {
+    pub program: str
+    pub args: Vec<str>
+    pub timeout_ms: u64
+    pub windows_hide: bool
+}
+
+@derive(std.Json)
+pub struct HairPythonTargetView {
+    pub archive: str
+    pub size: u64
+    pub sha256: str
+    pub wheels: str
+    pub download: u64
+}
+
+@derive(std.Json)
+pub struct HairPythonRevisionView {
+    pub ok: bool
+    pub version: str
+    pub pythonVersion: str
+    pub target: HairPythonTargetView
+    pub locks: Vec<str>
+}
+
+@derive(std.Json)
+pub struct HairPythonSupportedView {
+    pub supported: bool
+    pub reason: str
+}
+
+@derive(std.Json)
+pub struct HairPythonCudaView {
+    pub supported: bool
+}
+
+@derive(std.Json)
+pub struct HairPythonBytesView {
+    pub bytes: u64
+}
+
+@derive(std.Json)
+pub struct HairPythonLibraryCopy {
+    pub from: str
+    pub to: str
+}
+
+@derive(std.Json)
+pub struct HairPythonLibrariesView {
+    pub destination: str
+    pub copies: Vec<HairPythonLibraryCopy>
+}
+
+@derive(std.Json)
+pub struct HairPythonPlanView {
+    pub ok: bool
+    pub error: str
+    pub python: str
+    pub lock: str
+    pub requirements: str
+    pub message: str
+    pub copies: Vec<HairPythonLibraryCopy>
+    pub backendArgs: Vec<str>
+}
+
+pub fn hair_python(home: str, platform: str) -> str {
+    managed_python(home, platform)
+}
+
+pub fn hair_python_target(key: str) -> Option<HairPythonTarget> {
+    let base = match managed_python_target(key) {
+        .Some(value) => value,
+        .None => return .None,
+    }
+    let download = match key {
+        "darwin-arm64" => 365000000,
+        "darwin-x64" => 550000000,
+        "win32-x64" => 3020000000,
+        _ => return .None,
+    }
+    return .Some(HairPythonTarget {
+        archive: base.archive,
+        size: base.size,
+        sha256: base.sha256,
+        wheels: base.wheels,
+        download,
+    })
+}
+
+pub fn hair_python_lock_names(platform: str, arch: str) -> Option<Vec<str>> {
+    let key = "${platform}-${arch}"
+    let target = match hair_python_target(key) {
+        .Some(value) => value,
+        .None => return .None,
+    }
+    let names = Vec.new<str>()
+    if platform == "win32" {
+        names.push(target.wheels.clone())
+        names.push("windows-cuda")
+    } else {
+        names.push(target.wheels.clone())
+    }
+    return .Some(names)
+}
+
+pub fn hair_python_lock_hash(text: str) -> str {
+    let bytes = std.bytes.of_str(text)
+    std.enc.hex_str(std.crypto.sha256(bytes.view_of()))
+}
+
+priv fn hair_python_lock_digest(name: str) -> Option<str> {
+    match name {
+        "macos-arm64" => .Some(HAIR_PY_LOCK_ARM64.clone()),
+        "macos-x64" => .Some(HAIR_PY_LOCK_X64.clone()),
+        "windows-x64" => .Some(HAIR_PY_LOCK_WIN_X64.clone()),
+        "windows-cuda" => .Some(HAIR_PY_LOCK_WIN_CUDA.clone()),
+        _ => .None,
+    }
+}
+
+pub fn hair_python_revision_with(
+    platform: str,
+    arch: str,
+    lock_digests: Vec<(str, str)>,
+) -> Option<HairPythonRevision> {
+    let key = "${platform}-${arch}"
+    let target = match hair_python_target(key) {
+        .Some(value) => value,
+        .None => return .None,
+    }
+    let names = match hair_python_lock_names(platform, arch) {
+        .Some(value) => value,
+        .None => return .None,
+    }
+    let locks = Vec.new<str>()
+    for name in names {
+        let found: Option<str> = .None
+        for pair in lock_digests {
+            if pair.0 == name {
+                found = .Some(pair.1.clone())
+            }
+        }
+        let digest = match found {
+            .Some(value) => value,
+            .None => return .None,
+        }
+        locks.push(digest)
+    }
+    return .Some(HairPythonRevision {
+        version: MANAGED_PY_VERSION.clone(),
+        python_version: MANAGED_PY_PYTHON_VERSION.clone(),
+        target,
+        locks,
+    })
+}
+
+// Include all possible wheels for this platform in the review revision.
+pub fn hair_python_revision(platform: str, arch: str) -> Option<HairPythonRevision> {
+    let names = match hair_python_lock_names(platform, arch) {
+        .Some(value) => value,
+        .None => return .None,
+    }
+    let pairs = Vec.new<(str, str)>()
+    for name in names {
+        let digest = match hair_python_lock_digest(name) {
+            .Some(value) => value,
+            .None => return .None,
+        }
+        pairs.push((name.clone(), digest.clone()))
+    }
+    hair_python_revision_with(platform, arch, pairs)
+}
+
+priv fn hair_python_leading_int(text: str) -> Option<i64> {
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 11u8 || b == 12u8 {
+            i += 1
+        } else { break }
+    }
+    if i >= text.len() { return .None }
+    let sign: i64 = 1
+    let b = text.byte(i)
+    if b == 45u8 {
+        sign = -1
+        i += 1
+    } else if b == 43u8 {
+        i += 1
+    }
+    let start = i
+    let value: i64 = 0
+    while i < text.len() {
+        let c = text.byte(i)
+        if c < 48u8 || c > 57u8 { break }
+        value = value * 10 + (c - 48u8).to_i64()
+        i += 1
+    }
+    if i == start { return .None }
+    return .Some(sign * value)
+}
+
+pub fn hair_python_unsupported_reason(platform: str, arch: str, os_release: str) -> str {
+    let key = "${platform}-${arch}"
+    if hair_python_target(key) is .None {
+        return "Hair generation needs a Mac or 64-bit Windows PC (x64)."
+    }
+    if platform == "darwin" {
+        if hair_python_leading_int(os_release) is .Some(major) {
+            if major < 23 { return "Hair generation requires macOS 14 or later." }
+        }
+    }
+    if platform == "win32" {
+        if hair_python_leading_int(os_release) is .Some(major) {
+            if major < 10 { return "Hair generation requires Windows 10 or later." }
+        }
+    }
+    ""
+}
+
+pub fn hair_python_supported(platform: str, arch: str, os_release: str) -> bool {
+    hair_python_unsupported_reason(platform, arch, os_release).is_empty()
+}
+
+pub fn hair_python_download_bytes(platform: str, arch: str) -> u64 {
+    let key = "${platform}-${arch}"
+    match hair_python_target(key) {
+        .Some(target) => target.download,
+        .None => 0,
+    }
+}
+
+priv fn hair_python_number(text: str) -> Option<f64> {
+    let trimmed = text.trim()
+    if trimmed.is_empty() { return .Some(0.0) }
+    let parsed = std.num.parse_f64(trimmed) catch {
+        std.Malformed { .. } => return .None,
+    }
+    return .Some(parsed)
+}
+
+priv fn hair_python_first_line(output: str) -> str {
+    let trimmed = output.trim()
+    let end = trimmed.len()
+    for i in 0..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b == 10u8 || b == 13u8 {
+            end = i
+            break
+        }
+    }
+    trimmed[0..end].clone()
+}
+
+priv fn hair_python_comma_parts(line: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let start: u64 = 0
+    for i in 0..line.len() {
+        if line.byte(i) == 44u8 {
+            out.push(line[start..i].clone())
+            start = i + 1
+        }
+    }
+    out.push(line[start..line.len()].clone())
+    out
+}
+
+// Use the default adapter only. CUDA 12.8 Update 1 requires driver 572.61
+// on Windows. The packaged PyTorch CUDA build supports Turing and later.
+pub fn supports_hair_cuda(output: str) -> bool {
+    let line = hair_python_first_line(output)
+    let parts = hair_python_comma_parts(line)
+    if parts.len() < 2 { return false }
+    let driver = match hair_python_number(parts[0]) {
+        .Some(value) => value,
+        .None => return false,
+    }
+    let cap = match hair_python_number(parts[1]) {
+        .Some(value) => value,
+        .None => return false,
+    }
+    driver >= 572.61 && cap >= 7.5
+}
+
+pub fn hair_python_cuda_probe(stdout: Option<str>, failed: bool) -> bool {
+    if failed { return false }
+    match stdout {
+        .Some(text) => supports_hair_cuda(text),
+        .None => false,
+    }
+}
+
+pub fn hair_python_cuda_exec() -> HairPythonExec {
+    let args = Vec.new<str>()
+    // Keep the exact argument order from nvidia-smi.
+    args.push(HAIR_PY_CUDA_ARGS_QUERY.clone())
+    args.push(HAIR_PY_CUDA_ARGS_FORMAT.clone())
+    HairPythonExec {
+        program: HAIR_PY_CUDA_PROGRAM.clone(),
+        args,
+        timeout_ms: 5000,
+        windows_hide: true,
+    }
+}
+
+pub fn hair_python_windows_library_names() -> Vec<str> {
+    [
+        "msvcp140", "msvcp140_1", "msvcp140_2", "msvcp140_atomic_wait",
+        "msvcp140_codecvt_ids", "concrt140", "vcomp140", "vcruntime140_threads"
+    ]
+}
+
+pub fn hair_python_windows_library_destination(venv: str) -> str {
+    std.path.join(std.path.join(venv, "Library"), "bin")
+}
+
+pub fn hair_python_windows_library_copies(venv: str) -> Vec<(str, str)> {
+    let scripts = std.path.join(venv, "Scripts")
+    let destination = hair_python_windows_library_destination(venv)
+    let out = Vec.new<(str, str)>()
+    for library in hair_python_windows_library_names() {
+        out.push((
+            std.path.join(scripts, "${library}.dll"),
+            std.path.join(destination, "${library}.dll"),
+        ))
+    }
+    out
+}
+
+pub fn hair_python_backend_exec(python: str) -> HairPythonExec {
+    let args = Vec.new<str>()
+    args.push("-IBu")
+    args.push("-c")
+    args.push(HAIR_PY_BACKEND_CODE.clone())
+    HairPythonExec {
+        program: python.clone(),
+        args,
+        timeout_ms: 0,
+        windows_hide: true,
+    }
+}
+
+pub fn hair_python_parse_backend(stdout: str) -> Option<str> {
+    let backend = stdout.trim()
+    if backend == "cuda" || backend == "metal" || backend == "cpu" {
+        return .Some(backend.clone())
+    }
+    .None
+}
+
+pub fn hair_python_plan(
+    home: str,
+    platform: str,
+    arch: str,
+    cuda: bool,
+) -> Option<HairPythonPlan> {
+    let key = "${platform}-${arch}"
+    let target = match hair_python_target(key) {
+        .Some(value) => value,
+        .None => return .None,
+    }
+    let python = hair_python(home, platform)
+    let windows = platform == "win32"
+    let selected_cuda = windows && cuda
+    let lock = if selected_cuda { "windows-cuda" } else { target.wheels.clone() }
+    let message = if selected_cuda {
+        "Installing NVIDIA CUDA and local hair packages"
+    } else {
+        "Installing local hair packages"
+    }
+    let libraries = if windows {
+        let venv = std.path.join(std.path.join(home, "env"), ".venv")
+        hair_python_windows_library_copies(venv)
+    } else {
+        Vec.new<(str, str)>()
+    }
+    return .Some(HairPythonPlan {
+        python,
+        requirements: "services/hair-python/${lock}.txt",
+        lock,
+        message: message.clone(),
+        windows_libraries: libraries,
+        backend_args: hair_python_backend_exec(hair_python(home, platform)).args,
+    })
+}
+
+priv fn hair_python_request(operation: str, request: std.json.Cursor) -> Option<str> fails { std.json.Bad } {
+    if !(request.kind()? is .Object) { return .None }
+    if operation == "supported" {
+        let platform = request.opt_str("platform")? ?? ""
+        let arch = request.opt_str("arch")? ?? ""
+        let os_release = request.opt_str("os")? ?? ""
+        let reason = hair_python_unsupported_reason(platform, arch, os_release)
+        return .Some(std.json.encode(HairPythonSupportedView {
+            supported: reason.is_empty(),
+            reason,
+        }))
+    }
+    if operation == "cuda" {
+        let output = request.opt_str("output")? ?? ""
+        let failed = request.opt_bool("failed")? ?? false
+        return .Some(std.json.encode(HairPythonCudaView {
+            supported: hair_python_cuda_probe(.Some(output), failed),
+        }))
+    }
+    if operation == "revision" {
+        let platform = request.opt_str("platform")? ?? ""
+        let arch = request.opt_str("arch")? ?? ""
+        let .Some(revision) = hair_python_revision(platform, arch) else { return .None }
+        return .Some(std.json.encode(HairPythonRevisionView {
+            ok: true,
+            version: revision.version,
+            pythonVersion: revision.python_version,
+            target: HairPythonTargetView {
+                archive: revision.target.archive,
+                size: revision.target.size,
+                sha256: revision.target.sha256,
+                wheels: revision.target.wheels,
+                download: revision.target.download,
+            },
+            locks: revision.locks,
+        }))
+    }
+    if operation == "download_bytes" {
+        let platform = request.opt_str("platform")? ?? ""
+        let arch = request.opt_str("arch")? ?? ""
+        return .Some(std.json.encode(HairPythonBytesView {
+            bytes: hair_python_download_bytes(platform, arch),
+        }))
+    }
+    if operation == "libraries" {
+        let venv = request.opt_str("venv")? ?? ""
+        if venv.is_empty() { return .None }
+        let rows = Vec.new<HairPythonLibraryCopy>()
+        for pair in hair_python_windows_library_copies(venv) {
+            rows.push(HairPythonLibraryCopy { from: pair.0.clone(), to: pair.1.clone() })
+        }
+        return .Some(std.json.encode(HairPythonLibrariesView {
+            destination: hair_python_windows_library_destination(venv),
+            copies: rows,
+        }))
+    }
+    if operation == "plan" {
+        let home = request.opt_str("home")? ?? ""
+        let platform = request.opt_str("platform")? ?? ""
+        let arch = request.opt_str("arch")? ?? ""
+        let cuda = request.opt_bool("cuda")? ?? false
+        if home.is_empty() { return .None }
+        match hair_python_plan(home, platform, arch, cuda) {
+            .Some(plan) => {
+                let rows = Vec.new<HairPythonLibraryCopy>()
+                for pair in plan.windows_libraries {
+                    rows.push(HairPythonLibraryCopy { from: pair.0.clone(), to: pair.1.clone() })
+                }
+                .Some(std.json.encode(HairPythonPlanView {
+                    ok: true,
+                    error: "",
+                    python: plan.python,
+                    lock: plan.lock,
+                    requirements: plan.requirements,
+                    message: plan.message,
+                    copies: rows,
+                    backendArgs: plan.backend_args,
+                }))
+            }
+            .None => .None,
+        }
+    } else {
+        .None
+    }
+}
+
+pub fn hair_python_request_json(operation: str, input: [u8]) -> Option<str> {
+    let cursor = std.json.Cursor.new(input)
+    let .Some(doc) = cursor.next_doc() ?? .None else { return .None }
+    if !cursor.at_end() { return .None }
+    hair_python_request(operation, doc) ?? .None
+}

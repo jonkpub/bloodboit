@@ -1,0 +1,170 @@
+// Port of src/platform/leg-atlas.js
+// Tests for the port of src/platform/leg-atlas.js
+namespace humanoit.platform
+
+priv fn lat_u32_le(mut out: Vec<u8>, value: u64) {
+    out.push((value & 255).to_u8())
+    out.push(((value >> 8) & 255).to_u8())
+    out.push(((value >> 16) & 255).to_u8())
+    out.push(((value >> 24) & 255).to_u8())
+}
+
+priv fn lat_u16_le(mut out: Vec<u8>, value: i64) {
+    let bits = if value < 0 { value + 65536 } else { value }
+    out.push((bits & 255).to_u8())
+    out.push(((bits >> 8) & 255).to_u8())
+}
+
+priv fn lat_record(mut out: Vec<u8>, name: str, coords: [i64], indices: [i64]) {
+    out.push(76)
+    out.push(69)
+    out.push(71)
+    out.push(49)
+    let n: u64 = 0
+    while n < name.len() {
+        out.push(name.byte(n))
+        n += 1
+    }
+    out.push(0)
+    lat_u32_le(mut out, coords.len() / 3)
+    lat_u32_le(mut out, indices.len())
+    for v in coords {
+        lat_u16_le(mut out, v)
+    }
+    for v in indices {
+        lat_u16_le(mut out, v)
+    }
+}
+
+priv fn lat_synthetic() -> Vec<u8> {
+    let raw: Vec<u8> = []
+    lat_record(mut raw, "test", [-32, 0, 0, 32, 0, 0, 0, 16, 0], [0, 1, 2])
+    raw
+}
+
+priv fn lat_zlib(raw: [u8]) -> Vec<u8> {
+    std.compress.deflate.deflate_zlib_level(raw, 6)
+}
+
+priv fn lat_code(bytes: [u8]) -> i64 {
+    let code: i64 = 0
+    let _ = try {
+        let _ = decode_leg_atlas(bytes)?
+        code = 0
+    } catch {
+        e => {
+            match e {
+                .UnknownFormat => code = 1,
+                .BadHeader => code = 2,
+                .BadSurface => code = 3,
+                .BadIndex => code = 4,
+                .Inflate => code = 5,
+                .NotMounted => code = 6,
+                .UnexpectedPackage => code = 7,
+            }
+        }
+    }
+    code
+}
+
+test "leg atlas decodes signed coordinates and triangle indices" {
+    let raw = lat_synthetic()
+    let compressed = lat_zlib(raw)
+    let parts = decode_leg_atlas(compressed)?
+    assert parts.len() == 1
+    let part = parts[0]
+    assert part.name == "test"
+    assert part.points.len() == 9
+    assert part.points[0] == -1.0
+    assert part.points[1] == 0.0
+    assert part.points[3] == 1.0
+    assert part.points[7] == 0.5
+    assert part.indices.len() == 3
+    assert part.indices[0] == 0 && part.indices[1] == 1 && part.indices[2] == 2
+}
+
+test "leg atlas rejects corrupt headers, surfaces, indices and compression" {
+    let raw = lat_synthetic()
+    let good = lat_zlib(raw)
+    assert lat_code(good) == 0
+    let short_raw: Vec<u8> = []
+    let i: u64 = 0
+    while i < raw.len() - 1 {
+        short_raw.push(raw[i])
+        i += 1
+    }
+    assert lat_code(lat_zlib(short_raw)) == 3
+    let bad_index = raw.clone()
+    let last = bad_index.len()
+    bad_index[last - 2] = 3
+    bad_index[last - 1] = 0
+    assert lat_code(lat_zlib(bad_index)) == 4
+    let bad_magic = raw.clone()
+    bad_magic[0] = 88
+    assert lat_code(lat_zlib(bad_magic)) == 1
+    let no_null: Vec<u8> = []
+    for b in [76u8, 69, 71, 49, 116] {
+        no_null.push(b)
+    }
+    assert lat_code(lat_zlib(no_null)) == 2
+    let garbage: Vec<u8> = []
+    garbage.push(1)
+    garbage.push(2)
+    assert lat_code(garbage) == 5
+
+    let doubled: Vec<u8> = []
+    let a: u64 = 0
+    while a < raw.len() {
+        doubled.push(raw[a])
+        a += 1
+    }
+    let b: u64 = 4
+    while b < raw.len() {
+        doubled.push(raw[b])
+        b += 1
+    }
+    assert lat_code(lat_zlib(doubled)) == 3
+}
+
+test "leg atlas plans reads, shares cached geometry and validates pins" {
+    assert leg_atlas_plan(false, false, false) == .Disabled
+    assert leg_atlas_plan(true, false, false) == .Feature
+    assert leg_atlas_plan(false, true, true) == .NodeMounted
+    assert leg_atlas_plan(false, false, true) == .PackFetch
+    let parts = decode_leg_atlas(lat_zlib(lat_synthetic()))?
+    match leg_atlas_lookup(.Some(parts.clone()), false, false, false) {
+        .Disabled => {},
+        _ => assert false,
+    }
+    match leg_atlas_lookup(.Some(parts.clone()), false, true, true) {
+        .Cached { parts: cached } => assert cached.len() == 1,
+        _ => assert false,
+    }
+    match leg_atlas_lookup(.None, false, false, true) {
+        .Load { plan } => assert plan == .PackFetch,
+        _ => assert false,
+    }
+    let settled = leg_atlas_settle(.Ok(parts.clone())).unwrap_or(Vec.new<LegPart>())
+    assert settled.len() == 1
+    assert leg_atlas_settle(.Err(LegAtlasError.UnexpectedPackage)).is_none()
+    assert leg_atlas_feature_failed(false, true, true) == .Rethrow
+    assert leg_atlas_feature_failed(true, false, true) == .Rethrow
+    assert leg_atlas_feature_failed(true, true, false) == .Rethrow
+    assert leg_atlas_feature_failed(true, true, true) == .CompanionModel
+
+    let sample: Vec<u8> = []
+    sample.push(1)
+    sample.push(2)
+    sample.push(3)
+    let hash = std.enc.hex_32(std.crypto.sha256(sample))
+    assert leg_atlas_matches(sample, 3, hash)
+    assert !leg_atlas_matches(sample, 2, hash)
+    let not_mounted = try { let _ = leg_atlas_validate(false, Vec.new<u8>())?; false } catch {
+        e => e == LegAtlasError.NotMounted
+    }
+    assert not_mounted
+    let wrong = try { let _ = leg_atlas_validate(true, sample.clone())?; false } catch {
+        e => e == LegAtlasError.UnexpectedPackage
+    }
+    assert wrong
+}

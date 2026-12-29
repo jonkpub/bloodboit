@@ -1,0 +1,952 @@
+// Port of services/safe-hair-package.mjs
+namespace humanoit.assets
+
+// Local SAFE-Hair package boundary. Publisher files and derived geometry never
+// leave the runtime folder. Jobs exchange only a portrait and SHF1 strands.
+
+pub const HAIR_PACKAGE_ID: str = "safe-hair"
+pub const HAIR_PACKAGE_NOTICE: str = "For internal, noncommercial research only. Setup builds the head template locally. Do not redistribute the USC data or template."
+pub const HAIR_PACKAGE_PY_URL: str = "https://docs.python.org/3/license.html"
+pub const HAIR_PACKAGE_UV_URL: str = "https://docs.astral.sh/uv/reference/policies/license/"
+pub const HAIR_PACKAGE_MSVC_URL: str = "https://pypi.org/project/msvc-runtime/"
+pub const HAIR_PACKAGE_CUDA_URL: str = "https://docs.nvidia.com/cuda/eula/index.html"
+pub const HAIR_PACKAGE_CUDNN_URL: str = "https://docs.nvidia.com/cudnn/reference/eula/"
+pub const HAIR_PACKAGE_MAX_PIGMENT: u64 = 65556
+pub const HAIR_PACKAGE_PORTRAIT_LIMIT: u64 = 16777239
+
+@derive(Eq, Copy)
+pub enum HairPackageError {
+    Link
+    Missing
+    InvalidBackend
+    InvalidReceipt
+    ReviewRevision
+    InvalidTemplate
+    InvalidSource
+    ChangedDuringVerification
+    InvalidPortrait
+    InvalidStrand
+    InvalidPigment
+}
+
+pub struct HairPackageTerm {
+    pub name: str
+    pub url: str
+    pub note: str
+    pub host: str
+    pub bytes: u64
+    pub files: u64
+    pub attributed: bool
+}
+
+pub struct HairPackageFileInfo {
+    pub resolved_path: str
+    pub expected_path: str
+    pub is_file: bool
+    pub size: u64
+}
+
+pub struct HairReceipt {
+    pub backend: str
+    pub revision: Option<str>
+    pub hashes: Vec<str>
+    pub key_count: u64
+}
+
+pub struct HairFileStamp {
+    pub ino: u64
+    pub size: u64
+    pub mtime_ms: u64
+    pub ctime_ms: u64
+}
+
+pub struct HairPackageVerifier {
+    pub verified: Option<str> = .None
+}
+
+pub enum HairVerifyOutcome {
+    Skipped { stamp: str }
+    Verified { stamp: str }
+    Failed { error: HairPackageError }
+}
+
+pub enum HairPortraitWriteDecision {
+    Write
+    Aborted
+    Exists
+}
+
+pub struct HairPigmentInfo {
+    pub color: str
+    pub root_color: str
+    pub accent_color: Option<str>
+    pub length: u8
+    pub feather: u8
+    pub rows: Vec<u8>
+}
+
+pub struct HairStrandFile {
+    pub is_file: bool
+    pub size: u64
+}
+
+pub struct HairStrandRecord {
+    pub n: u32
+    pub steps: u32
+    pub seed: u32
+    pub bytes: Vec<u8>
+    pub legacy_size: u64
+    pub has_pigment: bool
+    pub pigment: Option<HairPigmentInfo>
+    pub edge: Option<f64>
+}
+
+pub enum HairReceiptWriteDecision {
+    Written
+    AbortedBefore
+    AbortedAfter
+    WriteFailed
+    RenameFailed
+}
+
+@derive(std.Json)
+pub struct HairPackageTermView {
+    pub name: str
+    pub url: str
+    pub note: str
+    pub host: str
+    pub bytes: u64
+    pub files: u64
+    pub attributed: bool
+}
+
+@derive(std.Json)
+pub struct HairPackageMetaView {
+    pub id: str
+    pub revision: str
+    pub notice: str
+    pub downloadBytes: u64
+    pub pythonDownloadBytes: u64
+    pub templates: Vec<str>
+    pub terms: Vec<HairPackageTermView>
+}
+
+@derive(std.Json)
+pub struct HairPackageRecipeView {
+    pub recipe: str
+    pub revision: str
+}
+
+@derive(std.Json)
+pub struct HairPackagePortraitView {
+    pub ok: bool
+    pub length: u64
+    pub prefixHex: str
+    pub error: str
+}
+
+@derive(std.Json)
+pub struct HairPackageReceiptView {
+    pub ok: bool
+    pub backend: str
+    pub legacy: bool
+    pub revision: str
+    pub hashes: Vec<str>
+    pub error: str
+}
+
+@derive(std.Json)
+pub struct HairPackageStrandView {
+    pub ok: bool
+    pub error: str
+    pub n: u32
+    pub steps: u32
+    pub seed: u32
+    pub legacySize: u64
+    pub hasPigment: bool
+    pub color: str
+    pub rootColor: str
+    pub accentColor: str
+    pub edgePresent: bool
+    pub edge: f64
+}
+
+@derive(std.Json)
+pub struct HairPackagePortraitWriteView {
+    pub decision: str
+}
+
+pub fn hair_package_templates() -> Vec<str> {
+    let out = Vec.new<str>()
+    out.push("assets/usc_template.npz")
+    out.push("assets/usc_template_landmarks.npz")
+    out
+}
+
+pub fn hair_package_id() -> str {
+    HAIR_PACKAGE_ID.clone()
+}
+
+pub fn hair_package_error_message(error: HairPackageError) -> str {
+    match error {
+        .Link => "Unexpected SAFE-Hair package link.",
+        .Missing => "Missing SAFE-Hair package file.",
+        .InvalidBackend => "Invalid SAFE-Hair backend.",
+        .InvalidReceipt => "Invalid SAFE-Hair receipt.",
+        .ReviewRevision => "Review the latest SAFE-Hair package.",
+        .InvalidTemplate => "Invalid SAFE-Hair template.",
+        .InvalidSource => "Invalid SAFE-Hair source or model.",
+        .ChangedDuringVerification => "SAFE-Hair files changed during verification.",
+        .InvalidPortrait => "Choose a JPEG or PNG up to 12 MiB.",
+        .InvalidStrand => "Invalid SAFE-Hair export.",
+        .InvalidPigment => "Invalid SAFE-Hair portrait colors.",
+    }
+}
+
+priv fn hair_package_json_quote(value: str) -> str {
+    let out = "\""
+    for code in value.chars() {
+        let c = code.to_u64()
+        if c == 34 {
+            out.push("\\\"")
+        } else if c == 92 {
+            out.push("\\\\")
+        } else if c == 8 {
+            out.push("\\b")
+        } else if c == 12 {
+            out.push("\\f")
+        } else if c == 10 {
+            out.push("\\n")
+        } else if c == 13 {
+            out.push("\\r")
+        } else if c == 9 {
+            out.push("\\t")
+        } else if c < 32 {
+            out.push("\\u")
+            std.text.push_hex_u64(mut out, c, 4)
+        } else {
+            out.push(std.text.from_scalar(code))
+        }
+    }
+    out.push("\"")
+    out
+}
+
+pub fn hair_package_terms_for(platform: str) -> Vec<HairPackageTerm> {
+    let out = Vec.new<HairPackageTerm>()
+    for term in hair_asset_terms_manifest() {
+        let host = match hair_asset_first_url_for_publisher(term.name) {
+            .Some(url) => hair_asset_host(url),
+            .None => "",
+        }
+        out.push(HairPackageTerm {
+            name: term.name.clone(),
+            url: term.url.clone(),
+            note: term.note.clone(),
+            host,
+            bytes: hair_asset_bytes_for_publisher(term.name),
+            files: hair_asset_count_for_publisher(term.name),
+            attributed: true,
+        })
+    }
+    out.push(HairPackageTerm {
+        name: "Python",
+        url: HAIR_PACKAGE_PY_URL.clone(),
+        note: "",
+        host: "",
+        bytes: 0,
+        files: 0,
+        attributed: false,
+    })
+    out.push(HairPackageTerm {
+        name: "uv",
+        url: HAIR_PACKAGE_UV_URL.clone(),
+        note: "",
+        host: "",
+        bytes: 0,
+        files: 0,
+        attributed: false,
+    })
+    if platform == "win32" {
+        out.push(HairPackageTerm {
+            name: "Visual C++ runtime",
+            url: HAIR_PACKAGE_MSVC_URL.clone(),
+            note: "",
+            host: "",
+            bytes: 0,
+            files: 0,
+            attributed: false,
+        })
+        out.push(HairPackageTerm {
+            name: "NVIDIA CUDA",
+            url: HAIR_PACKAGE_CUDA_URL.clone(),
+            note: "",
+            host: "",
+            bytes: 0,
+            files: 0,
+            attributed: false,
+        })
+        out.push(HairPackageTerm {
+            name: "NVIDIA cuDNN",
+            url: HAIR_PACKAGE_CUDNN_URL.clone(),
+            note: "",
+            host: "",
+            bytes: 0,
+            files: 0,
+            attributed: false,
+        })
+    }
+    out
+}
+
+pub fn hair_package_recipe_json(platform: str, arch: str) -> str {
+    let out = "{\"format\":1,\"notice\":"
+    out.push(hair_package_json_quote(HAIR_PACKAGE_NOTICE))
+    out.push(",\"terms\":[")
+    let terms = hair_package_terms_for(platform)
+    let first = true
+    for term in terms {
+        if !first { out.push(",") }
+        first = false
+        if term.attributed {
+            out.push("{\"name\":")
+            out.push(hair_package_json_quote(term.name))
+            out.push(",\"url\":")
+            out.push(hair_package_json_quote(term.url))
+            out.push(",\"note\":")
+            out.push(hair_package_json_quote(term.note))
+            out.push(",\"host\":")
+            out.push(hair_package_json_quote(term.host))
+            out.push(",\"bytes\":${term.bytes}")
+            out.push(",\"files\":${term.files}}")
+        } else {
+            out.push("{\"name\":")
+            out.push(hair_package_json_quote(term.name))
+            out.push(",\"url\":")
+            out.push(hair_package_json_quote(term.url))
+            out.push("}")
+        }
+    }
+    out.push("],\"inputs\":[")
+    first = true
+    for asset in hair_asset_manifest() {
+        if !first { out.push(",") }
+        first = false
+        out.push("{\"publisher\":")
+        out.push(hair_package_json_quote(asset.publisher))
+        out.push(",\"path\":")
+        out.push(hair_package_json_quote(asset.path))
+        out.push(",\"url\":")
+        out.push(hair_package_json_quote(asset.url))
+        out.push(",\"bytes\":${asset.bytes}")
+        out.push(",\"sha256\":")
+        out.push(hair_package_json_quote(asset.sha256))
+        if asset.compressed != 0 {
+            out.push(",\"start\":${asset.start}")
+            out.push(",\"compressed\":${asset.compressed}")
+            out.push(",\"archiveBytes\":${asset.archiveBytes}")
+        }
+        out.push("}")
+    }
+    out.push("],\"python\":")
+    match hair_python_revision(platform, arch) {
+        .Some(revision) => {
+            out.push("{\"version\":")
+            out.push(hair_package_json_quote(revision.version))
+            out.push(",\"pythonVersion\":")
+            out.push(hair_package_json_quote(revision.python_version))
+            out.push(",\"target\":{\"archive\":")
+            out.push(hair_package_json_quote(revision.target.archive))
+            out.push(",\"size\":${revision.target.size}")
+            out.push(",\"sha256\":")
+            out.push(hair_package_json_quote(revision.target.sha256))
+            out.push(",\"wheels\":")
+            out.push(hair_package_json_quote(revision.target.wheels))
+            out.push(",\"download\":${revision.target.download}}")
+            out.push(",\"locks\":[")
+            for i in 0..revision.locks.len() {
+                if i > 0 { out.push(",") }
+                out.push(hair_package_json_quote(revision.locks[i]))
+            }
+            out.push("]}")
+        }
+        .None => out.push("null"),
+    }
+    out.push(",\"outputs\":[")
+    let templates = hair_package_templates()
+    for i in 0..templates.len() {
+        if i > 0 { out.push(",") }
+        out.push(hair_package_json_quote(templates[i]))
+    }
+    out.push("]}")
+    out
+}
+
+pub fn hair_package_revision(platform: str, arch: str) -> str {
+    let recipe = hair_package_recipe_json(platform, arch)
+    hair_package_sha256_text(recipe)
+}
+
+pub fn hair_package_sha256_text(text: str) -> str {
+    let bytes = std.bytes.of_str(text)
+    std.enc.hex_str(std.crypto.sha256(bytes.view_of()))
+}
+
+pub fn hair_package_download_bytes() -> u64 {
+    hair_asset_bytes()
+}
+
+pub fn hair_package_python_download_bytes(platform: str, arch: str) -> u64 {
+    hair_python_download_bytes(platform, arch)
+}
+
+pub fn hair_package_check_file(info: HairPackageFileInfo) -> Option<HairPackageError> {
+    if info.resolved_path != info.expected_path { return .Some(.Link) }
+    if !info.is_file || info.size == 0 { return .Some(.Missing) }
+    .None
+}
+
+pub fn hair_package_managed_file(info: HairPackageFileInfo) fails { HairPackageError } {
+    match hair_package_check_file(info) {
+        .Some(error) => fail error,
+        .None => {}
+    }
+}
+
+pub fn hair_package_template_hashes(
+    infos: Vec<HairPackageFileInfo>,
+    digests: Vec<str>,
+) -> Vec<str> fails { HairPackageError } {
+    let templates = hair_package_templates()
+    if infos.len() != templates.len() || digests.len() != templates.len() { fail .Missing }
+    for i in 0..templates.len() {
+        hair_package_managed_file(infos[i].clone())?
+        if digests[i].len() != 64 || !std.enc.is_lower_hex(digests[i]) { fail .InvalidReceipt }
+    }
+    let out = Vec.new<str>()
+    for digest in digests { out.push(digest.clone()) }
+    out
+}
+
+pub fn hair_package_receipt_json(backend: str, revision: str, hashes: Vec<str>) -> str {
+    let out = "{\"backend\":"
+    out.push(hair_package_json_quote(backend))
+    out.push(",\"revision\":")
+    out.push(hair_package_json_quote(revision))
+    out.push(",\"hashes\":[")
+    for i in 0..hashes.len() {
+        if i > 0 { out.push(",") }
+        out.push(hair_package_json_quote(hashes[i]))
+    }
+    out.push("]}")
+    out
+}
+
+pub fn hair_package_receipt_temp_name(id: str) -> str {
+    ".ready-${id}.tmp"
+}
+
+pub fn hair_package_receipt_write_decision(
+    aborted_before: bool,
+    write_blocked: bool,
+    aborted_after: bool,
+    renamed: bool,
+) -> HairReceiptWriteDecision {
+    if aborted_before { return .AbortedBefore }
+    if write_blocked { return .WriteFailed }
+    if aborted_after { return .AbortedAfter }
+    if renamed { return .Written }
+    .RenameFailed
+}
+
+enum HairReceiptParse {
+    Valid { receipt: HairReceipt }
+    BadBackend
+    BadRevision
+}
+
+priv fn hair_package_is_hash(hash: str) -> bool {
+    hash.len() == 64 && std.enc.is_lower_hex(hash)
+}
+
+priv fn hair_package_parse_receipt_inner(
+    raw: str,
+    expected_revision: str,
+) -> HairReceiptParse fails { std.json.Bad } {
+    let cursor = std.json.Cursor.new(raw)
+    let .Some(doc) = cursor.next_doc()? else { return .BadRevision }
+    if !cursor.at_end() { return .BadRevision }
+    if !(doc.kind()? is .Object) { return .BadRevision }
+    let keys = doc
+    let key_count: u64 = 0
+    while keys.next_field()? is .Some(_) { key_count += 1 }
+    let backend = doc.opt_str("backend")? ?? ""
+    if backend != "metal" && backend != "cuda" && backend != "cpu" { return .BadBackend }
+    if key_count == 1 {
+        return .Valid { receipt: HairReceipt {
+            backend,
+            revision: .None,
+            hashes: Vec.new<str>(),
+            key_count: 1,
+        } }
+    }
+    let revision = doc.opt_str("revision")? ?? ""
+    if revision != expected_revision { return .BadRevision }
+    let hashes_field = match doc.opt_field("hashes")? {
+        .Some(value) => value,
+        .None => return .BadRevision,
+    }
+    if !(hashes_field.kind()? is .Array) { return .BadRevision }
+    let hashes = Vec.new<str>()
+    let items = hashes_field
+    let count: u64 = 0
+    while items.next_elem()? is .Some(item) {
+        count += 1
+        let text = item.as_str()?
+        if !hair_package_is_hash(text) { return .BadRevision }
+        hashes.push(text.clone())
+    }
+    if count != hair_package_templates().len() { return .BadRevision }
+    .Valid { receipt: HairReceipt {
+        backend,
+        revision: .Some(revision.clone()),
+        hashes,
+        key_count,
+    } }
+}
+
+pub fn hair_package_read_receipt(raw: str, expected_revision: str) -> HairReceipt fails { HairPackageError } {
+    let parsed = hair_package_parse_receipt_inner(raw, expected_revision) catch {
+        std.json.Bad { .. } => return fail .InvalidReceipt,
+    }
+    match parsed {
+        .Valid { receipt } => receipt,
+        .BadBackend => fail .InvalidBackend,
+        .BadRevision => fail .ReviewRevision,
+    }
+}
+
+pub fn hair_package_stamp(entries: [HairFileStamp]) -> str {
+    let out = ""
+    for i in 0..entries.len() {
+        if i > 0 { out.push(";") }
+        let item = entries[i]
+        out.push("${item.ino}/${item.size}/${item.mtime_ms}/${item.ctime_ms}")
+    }
+    out
+}
+
+pub fn hair_package_stamp_keys() -> Vec<str> {
+    let out = Vec.new<str>()
+    out.push("ready.json")
+    for template in hair_package_templates() { out.push(template.clone()) }
+    for asset in hair_asset_manifest() { out.push(asset.path.clone()) }
+    out
+}
+
+pub fn hair_package_verify_step(
+    verifier: HairPackageVerifier,
+    before: str,
+    receipt: HairReceipt,
+    template_hashes: Vec<str>,
+    assets_verified: bool,
+    after: str,
+) -> HairVerifyOutcome {
+    if verifier.verified is .Some(stamp) {
+        if stamp == before { return .Skipped { stamp: before.clone() } }
+    }
+    if receipt.key_count != 1 {
+        if template_hashes.len() != receipt.hashes.len() {
+            return .Failed { error: .InvalidTemplate }
+        }
+        for i in 0..receipt.hashes.len() {
+            if template_hashes[i] != receipt.hashes[i] {
+                return .Failed { error: .InvalidTemplate }
+            }
+        }
+    }
+    if !assets_verified { return .Failed { error: .InvalidSource } }
+    if before != after { return .Failed { error: .ChangedDuringVerification } }
+    .Verified { stamp: before.clone() }
+}
+
+pub fn hair_package_stamp_verifier(verifier: HairPackageVerifier, stamp: str) -> HairPackageVerifier {
+    HairPackageVerifier { verified: .Some(stamp.clone()) }
+}
+
+priv fn hair_package_valid_base64(text: str) -> bool {
+    if text.is_empty() || text.len() % 4 != 0 { return false }
+    let pad_count: u64 = 0
+    let pad_start: u64 = text.len()
+    let found_pad = pad_start
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b == 61u8 {
+            if found_pad == pad_start { found_pad = i }
+            pad_count += 1
+            if pad_count > 2 { return false }
+            continue
+        }
+        if found_pad != pad_start { return false }
+        let ok = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) ||
+            (b >= 48u8 && b <= 57u8) || b == 43u8 || b == 47u8
+        if !ok { return false }
+    }
+    found_pad > 0 || pad_count == 0
+}
+
+pub fn hair_package_read_portrait(image: Option<str>) -> Vec<u8> fails { HairPackageError } {
+    let text = match image {
+        .Some(value) => value,
+        .None => fail .InvalidPortrait,
+    }
+    if text.len() > HAIR_PACKAGE_PORTRAIT_LIMIT { fail .InvalidPortrait }
+    let jpeg_prefix = "data:image/jpeg;base64,"
+    let png_prefix = "data:image/png;base64,"
+    let prefix = if text.starts_with(jpeg_prefix) {
+        jpeg_prefix
+    } else if text.starts_with(png_prefix) {
+        png_prefix
+    } else {
+        fail .InvalidPortrait
+    }
+    let kind: u32 = if prefix == jpeg_prefix { 1 } else { 2 }
+    let payload = text[prefix.len()..text.len()]
+    if !hair_package_valid_base64(payload) { fail .InvalidPortrait }
+    let encoded = std.bytes.of_str(payload)
+    let raw = std.enc.base64_decode_vec(encoded.view_of(), .Standard) catch {
+        std.Malformed { .. } => fail .InvalidPortrait,
+    }
+    if kind == 1 {
+        if raw.len() < 3 || raw[0] != 255 || raw[1] != 216 || raw[2] != 255 { fail .InvalidPortrait }
+    } else {
+        if raw.len() < 8 || raw[0] != 137 || raw[1] != 80 || raw[2] != 78 || raw[3] != 71 ||
+           raw[4] != 13 || raw[5] != 10 || raw[6] != 26 || raw[7] != 10 { fail .InvalidPortrait }
+    }
+    raw
+}
+
+pub fn hair_package_write_portrait(aborted: bool, exists: bool) -> HairPortraitWriteDecision {
+    if aborted { return .Aborted }
+    if exists { return .Exists }
+    .Write
+}
+
+priv fn hair_package_hex6(value: u32) -> str {
+    let out = "#"
+    for i in 0..6 {
+        let shift = ((5 - i) * 4).to_u32()
+        let nibble = (value >> shift) & 15
+        let code = if nibble < 10 { 48 + nibble } else { 87 + nibble }
+        out.push(std.text.from_scalar(code))
+    }
+    out
+}
+
+priv fn hair_package_channel(c: u32) -> f64 {
+    let x = c.to_f64() / 255.0
+    if x <= 0.04045 { x / 12.92 } else { std.f64.pow((x + 0.055) / 1.055, 2.4) }
+}
+
+priv fn hair_package_luminance(rgb: u32) -> f64 {
+    0.2126 * hair_package_channel((rgb >> 16) & 255) +
+        0.7152 * hair_package_channel((rgb >> 8) & 255) +
+        0.0722 * hair_package_channel(rgb & 255)
+}
+
+priv fn hair_package_pigment(
+    bytes: [u8],
+    offset: u64,
+    count: u64,
+    steps: u64,
+) -> HairPigmentInfo fails { HairPackageError } {
+    if count < 480 || count > 32768 || (steps != 48 && steps != 64) { fail .InvalidPigment }
+    if offset + 20 + count * 2 != bytes.len() { fail .InvalidPigment }
+    if std.bytes.load_u32_le(bytes, offset) != 0x31474950 { fail .InvalidPigment }
+    if std.bytes.load_u16_le(bytes, offset + 16).to_u64() != count { fail .InvalidPigment }
+    let base = std.bytes.load_u32_le(bytes, offset + 4)
+    let root = std.bytes.load_u32_le(bytes, offset + 8)
+    let accent = std.bytes.load_u32_le(bytes, offset + 12)
+    let length = bytes[offset + 18]
+    let feather = bytes[offset + 19]
+    let light = hair_package_luminance(base)
+    if base > 0xffffff || root == 0 || root > 0xffffff || accent > 0xffffff { fail .InvalidPigment }
+    if length < 4 || length > 65 || feather < 6 || feather > 52 { fail .InvalidPigment }
+    if light < 0.1 || hair_package_luminance(root) > 0.45 * light ||
+       hair_package_luminance(accent) > 0.92 * light { fail .InvalidPigment }
+    let rows = Vec.new<u8>()
+    let root_count: u64 = 0
+    let seen_count: u64 = 0
+    let dark_count: u64 = 0
+    let total_mm: u64 = 0
+    let start = offset + 20
+    for i in 0..count {
+        let mm = bytes[start + i * 2]
+        let weight = bytes[start + i * 2 + 1]
+        rows.push(mm)
+        rows.push(weight)
+        if mm != 0 && (mm < 4 || mm > 65) { fail .InvalidPigment }
+        if weight != 0 && accent == 0 { fail .InvalidPigment }
+        if mm != 0 {
+            root_count += 1
+            total_mm += mm.to_u64()
+        }
+        if weight != 0 { seen_count += 1 }
+        if weight > 1 { dark_count += 1 }
+    }
+    let diff = total_mm.to_f64() - length.to_f64() * root_count.to_f64()
+    if root_count < 24 || 2.0 * diff.abs() > root_count.to_f64() { fail .InvalidPigment }
+    if accent != 0 && (dark_count < 12 || dark_count.to_f64() > 0.4 * seen_count.to_f64()) { fail .InvalidPigment }
+    let accent_color: Option<str> = if accent == 0 { .None } else { .Some(hair_package_hex6(accent)) }
+    HairPigmentInfo {
+        color: hair_package_hex6(base),
+        root_color: hair_package_hex6(root),
+        accent_color,
+        length,
+        feather,
+        rows,
+    }
+}
+
+pub fn hair_package_read_strand(
+    file: HairStrandFile,
+    bytes: [u8],
+    edge: Option<f64>,
+    colors: bool,
+) -> HairStrandRecord fails { HairPackageError } {
+    // 16 + 32768 * (4 + 64 * 12) = 25296912.
+    let upper = 25296912 + if colors { HAIR_PACKAGE_MAX_PIGMENT } else { 0 }
+    if !file.is_file || file.size < 16 || file.size > upper { fail .InvalidStrand }
+    if bytes.len() < 16 || bytes.len() > upper { fail .InvalidStrand }
+    let n = std.bytes.load_u32_le(bytes, 0)
+    let steps = std.bytes.load_u32_le(bytes, 4)
+    let seed = std.bytes.load_u32_le(bytes, 8)
+    let magic = std.bytes.load_u32_le(bytes, 12)
+    let legacy = 16 + n.to_u64() * (4 + steps.to_u64() * 12)
+    if magic != 0x31464853 || n < 1 || n > 32768 || !(steps == 48 || steps == 64) ||
+       seed > 0xffffff || bytes.len() < legacy { fail .InvalidStrand }
+    let has_pigment_flag = false
+    let pigment_info: Option<HairPigmentInfo> = .None
+    if bytes.len() > legacy {
+        if !colors { fail .InvalidStrand }
+        let info = hair_package_pigment(bytes, legacy, n.to_u64(), steps.to_u64())?
+        has_pigment_flag = true
+        pigment_info = .Some(info)
+    }
+    let seen = Vec.filled<u8>(32768, 0)
+    for i in 0..n.to_u64() {
+        let id = std.bytes.load_u32_le(bytes, 16 + i * 4)
+        if id >= 32768 || seen[id.to_u64()] != 0 { fail .InvalidStrand }
+        seen[id.to_u64()] = 1
+    }
+    let pos = 16 + n.to_u64() * 4
+    while pos < legacy {
+        let x = std.f32.from_bits(std.bytes.load_u32_le(bytes, pos)).to_f64()
+        if !x.is_finite() || x.abs() > 5000.0 { fail .InvalidStrand }
+        pos += 4
+    }
+    let out_edge: Option<f64> = match edge {
+        .Some(value) => if value.is_finite() { .Some(value) } else { .None },
+        .None => .None,
+    }
+    let saved = Vec.new<u8>()
+    saved.push_bytes(bytes)
+    HairStrandRecord {
+        n,
+        steps,
+        seed,
+        bytes: saved,
+        legacy_size: legacy,
+        has_pigment: has_pigment_flag,
+        pigment: pigment_info,
+        edge: out_edge,
+    }
+}
+
+priv fn hair_package_decode_plain_base64(text: str) -> Option<Vec<u8>> {
+    if !hair_package_valid_base64(text) { return .None }
+    let encoded = std.bytes.of_str(text)
+    let raw = std.enc.base64_decode_vec(encoded.view_of(), .Standard) catch {
+        std.Malformed { .. } => return .None,
+    }
+    return .Some(raw)
+}
+
+priv fn hair_package_terms_views(platform: str) -> Vec<HairPackageTermView> {
+    let rows = Vec.new<HairPackageTermView>()
+    for term in hair_package_terms_for(platform) {
+        rows.push(HairPackageTermView {
+            name: term.name.clone(),
+            url: term.url.clone(),
+            note: term.note.clone(),
+            host: term.host.clone(),
+            bytes: term.bytes,
+            files: term.files,
+            attributed: term.attributed,
+        })
+    }
+    rows
+}
+
+priv fn hair_package_request(operation: str, request: std.json.Cursor) -> Option<str> fails { std.json.Bad } {
+    if !(request.kind()? is .Object) { return .None }
+    if operation == "meta" {
+        let platform = request.opt_str("platform")? ?? ""
+        let arch = request.opt_str("arch")? ?? ""
+        if platform.is_empty() || arch.is_empty() { return .None }
+        return .Some(std.json.encode(HairPackageMetaView {
+            id: HAIR_PACKAGE_ID.clone(),
+            revision: hair_package_revision(platform, arch),
+            notice: HAIR_PACKAGE_NOTICE.clone(),
+            downloadBytes: hair_package_download_bytes(),
+            pythonDownloadBytes: hair_package_python_download_bytes(platform, arch),
+            templates: hair_package_templates(),
+            terms: hair_package_terms_views(platform),
+        }))
+    }
+    if operation == "recipe" {
+        let platform = request.opt_str("platform")? ?? "darwin"
+        let arch = request.opt_str("arch")? ?? "arm64"
+        let recipe = hair_package_recipe_json(platform, arch)
+        return .Some(std.json.encode(HairPackageRecipeView {
+            revision: hair_package_sha256_text(recipe),
+            recipe,
+        }))
+    }
+    if operation == "portrait" {
+        let image = request.opt_str("image")?
+        let result = try hair_package_read_portrait(image)
+        if result.is_err() {
+            let message = match result.err() {
+                .Some(error) => hair_package_error_message(error),
+                .None => hair_package_error_message(.InvalidPortrait),
+            }
+            return .Some(std.json.encode(HairPackagePortraitView {
+                ok: false,
+                length: 0,
+                prefixHex: "",
+                error: message,
+            }))
+        }
+        let raw = result.ok() ?? Vec.new<u8>()
+        let prefix = ""
+        let limit = std.num.min(8, raw.len())
+        for i in 0..limit {
+            let byte = raw[i]
+            std.text.push_hex_u64(mut prefix, byte.to_u64(), 2)
+        }
+        return .Some(std.json.encode(HairPackagePortraitView {
+            ok: true,
+            length: raw.len(),
+            prefixHex: prefix,
+            error: "",
+        }))
+    }
+    if operation == "receipt" || operation == "receipt_read" {
+        let raw = request.opt_str("raw")? ?? ""
+        let expected = request.opt_str("revision")? ?? ""
+        let result = try hair_package_read_receipt(raw, expected)
+        if result.is_err() {
+            let message = match result.err() {
+                .Some(error) => hair_package_error_message(error),
+                .None => hair_package_error_message(.InvalidReceipt),
+            }
+            return .Some(std.json.encode(HairPackageReceiptView {
+                ok: false,
+                backend: "",
+                legacy: false,
+                revision: "",
+                hashes: Vec.new<str>(),
+                error: message,
+            }))
+        }
+        let receipt = result.ok() ?? HairReceipt { backend: "" , revision: .None, hashes: Vec.new<str>(), key_count: 0 }
+        let legacy = receipt.key_count == 1
+        return .Some(std.json.encode(HairPackageReceiptView {
+            ok: true,
+            backend: receipt.backend,
+            legacy,
+            revision: receipt.revision ?? "",
+            hashes: receipt.hashes,
+            error: "",
+        }))
+    }
+    if operation == "strand" {
+        let encoded = request.opt_str("bytesBase64")? ?? ""
+        let colors = request.opt_bool("colors")? ?? false
+        let edge = request.opt_f64("edge")?
+        let bytes = match hair_package_decode_plain_base64(encoded) {
+            .Some(value) => value,
+            .None => return .None,
+        }
+        let file = HairStrandFile { is_file: true, size: bytes.len() }
+        let result = try hair_package_read_strand(file, bytes, edge, colors)
+        if result.is_err() {
+            let message = match result.err() {
+                .Some(error) => hair_package_error_message(error),
+                .None => hair_package_error_message(.InvalidStrand),
+            }
+            return .Some(std.json.encode(HairPackageStrandView {
+                ok: false,
+                error: message,
+                n: 0,
+                steps: 0,
+                seed: 0,
+                legacySize: 0,
+                hasPigment: false,
+                color: "",
+                rootColor: "",
+                accentColor: "",
+                edgePresent: false,
+                edge: 0.0,
+            }))
+        }
+        let record = result.ok() ?? HairStrandRecord {
+            n: 0, steps: 0, seed: 0, bytes: Vec.new<u8>(), legacy_size: 0,
+            has_pigment: false, pigment: .None, edge: .None,
+        }
+        let color_text = ""
+        let root_text = ""
+        let accent_text = ""
+        match record.pigment {
+            .Some(info) => {
+                color_text = info.color
+                root_text = info.root_color
+                accent_text = info.accent_color ?? ""
+            }
+            .None => {}
+        }
+        return .Some(std.json.encode(HairPackageStrandView {
+            ok: true,
+            error: "",
+            n: record.n,
+            steps: record.steps,
+            seed: record.seed,
+            legacySize: record.legacy_size,
+            hasPigment: record.has_pigment,
+            color: color_text,
+            rootColor: root_text,
+            accentColor: accent_text,
+            edgePresent: record.edge.is_some(),
+            edge: record.edge ?? 0.0,
+        }))
+    } else if operation == "portrait_write" {
+        let aborted = request.opt_bool("aborted")? ?? false
+        let exists = request.opt_bool("exists")? ?? false
+        let decision = match hair_package_write_portrait(aborted, exists) {
+            .Write => "write",
+            .Aborted => "aborted",
+            .Exists => "exists",
+        }
+        .Some(std.json.encode(HairPackagePortraitWriteView { decision: decision.clone() }))
+    } else {
+        .None
+    }
+}
+
+pub fn safe_hair_package_request_json(operation: str, input: [u8]) -> Option<str> {
+    let cursor = std.json.Cursor.new(input)
+    let .Some(doc) = cursor.next_doc() ?? .None else { return .None }
+    if !cursor.at_end() { return .None }
+    hair_package_request(operation, doc) ?? .None
+}

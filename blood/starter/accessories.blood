@@ -1,0 +1,915 @@
+// Port of src/content/accessories.js
+// Packages describe geometry, never executable code, URLs or filesystem paths.
+// Validate embedded project copies through the same boundary as new installs.
+namespace humanoit.starter
+
+pub const ACCESSORY_FORMAT: str = "humanoit-accessories-1"
+pub const MAX_ACCESSORY_BYTES: u64 = 131072
+pub const MANDREL_RADIUS: f64 = 84.0
+pub const BACK: f64 = 263.89378290154264
+
+pub enum AccessoryError {
+    Invalid { message: str }
+}
+
+pub fn AccessoryError.message(e: AccessoryError) -> str {
+    match e {
+        .Invalid { message } => message.clone(),
+    }
+}
+
+@derive(std.Json, Eq, Copy)
+pub struct AccessoryBand {
+    pub y: f64
+    pub width: f64
+}
+
+@derive(std.Json, Eq)
+pub struct AccessoryPath {
+    pub points: Vec<Vec<f64>>
+    pub width: f64
+    @std.Json(omit_empty)
+    pub closed: Option<bool> = .None
+    @std.Json(omit_empty)
+    pub lift: Option<f64> = .None
+}
+
+@derive(std.Json, Eq)
+pub struct AccessoryFit {
+    pub height: f64
+    pub scale: f64
+    pub thickness: f64
+    pub clearance: f64
+    pub roundness: f64
+    pub turn: f64 = 0.0
+    @std.Json(omit_empty)
+    pub inclination: Option<f64> = .None
+    @std.Json(omit_empty)
+    pub bandShadow: Option<f64> = .None
+}
+
+@derive(std.Json, Eq)
+pub struct AccessoryFinish {
+    pub color: str
+    pub metalness: f64
+    pub roughness: f64
+}
+
+@derive(std.Json)
+pub struct AccessoryDesign {
+    pub id: str
+    pub name: str
+    pub side: str
+    @std.Json(omit_empty)
+    pub digit: Option<str> = .None
+    pub fit: AccessoryFit
+    pub finish: AccessoryFinish
+    @std.Json(omit_empty)
+    pub fitSpan: Option<f64> = .None
+    pub gauge: f64 = 6.0
+    pub bands: Vec<AccessoryBand> = []
+    pub paths: Vec<AccessoryPath> = []
+}
+
+@derive(std.Json)
+pub struct AccessorySnapshot {
+    pub packageId: str
+    pub version: u64
+    pub design: AccessoryDesign
+}
+
+@derive(std.Json)
+pub struct AccessoryCollection {
+    pub format: str
+    pub id: str
+    pub version: u64
+    pub title: str
+    pub designs: Vec<AccessoryDesign>
+}
+
+priv fn acc_error(path: str, issue: str) -> AccessoryError {
+    if path.is_empty() {
+        return AccessoryError.Invalid { message: "Invalid accessory package. $issue" }
+    }
+    AccessoryError.Invalid { message: "Invalid accessory $path. $issue" }
+}
+
+priv fn acc_join(prefix: str, key: str) -> str {
+    if prefix.is_empty() { key.clone() } else { "$prefix.$key" }
+}
+
+priv fn acc_trim(s: str) -> str {
+    s.trim()
+}
+
+priv fn acc_utf16_len(s: str) -> u64 {
+    let units: u64 = 0
+    for c in s.chars() {
+        units += if c > 65535 { 2 } else { 1 }
+    }
+    units
+}
+
+priv fn acc_is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+priv fn acc_is_lower(b: u8) -> bool { b >= 'a' && b <= 'z' }
+priv fn acc_is_upper(b: u8) -> bool { b >= 'A' && b <= 'Z' }
+priv fn acc_is_alnum(b: u8) -> bool { acc_is_lower(b) || acc_is_upper(b) || acc_is_digit(b) }
+priv fn acc_is_hex(b: u8) -> bool {
+    acc_is_digit(b) || b >= 'a' && b <= 'f' || b >= 'A' && b <= 'F'
+}
+
+priv fn acc_package_id_ok(s: str) -> bool {
+    if s.len() == 0 || s.len() > 64 { return false }
+    let first = s.byte(0)
+    if !(acc_is_lower(first) || acc_is_digit(first)) { return false }
+    let i: u64 = 1
+    while i < s.len() {
+        let b = s.byte(i)
+        if !(acc_is_lower(b) || acc_is_digit(b) || b == '-') { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn acc_design_id_ok(s: str) -> bool {
+    if s.len() == 0 || s.len() > 64 { return false }
+    if !acc_is_alnum(s.byte(0)) { return false }
+    let i: u64 = 1
+    while i < s.len() {
+        let b = s.byte(i)
+        if !(acc_is_alnum(b) || b == '_' || b == '-') { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn acc_color_ok(s: str) -> bool {
+    if s.len() != 7 || s.byte(0) != '#' { return false }
+    let i: u64 = 1
+    while i < 7 {
+        if !acc_is_hex(s.byte(i)) { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn acc_validate_label(raw: str, path: str) -> str fails { AccessoryError } {
+    let s = acc_trim(raw)
+    let units = acc_utf16_len(s)
+    if units < 1 { fail acc_error(path, "Too small: expected string to have >=1 characters") }
+    if units > 64 { fail acc_error(path, "Too big: expected string to have <=64 characters") }
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b <= 31 || b == 127 {
+            fail acc_error(path, "Invalid string: must match pattern /^[^\\x00-\\x1f\\x7f]+$/")
+        }
+        i += 1
+    }
+    s
+}
+
+priv fn acc_kind(cur: std.json.Cursor, path: str) -> std.json.Kind fails { AccessoryError } {
+    cur.kind() catch { std.json.Bad { .. } => fail acc_error(path, "Invalid input") }
+}
+
+priv fn acc_next_field(mut fields: std.json.Cursor, path: str) -> Option<std.json.Field> fails { AccessoryError } {
+    fields.next_field() catch { std.json.Bad { .. } => fail acc_error(path, "Invalid input") }
+}
+
+priv fn acc_next_elem(mut items: std.json.Cursor, path: str) -> Option<std.json.Cursor> fails { AccessoryError } {
+    items.next_elem() catch { std.json.Bad { .. } => fail acc_error(path, "Invalid input") }
+}
+
+priv fn acc_string(cur: std.json.Cursor, path: str) -> str fails { AccessoryError } {
+    let kind = cur.kind() catch { std.json.Bad { .. } => fail acc_error(path, "Invalid input: expected string") }
+    if kind != .Str { fail acc_error(path, "Invalid input: expected string") }
+    cur.as_str() catch { std.json.Bad { .. } => fail acc_error(path, "Invalid input: expected string") }
+}
+
+priv fn acc_number(cur: std.json.Cursor, path: str) -> f64 fails { AccessoryError } {
+    let kind = cur.kind() catch { std.json.Bad { .. } => fail acc_error(path, "Invalid input: expected number") }
+    if kind != .Number { fail acc_error(path, "Invalid input: expected number") }
+    let v = cur.as_f64() catch { std.json.Bad { .. } => fail acc_error(path, "Invalid input: expected number") }
+    if !v.is_finite() { fail acc_error(path, "Invalid input: expected number") }
+    v
+}
+
+priv fn acc_bool(cur: std.json.Cursor, path: str) -> bool fails { AccessoryError } {
+    let kind = cur.kind() catch { std.json.Bad { .. } => fail acc_error(path, "Invalid input: expected boolean") }
+    if kind != .Bool { fail acc_error(path, "Invalid input: expected boolean") }
+    cur.as_bool() catch { std.json.Bad { .. } => fail acc_error(path, "Invalid input: expected boolean") }
+}
+
+priv fn acc_parse_band(cur: std.json.Cursor, path: str) -> AccessoryBand fails { AccessoryError } {
+    if acc_kind(cur, path)? != .Object { fail acc_error(path, "Invalid input: expected object") }
+    let y: f64 = 0.0
+    let width: f64 = 0.0
+    let has_y = false
+    let has_width = false
+    let fields = cur
+    loop {
+        let next = acc_next_field(mut fields, path)?
+        if next is .None { break }
+        let .Some(field) = next else { break }
+        let key = field.key_str() catch { std.json.Bad { .. } => fail acc_error(path, "Invalid input") }
+        let child = acc_join(path, key)
+        match key {
+            "y" => { y = acc_number(field.value, child)?; has_y = true },
+            "width" => { width = acc_number(field.value, child)?; has_width = true },
+            _ => fail acc_error(path, "Unrecognized key: \"$key\""),
+        }
+    }
+    if !has_y { fail acc_error(acc_join(path, "y"), "Invalid input: expected number, received undefined") }
+    if !has_width { fail acc_error(acc_join(path, "width"), "Invalid input: expected number, received undefined") }
+    let band = AccessoryBand { y, width }
+    acc_validate_band(band, path)?
+}
+
+priv fn acc_parse_path(cur: std.json.Cursor, path: str) -> AccessoryPath fails { AccessoryError } {
+    if acc_kind(cur, path)? != .Object { fail acc_error(path, "Invalid input: expected object") }
+    let points: Vec<Vec<f64>> = []
+    let width: f64 = 0.0
+    let closed: Option<bool> = .None
+    let lift: Option<f64> = .None
+    let has_points = false
+    let has_width = false
+    let fields = cur
+    loop {
+        let next = acc_next_field(mut fields, path)?
+        if next is .None { break }
+        let .Some(field) = next else { break }
+        let key = field.key_str() catch { std.json.Bad { .. } => fail acc_error(path, "Invalid input") }
+        let child = acc_join(path, key)
+        match key {
+            "points" => {
+                if acc_kind(field.value, child)? != .Array { fail acc_error(child, "Invalid input: expected array") }
+                let list = field.value
+                let index: u64 = 0
+                loop {
+                    let next_point = acc_next_elem(mut list, child)?
+                    if next_point is .None { break }
+                    let .Some(point_cur) = next_point else { break }
+                    let point_path = "$child.$index"
+                    if acc_kind(point_cur, point_path)? != .Array { fail acc_error(point_path, "Invalid input: expected tuple") }
+                    let pair: Vec<f64> = []
+                    let point_list = point_cur
+                    loop {
+                        let next_number = acc_next_elem(mut point_list, point_path)?
+                        if next_number is .None { break }
+                        let .Some(number_cur) = next_number else { break }
+                        pair.push(acc_number(number_cur, point_path)?)
+                    }
+                    if pair.len() != 2 { fail acc_error(point_path, "Invalid input: expected tuple of length 2") }
+                    points.push(pair)
+                    index += 1
+                }
+                has_points = true
+            },
+            "width" => { width = acc_number(field.value, child)?; has_width = true },
+            "closed" => { closed = .Some(acc_bool(field.value, child)?) },
+            "lift" => { lift = .Some(acc_number(field.value, child)?) },
+            _ => fail acc_error(path, "Unrecognized key: \"$key\""),
+        }
+    }
+    if !has_points { fail acc_error(acc_join(path, "points"), "Invalid input: expected array, received undefined") }
+    if !has_width { fail acc_error(acc_join(path, "width"), "Invalid input: expected number, received undefined") }
+    let item = AccessoryPath { points, width, closed, lift }
+    acc_validate_path(item, path)?
+}
+
+priv fn acc_parse_fit(cur: std.json.Cursor, path: str) -> AccessoryFit fails { AccessoryError } {
+    if acc_kind(cur, path)? != .Object { fail acc_error(path, "Invalid input: expected object") }
+    let height: f64 = 0.0
+    let scale: f64 = 0.0
+    let thickness: f64 = 0.0
+    let clearance: f64 = 0.0
+    let roundness: f64 = 0.0
+    let turn: f64 = 0.0
+    let inclination: Option<f64> = .None
+    let band_shadow: Option<f64> = .None
+    let has_height = false
+    let has_scale = false
+    let has_thickness = false
+    let has_clearance = false
+    let has_roundness = false
+    let fields = cur
+    loop {
+        let next = acc_next_field(mut fields, path)?
+        if next is .None { break }
+        let .Some(field) = next else { break }
+        let key = field.key_str() catch { std.json.Bad { .. } => fail acc_error(path, "Invalid input") }
+        let child = acc_join(path, key)
+        match key {
+            "height" => { height = acc_number(field.value, child)?; has_height = true },
+            "scale" => { scale = acc_number(field.value, child)?; has_scale = true },
+            "thickness" => { thickness = acc_number(field.value, child)?; has_thickness = true },
+            "clearance" => { clearance = acc_number(field.value, child)?; has_clearance = true },
+            "roundness" => { roundness = acc_number(field.value, child)?; has_roundness = true },
+            "turn" => { turn = acc_number(field.value, child)? },
+            "inclination" => { inclination = .Some(acc_number(field.value, child)?) },
+            "bandShadow" => { band_shadow = .Some(acc_number(field.value, child)?) },
+            _ => fail acc_error(path, "Unrecognized key: \"$key\""),
+        }
+    }
+    if !has_height { fail acc_error(acc_join(path, "height"), "Invalid input: expected number, received undefined") }
+    if !has_scale { fail acc_error(acc_join(path, "scale"), "Invalid input: expected number, received undefined") }
+    if !has_thickness { fail acc_error(acc_join(path, "thickness"), "Invalid input: expected number, received undefined") }
+    if !has_clearance { fail acc_error(acc_join(path, "clearance"), "Invalid input: expected number, received undefined") }
+    if !has_roundness { fail acc_error(acc_join(path, "roundness"), "Invalid input: expected number, received undefined") }
+    let fit = AccessoryFit { height, scale, thickness, clearance, roundness, turn, inclination, bandShadow: band_shadow }
+    acc_validate_fit(fit, path)?
+}
+
+priv fn acc_parse_finish(cur: std.json.Cursor, path: str) -> AccessoryFinish fails { AccessoryError } {
+    if acc_kind(cur, path)? != .Object { fail acc_error(path, "Invalid input: expected object") }
+    let color = ""
+    let metalness: f64 = 0.0
+    let roughness: f64 = 0.0
+    let has_color = false
+    let has_metalness = false
+    let has_roughness = false
+    let fields = cur
+    loop {
+        let next = acc_next_field(mut fields, path)?
+        if next is .None { break }
+        let .Some(field) = next else { break }
+        let key = field.key_str() catch { std.json.Bad { .. } => fail acc_error(path, "Invalid input") }
+        let child = acc_join(path, key)
+        match key {
+            "color" => { color = acc_string(field.value, child)?; has_color = true },
+            "metalness" => { metalness = acc_number(field.value, child)?; has_metalness = true },
+            "roughness" => { roughness = acc_number(field.value, child)?; has_roughness = true },
+            _ => fail acc_error(path, "Unrecognized key: \"$key\""),
+        }
+    }
+    if !has_color { fail acc_error(acc_join(path, "color"), "Invalid input: expected string, received undefined") }
+    if !has_metalness { fail acc_error(acc_join(path, "metalness"), "Invalid input: expected number, received undefined") }
+    if !has_roughness { fail acc_error(acc_join(path, "roughness"), "Invalid input: expected number, received undefined") }
+    let finish = AccessoryFinish { color, metalness, roughness }
+    acc_validate_finish(finish, path)?
+}
+
+priv fn acc_parse_design(cur: std.json.Cursor, path: str) -> AccessoryDesign fails { AccessoryError } {
+    if acc_kind(cur, path)? != .Object { fail acc_error(path, "Invalid input: expected object") }
+    let id = ""
+    let name = ""
+    let side = ""
+    let digit: Option<str> = .None
+    let fit = AccessoryFit {
+        height: 0.0, scale: 0.0, thickness: 0.0, clearance: 0.0, roundness: 0.0,
+    }
+    let finish = AccessoryFinish { color: "", metalness: 0.0, roughness: 0.0 }
+    let fit_span: Option<f64> = .None
+    let gauge: f64 = 6.0
+    let bands: Vec<AccessoryBand> = []
+    let paths: Vec<AccessoryPath> = []
+    let has_id = false
+    let has_name = false
+    let has_side = false
+    let has_fit = false
+    let has_finish = false
+    let fields = cur
+    loop {
+        let next = acc_next_field(mut fields, path)?
+        if next is .None { break }
+        let .Some(field) = next else { break }
+        let key = field.key_str() catch { std.json.Bad { .. } => fail acc_error(path, "Invalid input") }
+        let child = acc_join(path, key)
+        match key {
+            "id" => { id = acc_string(field.value, child)?; has_id = true },
+            "name" => { name = acc_string(field.value, child)?; has_name = true },
+            "side" => { side = acc_string(field.value, child)?; has_side = true },
+            "digit" => { digit = .Some(acc_string(field.value, child)?) },
+            "fit" => { fit = acc_parse_fit(field.value, child)?; has_fit = true },
+            "finish" => { finish = acc_parse_finish(field.value, child)?; has_finish = true },
+            "fitSpan" => { fit_span = .Some(acc_number(field.value, child)?) },
+            "gauge" => { gauge = acc_number(field.value, child)? },
+            "bands" => {
+                if acc_kind(field.value, child)? != .Array { fail acc_error(child, "Invalid input: expected array") }
+                let list = field.value
+                let index: u64 = 0
+                loop {
+                    let next_band = acc_next_elem(mut list, child)?
+                    if next_band is .None { break }
+                    let .Some(band_cur) = next_band else { break }
+                    let item = acc_parse_band(band_cur, "$child.$index")?
+                    bands.push(item)
+                    index += 1
+                }
+            },
+            "paths" => {
+                if acc_kind(field.value, child)? != .Array { fail acc_error(child, "Invalid input: expected array") }
+                let list = field.value
+                let index: u64 = 0
+                loop {
+                    let next_path = acc_next_elem(mut list, child)?
+                    if next_path is .None { break }
+                    let .Some(path_cur) = next_path else { break }
+                    let item = acc_parse_path(path_cur, "$child.$index")?
+                    paths.push(item)
+                    index += 1
+                }
+            },
+            _ => fail acc_error(path, "Unrecognized key: \"$key\""),
+        }
+    }
+    if !has_id { fail acc_error(acc_join(path, "id"), "Invalid input: expected string, received undefined") }
+    if !has_name { fail acc_error(acc_join(path, "name"), "Invalid input: expected string, received undefined") }
+    if !has_side { fail acc_error(acc_join(path, "side"), "Invalid input: expected string, received undefined") }
+    if !has_fit { fail acc_error(acc_join(path, "fit"), "Invalid input: expected object, received undefined") }
+    if !has_finish { fail acc_error(acc_join(path, "finish"), "Invalid input: expected object, received undefined") }
+    let design = AccessoryDesign {
+        id, name, side, digit, fit, finish, fitSpan: fit_span, gauge, bands, paths,
+    }
+    acc_validate_design(design, path)?
+}
+
+priv fn acc_validate_band(band: AccessoryBand, path: str) -> AccessoryBand fails { AccessoryError } {
+    if !band.y.is_finite() || band.y < -75.0 || band.y > 75.0 {
+        fail acc_error(acc_join(path, "y"), "Too big: expected number to be <=75")
+    }
+    if !band.width.is_finite() || band.width < 1.0 || band.width > 80.0 {
+        fail acc_error(acc_join(path, "width"), "Too big: expected number to be <=80")
+    }
+    band
+}
+
+priv fn acc_validate_path(item: AccessoryPath, path: str) -> AccessoryPath fails { AccessoryError } {
+    let points_path = acc_join(path, "points")
+    if item.points.len() < 2 {
+        fail acc_error(points_path, "Too small: expected array to have >=2 items")
+    }
+    if item.points.len() > 64 {
+        fail acc_error(points_path, "Too big: expected array to have <=64 items")
+    }
+    let pi: u64 = 0
+    while pi < item.points.len() {
+        let point = item.points[pi]
+        let point_path = "$points_path.$pi"
+        if point.len() != 2 { fail acc_error(point_path, "Invalid input: expected tuple of length 2") }
+        let x = point[0]
+        let y = point[1]
+        if !x.is_finite() || x < -BACK || x > BACK {
+            fail acc_error("$point_path.0", "Too big: expected number to be <=$BACK")
+        }
+        if !y.is_finite() || y < -75.0 || y > 75.0 {
+            fail acc_error("$point_path.1", "Too big: expected number to be <=75")
+        }
+        pi += 1
+    }
+    if !item.width.is_finite() || item.width < 1.0 || item.width > 80.0 {
+        fail acc_error(acc_join(path, "width"), "Too big: expected number to be <=80")
+    }
+    if item.lift is .Some(v) {
+        if !v.is_finite() || v < 0.0 || v > 6.0 {
+            fail acc_error(acc_join(path, "lift"), "Too big: expected number to be <=6")
+        }
+    }
+    item.clone()
+}
+
+priv fn acc_validate_fit(fit: AccessoryFit, path: str) -> AccessoryFit fails { AccessoryError } {
+    if !fit.height.is_finite() || fit.height < 0.0 || fit.height > 100.0 {
+        fail acc_error(acc_join(path, "height"), "Too big: expected number to be <=100")
+    }
+    if !fit.scale.is_finite() || fit.scale < 40.0 || fit.scale > 150.0 {
+        fail acc_error(acc_join(path, "scale"), "Too big: expected number to be <=150")
+    }
+    if !fit.thickness.is_finite() || fit.thickness < 0.5 || fit.thickness > 4.0 {
+        fail acc_error(acc_join(path, "thickness"), "Too big: expected number to be <=4")
+    }
+    if !fit.clearance.is_finite() || fit.clearance < 0.0 || fit.clearance > 5.0 {
+        fail acc_error(acc_join(path, "clearance"), "Too big: expected number to be <=5")
+    }
+    if !fit.roundness.is_finite() || fit.roundness < 0.0 || fit.roundness > 100.0 {
+        fail acc_error(acc_join(path, "roundness"), "Too big: expected number to be <=100")
+    }
+    if !fit.turn.is_finite() || fit.turn < -180.0 || fit.turn > 180.0 {
+        fail acc_error(acc_join(path, "turn"), "Too big: expected number to be <=180")
+    }
+    if fit.inclination is .Some(v) {
+        if !v.is_finite() || v < -15.0 || v > 15.0 {
+            fail acc_error(acc_join(path, "inclination"), "Too big: expected number to be <=15")
+        }
+    }
+    if fit.bandShadow is .Some(v) {
+        if !v.is_finite() || v < 0.0 || v > 100.0 {
+            fail acc_error(acc_join(path, "bandShadow"), "Too big: expected number to be <=100")
+        }
+    }
+    fit
+}
+
+priv fn acc_validate_finish(finish: AccessoryFinish, path: str) -> AccessoryFinish fails { AccessoryError } {
+    if !acc_color_ok(finish.color) {
+        fail acc_error(acc_join(path, "color"), "Invalid string: must match pattern /^#[\\da-f]{6}$/i")
+    }
+    if !finish.metalness.is_finite() || finish.metalness < 0.0 || finish.metalness > 1.0 {
+        fail acc_error(acc_join(path, "metalness"), "Too big: expected number to be <=1")
+    }
+    if !finish.roughness.is_finite() || finish.roughness < 0.0 || finish.roughness > 1.0 {
+        fail acc_error(acc_join(path, "roughness"), "Too big: expected number to be <=1")
+    }
+    finish.clone()
+}
+
+priv fn acc_digit_ok(digit: str) -> bool {
+    digit == "thumb" || digit == "index" || digit == "middle" || digit == "ring" ||
+        digit == "pinky" || digit == "bigtoe" || digit == "indextoe" ||
+        digit == "middletoe" || digit == "ringtoe" || digit == "littletoe"
+}
+
+priv fn acc_validate_design(design: AccessoryDesign, path: str) -> AccessoryDesign fails { AccessoryError } {
+    if !acc_design_id_ok(design.id) {
+        fail acc_error(acc_join(path, "id"), "Invalid string: must match pattern /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/")
+    }
+    let name = acc_validate_label(design.name, acc_join(path, "name"))?
+    if !(design.side == "left" || design.side == "right" || design.side == "both") {
+        fail acc_error(acc_join(path, "side"), "Invalid option: expected one of \"left\"|\"right\"|\"both\"")
+    }
+    if design.digit is .Some(digit) {
+        if !acc_digit_ok(digit) {
+            fail acc_error(acc_join(path, "digit"), "Invalid option")
+        }
+    }
+    let fit = acc_validate_fit(design.fit, acc_join(path, "fit"))?
+    let finish = acc_validate_finish(design.finish, acc_join(path, "finish"))?
+    if design.fitSpan is .Some(v) {
+        if !v.is_finite() || v < 0.1 || v > 1.0 {
+            fail acc_error(acc_join(path, "fitSpan"), "Too big: expected number to be <=1")
+        }
+    }
+    if !design.gauge.is_finite() || design.gauge < 1.0 || design.gauge > 80.0 {
+        fail acc_error(acc_join(path, "gauge"), "Too big: expected number to be <=80")
+    }
+    if design.bands.len() > 8 {
+        fail acc_error(acc_join(path, "bands"), "Too big: expected array to have <=8 items")
+    }
+    let bands: Vec<AccessoryBand> = []
+    let bi: u64 = 0
+    while bi < design.bands.len() {
+        let band = acc_validate_band(design.bands[bi], "$path.bands.$bi")?
+        bands.push(band)
+        bi += 1
+    }
+    if design.paths.len() > 48 {
+        fail acc_error(acc_join(path, "paths"), "Too big: expected array to have <=48 items")
+    }
+    let paths: Vec<AccessoryPath> = []
+    let pi: u64 = 0
+    while pi < design.paths.len() {
+        let item = acc_validate_path(design.paths[pi], "$path.paths.$pi")?
+        paths.push(item)
+        pi += 1
+    }
+    if bands.len() == 0 && paths.len() == 0 {
+        fail acc_error(path, "Add at least one band or path.")
+    }
+    let rows: u64 = bands.len() * 128
+    let total_rows: u64 = rows
+    for band in bands {
+        if band.y.abs() + band.width / 2.0 > 76.0 {
+            fail acc_error(path, "Band extends beyond the pattern.")
+        }
+    }
+    let row_count = total_rows
+    for item in paths {
+        let closed = item.closed ?? false
+        if closed && item.points.len() < 3 {
+            fail acc_error(path, "A closed path needs three points.")
+        }
+        if !closed { row_count += 1 }
+        let start: u64 = if closed { 0 } else { 1 }
+        let i = start
+        while i < item.points.len() {
+            let p = item.points[i]
+            let prev_index = if i == 0 { item.points.len() - 1 } else { i - 1 }
+            let prev = item.points[prev_index]
+            let dx = p[0] - prev[0]
+            let dy = p[1] - prev[1]
+            if dx.hypot(dy) < 0.01 {
+                fail acc_error(path, "Remove repeated points.")
+            }
+            let segments = (dx.abs() / 6.0).ceil().to_u64()
+            row_count += if segments > 2 { segments } else { 2 }
+            i += 1
+        }
+    }
+    if row_count > 1024 {
+        fail acc_error(path, "Simplify the pattern to fit the mesh budget.")
+    }
+    AccessoryDesign {
+        id: design.id.clone(), name, side: design.side.clone(), digit: design.digit.clone(),
+        fit, finish, fitSpan: design.fitSpan, gauge: design.gauge, bands, paths,
+    }
+}
+
+priv fn acc_validate_version(version: u64, path: str) fails { AccessoryError } {
+    if version == 0 {
+        fail acc_error(path, "Too small: expected number to be >0")
+    }
+    if version > 9007199254740991 {
+        fail acc_error(path, "Invalid input: expected int")
+    }
+}
+
+priv fn acc_validate_package_id(id: str, path: str) fails { AccessoryError } {
+    if !acc_package_id_ok(id) {
+        fail acc_error(path, "Invalid string: must match pattern /^[a-z0-9][a-z0-9-]{0,63}$/")
+    }
+}
+
+priv fn acc_validate_snapshot(snapshot: AccessorySnapshot, path: str) -> AccessorySnapshot fails { AccessoryError } {
+    acc_validate_package_id(snapshot.packageId, acc_join(path, "packageId"))?
+    acc_validate_version(snapshot.version, acc_join(path, "version"))?
+    let design = acc_validate_design(snapshot.design, acc_join(path, "design"))?
+    AccessorySnapshot { packageId: snapshot.packageId.clone(), version: snapshot.version, design }
+}
+
+priv fn acc_parse_version(cur: std.json.Cursor, path: str) -> u64 fails { AccessoryError } {
+    let v = acc_number(cur, path)?
+    if v != v.trunc() || v > 9007199254740991.0 || v < -9007199254740991.0 {
+        fail acc_error(path, "Invalid input: expected int")
+    }
+    if v < 0.0 {
+        fail acc_error(path, "Too small: expected number to be >0")
+    }
+    v.to_u64()
+}
+
+priv fn acc_parse_snapshot(cur: std.json.Cursor, path: str) -> AccessorySnapshot fails { AccessoryError } {
+    if acc_kind(cur, path)? != .Object { fail acc_error(path, "Invalid input: expected object") }
+    let package_id = ""
+    let version: u64 = 0
+    let design = AccessoryDesign {
+        id: "", name: "", side: "",
+        fit: AccessoryFit { height: 0.0, scale: 0.0, thickness: 0.0, clearance: 0.0, roundness: 0.0 },
+        finish: AccessoryFinish { color: "", metalness: 0.0, roughness: 0.0 },
+    }
+    let has_package = false
+    let has_version = false
+    let has_design = false
+    let fields = cur
+    loop {
+        let next = acc_next_field(mut fields, path)?
+        if next is .None { break }
+        let .Some(field) = next else { break }
+        let key = field.key_str() catch { std.json.Bad { .. } => fail acc_error(path, "Invalid input") }
+        let child = acc_join(path, key)
+        match key {
+            "packageId" => { package_id = acc_string(field.value, child)?; has_package = true },
+            "version" => { version = acc_parse_version(field.value, child)?; has_version = true },
+            "design" => { design = acc_parse_design(field.value, child)?; has_design = true },
+            _ => fail acc_error(child, "Unrecognized key: \"$key\""),
+        }
+    }
+    if !has_package { fail acc_error(acc_join(path, "packageId"), "Invalid input: expected string, received undefined") }
+    if !has_version { fail acc_error(acc_join(path, "version"), "Invalid input: expected number, received undefined") }
+    if !has_design { fail acc_error(acc_join(path, "design"), "Invalid input: expected object, received undefined") }
+    let snapshot = AccessorySnapshot { packageId: package_id, version, design }
+    acc_validate_snapshot(snapshot, path)?
+}
+
+priv fn acc_parse_designs(cur: std.json.Cursor, path: str) -> Vec<AccessoryDesign> fails { AccessoryError } {
+    if acc_kind(cur, path)? != .Array { fail acc_error(path, "Invalid input: expected array") }
+    let designs: Vec<AccessoryDesign> = []
+    let list = cur
+    let index: u64 = 0
+    loop {
+        let next = acc_next_elem(mut list, path)?
+        if next is .None { break }
+        let .Some(item_cur) = next else { break }
+        let item = acc_parse_design(item_cur, "$path.$index")?
+        designs.push(item)
+        index += 1
+    }
+    if designs.len() < 1 {
+        fail acc_error(path, "Too small: expected array to have >=1 items")
+    }
+    if designs.len() > 32 {
+        fail acc_error(path, "Too big: expected array to have <=32 items")
+    }
+    designs
+}
+
+priv fn acc_parse_collection(cur: std.json.Cursor, path: str) -> AccessoryCollection fails { AccessoryError } {
+    if acc_kind(cur, path)? != .Object { fail acc_error(path, "Invalid input: expected object") }
+    let format = ""
+    let id = ""
+    let version: u64 = 0
+    let title = ""
+    let designs: Vec<AccessoryDesign> = []
+    let has_format = false
+    let has_id = false
+    let has_version = false
+    let has_title = false
+    let has_designs = false
+    let fields = cur
+    loop {
+        let next = acc_next_field(mut fields, path)?
+        if next is .None { break }
+        let .Some(field) = next else { break }
+        let key = field.key_str() catch { std.json.Bad { .. } => fail acc_error(path, "Invalid input") }
+        let child = acc_join(path, key)
+        match key {
+            "format" => { format = acc_string(field.value, child)?; has_format = true },
+            "id" => { id = acc_string(field.value, child)?; has_id = true },
+            "version" => { version = acc_parse_version(field.value, child)?; has_version = true },
+            "title" => { title = acc_string(field.value, child)?; has_title = true },
+            "designs" => { designs = acc_parse_designs(field.value, child)?; has_designs = true },
+            _ => fail acc_error(child, "Unrecognized key: \"$key\""),
+        }
+    }
+    if !has_format { fail acc_error(acc_join(path, "format"), "Invalid input: expected \"$ACCESSORY_FORMAT\", received undefined") }
+    if !has_id { fail acc_error(acc_join(path, "id"), "Invalid input: expected string, received undefined") }
+    if !has_version { fail acc_error(acc_join(path, "version"), "Invalid input: expected number, received undefined") }
+    if !has_title { fail acc_error(acc_join(path, "title"), "Invalid input: expected string, received undefined") }
+    if !has_designs { fail acc_error(acc_join(path, "designs"), "Invalid input: expected array, received undefined") }
+    let pack = AccessoryCollection { format, id, version, title, designs }
+    acc_validate_collection(pack, path)?
+}
+
+priv fn acc_validate_collection(pack: AccessoryCollection, path: str) -> AccessoryCollection fails { AccessoryError } {
+    if pack.format != ACCESSORY_FORMAT {
+        fail acc_error(acc_join(path, "format"), "Invalid input: expected \"$ACCESSORY_FORMAT\"")
+    }
+    acc_validate_package_id(pack.id, acc_join(path, "id"))?
+    acc_validate_version(pack.version, acc_join(path, "version"))?
+    let title = acc_validate_label(pack.title, acc_join(path, "title"))?
+    let designs_path = acc_join(path, "designs")
+    if pack.designs.len() < 1 {
+        fail acc_error(designs_path, "Too small: expected array to have >=1 items")
+    }
+    if pack.designs.len() > 32 {
+        fail acc_error(designs_path, "Too big: expected array to have <=32 items")
+    }
+    let designs: Vec<AccessoryDesign> = []
+    let seen = Set.new<str>()
+    let i: u64 = 0
+    while i < pack.designs.len() {
+        let design = acc_validate_design(pack.designs[i], "$designs_path.$i")?
+        if !seen.insert(design.id.clone()) {
+            fail acc_error(designs_path, "Duplicate design ID.")
+        }
+        designs.push(design)
+        i += 1
+    }
+    AccessoryCollection {
+        format: pack.format.clone(), id: pack.id.clone(), version: pack.version, title, designs,
+    }
+}
+
+priv fn acc_js_number_length(token: str) -> u64 {
+    if token == "-0.0" || token == "-0" || token == "0.0" || token == "0" { return 1 }
+    if token.len() > 2 && token.ends_with(".0") { return token.len() - 2 }
+    token.len()
+}
+
+// JSON.stringify writes integral doubles without the trailing .0.
+priv fn acc_js_json_length(encoded: str) -> u64 {
+    let length: u64 = 0
+    let i: u64 = 0
+    let in_string = false
+    let escaped = false
+    while i < encoded.len() {
+        let b = encoded.byte(i)
+        if in_string {
+            length += 1
+            if escaped {
+                escaped = false
+            } else if b == 92 {
+                escaped = true
+            } else if b == 34 {
+                in_string = false
+            }
+            i += 1
+        } else if b == 34 {
+            in_string = true
+            length += 1
+            i += 1
+        } else if b == 45 || (b >= 48 && b <= 57) {
+            let start = i
+            let running = true
+            while running && i < encoded.len() {
+                let c = encoded.byte(i)
+                if c == 45 || c == 43 || (c >= 48 && c <= 57) || c == 46 || c == 101 || c == 69 {
+                    i += 1
+                } else {
+                    running = false
+                }
+            }
+            let token = encoded[start..i]
+            length += acc_js_number_length(token)
+        } else {
+            length += 1
+            i += 1
+        }
+    }
+    length
+}
+
+priv fn acc_check_size(pack: AccessoryCollection) fails { AccessoryError } {
+    let encoded = std.json.encode(pack)
+    if acc_js_json_length(encoded) > MAX_ACCESSORY_BYTES {
+        fail AccessoryError.Invalid { message: "Accessory package exceeds 128 KB." }
+    }
+}
+
+pub fn is_band_stack(design: AccessoryDesign) -> bool {
+    design.bands.len() > 1 && design.paths.len() == 0
+}
+
+// The blank template is also the initial state of the drawing editor.
+pub fn blank_accessory() -> AccessorySnapshot {
+    AccessorySnapshot {
+        packageId: "blank",
+        version: 1,
+        design: AccessoryDesign {
+            id: "band",
+            name: "New band",
+            side: "right",
+            digit: .Some("ring"),
+            fit: AccessoryFit {
+                height: 40.0, scale: 100.0, thickness: 1.8, clearance: 0.2,
+                roundness: 90.0, turn: 0.0,
+            },
+            finish: AccessoryFinish { color: "#edece9", metalness: 0.96, roughness: 0.2 },
+            gauge: 6.0,
+            bands: [AccessoryBand { y: 0.0, width: 24.0 }],
+            paths: [],
+        },
+    }
+}
+
+pub fn read_accessory(text: str) -> AccessorySnapshot fails { AccessoryError } {
+    let cursor = std.json.Cursor.new(std.bytes.of_str(text))
+    let first = cursor.next_doc() catch {
+        std.json.Bad { .. } => fail AccessoryError.Invalid { message: "Invalid accessory package. Invalid input: expected object" }
+    }
+    if first is .None {
+        fail AccessoryError.Invalid { message: "Invalid accessory package. Invalid input: expected object" }
+    }
+    let trailing = cursor.next_doc() catch {
+        std.json.Bad { .. } => fail AccessoryError.Invalid { message: "Invalid accessory package. Invalid input: expected object" }
+    }
+    if trailing.is_some() {
+        fail AccessoryError.Invalid { message: "Invalid accessory package. Invalid input: expected object" }
+    }
+    let .Some(doc) = first else {
+        fail AccessoryError.Invalid { message: "Invalid accessory package. Invalid input: expected object" }
+    }
+    let snapshot = acc_parse_snapshot(doc, "")?
+    acc_validate_snapshot(snapshot, "")?
+}
+
+pub fn accessory_package(pack: AccessoryCollection) -> AccessoryCollection fails { AccessoryError } {
+    let checked = acc_validate_collection(pack, "")?
+    acc_check_size(checked)?
+    checked
+}
+
+pub fn accessory_package_cursor(doc: std.json.Cursor) -> AccessoryCollection fails { AccessoryError } {
+    let pack = acc_parse_collection(doc, "")?
+    acc_check_size(pack)?
+    pack
+}
+
+pub fn parse_accessories(text: str) -> AccessoryCollection fails { AccessoryError } {
+    if text.len() > MAX_ACCESSORY_BYTES {
+        fail AccessoryError.Invalid { message: "Accessory package exceeds 128 KB." }
+    }
+    let cursor = std.json.Cursor.new(std.bytes.of_str(text))
+    let first = cursor.next_doc() catch {
+        std.json.Bad { .. } => fail AccessoryError.Invalid { message: "Choose a valid JSON accessory package." }
+    }
+    if first is .None {
+        fail AccessoryError.Invalid { message: "Choose a valid JSON accessory package." }
+    }
+    let trailing = cursor.next_doc() catch {
+        std.json.Bad { .. } => fail AccessoryError.Invalid { message: "Choose a valid JSON accessory package." }
+    }
+    if trailing.is_some() {
+        fail AccessoryError.Invalid { message: "Choose a valid JSON accessory package." }
+    }
+    let .Some(doc) = first else {
+        fail AccessoryError.Invalid { message: "Choose a valid JSON accessory package." }
+    }
+    let pack = acc_parse_collection(doc, "")?
+    acc_check_size(pack)?
+    pack
+}
+
+// Parse already-decoded JSON text for the request boundary.
+pub fn accessory_from_json_text(text: str) -> AccessorySnapshot fails { AccessoryError } {
+    read_accessory(text)?
+}
+
+pub fn parse_accessory_snapshot_cursor(doc: std.json.Cursor) -> AccessorySnapshot fails { AccessoryError } {
+    let snapshot = acc_parse_snapshot(doc, "")?
+    acc_validate_snapshot(snapshot, "")?
+}
+
+pub fn parse_accessory_design_cursor(doc: std.json.Cursor) -> AccessoryDesign fails { AccessoryError } {
+    acc_parse_design(doc, "")?
+}

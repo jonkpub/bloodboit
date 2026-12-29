@@ -1,0 +1,218 @@
+// Port of src/posing/support-lock.js
+namespace humanoit.posercontact
+
+@derive(std.Json)
+pub struct SupportBody {
+    pub joint_names: Vec<str>
+}
+
+@derive(std.Json)
+pub struct SupportModel {
+    pub positions: Vec<f64>
+    pub joints: Vec<f64> = []
+    pub rest_joints: Vec<f64> = []
+    pub rest_positions: Vec<f64> = []
+    pub skin: Option<Skin> = .None
+    pub rotations: Vec<f64> = []
+    pub pose_euler: Vec<f64> = []
+}
+
+@derive(std.Json)
+pub struct SupportLock {
+    pub id: str
+    pub vertices: Vec<u64>
+    pub axis: str
+    pub sign: f64
+    pub level: f64
+}
+
+pub struct SupportSolveResult {
+    pub state: Posture
+    pub residual: f64
+}
+
+priv fn support_point(data: [f64], index: u64) -> Vec3 {
+    let k = 3 * index
+    Vec3 { x: data[k], y: data[k + 1], z: data[k + 2] }
+}
+
+priv fn support_joint_index(names: [str], id: str) -> i64 {
+    let i: u64 = 0
+    while i < names.len() {
+        if names[i] == id { return i.to_i64() }
+        i += 1
+    }
+    -1
+}
+
+priv fn support_part_matches(part: str, name: str) -> bool {
+    if part == "hand" {
+        name.starts_with("hand_") || name.starts_with("thumb_") ||
+            name.starts_with("index_") || name.starts_with("middle_") ||
+            name.starts_with("ring_") || name.starts_with("pinky_")
+    } else if part == "foot" {
+        name.contains("toe") || name.starts_with("ball_") || name.starts_with("foot_")
+    } else if part == "calf" {
+        name.starts_with("knee") || name.starts_with("thigh") || name.starts_with("calf")
+    } else {
+        false
+    }
+}
+
+priv fn support_valid_direction(direction: str) -> bool {
+    if direction.len() != 2 { return false }
+    let sign = direction.byte(0)
+    let axis = direction.byte(1)
+    (sign == '-' || sign == '+') && (axis == 'x' || axis == 'y' || axis == 'z')
+}
+
+priv fn support_split_id(id: str) -> Option<(str, str)> {
+    let sep: Option<u64> = .None
+    let i: u64 = 0
+    while i < id.len() {
+        if id.byte(i) == '_' && sep.is_none() {
+            sep = .Some(i)
+        }
+        i += 1
+    }
+    let .Some(at) = sep else { return .None }
+    .Some((id[0..at].clone(), id[at + 1..id.len()].clone()))
+}
+
+pub fn bind_support(body: SupportBody, model: SupportModel, id: str, direction: str, level: Option<f64>) -> Option<SupportLock> {
+    let .Some((part, side)) = support_split_id(id) else { return .None }
+    let index = support_joint_index(body.joint_names, id)
+    if index < 0 || !support_valid_direction(direction) || model.skin.is_none() ||
+        !(part == "hand" || part == "foot" || part == "calf") {
+        return .None
+    }
+    let rest = model.rest_positions
+    if rest.len() % 3 != 0 { return .None }
+    let centre_index = index.to_u64()
+    if model.rest_joints.len() < 3 * centre_index + 3 { return .None }
+    let centre = support_point(model.rest_joints, centre_index)
+    let radius: f64 = if part == "calf" {
+        let thigh_name = "thigh_$side"
+        let thigh = support_joint_index(body.joint_names, thigh_name)
+        if thigh < 0 {
+            std.f64.NAN
+        } else {
+            let ti = thigh.to_u64()
+            if model.rest_joints.len() < 3 * ti + 3 { return .None }
+            centre.distance(support_point(model.rest_joints, ti)) * 0.20
+        }
+    } else {
+        std.f64.INFINITY
+    }
+    let suffix = "_$side"
+    let matched = Vec.with_capacity<bool>(body.joint_names.len())
+    for name in body.joint_names {
+        matched.push(name.ends_with(suffix) && support_part_matches(part, name))
+    }
+    let .Some(skin) = model.skin else { return .None }
+    let count = rest.len() / 3
+    if skin.offsets.len() < count + 1 { return .None }
+    let vertices = Vec.new<u64>()
+    let cursor: u64 = 0
+    while cursor < count {
+        let at = skin.offsets[cursor].to_u64()
+        if at >= skin.joint_ids.len() { return .None }
+        let joint = skin.joint_ids[at].to_u64()
+        if joint < matched.len() && matched[joint] &&
+            support_point(rest, cursor).distance(centre) <= radius {
+            vertices.push(cursor)
+        }
+        cursor += 1
+    }
+    if vertices.is_empty() { return .None }
+    let axis = direction[1..2].clone()
+    let sign: f64 = if direction.byte(0) == '-' { -1.0 } else { 1.0 }
+    let lock = SupportLock { id: id.clone(), vertices, axis, sign, level: 0.0 }
+    let resolved = if level is .Some(value) { value } else { support_error(model, lock) }
+    lock.level = resolved
+    if lock.level.is_finite() { .Some(lock) } else { .None }
+}
+
+pub fn support_error(model: SupportModel, lock: SupportLock) -> f64 {
+    let offset: u64 = if lock.axis == "x" { 0 } else if lock.axis == "y" { 1 } else { 2 }
+    let edge: f64 = std.f64.NEG_INFINITY
+    for i in lock.vertices {
+        let value = lock.sign * model.positions[3 * i + offset]
+        if value > edge { edge = value }
+    }
+    lock.sign * edge - lock.level
+}
+
+pub fn support_correction(body: SupportBody, model: SupportModel, lock: SupportLock) -> Vec3 {
+    let offset: u64 = if lock.axis == "x" { 0 } else if lock.axis == "y" { 1 } else { 2 }
+    let initial = Vec3.new(0.0, 0.0, 0.0).with_axis(offset, -support_error(model, lock))
+    if !lock.id.starts_with("calf_") {
+        return initial
+    }
+    let index = support_joint_index(body.joint_names, lock.id)
+    let suffix = lock.id[4..lock.id.len()].clone()
+    let thigh_name = "thigh$suffix"
+    let thigh = support_joint_index(body.joint_names, thigh_name)
+    if index < 0 || thigh < 0 {
+        return initial
+    }
+    let ix = index.to_u64()
+    let tx = thigh.to_u64()
+    if model.joints.len() < 3 * ix + 3 || model.joints.len() < 3 * tx + 3 {
+        return initial
+    }
+    let link = support_point(model.joints, ix).sub(support_point(model.joints, tx))
+    let length = link.length()
+    let height = std.num.min(length, std.num.max(-length, link.axis(offset) + initial.axis(offset)))
+    let mut_aim = link.with_axis(offset, 0.0)
+    if mut_aim.length_sq() < 1e-12 {
+        if lock.axis == "z" {
+            mut_aim = mut_aim.with_axis(0, 1.0)
+        } else {
+            mut_aim = mut_aim.with_axis(2, 1.0)
+        }
+    }
+    let aim = mut_aim.set_length((length * length - height * height).max(0.0).sqrt())
+    aim.with_axis(offset, height).sub(link)
+}
+
+pub trait SupportHost {
+    fn evaluate(h: SupportHost, state: Posture) -> SupportModel
+    fn drag(h: SupportHost, body: SupportBody, model: SupportModel, mut state: Posture, id: str, delta: Vec3)
+}
+
+priv fn support_locks_error(model: SupportModel, locks: [SupportLock]) -> f64 {
+    let values = Vec.with_capacity<f64>(locks.len())
+    for lock in locks {
+        values.push(support_error(model, lock))
+    }
+    vector_hypot(values)
+}
+
+/// Iterative support solve. A host supplies pose evaluation and IK drags;
+/// the best feasible pose, including the input, is kept.
+pub fn solve_supports<H: SupportHost>(host: H, body: SupportBody, state: Posture, locks: [SupportLock]) -> SupportSolveResult {
+    if locks.is_empty() {
+        return SupportSolveResult { state: posture_clone(state), residual: 0.0 }
+    }
+    let best = posture_clone(state)
+    let model = host.evaluate(best)
+    let residual = support_locks_error(model, locks)
+    let step: u64 = 0
+    while step < 5 && residual > 0.0001 {
+        let next = posture_clone(best)
+        for lock in locks {
+            if support_error(model, lock).abs() < 0.00005 { continue }
+            let delta = support_correction(body, model, lock)
+            host.drag(body, model, mut next, lock.id, delta)
+        }
+        let candidate = host.evaluate(next)
+        let after = support_locks_error(candidate, locks)
+        if !(after < residual - 1e-7) { break }
+        best = next
+        model = candidate
+        residual = after
+        step += 1
+    }
+    SupportSolveResult { state: best, residual }
+}

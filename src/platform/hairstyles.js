@@ -1,15 +1,16 @@
+import {request} from '../blood.js'
 import {problem} from './project-file.js'
 
 // Personal styles belong to the user's workspace. Both adapters expose the
 // same flat, read-only collection without mounting the Projects directory.
 export const hairstylesFolder='Hairstyles'
 const extension=/\.hair$/i
-export const hairstylePreview=file=>file.replace(extension,'.jpg')
-export const validHairstyle=file=>typeof file==='string'&&extension.test(file)&&
-  !file.startsWith('.')&&file.trim()===file&&!/[\x00-\x1f\x7f<>:"/\\|?*]/.test(file)&&
-  !/^(con|prn|aux|nul|com\d|lpt\d)\./i.test(file)&&new TextEncoder().encode(file).length<=255
+const styleInfo=file=>request('platform.hairstyle.validate',{file:file.toWellFormed()})
+const limits=styleInfo('')
+export const hairstylePreview=file=>file.isWellFormed()?styleInfo(file).preview:file.replace(extension,'.jpg')
+export const validHairstyle=file=>typeof file==='string'&&file.length<=255&&styleInfo(file).valid
+export const hairstyleLimit=preview=>preview?limits.jpg_limit:limits.hair_limit
 
-export const hairstyleLimit=preview=>preview?512000:130e6
 export const hairstyleChanged=()=>problem(409,'This hairstyle changed. Reopen the hair library to load the latest copy.')
 
 // List metadata only. Opening the library must not read hundreds of MB of
@@ -36,9 +37,8 @@ export function checkHairstyle(style,version){
 // Full archive, recipe and wig validation belongs to the regular .hair
 // importer. Reject obvious file swaps before passing bytes to any decoder.
 export function hairstyleBytes(bytes,preview){
-  if(bytes.byteLength>hairstyleLimit(preview))throw problem(413,'Hairstyle file too large.')
-  if(preview){
-    if(bytes[0]!==255||bytes[1]!==216)throw problem(400,'Invalid hairstyle thumbnail.')
-  }else if(bytes[0]!==80||bytes[1]!==75||bytes[2]!==3||bytes[3]!==4)throw problem(400,'Invalid .hair archive.')
+  const header=Array.from(bytes.subarray(0,4))
+  const {status,message}=request('platform.hairstyle.header',{header,size:bytes.byteLength,preview:!!preview})
+  if(status!==200)throw problem(status,message)
   return bytes
 }

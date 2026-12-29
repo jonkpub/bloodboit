@@ -1,0 +1,421 @@
+// Port of src/posing/legs.js
+namespace humanoit.ik
+
+priv fn legs_axis_y() -> Vec3 { Vec3.new(0.0, 1.0, 0.0) }
+priv fn legs_axis_x() -> Vec3 { Vec3.new(1.0, 0.0, 0.0) }
+priv fn legs_axis_z() -> Vec3 { Vec3.new(0.0, 0.0, 1.0) }
+
+priv fn legs_rot(axis: Vec3, degrees: f64) -> Quat {
+    Quat.set_from_axis_angle(axis, degrees * (PI / 180.0))
+}
+
+priv fn legs_frame(x: Vec3, y: Vec3) -> Quat {
+    let z = x.cross(y).normalized()
+    let yy = z.cross(x)
+    Quat.set_from_rotation_matrix(Mat4.make_basis(x, yy, z))
+}
+
+priv fn legs_at(array: [f64], i: u64) -> Vec3 {
+    Vec3.from_array(array, 3 * i)
+}
+
+priv fn legs_at_f32(array: [f32], i: u64) -> Vec3 {
+    let k = 3 * i
+    Vec3.new(array[k].to_f64(), array[k + 1].to_f64(), array[k + 2].to_f64())
+}
+
+priv fn legs_bind(rotations: [f64], i: u64) -> Quat {
+    Quat.from_array(rotations, 4 * i).normalized()
+}
+
+priv fn legs_bind_f32(rotations: [f32], i: u64) -> Quat {
+    let k = 4 * i
+    Quat.new(rotations[k].to_f64(), rotations[k + 1].to_f64(), rotations[k + 2].to_f64(), rotations[k + 3].to_f64()).normalized()
+}
+
+priv fn legs_rotation_from_d(d: [f64], i: u64) -> Quat {
+    Quat.set_from_euler_zyx(d[9 * i + 3], d[9 * i + 4], d[9 * i + 5])
+}
+
+priv fn legs_store(mut d: [f64], rest_rotations: [f64], i: u64, parent: Quat, motion: Quat) {
+    let bi = legs_bind(rest_rotations, i)
+    let q = bi.conjugate().multiply(parent.conjugate()).multiply(motion).multiply(bi)
+    let e = q.to_euler_zyx()
+    d[9 * i + 3] = e.x
+    d[9 * i + 4] = e.y
+    d[9 * i + 5] = e.z
+}
+
+priv struct FootTargetView {
+    values: Vec<f64>
+    has: bool
+    ankle: Vec3
+    rotation: Quat
+    pole: Vec3
+    correction: f64
+}
+
+priv fn legs_target_view(target: Option<FootTarget>) -> FootTargetView {
+    match target {
+        .None => FootTargetView {
+            values: Vec.new(),
+            has: false,
+            ankle: Vec3.zero(),
+            rotation: Quat.identity(),
+            pole: Vec3.zero(),
+            correction: 0.0,
+        },
+        .Some(f) => FootTargetView {
+            values: f.values.clone(),
+            has: true,
+            ankle: f.ankle,
+            rotation: f.rotation,
+            pole: f.pole,
+            correction: f.correction,
+        },
+    }
+}
+
+priv fn foot_target_for(feet: Option<Feet>, s: f64) -> FootTargetView {
+    match feet {
+        .None => legs_target_view(.None),
+        .Some(f) => {
+            let picked = if s > 0.0 { f.left.clone() } else { f.right.clone() }
+            legs_target_view(picked)
+        }
+    }
+}
+
+priv fn target_number(target: FootTargetView, index: u64, fallback: f64) -> f64 {
+    if index < target.values.len() { target.values[index] } else { fallback }
+}
+
+pub struct LegPreparer {
+    pub joints: Map<str, u64>
+    pub soles_left: Vec<u64>
+    pub soles_right: Vec<u64>
+}
+
+pub fn prepare_legs(joint_names: [str], anchor: [f64]) -> LegPreparer {
+    let joints: Map<str, u64> = Map.new()
+    for i in 0..joint_names.len() {
+        joints.insert(joint_names[i].clone(), i)
+    }
+    let left: Vec<u64> = Vec.new()
+    let right: Vec<u64> = Vec.new()
+    let k: u64 = 0
+    while k + 1 < anchor.len() {
+        let x = anchor[k]
+        let y = anchor[k + 1]
+        if y < 0.143 && x.abs() > 0.035 {
+            if x < 0.0 { right.push(k) } else { left.push(k) }
+        }
+        k += 3
+    }
+    LegPreparer { joints, soles_left: left, soles_right: right }
+}
+
+@derive(Copy)
+priv struct LegChainSolver {
+    thigh: u64
+    calf: u64
+    foot: u64
+    ball: u64
+    side_sign: f64
+    dx: f64
+    dz: f64
+    l: f64
+    m: f64
+    a: Vec3
+    b: Vec3
+    c: Vec3
+    ankle_motion: Quat
+    toe_motion: Quat
+    pelvic: Quat
+    pole: Vec3
+    low: f64
+    hip_y: f64
+    seated: bool
+    captured: bool
+}
+
+priv struct BuiltLeg {
+    solver: LegChainSolver
+    shift: f64
+}
+
+priv fn legs_chain_motion(rest_rotations: [f64], i: u64, from: Vec3, to: Vec3,
+                          direction: Vec3, normal: Vec3, s: f64) -> Quat {
+    let flex = Vec3.new(0.0, -s, 0.0).apply_quat(legs_bind(rest_rotations, i))
+    let source = legs_frame(to.sub(from).normalized(), flex)
+    let target = legs_frame(direction.normalized(), normal.cross(direction))
+    target.multiply(source.conjugate())
+}
+
+priv fn legs_chain_solve(solver: LegChainSolver, mut d: [f64], rest_rotations: [f64], shift: f64) {
+    let span = Vec3.new(solver.dx, -solver.low - shift - solver.hip_y, solver.dz)
+    let distance = span.length()
+    let safe_distance = if distance == 0.0 { 1e-12 } else { distance }
+    let along = (solver.l * solver.l + distance * distance - solver.m * solver.m) / (2.0 * safe_distance)
+    let h = std.num.max(0.0, solver.l * solver.l - along * along).sqrt()
+    let normal = span.cross(solver.pole).normalized()
+    let forward = normal.cross(span).normalized()
+    let upper = span.scale(along / safe_distance).add_scaled(forward, h)
+    let lower = span.sub(upper)
+    let thigh_motion = legs_chain_motion(rest_rotations, solver.thigh, solver.a, solver.b, upper, normal, solver.side_sign)
+    let calf_motion = legs_chain_motion(rest_rotations, solver.calf, solver.b, solver.c, lower, normal, solver.side_sign)
+    legs_store(mut d, rest_rotations, solver.thigh, solver.pelvic, thigh_motion)
+    legs_store(mut d, rest_rotations, solver.calf, thigh_motion, calf_motion)
+    legs_store(mut d, rest_rotations, solver.foot, calf_motion, solver.ankle_motion)
+    if !solver.seated && !solver.captured {
+        legs_store(mut d, rest_rotations, solver.ball, solver.ankle_motion, solver.toe_motion)
+    }
+}
+
+priv fn build_leg_chain(prep: LegPreparer, rest: PoseRest, d: [f64], s: f64, id: str,
+                        seated: bool, captured: bool, target: FootTargetView,
+                        pelvic: Quat, pelvis: Vec3) -> Option<BuiltLeg> {
+    let suffix = if s > 0.0 { "_l" } else { "_r" }
+    let .Some(thigh) = prep.joints.lookup("thigh$suffix") else { return .None }
+    let .Some(calf) = prep.joints.lookup("calf$suffix") else { return .None }
+    let .Some(foot) = prep.joints.lookup("foot$suffix") else { return .None }
+    let .Some(ball) = prep.joints.lookup("ball$suffix") else { return .None }
+    let j = rest.joints
+    let a = legs_at(j, thigh)
+    let b = legs_at(j, calf)
+    let c = legs_at(j, foot)
+    let toe = legs_at(j, ball)
+    let hip = a.sub(pelvis).apply_quat(pelvic).add(pelvis)
+    let l = a.distance_to(b)
+    let m = b.distance_to(c)
+    let length = l + m
+    let scale = length / 0.835
+    let side_value: f64 = 0.0
+    let ahead: f64 = 0.0
+    let angle: f64 = 0.0
+    let out: f64 = 0.0
+    let knee: f64 = 0.0
+    if seated {
+        side_value = 0.0
+        ahead = 0.0
+        angle = target_number(target, 3, if s > 0.0 { 34.0 } else { 29.0 })
+        out = target_number(target, 2, s * 6.0) * s
+        knee = 0.0
+    } else if id == "contrapposto" {
+        if s > 0.0 {
+            side_value = -0.074
+            ahead = -0.026
+            angle = 0.0
+            out = -5.0
+            knee = 5.0
+        } else {
+            side_value = 0.10
+            ahead = 0.156
+            angle = 0.0
+            out = 10.0
+            knee = 7.0
+        }
+    } else if id == "squat" {
+        side_value = 0.142
+        ahead = 0.116
+        angle = 0.0
+        out = 6.0
+        knee = 92.0
+    } else if s > 0.0 {
+        side_value = 0.018
+        ahead = 0.313
+        angle = -4.0
+        out = -7.0
+        knee = 13.0
+    } else {
+        side_value = 0.027
+        ahead = -0.376
+        angle = 26.0
+        out = -5.0
+        knee = 16.0
+    }
+    let dx = if captured {
+        target.ankle.x - hip.x - d[0]
+    } else if seated {
+        (target_number(target, 0, s * 91.0) * 0.001 + 0.038 + 0.0009 * angle) * scale - hip.x
+    } else {
+        s * side_value * length
+    }
+    let dz = if captured {
+        target.ankle.z - hip.z - d[2]
+    } else if seated {
+        l + scale * (target_number(target, 1, s * 14.0) * 0.001 - 0.040 - 0.00194 * angle)
+    } else {
+        ahead * length
+    }
+    let yaw = legs_rot(legs_axis_y(), s * out)
+    let ankle_motion = if captured { target.rotation } else { yaw.multiply(legs_rot(legs_axis_x(), angle)) }
+    let ankle_motion = if seated {
+        ankle_motion.multiply(legs_rot(legs_axis_z(), target_number(target, 4, 0.0))).multiply(legs_rot(legs_axis_y(), -12.0 * s))
+    } else {
+        ankle_motion
+    }
+    let toe_motion = if angle > 0.0 && !seated { yaw } else { ankle_motion }
+    let hinge = toe.sub(c).apply_quat(ankle_motion)
+    let low0 = std.f64.INFINITY
+    let low = if !captured {
+        let minimum = low0
+        let sole_list = if s < 0.0 { prep.soles_right } else { prep.soles_left }
+        for k in sole_list {
+            let v0 = Vec3.from_array(rest.positions, k)
+            let v = if !seated && angle > 0.0 && v0.z > toe.z {
+                v0.sub(toe).apply_quat(toe_motion).add(hinge)
+            } else {
+                v0.sub(c).apply_quat(ankle_motion)
+            }
+            minimum = std.num.min(minimum, v.y)
+        }
+        if angle > 0.0 { minimum -= length * 0.0034 }
+        minimum
+    } else {
+        low0
+    }
+    let target_rise = std.num.max(0.0, l * l + m * m + 2.0 * l * m * (knee * (PI / 180.0)).cos() - dx * dx - dz * dz).sqrt()
+    let pole0 = toe.sub(c).apply_quat(yaw)
+    let pole0 = Vec3.new(pole0.x, 0.0, pole0.z).normalized()
+    let pole = if seated {
+        Vec3.new(-0.255 - s * 0.035, 0.0, 1.0).normalized()
+    } else if captured {
+        target.pole
+    } else {
+        pole0
+    }
+    let low = if seated {
+        low - scale * (target_number(target, 24, 0.0) * 0.001 + 0.001) - target.correction
+    } else if captured {
+        -target.ankle.y
+    } else {
+        low
+    }
+    let shift = if captured {
+        let base = length * 0.9985
+        std.num.max(0.0, base * base - dx * dx - dz * dz).sqrt() - low - hip.y
+    } else if seated {
+        m + 0.136 * scale - hip.y
+    } else {
+        target_rise - low - hip.y
+    }
+    let solver = LegChainSolver {
+        thigh, calf, foot, ball,
+        side_sign: s,
+        dx, dz, l, m,
+        a, b, c,
+        ankle_motion,
+        toe_motion,
+        pelvic,
+        pole,
+        low,
+        hip_y: hip.y,
+        seated,
+        captured,
+    }
+    .Some(BuiltLeg { solver, shift })
+}
+
+pub fn LegPreparer.support(prep: LegPreparer, mut d: [f64], rest: PoseRest, id: str, feet: Option<Feet>) {
+    let seated = id == "sitting"
+    let captured = id == "footsie"
+    if !seated && !captured && id != "contrapposto" && id != "stride" && id != "squat" { return }
+    let .Some(pelvis_index) = prep.joints.lookup("pelvis") else { return }
+    let j = rest.joints
+    let r = rest.rotations
+    let pelvis = legs_at(j, pelvis_index)
+    let bind_pelvis = legs_bind(r, pelvis_index)
+    let pelvic_rotation = legs_rotation_from_d(d, pelvis_index)
+    let pelvic = bind_pelvis.multiply(pelvic_rotation).multiply(bind_pelvis.conjugate())
+    let left_target = foot_target_for(feet, 1.0)
+    let right_target = foot_target_for(feet, -1.0)
+    let left_opt = build_leg_chain(prep, rest, d, 1.0, id, seated, captured, left_target, pelvic, pelvis)
+    let right_opt = build_leg_chain(prep, rest, d, -1.0, id, seated, captured, right_target, pelvic, pelvis)
+    let .Some(left) = left_opt else { return }
+    let .Some(right) = right_opt else { return }
+    let shift = if captured {
+        let diff = left.shift - right.shift
+        (left.shift + right.shift - (diff * diff + 0.002 * 0.002).sqrt()) / 2.0
+    } else {
+        std.num.min(left.shift, right.shift)
+    }
+    if seated || captured { d[1] = shift }
+    legs_chain_solve(left.solver, mut d, r, shift)
+    legs_chain_solve(right.solver, mut d, r, shift)
+}
+
+pub struct FootLockPreparer {
+    pub joints: Map<str, u64>
+    pub soles_left: Vec<u64>
+    pub soles_right: Vec<u64>
+}
+
+pub fn prepare_foot_lock(joint_names: [str], anchor: [f64]) -> FootLockPreparer {
+    let joints: Map<str, u64> = Map.new()
+    for i in 0..joint_names.len() {
+        joints.insert(joint_names[i].clone(), i)
+    }
+    let left: Vec<u64> = Vec.new()
+    let right: Vec<u64> = Vec.new()
+    let k: u64 = 0
+    while k + 1 < anchor.len() {
+        if anchor[k + 1] < 0.13 {
+            if anchor[k] < 0.0 { right.push(k + 1) } else { left.push(k + 1) }
+        }
+        k += 3
+    }
+    FootLockPreparer { joints, soles_left: left, soles_right: right }
+}
+
+priv fn foot_lock_low(ids: [u64], p: [f32]) -> f64 {
+    let low = std.f64.INFINITY
+    let result = low
+    for index in ids {
+        result = std.num.min(result, p[index].to_f64())
+    }
+    result
+}
+
+priv fn foot_lock_local(mut d: [f64], rest_rotations: [f64], i: u64, parent: u64, u: Quat, v: Quat) {
+    let q = legs_bind(rest_rotations, i).conjugate()
+        .multiply(legs_bind(rest_rotations, parent))
+        .multiply(u.conjugate())
+        .multiply(v)
+    let e = q.to_euler_zyx()
+    d[9 * i + 3] = e.x
+    d[9 * i + 4] = e.y
+    d[9 * i + 5] = e.z
+}
+
+pub fn FootLockPreparer.lock(prep: FootLockPreparer, rest: PoseRest, result: PoseResult, mut d: [f64]) -> bool {
+    let p = result.positions
+    let gap = foot_lock_low(prep.soles_left, p) - foot_lock_low(prep.soles_right, p)
+    if gap.abs() < 0.0002 { return false }
+    let suffix = if gap > 0.0 { "_r" } else { "_l" }
+    let .Some(hip) = prep.joints.lookup("thigh$suffix") else { return false }
+    let .Some(knee) = prep.joints.lookup("calf$suffix") else { return false }
+    let .Some(ankle) = prep.joints.lookup("foot$suffix") else { return false }
+    let .Some(pelvis) = prep.joints.lookup("pelvis") else { return false }
+    let j = result.joints
+    let r = result.rotations
+    let a = legs_at_f32(j, hip)
+    let b = legs_at_f32(j, knee)
+    let c = legs_at_f32(j, ankle)
+    let upper = b.sub(a)
+    let span = c.sub(a)
+    let lower = span.sub(upper)
+    let next = Vec3.new(span.x, span.y + gap.abs(), span.z)
+    let norm = next.normalized()
+    let x = (upper.length_sq() - lower.length_sq() + next.length_sq()) / (2.0 * next.length())
+    let h = std.num.max(0.0, upper.length_sq() - x * x).sqrt()
+    let pole = upper.add_scaled(norm, -norm.dot(upper)).normalized()
+    let upper2 = norm.scale(x).add_scaled(pole, h)
+    let lower2 = next.sub(upper2)
+    let world_a = Quat.swing(upper, upper2).multiply(legs_bind_f32(r, hip))
+    let world_b = Quat.swing(lower, lower2).multiply(legs_bind_f32(r, knee))
+    foot_lock_local(mut d, rest.rotations, hip, pelvis, legs_bind_f32(r, pelvis), world_a)
+    foot_lock_local(mut d, rest.rotations, knee, hip, world_a, world_b)
+    foot_lock_local(mut d, rest.rotations, ankle, knee, world_b, legs_bind_f32(r, ankle))
+    true
+}

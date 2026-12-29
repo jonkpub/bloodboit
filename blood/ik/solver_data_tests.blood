@@ -1,0 +1,83 @@
+// Port of src/posing/solver-data.js
+namespace humanoit.ik
+
+const SOLVER_PACKED: str = "H4sIAAAAAAAAEx3IsQ2AQAxDUUsIITpGYAQmgIzACIzACCmvpKRMSUlJBTfKjcIHS8+JXKlRrVYkS+XhIOAw6Ptv/fGRmtjhCGQUyKQOPQYYZixY4UjYsCNw4MRlL+avno6IAAAA"
+
+priv fn sample_packed(count: u64, packed: str) -> PackedSolver {
+    let drivers: Vec<SolverDriver> = [
+        SolverDriver {
+            joint: 2,
+            radius: 18.0,
+            cut: 0.01,
+            normalize: false,
+            axis: 2,
+            poses: [1u64, 2],
+            quats: [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.5, 0.8660254],
+        },
+    ]
+    let twists: Vec<(u64, SolverTwist)> = [
+        (3u64, SolverTwist {
+            twist_joints: [4u64],
+            twist_weights: [0.5],
+            swing_joints: [5u64],
+            swing_weights: [0.25],
+        }),
+    ]
+    PackedSolver { drivers, twists, count, packed: packed.clone(), predictor: .None }
+}
+
+test "solver data: unpack keeps drivers twists and decoded tables" {
+    let decoded = unpack_solver_data(sample_packed(2, SOLVER_PACKED))?
+    assert decoded.count == 2 && decoded.packed == SOLVER_PACKED
+    assert decoded.rows == [3u16, 7u16]
+    assert decoded.columns == [5u16, 9u16]
+    assert decoded.basis.len() == 32
+    assert decoded.drivers.len() == 1 && decoded.drivers[0].joint == 2
+    assert decoded.drivers[0].poses == [1u64, 2]
+    assert decoded.twists.len() == 1 && decoded.twists[0].0 == 3
+    assert decoded.twists[0].1.twist_joints == [4u64]
+
+    let bad_pack = PackedSolver {
+        drivers: decoded.drivers.clone(),
+        twists: decoded.twists.clone(),
+        count: 3,
+        packed: SOLVER_PACKED,
+        predictor: .None,
+    }
+    assert unpack_solver_data(bad_pack).is_err()
+}
+
+test "solver data: source selection and typed async host transition" {
+    assert solver_source(false, false) == .Packed
+    assert solver_source(false, true) == .Packed
+    assert solver_source(true, true) == .Worker
+    assert solver_source(true, false) == .Direct
+    let packed = sample_packed(2, SOLVER_PACKED)
+    let .Some(request) = solver_load_request(.Packed, .Some(packed)) else { assert false; return }
+    assert request.kind == .DecodePacked
+    assert request.component == "posing/solver-data.js"
+    let .Some(decoded) = solve_request(request, .None) else { assert false; return }
+    assert decoded.rows.len() == 2
+
+    let .Some(worker) = solver_load_request(.Worker, .None) else { assert false; return }
+    assert worker.kind == .WorkerPose && worker.component == "pose"
+    match solver_perform(worker, .None) {
+        .Err(.HostUnavailable) => {}
+        _ => assert false,
+    }
+    let .Some(direct) = solver_load_request(.Direct, .None) else { assert false; return }
+    assert direct.kind == .ReadComponent
+    let host = decoded.clone()
+    match solver_perform(direct, .Some(host)) {
+        .Ok(value) => assert value.count == 2 && value.rows == [3u16, 7u16],
+        .Err(_) => assert false,
+    }
+    assert solver_load_request(.Packed, .None).is_none()
+}
+
+priv fn solve_request(req: SolverLoadRequest, host: Option<SolverData>) -> Option<SolverData> {
+    match solver_perform(req, host) {
+        .Ok(value) => .Some(value),
+        .Err(_) => .None,
+    }
+}

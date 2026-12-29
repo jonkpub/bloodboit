@@ -1,0 +1,637 @@
+// Port of src/state/normal-fit.js
+namespace humanoit.normals
+
+@derive(Eq, Show)
+pub enum NormalError {
+    InvalidNormalCalibration,
+    InvalidNormalStrain,
+    InvalidNormalPosition,
+    MissingNormalLoad,
+    UnexpectedNormalLoad,
+    UnresolvedNormalDisplacement,
+    UnresolvedNormalResponse { index: u64 },
+    InvalidNormalCalibrationSurface,
+    InvalidNormalTopology,
+    InvalidStateNormalFormat,
+    InvalidStateNormalLevels,
+    InvalidStateNormalFrames,
+    InvalidStateNormalRings,
+    InvalidStateNormalRing,
+    DriverTriangleCollapsed,
+    InvalidNormalLayerCount,
+    NormalLayerOverflow,
+    InvalidFaceIdentifier,
+    FaceMarkersLimit,
+    FaceDetailScale,
+    IncompatibleSculptOffsets,
+    InvalidFaceProjection,
+    BodyDigestMismatch,
+    BodyDeltaRange,
+    UnknownBodyConstraint,
+    UnsupportedBindTransform { joint: u64 },
+    FaceDigestMismatch,
+    InvalidGuiArchive,
+    InvalidFingerprint,
+    InvalidFaceState,
+    InvalidBodyState,
+    InvalidFaceArchive,
+    InvalidExportFace,
+    UnknownArchivedMeasurement { key: str },
+}
+
+pub fn NormalError.message(e: NormalError) -> str {
+    match e {
+        .InvalidNormalCalibration => "Invalid normal calibration"
+        .InvalidNormalStrain => "Invalid normal strain measurements"
+        .InvalidNormalPosition => "Invalid normal position measurements"
+        .MissingNormalLoad => "Missing normal load case"
+        .UnexpectedNormalLoad => "Unexpected normal load case"
+        .UnresolvedNormalDisplacement => "Unresolved normal displacement response"
+        .UnresolvedNormalResponse { index } => "Unresolved normal response at $index"
+        .InvalidNormalCalibrationSurface => "Invalid normal calibration surface"
+        .InvalidNormalTopology => "Incorrect body normal topology."
+        .InvalidStateNormalFormat => "State normal format does not match the local inventory"
+        .InvalidStateNormalLevels => "Invalid state normal levels"
+        .InvalidStateNormalFrames => "Invalid state normal frames"
+        .InvalidStateNormalRings => "Invalid state normal rings"
+        .InvalidStateNormalRing => "Invalid state normal ring"
+        .DriverTriangleCollapsed => "A driver triangle collapsed on the neutral mesh."
+        .InvalidNormalLayerCount => "Invalid normal layer count"
+        .NormalLayerOverflow => "Normal layer overflow"
+        .InvalidFaceIdentifier => "Invalid face archive identifier."
+        .FaceMarkersLimit => "The sculpt tool handles up to 512 landmarks."
+        .FaceDetailScale => "This face detail scale is outside the supported range."
+        .IncompatibleSculptOffsets => "Incompatible sculpt offsets"
+        .InvalidFaceProjection => "Invalid face projection."
+        .BodyDigestMismatch => "Body file digest mismatch."
+        .BodyDeltaRange => "Body delta exceeds the supported range."
+        .UnknownBodyConstraint => "Unknown body constraint."
+        .UnsupportedBindTransform { joint } => "Unsupported bind transform at joint $joint."
+        .FaceDigestMismatch => "Face file digest mismatch."
+        .InvalidGuiArchive => "Incompatible body state control layout."
+        .InvalidFingerprint => "Invalid fingerprint"
+        .InvalidFaceState => "Unsupported or damaged Creator state · face state"
+        .InvalidBodyState => "Unsupported or damaged Creator state · body state"
+        .InvalidFaceArchive => "Unsupported or damaged face archive"
+        .InvalidExportFace => "Unsupported or damaged exported face"
+        .UnknownArchivedMeasurement { key } => "Unknown archived measurement $key"
+    }
+}
+
+@derive(std.Json)
+pub struct CalibrationBody {
+    pub vertex_count: u64
+    pub origin_mesh: Vec<f32>
+}
+
+// JavaScript Math.hypot's scaling behavior for three coordinates.
+priv fn nf_hypot3(x: f64, y: f64, z: f64) -> f64 {
+    if x.is_nan() || y.is_nan() || z.is_nan() { return std.f64.NAN }
+    let ax = x.abs()
+    let ay = y.abs()
+    let az = z.abs()
+    let m = f64_max3(ax, ay, az)
+    if m == std.f64.INFINITY { return std.f64.INFINITY }
+    if m == 0.0 { return 0.0 }
+    let rx = x / m
+    let ry = y / m
+    let rz = z / m
+    m * (rx * rx + ry * ry + rz * rz).sqrt()
+}
+
+pub fn f64_max3(a: f64, b: f64, c: f64) -> f64 {
+    let m = if a > b { a } else { b }
+    if c > m { c } else { m }
+}
+
+pub fn f64_min(a: f64, b: f64) -> f64 {
+    if a.is_nan() || b.is_nan() { return std.f64.NAN }
+    if a < b { a } else { b }
+}
+
+pub fn f64_max(a: f64, b: f64) -> f64 {
+    if a.is_nan() || b.is_nan() { return std.f64.NAN }
+    if a > b { a } else { b }
+}
+
+@overflow(wrap)
+priv fn nf_iadd(a: i32, b: i32) -> i32 {
+    a + b
+}
+
+@overflow(wrap)
+priv fn nf_imul(a: i32, b: i32) -> i32 {
+    a * b
+}
+
+priv fn nf_logical_shift(value: i32, bits: u32) -> i32 {
+    (value.to_u32() >> bits).to_i32()
+}
+
+// The calibration field uses the same wrapping 32-bit seed sequence as
+// the original normal fitter. Each call starts from a fresh seed.
+pub fn displacement_into(seed: i32, mut field: [f64]) {
+    let state = nf_imul(nf_iadd(seed, 1), 2654435769u32.to_i32())
+    for i in 0..field.len() {
+        state = nf_iadd(state, 1831565813)
+        let a = nf_imul(state ^ nf_logical_shift(state, 15), state | 1)
+        let b = a ^ nf_iadd(a, nf_imul(a ^ nf_logical_shift(a, 7), a | 61))
+        let value = (b ^ nf_logical_shift(b, 14)).to_u32()
+        field[i] = value.to_f64() / 2147483648.0 - 1.0
+    }
+}
+
+pub fn displacement(n: u64, seed: i64) -> Vec<f64> {
+    let out = Vec.filled<f64>(n, 0.0)
+    displacement_into(seed.to_i32(), mut out.items.slice_mut(0, n))
+    out
+}
+
+// The native archive stores f32 coordinates. An editor can also supply a
+// fitted f64 surface. Keep those coordinates wide through centering.
+pub fn centered_surface(points: [f64], mut out: [f64]) -> bool {
+    let n = points.len() / 3
+    if n < 3 || n > 65535 || points.len() != 3 * n || out.len() != points.len() {
+        return false
+    }
+    let center = [0.0f64, 0.0, 0.0]
+    for i in 0..points.len() {
+        if !points[i].is_finite() { return false }
+        center[i % 3] += points[i] / n.to_f64()
+    }
+    for i in 0..points.len() {
+        out[i] = 100.0 * (points[i] - center[i % 3])
+    }
+    true
+}
+
+pub fn centered_bind(body: CalibrationBody) -> Vec<f64> fails { NormalError } {
+    if body.vertex_count > 65535 || body.vertex_count * 3 != body.origin_mesh.len() {
+        fail NormalError.InvalidNormalCalibrationSurface
+    }
+    let points = Vec.with_capacity<f64>(body.origin_mesh.len())
+    for point in body.origin_mesh { points.push(point.to_f64()) }
+    let out = Vec.filled<f64>(points.len(), 0.0)
+    if !centered_surface(points, mut out.items.slice_mut(0, points.len())) {
+        fail NormalError.InvalidNormalCalibrationSurface
+    }
+    out
+}
+
+@derive(Copy)
+priv struct KdNode {
+    id: u64,
+    axis: u64,
+    low: i64,
+    high: i64,
+}
+
+priv struct KdTree {
+    nodes: Vec<KdNode>,
+    root: i64,
+}
+
+priv fn nf_sort_ids(mut ids: Vec<u64>, p: [f64], axis: u64) {
+    ids.sort_by { a, b =>
+        let pa = if 3 * a + axis < p.len() { p[3 * a + axis] } else { std.f64.NAN }
+        let pb = if 3 * b + axis < p.len() { p[3 * b + axis] } else { std.f64.NAN }
+        if pa < pb { .Less } else if pa > pb { .Greater } else if a < b { .Less } else if a > b { .Greater } else { .Equal }
+    }
+}
+
+priv fn nf_build_node(mut nodes: Vec<KdNode>, ids: Vec<u64>, axis: u64, p: [f64]) -> i64 {
+    if ids.len() == 0 { return -1 }
+    let sorted = ids.clone()
+    nf_sort_ids(mut sorted, p, axis)
+    let mid = sorted.len() / 2
+    let low_ids: Vec<u64> = []
+    let high_ids: Vec<u64> = []
+    let i: u64 = 0
+    while i < mid {
+        low_ids.push(sorted[i])
+        i += 1
+    }
+    i = mid + 1
+    while i < sorted.len() {
+        high_ids.push(sorted[i])
+        i += 1
+    }
+    let next_axis = (axis + 1) % 3
+    let low = nf_build_node(mut nodes, low_ids, next_axis, p)
+    let high = nf_build_node(mut nodes, high_ids, next_axis, p)
+    let index = nodes.len().to_i64()
+    nodes.push(KdNode { id: sorted[mid], axis, low, high })
+    index
+}
+
+priv fn nf_build_tree(p: [f64]) -> KdTree {
+    let ids: Vec<u64> = []
+    let count = p.len() / 3
+    let i: u64 = 0
+    while i < count {
+        ids.push(i)
+        i += 1
+    }
+    let nodes: Vec<KdNode> = []
+    let root = nf_build_node(mut nodes, ids, 0, p)
+    KdTree { nodes, root }
+}
+
+priv struct NearestSearch {
+    range: Vec<f64>,
+    ids: Vec<u64>,
+    bound: f64,
+}
+
+priv fn nf_tree_walk(mut state: NearestSearch, tree: KdTree, node_index: i64,
+                     p: [f64], q: [f64], k: u64, count: u64, skip: i64) {
+    if node_index < 0 { return }
+    let node = tree.nodes[node_index.to_u64()]
+    let id = node.id
+    let axis = node.axis
+    let i = id * 3
+    let d = q[k + axis] - p[i + axis]
+    if d < 0.0 {
+        nf_tree_walk(mut state, tree, node.low, p, q, k, count, skip)
+    } else {
+        nf_tree_walk(mut state, tree, node.high, p, q, k, count, skip)
+    }
+    if d * d > state.bound { return }
+    if id.to_i64() != skip {
+        let dx = p[i] - q[k]
+        let dy = p[i + 1] - q[k + 1]
+        let dz = p[i + 2] - q[k + 2]
+        let score = dx * dx + dy * dy + dz * dz
+        if score <= state.bound {
+            let mut_at = state.range.len()
+            while mut_at > 0 {
+                let prev_score = state.range[mut_at - 1]
+                let prev_id = state.ids[mut_at - 1]
+                if !(score < prev_score || (score == prev_score && id < prev_id)) { break }
+                if mut_at < count {
+                    if mut_at < state.range.len() {
+                        state.range[mut_at] = prev_score
+                        state.ids[mut_at] = prev_id
+                    } else {
+                        state.range.push(prev_score)
+                        state.ids.push(prev_id)
+                    }
+                }
+                mut_at -= 1
+            }
+            if mut_at < count {
+                if mut_at < state.range.len() {
+                    state.range[mut_at] = score
+                    state.ids[mut_at] = id
+                } else {
+                    state.range.push(score)
+                    state.ids.push(id)
+                }
+            }
+            if state.range.len() == count {
+                state.bound = state.range[count - 1]
+            }
+        }
+    }
+    if d < 0.0 {
+        nf_tree_walk(mut state, tree, node.high, p, q, k, count, skip)
+    } else {
+        nf_tree_walk(mut state, tree, node.low, p, q, k, count, skip)
+    }
+}
+
+priv fn nf_query_tree(tree: KdTree, p: [f64], q: [f64], k: u64, count: u64, skip: i64) -> Vec<u64> {
+    let state = NearestSearch { range: [], ids: [], bound: std.f64.INFINITY }
+    nf_tree_walk(mut state, tree, tree.root, p, q, k, count, skip)
+    state.ids
+}
+
+pub fn nearest_samples(p: [f64], q: [f64], k: u64, count: u64) -> Vec<u64> {
+    nearest_samples_skip(p, q, k, count, -1)
+}
+
+pub fn nearest_samples_skip(p: [f64], q: [f64], k: u64, count: u64, skip: i64) -> Vec<u64> {
+    let tree = nf_build_tree(p)
+    nf_query_tree(tree, p, q, k, count, skip)
+}
+
+priv fn nf_frame(p: [f64], a_index: u64, b_index: u64, c_index: u64) -> Option<Vec<f64>> {
+    let a = a_index * 3
+    let b = b_index * 3
+    let c = c_index * 3
+    let ux = p[b] - p[a]
+    let uy = p[b + 1] - p[a + 1]
+    let uz = p[b + 2] - p[a + 2]
+    let vx = p[c] - p[a]
+    let vy = p[c + 1] - p[a + 1]
+    let vz = p[c + 2] - p[a + 2]
+    let x = uy * vz - uz * vy
+    let y = uz * vx - ux * vz
+    let z = ux * vy - uy * vx
+    let l = nf_hypot3(ux, uy, uz)
+    let s = nf_hypot3(x, y, z)
+    if !(l > 1e-10 && s > 1e-12) { return .None }
+    let vals: Vec<f64> = [
+        ux / l,
+        uy / l,
+        uz / l,
+        (y * uz - z * uy) / (s * l),
+        (z * ux - x * uz) / (s * l),
+        (x * uy - y * ux) / (s * l),
+        x / s,
+        y / s,
+        z / s,
+    ]
+    return .Some(vals)
+}
+
+pub struct TriangleFit {
+    pub points: Vec<u16>
+    pub weights: Vec<f32>
+    pub offsets: Vec<f32>
+}
+
+priv fn nf_dot6(a: [f64], b: [f64]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3] + a[4] * b[4] + a[5] * b[5]
+}
+
+priv fn nf_fit_triangle(ids: [u64], first: [f64], second: [f64], mut gram: [f64],
+                        loads: [f64], start: u64, anchor: [f64], bind: [f64],
+                        rest: [f64], k: u64) -> TriangleFit fails { NormalError } {
+    let n = ids.len()
+    let target = Vec.filled<f64>(6, 0.0)
+    let delta = Vec.filled<f64>(6, 0.0)
+    let ti: u64 = 0
+    while ti < 2 {
+        let tj: u64 = 0
+        while tj < 3 {
+            let p = start + ti * 6 + tj
+            target[ti * 3 + tj] = loads[p + 3] - loads[p]
+            delta[ti * 3 + tj] = 2.0 * loads[p] - loads[p + 3]
+            tj += 1
+        }
+        ti += 1
+    }
+    let columns: Vec<Vec<f64>> = []
+    let ci: u64 = 0
+    while ci < n {
+        let vertex = 3 * ids[ci]
+        columns.push([
+            first[vertex], first[vertex + 1], first[vertex + 2],
+            second[vertex], second[vertex + 1], second[vertex + 2],
+        ])
+        ci += 1
+    }
+    let rhs = Vec.filled<f64>(n, 0.0)
+    ci = 0
+    while ci < n {
+        rhs[ci] = nf_dot6(columns[ci], target)
+        ci += 1
+    }
+    let a: u64 = 0
+    while a < n {
+        let b_col: u64 = 0
+        while b_col <= a {
+            gram[a * n + b_col] = nf_dot6(columns[a], columns[b_col])
+            b_col += 1
+        }
+        let b_idx: u64 = 1
+        while b_idx < a {
+            let c_idx: u64 = 0
+            while c_idx < b_idx {
+                let aa = gram[a * n + a]
+                let bb = gram[b_idx * n + b_idx]
+                let cc = gram[c_idx * n + c_idx]
+                let ab = gram[a * n + b_idx]
+                let ac = gram[a * n + c_idx]
+                let bc = gram[b_idx * n + c_idx]
+                let xx = bb * cc - bc * bc
+                let yy = ac * bc - ab * cc
+                let zz = ab * bc - ac * bb
+                let det = aa * xx + ab * yy + ac * zz
+                if det < 1e-12 {
+                    c_idx += 1
+                    continue
+                }
+                let u = (rhs[a] * xx + rhs[b_idx] * yy + rhs[c_idx] * zz) / det
+                if u < -0.000001 || u > 1.000001 {
+                    c_idx += 1
+                    continue
+                }
+                let tt = ab * ac - aa * bc
+                let v = (rhs[a] * yy + rhs[b_idx] * (aa * cc - ac * ac) + rhs[c_idx] * tt) / det
+                let w = (rhs[a] * zz + rhs[b_idx] * tt + rhs[c_idx] * (aa * bb - ab * ab)) / det
+                if v < -0.000001 || w < -0.000001 || (u + v + w - 1.0).abs() > 1e-6 {
+                    c_idx += 1
+                    continue
+                }
+                let mismatch = false
+                let l: u64 = 0
+                while l < 6 {
+                    let r = target[l]
+                    let pred = u * columns[a][l] + v * columns[b_idx][l] + w * columns[c_idx][l]
+                    if (r - pred).abs() > 1e-9 { mismatch = true }
+                    l += 1
+                }
+                if mismatch {
+                    c_idx += 1
+                    continue
+                }
+                let weights: Vec<f64> = [
+                    u.to_f32().to_f64(),
+                    v.to_f32().to_f64(),
+                    w.to_f32().to_f64(),
+                ]
+                let points: Vec<u64> = [ids[a], ids[b_idx], ids[c_idx]]
+                let anchor_bad = false
+                let j: u64 = 0
+                while j < 3 {
+                    let sum: f64 = 0.0
+                    let h: u64 = 0
+                    while h < 3 {
+                        sum += weights[h] * bind[3 * points[h] + j]
+                        h += 1
+                    }
+                    if (anchor[k + j] - sum).abs() > 1e-7 { anchor_bad = true }
+                    j += 1
+                }
+                if !anchor_bad {
+                    let r: u64 = 0
+                    while r < 3 {
+                        let f = nf_frame(first, points[0], points[1], points[2])
+                        let g = nf_frame(second, points[0], points[1], points[2])
+                        let h_frame = nf_frame(bind, points[0], points[1], points[2])
+                        if f is .Some(fv) && g is .Some(gv) && h_frame is .Some(hv) {
+                            let offsets: Vec<f64> = [
+                                (fv[0] * delta[0] + fv[1] * delta[1] + fv[2] * delta[2]).to_f32().to_f64(),
+                                (fv[3] * delta[0] + fv[4] * delta[1] + fv[5] * delta[2]).to_f32().to_f64(),
+                                (fv[6] * delta[0] + fv[7] * delta[1] + fv[8] * delta[2]).to_f32().to_f64(),
+                            ]
+                            let ok = true
+                            let axis: u64 = 0
+                            while axis < 3 {
+                                let along_g = gv[axis] * offsets[0] + gv[axis + 3] * offsets[1] + gv[axis + 6] * offsets[2]
+                                let along_h = hv[axis] * offsets[0] + hv[axis + 3] * offsets[1] + hv[axis + 6] * offsets[2]
+                                if (along_g - delta[3 + axis]).abs() >= 1e-10 ||
+                                   (along_h - (rest[k + axis] - anchor[k + axis])).abs() >= 1e-9 {
+                                    ok = false
+                                }
+                                axis += 1
+                            }
+                            if ok {
+                                let out_points: Vec<u16> = []
+                                for point in points { out_points.push(point.to_u16()) }
+                                let out_weights = Vec.filled<f32>(3, 0.0)
+                                let out_offsets = Vec.filled<f32>(3, 0.0)
+                                out_weights[0] = weights[0].to_f32()
+                                out_weights[1] = weights[1].to_f32()
+                                out_weights[2] = weights[2].to_f32()
+                                out_offsets[0] = offsets[0].to_f32()
+                                out_offsets[1] = offsets[1].to_f32()
+                                out_offsets[2] = offsets[2].to_f32()
+                                return TriangleFit { points: out_points, weights: out_weights, offsets: out_offsets }
+                            }
+                        }
+                        // Rotate triangle vertices and weights, matching the JS shifts.
+                        let p0 = points[0]
+                        points[0] = points[1]
+                        points[1] = points[2]
+                        points[2] = p0
+                        let w0 = weights[0]
+                        weights[0] = weights[1]
+                        weights[1] = weights[2]
+                        weights[2] = w0
+                        r += 1
+                    }
+                }
+                c_idx += 1
+            }
+            b_idx += 1
+        }
+        a += 1
+    }
+    fail NormalError.UnresolvedNormalDisplacement
+}
+
+pub struct ProjectionFit {
+    priv bind: Vec<f64>,
+    priv tree: KdTree,
+    priv first: Vec<f64>,
+    priv second: Vec<f64>,
+}
+
+pub struct ProjectionModel {
+    pub count: u64,
+    priv direct: Vec<u16>,
+    priv points: Vec<u16>,
+    priv weights: Vec<f32>,
+    priv offsets: Vec<f32>,
+}
+
+pub fn fit_projection(bind_input: [f64]) -> ProjectionFit {
+    let bind = bind_input.to_vec()
+    let tree = nf_build_tree(bind)
+    let first = displacement(bind.len(), 0)
+    let second = displacement(bind.len(), 1)
+    ProjectionFit { bind, tree, first, second }
+}
+
+pub fn ProjectionFit.fit_level(fit: ProjectionFit, rest: [f64], stretch: [f64],
+                               loads: [f64], count: u64) -> ProjectionModel fails { NormalError } {
+    let ok = rest.len() == count * 3 && stretch.len() == rest.len() &&
+        loads.len() % 12 == 0 && loads.len() <= count * 12
+    if ok {
+        let i: u64 = 0
+        while i < rest.len() {
+            if !rest[i].is_finite() { ok = false }
+            i += 1
+        }
+        i = 0
+        while i < stretch.len() {
+            if !stretch[i].is_finite() { ok = false }
+            i += 1
+        }
+        i = 0
+        while i < loads.len() {
+            if !loads[i].is_finite() { ok = false }
+            i += 1
+        }
+    }
+    if !ok { fail NormalError.InvalidNormalPosition }
+    let anchor = Vec.filled<f64>(rest.len(), 0.0)
+    let ai: u64 = 0
+    while ai < rest.len() {
+        anchor[ai] = stretch[ai] - rest[ai]
+        ai += 1
+    }
+    let direct = Vec.filled<u16>(count, 0)
+    let points: Vec<u16> = []
+    let weights: Vec<f32> = []
+    let offsets: Vec<f32> = []
+    let gram = Vec.filled<f64>(24 * 24, 0.0)
+    let i: u64 = 0
+    let k: u64 = 0
+    while i < count {
+        let is_direct = true
+        let j: u64 = 0
+        while j < 3 {
+            if rest[k + j] != anchor[k + j] { is_direct = false }
+            j += 1
+        }
+        if is_direct {
+            let near = nf_query_tree(fit.tree, fit.bind, anchor, k, 1, -1)
+            if near.len() > 0 {
+                let id = near[0]
+                let same = true
+                let jj: u64 = 0
+                while jj < 3 {
+                    if anchor[k + jj] != fit.bind[id * 3 + jj] { same = false }
+                    jj += 1
+                }
+                if same {
+                    direct[i] = (id + 1).to_u16()
+                    i += 1
+                    k += 3
+                    continue
+                }
+            }
+        }
+        if points.len() * 4 >= loads.len() { fail NormalError.MissingNormalLoad }
+        let ids = nf_query_tree(fit.tree, fit.bind, anchor, k, 24, -1)
+        let row = nf_fit_triangle(ids, fit.first, fit.second, mut gram, loads,
+            points.len() * 4, anchor, fit.bind, rest, k)?
+        for point in row.points { points.push(point) }
+        for weight in row.weights { weights.push(weight) }
+        for offset in row.offsets { offsets.push(offset) }
+        i += 1
+        k += 3
+    }
+    if points.len() * 4 != loads.len() { fail NormalError.UnexpectedNormalLoad }
+    ProjectionModel { count, direct, points, weights, offsets }
+}
+
+pub fn ProjectionModel.project(model: ProjectionModel, source: [f32]) -> Vec<f32> fails { NormalError } {
+    let fitted = transfer_frames(model.points, model.weights, model.offsets, source)?
+    let out = Vec.filled<f32>(model.count * 3, 0.0)
+    let i: u64 = 0
+    let j: u64 = 0
+    let mut_free = j
+    while i < model.count {
+        let id = model.direct[i]
+        let start = if id != 0 { 3 * (id.to_u64() - 1) } else { mut_free }
+        let out_start = 3 * i
+        let axis: u64 = 0
+        while axis < 3 {
+            let value = if id != 0 {
+                if start + axis < source.len() { source[start + axis].to_f64() } else { std.f64.NAN }
+            } else {
+                if start + axis < fitted.len() { fitted[start + axis].to_f64() } else { std.f64.NAN }
+            }
+            out[out_start + axis] = value.to_f32()
+            axis += 1
+        }
+        if id == 0 { mut_free += 3 }
+        i += 1
+    }
+    out
+}

@@ -1,3 +1,4 @@
+import {request} from '../src/blood.js'
 // Only run from the explicit Companion setup action. A private managed Python
 // keeps the user's Python, PATH, registry and other Companion features intact.
 import {execFile} from 'node:child_process'
@@ -7,36 +8,11 @@ import {join,resolve} from 'node:path'
 import {promisify} from 'node:util'
 
 const execute=promisify(execFile)
-export const version='0.12.23',pythonVersion='3.12.15'
-// Astral's published release digests. This uv release also pins the
-// SHA-256 of the managed CPython archive for each supported architecture.
-export const pythonTargets={
-  'darwin-arm64':{
-    archive:'uv-aarch64-apple-darwin.tar.gz',size:17044217,
-    sha256:'50487ae565ccd96e499056b4674d438f4c53170202617b4c759defe0c6a1b544',
-    wheels:'macos-arm64',
-  },
-  'darwin-x64':{
-    archive:'uv-x86_64-apple-darwin.tar.gz',size:21263712,
-    sha256:'960da44cb4b73685206ddd250b19e0a117fa41095710c1038f081f5cb613efb4',
-    wheels:'macos-x64',
-  },
-  'win32-x64':{
-    archive:'uv-x86_64-pc-windows-msvc.zip',size:18043715,
-    sha256:'75d05de6762778c31ee183398de7dd15093fad0ed90b1f236d8205ea5ec00c90',
-    wheels:'windows-x64',
-  },
-  'linux-x64':{
-    archive:'uv-x86_64-unknown-linux-gnu.tar.gz',size:19906150,
-    sha256:'9167d72b3319674b6303c4cbe071854bba13ebdf3d76b1a7cbdc175471fb66d6',
-    wheels:'linux-x64',
-  },
-  'linux-arm64':{
-    archive:'uv-aarch64-unknown-linux-gnu.tar.gz',size:18965616,
-    sha256:'6524bd338177ed50d035d39354e12545e993bbeba2ecbddf0480c5b3a81d313f',
-    wheels:'linux-arm64',
-  },
-}
+// The same pinned runtime targets are available offline through the CLI.
+// All process creation and explicit downloads remain in this host.
+const runtime=request('assets.targets')
+export const {version,pythonVersion}=runtime
+export const pythonTargets=Object.fromEntries(runtime.targets.map(({key,...target})=>[key,target]))
 
 export function managedPython(home,platform=process.platform){
   return resolve(home,'env/.venv',platform==='win32'?'Scripts/python.exe':'bin/python')

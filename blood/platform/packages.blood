@@ -1,0 +1,153 @@
+// Port of src/platform/packages.js
+namespace humanoit.platform
+
+pub const PACKAGE_BASE: str = "/api/humanoit/packages"
+
+pub struct PkgEntry {
+    pub key: str
+    pub group: str
+    pub bytes: u64,
+}
+
+pub struct PkgGroupSpec {
+    pub id: str
+    pub explicit_keys: Option<Vec<str>>,
+}
+
+pub struct PkgGroupInventory {
+    pub id: str
+    pub count: u64
+    pub bytes: u64
+    pub missing: Vec<str>,
+}
+
+pub struct MountedPackages {
+    pub groups: Vec<PkgGroupInventory>
+    pub native: bool,
+}
+
+@derive(Copy, Eq)
+pub enum PackageStatusPlan {
+    ReturnMounted
+    CheckNative
+    Fetch
+}
+
+pub struct PackageStatusPayload {
+    pub groups: Vec<PkgGroupInventory>
+    pub installed: Vec<str>,
+}
+
+pub enum PackageStatusOutcome {
+    Mounted { mounted: MountedPackages }
+    Updated { payload: PackageStatusPayload }
+}
+
+@derive(Copy, Eq)
+pub enum PackageError {
+    UpdateService
+}
+
+pub fn PackageError.message(e: PackageError) -> str {
+    match e {
+        .UpdateService => "Update the local service and check again."
+    }
+}
+
+priv fn pk_entry_bytes(entries: [PkgEntry], key: str) -> u64 {
+    for entry in entries {
+        if entry.key == key {
+            return entry.bytes
+        }
+    }
+    0
+}
+
+pub fn package_inventory(present: [str], specs: [PkgGroupSpec], entries: [PkgEntry]) -> Vec<PkgGroupInventory> {
+    let found: Vec<str> = []
+    for key in present {
+        if !found.contains(key) {
+            found.push(key.clone())
+        }
+    }
+    let out: Vec<PkgGroupInventory> = []
+    for spec in specs {
+        let members: Vec<str> = []
+        if spec.explicit_keys is .Some(keys) {
+            for key in keys {
+                members.push(key.clone())
+            }
+        } else {
+            for entry in entries {
+                if entry.group == spec.id {
+                    members.push(entry.key.clone())
+                }
+            }
+        }
+        let missing: Vec<str> = []
+        let total: u64 = 0
+        for key in members {
+            if !found.contains(key) {
+                missing.push(key.clone())
+            }
+            total += pk_entry_bytes(entries, key)
+        }
+        out.push(PkgGroupInventory {
+            id: spec.id.clone(),
+            count: members.len(),
+            bytes: total,
+            missing,
+        })
+    }
+    out
+}
+
+pub fn mount_packages(mut pack_state: PackState, present: [str], native: bool,
+        specs: [PkgGroupSpec], entries: [PkgEntry]) -> MountedPackages {
+    set_package_inventory(mut pack_state, present)
+    MountedPackages { groups: package_inventory(present, specs, entries), native }
+}
+
+pub fn missing_package_file(mounted: Option<MountedPackages>, group: str, key: str) -> bool {
+    let .Some(state) = mounted else { return false }
+    for entry in state.groups {
+        if entry.id == group {
+            return entry.missing.contains(key)
+        }
+    }
+    false
+}
+
+pub fn native_pack(mounted: Option<MountedPackages>) -> bool {
+    let .Some(state) = mounted else { return false }
+    state.native
+}
+
+pub fn package_status_plan(is_web: bool, connected: bool, enabled_packages: bool) -> PackageStatusPlan {
+    if is_web && !connected {
+        return .ReturnMounted
+    }
+    if is_web && !enabled_packages {
+        return .CheckNative
+    }
+    .Fetch
+}
+
+pub fn package_status_complete(mounted: Option<MountedPackages>, response_ok: bool,
+        content_type_is_json: bool, present: [str], installed: [str], specs: [PkgGroupSpec],
+        entries: [PkgEntry]) -> PackageStatusOutcome fails { PackageError } {
+    if !response_ok || !content_type_is_json {
+        fail .UpdateService
+    }
+    let groups = if mounted is .Some(state) && !state.native {
+        let .Some(keep) = mounted else { fail .UpdateService }
+        keep.groups.clone()
+    } else {
+        package_inventory(present, specs, entries)
+    }
+    let installed_copy: Vec<str> = []
+    for item in installed {
+        installed_copy.push(item.clone())
+    }
+    .Updated { payload: PackageStatusPayload { groups, installed: installed_copy } }
+}

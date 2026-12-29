@@ -1,0 +1,138 @@
+// Port of src/content/accessories.js
+namespace humanoit.starter
+
+priv fn at_error(text: str) -> str {
+    try {
+        let _ = read_accessory(text)?
+        ""
+    } catch {
+        AccessoryError.Invalid { message } => message.clone(),
+    }
+}
+
+priv fn at_pack_error(text: str) -> str {
+    try {
+        let _ = parse_accessories(text)?
+        ""
+    } catch {
+        AccessoryError.Invalid { message } => message.clone(),
+    }
+}
+
+priv fn at_fixture() -> str {
+    r##"{"format":"humanoit-accessories-1","id":"sample","version":1,"title":"Sample","designs":[{"id":"orbit","name":"Orbit","side":"both","digit":"ring","fit":{"thickness":1.9,"roundness":94,"height":40,"clearance":0.24,"scale":101,"turn":17},"finish":{"color":"#e2ab81","metalness":0.87,"roughness":0.24},"bands":[{"y":0,"width":16}],"paths":[{"points":[[-36,0],[0,26],[36,0],[0,-26]],"closed":true,"width":6}]}]}"##
+}
+
+test "blank accessory matches the source snapshot and defaults" {
+    let expected = r##"{"packageId":"blank","version":1,"design":{"id":"band","name":"New band","side":"right","digit":"ring","fit":{"height":40,"scale":100,"thickness":1.8,"clearance":0.2,"roundness":90,"turn":0},"finish":{"color":"#edece9","metalness":0.96,"roughness":0.2},"gauge":6,"bands":[{"y":0,"width":24}],"paths":[]}}"##
+    let blank = blank_accessory()
+    let expected_snapshot = std.json.decode<AccessorySnapshot>(expected)?
+    assert std.json.encode(blank) == std.json.encode(expected_snapshot)
+    let parsed = read_accessory(expected)?
+    assert std.json.encode(parsed) == std.json.encode(blank)
+    assert ACCESSORY_FORMAT == "humanoit-accessories-1"
+    assert MAX_ACCESSORY_BYTES == 131072
+    assert MANDREL_RADIUS == 84.0
+    assert BACK == 263.89378290154264
+    assert !is_band_stack(blank.design)
+    let two = AccessoryDesign {
+        id: "two", name: "Two", side: "both",
+        fit: AccessoryFit { height: 40.0, scale: 100.0, thickness: 1.8, clearance: 0.2, roundness: 90.0 },
+        finish: AccessoryFinish { color: "#edece9", metalness: 0.96, roughness: 0.2 },
+        bands: [AccessoryBand { y: 0.0, width: 10.0 }, AccessoryBand { y: 20.0, width: 10.0 }],
+    }
+    assert is_band_stack(two)
+    let with_path = AccessoryDesign {
+        id: "two", name: "Two", side: "both",
+        fit: AccessoryFit { height: 40.0, scale: 100.0, thickness: 1.8, clearance: 0.2, roundness: 90.0 },
+        finish: AccessoryFinish { color: "#edece9", metalness: 0.96, roughness: 0.2 },
+        bands: [AccessoryBand { y: 0.0, width: 10.0 }, AccessoryBand { y: 20.0, width: 10.0 }],
+        paths: [AccessoryPath { points: [[0.0, 0.0], [6.0, 0.0]], width: 3.0 }],
+    }
+    assert !is_band_stack(with_path)
+}
+
+test "fixture collection validates, fills defaults and preserves JSON layout" {
+    let expected = r##"{"format":"humanoit-accessories-1","id":"sample","version":1,"title":"Sample","designs":[{"id":"orbit","name":"Orbit","side":"both","digit":"ring","fit":{"height":40,"scale":101,"thickness":1.9,"clearance":0.24,"roundness":94,"turn":17},"finish":{"color":"#e2ab81","metalness":0.87,"roughness":0.24},"gauge":6,"bands":[{"y":0,"width":16}],"paths":[{"points":[[-36,0],[0,26],[36,0],[0,-26]],"width":6,"closed":true}]}]}"##
+    let pack = parse_accessories(at_fixture())?
+    let expected_pack = std.json.decode<AccessoryCollection>(expected)?
+    assert std.json.encode(pack) == std.json.encode(expected_pack)
+    assert pack.designs.len() == 1 && pack.designs[0].paths[0].closed == .Some(true)
+    let via_cursor = accessory_package_cursor(std.json.Cursor.new(std.bytes.of_str(at_fixture())))?
+    assert std.json.encode(via_cursor) == std.json.encode(pack)
+    let via_typed = accessory_package(pack)?
+    assert std.json.encode(via_typed) == std.json.encode(via_cursor)
+}
+
+test "untrusted packages cannot add fields, invalid shapes or excessive mesh work" {
+    let base = r##"{"format":"humanoit-accessories-1","id":"sample","version":1,"title":"Sample","designs":[{"id":"orbit","name":"Orbit","side":"both","digit":"ring","fit":{"thickness":1.9,"roundness":94,"height":40,"clearance":0.24,"scale":101,"turn":17},"finish":{"color":"#e2ab81","metalness":0.87,"roughness":0.24},"bands":[{"y":0,"width":16}],"paths":[{"points":[[-36,0],[0,26],[36,0],[0,-26]],"closed":true,"width":6}]}]}"##
+    assert at_pack_error(base.replace("\"id\":\"orbit\"", "\"id\":\"orbit\",\"script\":\"untrusted\"")).contains("script")
+    assert at_pack_error(base.replace("[0,26]", "[-36,0]")).contains("Remove repeated points")
+    assert at_pack_error(base.replace("\"digit\":\"ring\"", "\"digit\":\"constructor\"")).contains("digit")
+    assert at_pack_error(base.replace("\"roundness\":94", "\"roundness\":101")).contains("roundness")
+    assert at_pack_error(base.replace("#e2ab81", "url(unsupported)")).contains("color")
+    assert at_pack_error(base.replace("\"width\":16", "\"width\":0")).contains("width")
+    assert at_pack_error(base.replace("-36", "300")).contains("points")
+    assert at_pack_error(base.replace("\"width\":16", "\"width\":2").replace("],\"paths\"", ",{\"y\":0,\"width\":2},{\"y\":0,\"width\":2},{\"y\":0,\"width\":2},{\"y\":0,\"width\":2},{\"y\":0,\"width\":2},{\"y\":0,\"width\":2},{\"y\":0,\"width\":2}],\"paths\"")).contains("mesh budget")
+    let many_paths = ""
+    let i: u64 = 0
+    while i < 16 {
+        if i > 0 { many_paths.push(",") }
+        many_paths.push("{\"points\":[[-260,0],[260,0]],\"width\":3}")
+        i += 1
+    }
+    let with_paths = base.replace(r##"{"points":[[-36,0],[0,26],[36,0],[0,-26]],"closed":true,"width":6}"##, many_paths)
+    assert at_pack_error(with_paths).contains("mesh budget")
+
+    let dup_doc = r##"{"format":"humanoit-accessories-1","id":"sample","version":1,"title":"Sample","designs":[{"id":"orbit","name":"Orbit","side":"both","fit":{"thickness":1.9,"roundness":94,"height":40,"clearance":0.24,"scale":101},"finish":{"color":"#e2ab81","metalness":0.87,"roughness":0.24},"bands":[{"y":0,"width":16}]},{"id":"orbit","name":"Orbit","side":"both","fit":{"thickness":1.9,"roundness":94,"height":40,"clearance":0.24,"scale":101},"finish":{"color":"#e2ab81","metalness":0.87,"roughness":0.24},"bands":[{"y":0,"width":16}]}]}"##
+    assert at_pack_error(dup_doc).contains("Duplicate design ID")
+    let spaces = " ".repeat(131073)
+    assert at_pack_error(spaces).contains("128 KB")
+    assert at_pack_error("not json").contains("Choose a valid JSON accessory package")
+    assert at_pack_error("{} trailing").contains("Choose a valid JSON accessory package")
+    assert at_pack_error(r##"{}"##).contains("format")
+    assert at_pack_error(r##"[]"##).contains("expected object")
+}
+
+test "design refinements and boundary rules mirror the schema" {
+    let blank = std.json.encode(blank_accessory())
+    assert blank.contains("\"digit\":\"ring\"")
+    let read_bad = at_error(r##"{"packageId":"blank","version":0,"design":{"id":"band","name":"New band","side":"right","fit":{"height":40,"scale":100,"thickness":1.8,"clearance":0.2,"roundness":90},"finish":{"color":"#edece9","metalness":0.96,"roughness":0.2},"bands":[{"y":0,"width":24}]}}"##)
+    assert read_bad.contains("version")
+    let none = at_error(r##"{"packageId":"blank","version":1,"design":{"id":"band","name":"New band","side":"right","fit":{"height":40,"scale":100,"thickness":1.8,"clearance":0.2,"roundness":90},"finish":{"color":"#edece9","metalness":0.96,"roughness":0.2}}}"##)
+    assert none.contains("Add at least one band or path")
+    let beyond = at_error(r##"{"packageId":"blank","version":1,"design":{"id":"band","name":"New band","side":"right","fit":{"height":40,"scale":100,"thickness":1.8,"clearance":0.2,"roundness":90},"finish":{"color":"#edece9","metalness":0.96,"roughness":0.2},"bands":[{"y":70,"width":20}]}}"##)
+    assert beyond.contains("Band extends beyond the pattern")
+    let closed = at_error(r##"{"packageId":"blank","version":1,"design":{"id":"band","name":"New band","side":"right","fit":{"height":40,"scale":100,"thickness":1.8,"clearance":0.2,"roundness":90},"finish":{"color":"#edece9","metalness":0.96,"roughness":0.2},"paths":[{"points":[[0,0],[1,1]],"closed":true,"width":2}]}}"##)
+    assert closed.contains("closed path needs three points")
+    let dup = at_error(r##"{"packageId":"blank","version":1,"design":{"id":"band","name":"New band","side":"right","fit":{"height":40,"scale":100,"thickness":1.8,"clearance":0.2,"roundness":90},"finish":{"color":"#edece9","metalness":0.96,"roughness":0.2},"paths":[{"points":[[0,0],[0,0]],"width":2}]}}"##)
+    assert dup.contains("Remove repeated points")
+    let trimmed = at_error(r##"{"packageId":"blank","version":1,"design":{"id":"band","name":"  New band  ","side":"right","fit":{"height":40,"scale":100,"thickness":1.8,"clearance":0.2,"roundness":90},"finish":{"color":"#edece9","metalness":0.96,"roughness":0.2},"bands":[{"y":0,"width":24}]}}"##)
+    assert trimmed == ""
+    let trimmed_pack = parse_accessories(r##"{"format":"humanoit-accessories-1","id":"sample","version":1,"title":"  Trim Me  ","designs":[{"id":"band","name":"  New band  ","side":"right","fit":{"height":40,"scale":100,"thickness":1.8,"clearance":0.2,"roundness":90},"finish":{"color":"#EDECE9","metalness":0.96,"roughness":0.2},"bands":[{"y":0,"width":24}]}]}"##) ?? AccessoryCollection { format: "", id: "", version: 0, title: "", designs: [] }
+    assert trimmed_pack.title == "Trim Me"
+    assert trimmed_pack.designs[0].name == "New band"
+    assert trimmed_pack.designs[0].fit.turn == 0.0
+    assert trimmed_pack.designs[0].gauge == 6.0
+}
+
+test "request exposes accessory operations and rejects bad input" {
+    let blank = request("accessory_blank", r##"{}"##) ?? ""
+    assert blank.contains("\"packageId\":\"blank\"") && blank.contains("\"width\":24.0")
+    let parsed = request("accessory_parse", std.json.encode(AccessoryTextReq { text: at_fixture() })) ?? ""
+    assert parsed.contains("\"id\":\"orbit\"") && parsed.contains("\"closed\":true")
+    let constants = request("accessory_constants", r##"{}"##) ?? ""
+    let constant_value = std.json.decode<AccessoryConstants>(constants)?
+    assert constant_value.accessoryFormat == "humanoit-accessories-1"
+    assert constant_value.maxAccessoryBytes == 131072
+    assert constant_value.mandrelRadius == 84.0 && constant_value.back == 263.89378290154264
+    assert request("accessory_parse", r##"{"text":"not json"}"##).is_none()
+    assert request("accessory_read", r##"{"bad":true}"##).is_none()
+    assert request("missing_operation", r##"{}"##).is_none()
+    assert request("accessory_blank", r##"not json"##).is_none()
+}
+
+@derive(std.Json)
+priv struct AccessoryTextReq {
+    pub text: str
+}

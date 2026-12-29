@@ -1,0 +1,274 @@
+// Port of src/platform/digit-library.js
+namespace humanoit.platform
+
+@derive(Copy, Eq)
+pub enum PresetKind {
+    Foot
+    Hand
+}
+
+pub fn preset_kind_name(kind: PresetKind) -> str {
+    match kind {
+        .Foot => "foot",
+        .Hand => "hand",
+    }
+}
+
+@derive(Eq)
+pub struct PresetIdentity {
+    pub kind: PresetKind
+    pub version: u64
+    pub data: str
+}
+
+pub struct RawPreset {
+    pub key: str
+    pub id: str
+    pub name: str
+    pub identity: PresetIdentity
+    pub updated: f64
+}
+
+pub struct PresetRow {
+    pub id: str
+    pub name: str
+    pub identity: PresetIdentity
+    pub updated: u64
+}
+
+@derive(Eq)
+pub enum PresetError {
+    InvalidId { part: str }
+    InvalidName { part: str }
+    InvalidSaved { part: str }
+    Missing { part: str }
+    InvalidIdentity { part: str }
+    UnsupportedIdentity { part: str }
+    Duplicate { part: str, key: str }
+}
+
+pub fn PresetError.message(e: PresetError) -> str {
+    let out = ""
+    match e {
+        .InvalidId { part } => {
+            out.push("Invalid ")
+            out.push(part)
+            out.push(" preset ID.")
+        },
+        .InvalidName { part } => {
+            out.push("Choose a ")
+            out.push(part)
+            out.push(" preset name of 1 to 64 characters.")
+        },
+        .InvalidSaved { part } => {
+            out.push("Invalid saved ")
+            out.push(part)
+            out.push(" preset.")
+        },
+        .Missing { part } => {
+            out.push("This ")
+            out.push(part)
+            out.push(" preset is no longer in your library.")
+        },
+        .InvalidIdentity { part } => {
+            out.push("Invalid ")
+            out.push(part)
+            out.push(" identity.")
+        },
+        .UnsupportedIdentity { part } => {
+            out.push("Unsupported ")
+            out.push(part)
+            out.push(" identity version.")
+        },
+        .Duplicate { part, key } => {
+            out.push("This ")
+            out.push(part)
+            out.push(" preset already exists at ")
+            out.push(key)
+            out.push(".")
+        },
+    }
+    out
+}
+
+priv fn pd_sort_rows(mut rows: Vec<PresetRow>) {
+    rows.sort_by { a, b =>
+        if a.updated > b.updated {
+            .Less
+        } else if a.updated < b.updated {
+            .Greater
+        } else {
+            let ka = preset_key(PresetKind.Foot, a.id) ?? a.id.clone()
+            let kb = preset_key(PresetKind.Foot, b.id) ?? b.id.clone()
+            std.text.cmp(ka, kb)
+        }
+    }
+}
+
+priv fn pd_utf16_len(s: str) -> u64 {
+    let units: u64 = 0
+    for c in s.chars() {
+        units += if c > 65535 { 2 } else { 1 }
+    }
+    units
+}
+
+priv fn pd_lower_hex(b: u8) -> bool {
+    (b >= 48 && b <= 57) || (b >= 97 && b <= 102)
+}
+
+pub fn preset_key(kind: PresetKind, id: str) -> str fails { PresetError } {
+    let part = preset_kind_name(kind)
+    let valid = id.len() == 36
+    if valid {
+        let i: u64 = 0
+        while i < 36 {
+            let b = id.byte(i)
+            if i == 8 || i == 13 || i == 18 || i == 23 {
+                if b != 45 {
+                    fail PresetError.InvalidId { part: part.clone() }
+                }
+            } else if !pd_lower_hex(b) {
+                fail PresetError.InvalidId { part: part.clone() }
+            }
+            i += 1
+        }
+    }
+    if !valid {
+        fail PresetError.InvalidId { part: part.clone() }
+    }
+    let key = ""
+    key.push(part)
+    key.push(":")
+    key.push(id)
+    key
+}
+
+pub fn preset_label(kind: PresetKind, input: str) -> str fails { PresetError } {
+    let part = preset_kind_name(kind)
+    let name = input.trim()
+    if name.is_empty() || pd_utf16_len(name) > 64 {
+        fail PresetError.InvalidName { part }
+    }
+    name
+}
+
+pub fn validate_preset_identity(kind: PresetKind, identity: PresetIdentity) -> PresetIdentity fails { PresetError } {
+    let part = preset_kind_name(kind)
+    if identity.kind != kind {
+        fail PresetError.InvalidIdentity { part }
+    }
+    if identity.version != 1 {
+        fail PresetError.UnsupportedIdentity { part }
+    }
+    identity.clone()
+}
+
+pub fn read_preset_row(kind: PresetKind, storage_key: str, row: RawPreset) -> PresetRow fails { PresetError } {
+    let part = preset_kind_name(kind)
+    let computed = preset_key(kind, row.id)?
+    if computed != storage_key || !(row.updated >= 0.0 && row.updated <= 9_007_199_254_740_991.0 &&
+        row.updated == row.updated.floor()) {
+        fail PresetError.InvalidSaved { part: part.clone() }
+    }
+    let name = preset_label(kind, row.name)?
+    let identity = validate_preset_identity(kind, row.identity)?
+    PresetRow {
+        id: row.id.clone(),
+        name,
+        identity,
+        updated: row.updated.to_u64(),
+    }
+}
+
+// Leave unreadable or newer records intact without hiding valid ones.
+pub fn list_presets(kind: PresetKind, rows: [RawPreset]) -> Vec<PresetRow> {
+    let part = preset_kind_name(kind)
+    let prefix = ""
+    prefix.push(part)
+    prefix.push(":")
+    let out: Vec<PresetRow> = []
+    for row in rows {
+        if !row.key.starts_with(prefix) {
+            continue
+        }
+        let result = try { read_preset_row(kind, row.key, row)? }
+        match result {
+            .Ok(valid) => out.push(valid),
+            .Err(_) => {},
+        }
+    }
+    pd_sort_rows(mut out)
+    out
+}
+
+pub fn save_preset(kind: PresetKind, name: str, identity: PresetIdentity, id: str, updated: u64,
+        existing_keys: [str]) -> PresetRow fails { PresetError } {
+    let part = preset_kind_name(kind)
+    let clean_name = preset_label(kind, name)?
+    let valid_identity = validate_preset_identity(kind, identity)?
+    let storage_key = preset_key(kind, id)?
+    let i: u64 = 0
+    while i < existing_keys.len() {
+        if existing_keys[i] == storage_key {
+            fail PresetError.Duplicate { part, key: storage_key.clone() }
+        }
+        i += 1
+    }
+    PresetRow {
+        id: id.clone(),
+        name: clean_name,
+        identity: valid_identity,
+        updated,
+    }
+}
+
+priv fn pd_find(store: [RawPreset], storage_key: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < store.len() {
+        if store[i].key == storage_key {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+// Resolve and validate inside the same transaction as the write. Renaming
+// an old card must never bring back a preset deleted from another tab.
+priv fn pd_change(kind: PresetKind, mut store: Vec<RawPreset>, id: str, name: Option<str>,
+        updated: u64) -> PresetRow fails { PresetError } {
+    let part = preset_kind_name(kind)
+    let storage_key = preset_key(kind, id)?
+    let .Some(index) = pd_find(store, storage_key) else {
+        fail PresetError.Missing { part }
+    }
+    let valid = read_preset_row(kind, storage_key, store[index])?
+    if name is .Some(new_name) {
+        let clean = new_name.clone()
+        store[index].name = clean.clone()
+        store[index].updated = updated.to_f64()
+        let row = PresetRow {
+            id: valid.id,
+            name: clean,
+            identity: valid.identity,
+            updated,
+        }
+        return row
+    }
+    match try { store.remove(index)? } {
+        .Ok(_) => {},
+        .Err(_) => fail PresetError.Missing { part: part.clone() },
+    }
+    valid
+}
+
+pub fn rename_preset(kind: PresetKind, mut store: Vec<RawPreset>, id: str, name: str,
+        updated: u64) -> PresetRow fails { PresetError } {
+    let clean_name = preset_label(kind, name)?
+    pd_change(kind, mut store, id, .Some(clean_name), updated)?
+}
+
+pub fn remove_preset(kind: PresetKind, mut store: Vec<RawPreset>, id: str) -> PresetRow fails { PresetError } {
+    pd_change(kind, mut store, id, .None, 0)?
+}

@@ -1,21 +1,17 @@
+import {request} from '../blood.js'
 // Packages describe geometry, never executable code, URLs or filesystem paths.
 // Validate embedded project copies through the same boundary as new installs.
 import {z} from 'zod'
 import {fingers,toes} from '../extremities/controls.js'
 
-export const accessoryFormat='humanoit-accessories-1'
-export const maxAccessoryBytes=128*1024
-export const mandrelRadius=84
+export const {accessoryFormat,maxAccessoryBytes,mandrelRadius,back}=request('starter.accessory_constants')
 export const isBandStack=design=>design.bands.length>1&&!design.paths.length
-export const back=Math.PI*mandrelRadius
-// The blank template is also the initial state of the drawing editor.
+// This is also the initial state of the drawing editor. Apply the same
+// schema checks and defaults used to open a saved design.
 export function blankAccessory(){
-  return readAccessory({packageId:'blank',version:1,design:{
-    id:'band',name:'New band',digit:'ring',side:'right',bands:[{y:0,width:24}],
-    fit:{height:40,scale:100,clearance:.2,thickness:1.8,roundness:90},
-    finish:{color:'#edece9',roughness:.2,metalness:.96}
-  }})
+  return readAccessory(request('starter.accessory_blank'))
 }
+
 const number=(min,max)=>z.number().min(min).max(max)
 const label=z.string().trim().min(1).max(64).regex(/^[^\x00-\x1f\x7f]+$/)
 const packageId=z.string().regex(/^[a-z0-9][a-z0-9-]{0,63}$/)

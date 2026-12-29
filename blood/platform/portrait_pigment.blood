@@ -1,0 +1,141 @@
+// Port of src/platform/portrait-pigment.js
+namespace humanoit.platform
+
+// Optional PIG1 suffix on the local SHF1 transfer only. A little-endian
+// 20-byte header and two bytes per original row. No photograph, mask or
+// lighting map. The application and Companion validate the same boundaries.
+pub const MAX_PIGMENT_BYTES: u64 = 20 + 2 * 32768
+const SAFE_INT_MAX: i64 = 9_007_199_254_740_991
+
+@derive(Copy, Eq)
+pub enum PigmentError {
+    InvalidPortraitColors
+}
+
+pub fn PigmentError.message(e: PigmentError) -> str {
+    match e {
+        .InvalidPortraitColors => "Invalid SAFE-Hair portrait colors."
+    }
+}
+
+@derive(Eq)
+pub struct PortraitPigment {
+    pub color: str
+    pub root_color: str
+    pub accent: Option<str>
+    pub length: u8
+    pub feather: u8
+    pub rows: Vec<u8>
+}
+
+priv fn pp_u16_le(bytes: [u8], at: u64) -> u64 {
+    bytes[at].to_u64() | (bytes[at + 1].to_u64() << 8)
+}
+
+priv fn pp_u32_le(bytes: [u8], at: u64) -> u64 {
+    bytes[at].to_u64() | (bytes[at + 1].to_u64() << 8) | (bytes[at + 2].to_u64() << 16) |
+        (bytes[at + 3].to_u64() << 24)
+}
+
+priv fn pp_channel(rgb: u64, shift: u64) -> f64 {
+    let c = ((rgb >> shift) & 255).to_f64() / 255.0
+    if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).pow(2.4) }
+}
+
+priv fn pp_luminance(rgb: u64) -> f64 {
+    0.2126 * pp_channel(rgb, 16) + 0.7152 * pp_channel(rgb, 8) + 0.0722 * pp_channel(rgb, 0)
+}
+
+priv fn pp_hex(x: u64) -> str {
+    let out = "#"
+    let shift: i64 = 20
+    while shift >= 0 {
+        let digit = (x >> shift.to_u64()) & 15
+        let code: u64 = if digit < 10 { 48 + digit } else { 87 + digit }
+        out.push_byte(code.to_u8())
+        shift -= 4
+    }
+    out
+}
+
+priv fn pp_invalid() -> PigmentError {
+    PigmentError.InvalidPortraitColors
+}
+
+pub fn read_portrait_pigment(bytes: [u8], offset: i64, count: i64, steps: i64) -> Option<PortraitPigment> fails { PigmentError } {
+    if bytes.len().to_i64() == offset {
+        return .None
+    }
+    if offset < 0 || offset > SAFE_INT_MAX || count < 480 || count > 32768 ||
+        (steps != 48 && steps != 64) {
+        fail pp_invalid()
+    }
+    let off = offset.to_u64()
+    let n = count.to_u64()
+    let total_len = off + 20 + n * 2
+    if bytes.len() != total_len {
+        fail pp_invalid()
+    }
+    if pp_u32_le(bytes, off) != 0x31474950 {
+        fail pp_invalid()
+    }
+    if pp_u16_le(bytes, off + 16) != n {
+        fail pp_invalid()
+    }
+    let base = pp_u32_le(bytes, off + 4)
+    let root = pp_u32_le(bytes, off + 8)
+    let accent = pp_u32_le(bytes, off + 12)
+    let length = bytes[off + 18]
+    let feather = bytes[off + 19]
+    let light = pp_luminance(base)
+    if base > 0xffffff || root == 0 || root > 0xffffff || accent > 0xffffff ||
+        length < 4 || length > 65 || feather < 6 || feather > 52 ||
+        light < 0.1 || pp_luminance(root) > 0.45 * light || pp_luminance(accent) > 0.92 * light {
+        fail pp_invalid()
+    }
+    let row_len = n * 2
+    let rows = Vec.with_capacity<u8>(row_len)
+    let reader: u64 = 0
+    while reader < row_len {
+        rows.push(bytes[off + 20 + reader])
+        reader += 1
+    }
+    let roots: u64 = 0
+    let seen: u64 = 0
+    let dark: u64 = 0
+    let total: u64 = 0
+    let i: u64 = 0
+    while i < rows.len() {
+        let mm = rows[i]
+        let weight = rows[i + 1]
+        if (mm != 0 && (mm < 4 || mm > 65)) || (weight != 0 && accent == 0) {
+            fail pp_invalid()
+        }
+        if mm != 0 {
+            roots += 1
+            total += mm.to_u64()
+        }
+        if weight != 0 {
+            seen += 1
+        }
+        if weight > 1 {
+            dark += 1
+        }
+        i += 2
+    }
+    let delta = total.to_i64() - (length.to_u64() * roots).to_i64()
+    let abs_delta: i64 = if delta < 0 { -delta } else { delta }
+    if roots < 24 || 2 * abs_delta > roots.to_i64() ||
+        (accent != 0 && (dark < 12 || dark.to_f64() > 0.4 * seen.to_f64())) {
+        fail pp_invalid()
+    }
+    let accent_color: Option<str> = if accent != 0 { .Some(pp_hex(accent)) } else { .None }
+    .Some(PortraitPigment {
+        color: pp_hex(base),
+        root_color: pp_hex(root),
+        accent: accent_color,
+        length,
+        feather,
+        rows,
+    })
+}

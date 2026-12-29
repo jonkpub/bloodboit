@@ -1,0 +1,312 @@
+// Port of src/posing/clearance.js
+// Port of src/posing/contact-pose.js
+// Port of src/posing/inspect-contact.js
+// Port of src/posing/support-lock.js
+namespace humanoit.posercontact
+
+@derive(std.Json)
+pub struct ClearanceRequest {
+    pub anchor: Vec<f64> = []
+    pub triangles: Vec<u32> = []
+    pub joint_names: Vec<str> = []
+    pub topology: Option<ClearanceTopology> = .None
+    pub positions: Vec<f64> = []
+    pub joints: Vec<f64> = []
+    pub angles: Vec<f64> = []
+    pub palette: Vec<f64> = []
+}
+
+@derive(std.Json)
+pub struct ClearancePlaceResponse {
+    pub dirty: bool
+    pub angles: Vec<f64>
+}
+
+@derive(std.Json)
+pub struct ClearanceReliefResponse {
+    pub positions: Vec<f64>
+}
+
+@derive(std.Json)
+pub struct PostureCopyRequest {
+    pub source: Posture
+    pub target: Posture
+}
+
+@derive(std.Json)
+pub struct CaptureRequest {
+    pub body: ContactBody
+    pub model: ContactModel
+    pub state: Posture
+    pub within: Option<f64> = .None
+}
+
+@derive(std.Json)
+pub struct CaptureResponse {
+    pub clip: Option<Clip>
+}
+
+@derive(std.Json)
+pub struct ContactDeltaRequest {
+    pub model: ContactModel
+    pub anchor: ContactAnchor
+}
+
+@derive(std.Json)
+pub struct BindSupportRequest {
+    pub body: SupportBody
+    pub model: SupportModel
+    pub id: str
+    pub direction: str
+    pub level: Option<f64> = .None
+}
+
+@derive(std.Json)
+pub struct BindSupportResponse {
+    pub lock: Option<SupportLock>
+}
+
+@derive(std.Json)
+pub struct SupportErrorRequest {
+    pub model: SupportModel
+    pub lock: SupportLock
+}
+
+@derive(Copy, std.Json)
+pub struct SupportErrorResponse {
+    pub error: f64
+}
+
+@derive(std.Json)
+pub struct SupportCorrectionRequest {
+    pub body: SupportBody
+    pub model: SupportModel
+    pub lock: SupportLock
+}
+
+@derive(std.Json)
+pub struct ContactPatchRequest {
+    pub body: ContactBody
+    pub model: ContactModel
+    pub key: str
+}
+
+@derive(std.Json)
+pub struct ContactPatchResponse {
+    pub patch: Option<ContactPatch>
+}
+
+@derive(std.Json)
+pub struct InspectPlaneRequest {
+    pub patch: ContactPatch
+    pub level: f64
+}
+
+@derive(std.Json)
+pub struct InspectSurfaceRequest {
+    pub first: ContactPatch
+    pub second: ContactPatch
+}
+
+priv fn request_valid_topology(req: ClearanceRequest) -> bool {
+    let n = req.anchor.len() / 3
+    if req.anchor.is_empty() || req.anchor.len() % 3 != 0 ||
+        req.triangles.len() % 3 != 0 || req.joint_names.is_empty() {
+        return false
+    }
+    if req.topology is .Some(topo) {
+        if topo.offsets.len() != n + 1 { return false }
+        let last = topo.offsets[topo.offsets.len() - 1].to_u64()
+        if last > topo.neighbors.len() { return false }
+        let i: u64 = 1
+        while i < topo.offsets.len() {
+            if topo.offsets[i] < topo.offsets[i - 1] { return false }
+            i += 1
+        }
+        for v in topo.neighbors {
+            if v.to_u64() >= n { return false }
+        }
+    } else if req.triangles.len() % 3 == 0 {
+        for v in req.triangles {
+            if v.to_u64() >= n { return false }
+        }
+    }
+    true
+}
+
+priv fn request_valid_skin(skin: Option<Skin>, verts: u64, joints_count: u64) -> bool {
+    if skin is .None { return false }
+    let .Some(s) = skin else { return false }
+    if s.offsets.len() < verts + 1 { return false }
+    let needed = s.offsets[verts].to_u64()
+    if needed > s.joint_ids.len() { return false }
+    for j in s.joint_ids {
+        if j.to_u64() >= joints_count { return false }
+    }
+    true
+}
+
+priv fn request_valid_capture(req: CaptureRequest) -> bool {
+    let verts = req.model.positions.len() / 3
+    if req.model.positions.len() % 3 != 0 || req.body.joint_names.is_empty() {
+        return false
+    }
+    if !request_valid_skin(req.model.skin, verts, req.body.joint_names.len()) { return false }
+    for v in req.body.triangles {
+        if v.to_u64() >= verts { return false }
+    }
+    true
+}
+
+priv fn request_valid_patch(patch: ContactPatch) -> bool {
+    if patch.positions.len() % 3 != 0 { return false }
+    let verts = patch.positions.len() / 3
+    for i in patch.indices {
+        if i.to_u64() >= verts { return false }
+    }
+    true
+}
+
+priv fn request_valid_lock(lock: SupportLock, positions_len: u64) -> bool {
+    if !(lock.axis == "x" || lock.axis == "y" || lock.axis == "z") { return false }
+    for v in lock.vertices {
+        if 3 * v + 3 > positions_len { return false }
+    }
+    true
+}
+
+priv fn request_valid_model_positions(model: SupportModel, lock: SupportLock) -> bool {
+    if model.positions.len() % 3 != 0 { return false }
+    request_valid_lock(lock, model.positions.len())
+}
+
+priv fn request_route(operation: str, input: [u8]) -> Option<str> fails { std.json.Bad, std.Malformed } {
+    let text = std.text.from_utf8_slice(input)?
+    if operation == "clearance_place_arms" {
+        let req = std.json.decode<ClearanceRequest>(text)?
+        if !request_valid_topology(req) || req.positions.len() != req.anchor.len() ||
+            req.joints.len() < 3 * req.joint_names.len() ||
+            req.angles.len() < 9 * req.joint_names.len() {
+            return .None
+        }
+        let data = ClearanceData {
+            anchor: req.anchor.clone()
+            triangles: req.triangles.clone()
+            joint_names: req.joint_names.clone()
+            topology: req.topology.clone()
+        }
+        let clearance = create_clearance(data)
+        let angles = req.angles.clone()
+        let dirty = place_arms(mut clearance, req.positions, req.joints, mut angles)
+        return .Some(std.json.encode(ClearancePlaceResponse { dirty, angles }))
+    }
+    if operation == "clearance_relief" {
+        let req = std.json.decode<ClearanceRequest>(text)?
+        if !request_valid_topology(req) || req.positions.len() != req.anchor.len() ||
+            req.angles.len() < 9 * req.joint_names.len() ||
+            req.palette.len() < 12 * req.joint_names.len() {
+            return .None
+        }
+        let data = ClearanceData {
+            anchor: req.anchor.clone()
+            triangles: req.triangles.clone()
+            joint_names: req.joint_names.clone()
+            topology: req.topology.clone()
+        }
+        let clearance = create_clearance(data)
+        let positions = req.positions.clone()
+        relief(mut clearance, mut positions, req.palette, req.angles)
+        return .Some(std.json.encode(ClearanceReliefResponse { positions }))
+    }
+    if operation == "copy_posture" {
+        let req = std.json.decode<PostureCopyRequest>(text)?
+        let out = copy_posture(req.source, move req.target)
+        return .Some(std.json.encode(out))
+    }
+    if operation == "capture_posture" {
+        let req = std.json.decode<CaptureRequest>(text)?
+        if !request_valid_capture(req) { return .None }
+        let within = if req.within is .Some(v) { v } else { 0.008 }
+        let clip = capture_posture(req.body, req.model, req.state, within)
+        return .Some(std.json.encode(CaptureResponse { clip }))
+    }
+    if operation == "contact_delta" {
+        let req = std.json.decode<ContactDeltaRequest>(text)?
+        if req.model.positions.len() % 3 != 0 ||
+            req.model.positions.len() < 3 * req.anchor.hand_vertex + 3 {
+            return .None
+        }
+        if !req.anchor.is_sole {
+            if req.anchor.vertices.len() != 3 || req.anchor.weights.len() != 3 { return .None }
+            for v in req.anchor.vertices {
+                if v >= req.model.positions.len() / 3 { return .None }
+            }
+        } else {
+            for v in req.anchor.sole {
+                if v >= req.model.positions.len() / 3 { return .None }
+            }
+        }
+        let delta = contact_delta(req.model, req.anchor)
+        return .Some(std.json.encode(delta))
+    }
+    if operation == "bind_support" {
+        let req = std.json.decode<BindSupportRequest>(text)?
+        if req.body.joint_names.is_empty() || req.model.rest_positions.len() % 3 != 0 {
+            return .None
+        }
+        if req.model.skin is .Some(skin) {
+            let verts = req.model.rest_positions.len() / 3
+            if skin.offsets.len() < verts + 1 || skin.offsets[verts].to_u64() > skin.joint_ids.len() {
+                return .None
+            }
+        }
+        let lock = bind_support(req.body, req.model, req.id, req.direction, req.level)
+        return .Some(std.json.encode(BindSupportResponse { lock }))
+    }
+    if operation == "support_error" {
+        let req = std.json.decode<SupportErrorRequest>(text)?
+        if !request_valid_model_positions(req.model, req.lock) { return .None }
+        let error = support_error(req.model, req.lock)
+        return .Some(std.json.encode(SupportErrorResponse { error }))
+    }
+    if operation == "support_correction" {
+        let req = std.json.decode<SupportCorrectionRequest>(text)?
+        if !request_valid_model_positions(req.model, req.lock) { return .None }
+        if req.lock.id.starts_with("calf_") &&
+            req.model.joints.len() < 3 * req.body.joint_names.len() {
+            return .None
+        }
+        let delta = support_correction(req.body, req.model, req.lock)
+        return .Some(std.json.encode(delta))
+    }
+    if operation == "contact_patch" {
+        let req = std.json.decode<ContactPatchRequest>(text)?
+        if req.model.positions.len() % 3 != 0 || req.body.joint_names.is_empty() ||
+            !request_valid_skin(req.model.skin, req.model.positions.len() / 3, req.body.joint_names.len()) {
+            return .None
+        }
+        let verts = req.model.positions.len() / 3
+        for v in req.body.triangles {
+            if v.to_u64() >= verts { return .None }
+        }
+        let patch = contact_patch(req.body, req.model, req.key)
+        return .Some(std.json.encode(ContactPatchResponse { patch }))
+    }
+    if operation == "inspect_contact_plane" {
+        let req = std.json.decode<InspectPlaneRequest>(text)?
+        if !request_valid_patch(req.patch) { return .None }
+        let out = inspect_contact_plane(req.patch, req.level)
+        return .Some(std.json.encode(out))
+    }
+    if operation == "inspect_contact_surface" {
+        let req = std.json.decode<InspectSurfaceRequest>(text)?
+        if !request_valid_patch(req.first) || !request_valid_patch(req.second) { return .None }
+        let out = inspect_contact_surface(req.first, req.second)
+        return .Some(std.json.encode(out))
+    }
+    .None
+}
+
+pub fn request(operation: str, input: [u8]) -> Option<str> {
+    request_route(operation, input) ?? .None
+}

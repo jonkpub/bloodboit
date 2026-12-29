@@ -1,0 +1,134 @@
+// Port of src/platform/library-cache.js
+// Tests for the port of src/platform/library-cache.js
+namespace humanoit.platform
+
+priv fn lct_pin(bytes: i64, text: str) -> LibraryPin {
+    LibraryPin { bytes, sha256: text.clone() }
+}
+
+priv fn lct_abc_pin() -> LibraryPin {
+    LibraryPin {
+        bytes: 3,
+        sha256: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+    }
+}
+
+priv fn lct_chunk(text: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < text.len() {
+        out.push(text.byte(i))
+        i += 1
+    }
+    out
+}
+
+priv fn lct_verify_abc(chunks: Vec<Vec<u8>>) -> StreamResult {
+    library_verify_chunks(true, false, .None, true, chunks, lct_abc_pin())
+}
+
+test "library cache validates pins and streamed verification states" {
+    assert library_pin_valid(.Some(lct_abc_pin()))
+    assert !library_pin_valid(.None)
+    assert !library_pin_valid(.Some(lct_pin(0, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")))
+    assert !library_pin_valid(.Some(lct_pin(3, "BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD")))
+    assert !library_pin_valid(.Some(lct_pin(3, "abc")))
+    assert library_read_path(.Some(lct_abc_pin()), false, LIBRARY_PREFIX)? ==
+        "/library/ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    let aborted = try { library_read_path(.None, true, LIBRARY_PREFIX)?; false } catch {
+        e => e == LibraryCacheError.Aborted
+    }
+    assert aborted
+    let unknown = try { library_read_path(.None, false, LIBRARY_PREFIX)?; false } catch {
+        e => e == LibraryCacheError.UnknownFile
+    }
+    assert unknown
+
+    let good_chunks: Vec<Vec<u8>> = []
+    good_chunks.push(lct_chunk("a"))
+    good_chunks.push(lct_chunk("bc"))
+    let accepted = lct_verify_abc(good_chunks)
+    assert accepted.status == .Accepted && accepted.bytes.len() == 3 && !accepted.cancelled
+    let split = library_verify_chunks(true, false, .Some(3), true, good_chunks.clone(), lct_abc_pin())
+    assert split.status == .Accepted
+    assert library_verify_chunks(false, false, .None, true, good_chunks.clone(), lct_abc_pin()).status == .BadResponse
+    assert library_verify_chunks(true, true, .None, true, good_chunks.clone(), lct_abc_pin()).status == .BadResponse
+    assert library_verify_chunks(true, false, .Some(2), true, good_chunks.clone(), lct_abc_pin()).status == .LengthMismatch
+    assert library_verify_chunks(true, false, .None, false, good_chunks.clone(), lct_abc_pin()).status == .NoBody
+    let long_chunks: Vec<Vec<u8>> = []
+    long_chunks.push(lct_chunk("abcd"))
+    let too_long = lct_verify_abc(long_chunks)
+    assert too_long.status == .TooLong && too_long.cancelled
+    let short_chunks: Vec<Vec<u8>> = []
+    short_chunks.push(lct_chunk("ab"))
+    assert lct_verify_abc(short_chunks).status == .Short
+    let bad_chunks: Vec<Vec<u8>> = []
+    bad_chunks.push(lct_chunk("abd"))
+    assert lct_verify_abc(bad_chunks).status == .HashMismatch
+    assert lct_verify_abc(Vec.new<Vec<u8>>()).status == .Short
+}
+
+test "library cache decisions dedupe transfers and repair corrupt cache entries" {
+    let pin = lct_abc_pin()
+    let cached: Vec<u8> = lct_chunk("abc")
+    match library_cache_decision(.Some(cached.clone()), pin) {
+        .Hit { bytes } => assert bytes.len() == 3,
+        _ => assert false,
+    }
+    match library_cache_decision(.Some(lct_chunk("bad")), pin) {
+        .PurgeAndFetch => {},
+        _ => assert false,
+    }
+    match library_cache_decision(.None, pin) {
+        .Fetch => {},
+        _ => assert false,
+    }
+    let path = library_read_path(.Some(pin.clone()), false, LIBRARY_PREFIX)?
+    let pending: Vec<str> = []
+    assert library_join_pending(mut pending, path)
+    assert !library_join_pending(mut pending, path)
+    assert pending.len() == 1
+    library_finish_pending(mut pending, path)
+    assert pending.len() == 0
+    assert library_join_pending(mut pending, path)
+
+    let error_none = library_download_error(.None)
+    assert error_none.message() == "Could not download this preview. Check your connection and try again."
+    let error_named = library_download_error(.Some("Face"))
+    assert error_named.message() == "Could not download Face. Check your connection and try again."
+    assert library_indicator_ready(.Some("Face"), true, true)
+    assert !library_indicator_ready(.None, true, true)
+    assert !library_indicator_ready(.Some("Face"), false, true)
+    assert !library_indicator_ready(.Some(""), true, true)
+}
+
+test "library download tray deduplicates labels and direct file plans filter keys" {
+    let tray = DownloadTray.new()
+    tray.timer(1, "Face")
+    tray.timer(2, "Face")
+    assert tray.status_text() == .Some("Downloading Face…")
+    tray.timer(3, "Body")
+    assert tray.status_text() == .Some("Downloading 2 library items…")
+    assert tray.cleanup(2)
+    assert !tray.cleanup(2)
+    assert tray.status_text() == .Some("Downloading 2 library items…")
+    assert tray.cleanup(1)
+    assert tray.cleanup(3)
+    assert tray.status_text() == .None
+    assert !tray.status_visible
+    let pin = lct_abc_pin()
+    let info = ContentFileInfo { distributable: true, bundled: false, title: "Face", pin: pin.clone() }
+    let jpg_plan = direct_file_plan("Addons/faces/x.jpg", .Some(info.clone()))?
+    assert jpg_plan.title == ""
+    let face_plan = direct_file_plan("Addons/faces/x.face", .Some(info.clone()))?
+    assert face_plan.title == "Face"
+    assert face_plan.path == "/library/ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    let bundled = ContentFileInfo { distributable: true, bundled: true, title: "Face", pin: pin.clone() }
+    let blocked = (try { let _ = direct_file_plan("Addons/faces/x.face", .Some(bundled))? }).is_err()
+    assert blocked
+    let private_item = ContentFileInfo { distributable: false, bundled: false, title: "Face", pin, }
+    let denied = (try { let _ = direct_file_plan("Addons/footsie2/fit.bin", .Some(private_item))? }).is_err()
+    assert denied
+    let missing = (try { let _ = direct_file_plan("Addons/faces/unknown.face", .None)? }).is_err()
+    assert missing
+}

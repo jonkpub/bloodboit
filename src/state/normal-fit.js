@@ -1,26 +1,23 @@
+import {engine,invoke,input,output} from '../blood.js'
 import {transferFrames} from '../dna/geometry.js'
 
-// Center the material samples on the fitted body. The private observation
-// pass and the writer use the same frame even when the export is scaled.
 export function centeredBind({vertexCount:n,originMesh:p}){
-  if(!Number.isInteger(n)||n<3||n>65535||p?.length!==3*n||!p.every(Number.isFinite))
+  if(!Number.isInteger(n)||n<3||n>65535||p?.length!==3*n)
     throw Error('Invalid normal calibration surface')
-  const center=[0,0,0]
-  for(let i=0;i<p.length;i++)center[i%3]+=p[i]/n
-  return Float64Array.from(p,(x,i)=>100*(x-center[i%3]))
+  const out=new Float64Array(3*n)
+  try{
+    invoke(engine.humanoit_calibration_center,input(Float64Array,p),output(Float64Array,out))
+  }catch(error){
+    if(error instanceof RangeError)throw Error('Invalid normal calibration surface',{cause:error})
+    throw error
+  }
+  return out
 }
 
-// Independent, reproducible test displacements. No palette of vertex IDs or
-// particular mesh size is required to generate the load cases.
+// Recreate each calibration load independently for both the writer and reader.
 export function displacement(n,seed){
-  let state=Math.imul(seed+1,0x9e3779b9)
   const field=new Float64Array(n)
-  for(let i=0;i<n;i++){
-    state=state+0x6d2b79f5|0
-    let x=Math.imul(state^state>>>15,state|1)
-    x^=x+Math.imul(x^x>>>7,x|61)
-    field[i]=((x^x>>>14)>>>0)/2147483648-1
-  }
+  invoke(engine.humanoit_calibration_displacement,seed|0,output(Float64Array,field))
   return field
 }
 

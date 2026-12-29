@@ -1,0 +1,320 @@
+// Port of src/platform/content.js
+namespace humanoit.platform
+
+pub const LIBRARY_PROTOCOL: i64 = 1
+pub const LIBRARY_ROUTE: str = "/api/humanoit/packages/library"
+pub const LIBRARY_STATUS_ROUTE: str = "/api/humanoit/packages/library/status"
+pub const CONTENT_ORIGIN: str = "https://humanoit.dev/library/"
+pub const LIBRARY_SEEN_KEY: str = "humanoit.library.seen"
+
+@derive(Copy, Eq)
+pub enum ContentError {
+    LocalCheck
+    UnexpectedStatus
+    UnknownFile
+    FileUnavailable
+    InvalidFile
+    DirectFailed
+}
+
+pub fn ContentError.message(e: ContentError) -> str {
+    match e {
+        .LocalCheck => "Could not check the local content library.",
+        .UnexpectedStatus => "Unexpected library status. Check Companion and try again.",
+        .UnknownFile => "Unknown library file.",
+        .FileUnavailable => "Library file is unavailable.",
+        .InvalidFile => "Invalid library file.",
+        .DirectFailed => "Could not read the local library file.",
+    }
+}
+
+@derive(Eq)
+pub struct ContentPin {
+    pub bytes: u64
+    pub sha256: str,
+}
+
+@derive(Eq)
+pub struct ContentFileRecord {
+    pub primary: ContentPin
+    pub legacy: Option<ContentPin>
+    pub original: Option<ContentPin>
+    pub previous: Vec<ContentPin>,
+}
+
+@derive(Eq)
+pub struct ContentItem {
+    pub id: str
+    pub revision: str
+    pub kind: str
+    pub title: str
+    pub bytes: u64
+    pub distributable: bool
+    pub bundled: bool
+    pub keys: Vec<str>,
+}
+
+pub struct ContentCatalogEntry {
+    pub item: ContentItem
+    pub index: u64,
+}
+
+pub enum ContentFilePlan {
+    Direct
+    Read { revision: str, index: u64, header: str }
+}
+
+@derive(Eq)
+pub enum ContentImagePlan {
+    Direct { key: str }
+    Companion { key: str }
+    Fetch { url: str }
+}
+
+pub struct SeenOutcome {
+    pub seen: Option<str>
+    pub dispatched: bool
+    pub event_name: str,
+}
+
+pub fn supports_library_protocol(service_library: Option<i64>) -> bool {
+    service_library == .Some(LIBRARY_PROTOCOL)
+}
+
+// Check only the local installation. Unsupported routes on older services
+// must never be probed, even when a package is missing from a saved project.
+pub fn library_support(profile_only: bool, is_web: bool, connected: bool,
+        service_library: Option<i64>) -> str {
+    if profile_only {
+        return "offline"
+    }
+    if !is_web {
+        return "supported"
+    }
+    if !connected {
+        return "offline"
+    }
+    if supports_library_protocol(service_library) { "supported" } else { "upgrade" }
+}
+
+priv fn ct_json_field(body: str, wanted: str) -> Option<TableValue> {
+    let parsed = try { parse_table("status.json", body)? }
+    let .Ok(.Object(entries)) = parsed else { return .None }
+    let i: u64 = 0
+    while i < entries.len() {
+        if entries[i].key == wanted {
+            return .Some(entries[i].value.clone())
+        }
+        i += 1
+    }
+    .None
+}
+
+pub fn library_status(support: str, response_ok: bool, body: str,
+        item_bytes: u64) -> str fails { ContentError } {
+    if support != "supported" {
+        return support.clone()
+    }
+    if !response_ok {
+        fail .LocalCheck
+    }
+    let installed = ct_json_field(body, "installed")
+    if installed is .Some(.Bool(false)) {
+        return "missing"
+    }
+    if installed is .Some(.Bool(true)) {
+        if ct_json_field(body, "bytes") is .Some(.Num(n)) && n == item_bytes.to_f64() {
+            return "installed"
+        }
+    }
+    if installed is .None {
+        // A malformed JSON body behaves like an unexpected payload.
+        fail .UnexpectedStatus
+    }
+    fail .UnexpectedStatus
+}
+
+pub fn find_content_entry(catalog: [ContentCatalogEntry], key: str) -> Option<ContentCatalogEntry> {
+    let i: u64 = 0
+    while i < catalog.len() {
+        let item = catalog[i].item.clone()
+        let index = catalog[i].index
+        let found = false
+        if item.keys.contains(key) {
+            found = true
+        }
+        if found {
+            return .Some(ContentCatalogEntry { item, index })
+        }
+        i += 1
+    }
+    .None
+}
+
+pub fn request_content_file_plan(key: str, catalog: [ContentCatalogEntry], direct_library: bool,
+        direct_bytes: Option<Vec<u8>>) -> ContentFilePlan fails { ContentError } {
+    let .Some(owned) = find_content_entry(catalog, key) else { fail .UnknownFile }
+    if direct_library && owned.item.distributable {
+        let .Some(bytes) = direct_bytes else { fail .DirectFailed }
+        let _ = bytes
+        return .Direct
+    }
+    let header = ""
+    header.push(owned.item.revision)
+    header.push(":")
+    header.push(std.text.show(owned.index))
+    .Read { revision: owned.item.revision, index: owned.index, header }
+}
+
+pub fn content_file_plan_header(plan: ContentFilePlan) -> Option<str> {
+    match plan {
+        .Direct => .None,
+        .Read { header, .. } => .Some(header.clone()),
+    }
+}
+
+pub fn content_file_fallback(key: str, first_status: u64, catalog: [ContentCatalogEntry],
+        local_feet: [LocalFeetItem]) -> Option<ContentFilePlan> {
+    if first_status != 404 {
+        return .None
+    }
+    let .Some(entry) = find_content_entry(catalog, key) else { return .None }
+    if entry.item.kind != "feet" {
+        return .None
+    }
+    for old in local_feet {
+        let pos: u64 = 0
+        let index_opt: Option<u64> = .None
+        while pos < old.keys.len() {
+            if old.keys[pos] == key {
+                index_opt = .Some(pos)
+                break
+            }
+            pos += 1
+        }
+        if index_opt is .Some(idx) {
+            let header = ""
+            header.push(old.revision)
+            header.push(":")
+            header.push(std.text.show(idx))
+            return .Some(.Read { revision: old.revision.clone(), index: idx, header })
+        }
+    }
+    .None
+}
+
+pub fn content_file_versions(record: ContentFileRecord) -> Vec<ContentPin> {
+    let out: Vec<ContentPin> = []
+    out.push(record.primary.clone())
+    if record.legacy is .Some(pin) {
+        out.push(pin.clone())
+    }
+    if record.original is .Some(pin) {
+        out.push(pin.clone())
+    }
+    for old in record.previous {
+        out.push(old.clone())
+    }
+    out
+}
+
+pub fn content_matches_hash(record: ContentFileRecord, size: u64, hash: str) -> bool {
+    for pin in content_file_versions(record) {
+        if pin.bytes == size && pin.sha256 == hash {
+            return true
+        }
+    }
+    false
+}
+
+pub fn content_expected_hash(record: ContentFileRecord, size: u64) -> Option<str> {
+    for pin in content_file_versions(record) {
+        if pin.bytes == size {
+            return .Some(pin.sha256.clone())
+        }
+    }
+    .None
+}
+
+pub fn content_image_plan(key: str, known: bool, direct_library: bool, is_web: bool,
+        companion_connected: bool, base_url: Option<str>) -> ContentImagePlan fails { ContentError } {
+    if !known {
+        fail .UnknownFile
+    }
+    if direct_library {
+        return .Direct { key: key.clone() }
+    }
+    if is_web && companion_connected {
+        return .Companion { key: key.clone() }
+    }
+    let url = if base_url is .Some(base) {
+        let text = base.clone()
+        if text.is_empty() { text.push("./") }
+        text
+    } else {
+        "./"
+    }
+    if key.starts_with("Addons/") && key.len() >= 7 {
+        url.push(key[7..key.len()])
+    } else {
+        url.push(key)
+    }
+    .Fetch { url }
+}
+
+pub fn content_image_companion(key: str, response_ok: bool, move bytes: Vec<u8>,
+        record: ContentFileRecord) -> Vec<u8> fails { ContentError } {
+    let _ = key
+    if !response_ok {
+        fail .FileUnavailable
+    }
+    let hash = std.enc.hex_32(std.crypto.sha256(bytes))
+    if !content_matches_hash(record, bytes.len(), hash) {
+        fail .InvalidFile
+    }
+    bytes
+}
+
+pub fn content_image_fetch(response_ok: bool, move bytes: Vec<u8>) -> Vec<u8> fails { ContentError } {
+    if !response_ok {
+        fail .FileUnavailable
+    }
+    bytes
+}
+
+pub fn library_edition(support: str, revisions: [str]) -> str {
+    let out = ""
+    out.push(support)
+    for revision in revisions {
+        out.push(":")
+        out.push(revision)
+    }
+    out
+}
+
+pub fn mark_library_seen(is_web: bool, support: str, revisions: [str], previous: Option<str>,
+        storage_fails: bool) -> SeenOutcome {
+    if !is_web || support == "offline" {
+        return SeenOutcome { seen: previous.clone(), dispatched: false, event_name: "humanoit-library-seen" }
+    }
+    let edition = library_edition(support, revisions)
+    let seen: Option<str> = if storage_fails { previous.clone() } else { .Some(edition) }
+    SeenOutcome { seen, dispatched: true, event_name: "humanoit-library-seen" }
+}
+
+pub fn has_new_content(direct_library: bool, is_web: bool, support: str, revisions: [str],
+        seen: Option<str>, statuses: [str]) -> bool {
+    if direct_library || !is_web || support == "offline" {
+        return false
+    }
+    let edition = library_edition(support, revisions)
+    if seen is .Some(value) && value == edition {
+        return false
+    }
+    for state in statuses {
+        if state == "upgrade" || state == "missing" {
+            return true
+        }
+    }
+    false
+}

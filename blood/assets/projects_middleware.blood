@@ -1,0 +1,761 @@
+// Port of services/projects.mjs
+namespace humanoit.assets
+
+// HTTP route classification, revision proofs, save decisions and error mapping
+// for the local readonly/save middleware. Filesystem and ZIP operations are
+// represented by typed probe/audit inputs from the host boundary.
+
+pub struct ProjectsHeaders {
+    pub host: str = ""
+    pub origin: Option<str> = .None
+    pub method: str = "GET"
+    pub url: str = "/"
+    pub x_humanoit: Option<str> = .None
+    pub sec_fetch_site: Option<str> = .None
+    pub sec_fetch_dest: Option<str> = .None
+    pub content_type: Option<str> = .None
+    pub project_version: Option<str> = .None
+}
+
+pub struct ProjectsConnection {
+    pub remote_address: str = ""
+    pub encrypted: bool = false
+}
+
+pub struct ProjectsRequest {
+    pub headers: ProjectsHeaders
+    pub connection: ProjectsConnection
+}
+
+pub enum ProjectsRouteDecision {
+    Error { status: u16, message: str }
+    Hairstyles { file: Option<str>, preview: bool, expected_version: Option<str> }
+    List
+    Read { file: str, preview: bool, mesh: bool }
+    Save { file: str, exporting: bool, expected_version: Option<str> }
+}
+
+pub struct ProjectsKnown {
+    pub file: str
+    pub stamp: str
+    pub hash: str
+}
+
+pub struct ProjectsRevisions {
+    pub entries: Vec<(str, ProjectsKnown)>
+}
+
+pub struct ProjectsSavePlan {
+    pub exporting: bool
+    pub has_thumbnail: bool
+}
+
+pub enum ProjectsRenameDecision {
+    Done
+    Retry { delay_ms: u64 }
+    Fail { code: Option<str> }
+}
+
+@derive(std.Json)
+pub struct ProjectsRouteView {
+    pub kind: str
+    pub status: u16
+    pub message: str
+    pub file: str
+    pub hasFile: bool
+    pub preview: bool
+    pub mesh: bool
+    pub exporting: bool
+    pub expectedVersion: str
+    pub hasExpectedVersion: bool
+}
+
+@derive(std.Json)
+pub struct ProjectsStatView {
+    pub stamp: str
+    pub version: str
+    pub updated: i64
+    pub name: str
+}
+
+@derive(std.Json)
+pub struct ProjectsSavePlanView {
+    pub ok: bool
+    pub status: u16
+    pub error: str
+    pub exporting: bool
+    pub hasThumbnail: bool
+}
+
+@derive(std.Json)
+pub struct ProjectsInspectView {
+    pub ok: bool
+    pub status: u16
+    pub error: str
+    pub file: str
+    pub name: str
+    pub version: str
+    pub size: u64
+    pub updated: i64
+    pub hasThumbnail: bool
+    pub length: u64
+}
+
+@derive(std.Json)
+pub struct ProjectsErrorReplyView {
+    pub status: u16
+    pub error: str
+    pub destroyed: bool
+}
+
+@derive(std.Json)
+pub struct ProjectsFilenameView {
+    pub valid: bool
+    pub name: str
+}
+
+priv fn projects_mw_sha256_hex(bytes: [u8]) -> str {
+    std.enc.hex_str(std.crypto.sha256(bytes))
+}
+
+priv fn projects_port_suffix_ok(rest: str) -> bool {
+    if rest.is_empty() { return true }
+    if !rest.starts_with(":") || rest.len() < 2 { return false }
+    for i in 1..rest.len() {
+        let b = rest.byte(i)
+        if b < 48u8 || b > 57u8 { return false }
+    }
+    true
+}
+
+pub fn projects_host_is_local_regex(host: str) -> bool {
+    if host.starts_with("127.0.0.1") {
+        return projects_port_suffix_ok(host[9..host.len()])
+    }
+    if host.starts_with("localhost") {
+        return projects_port_suffix_ok(host[9..host.len()])
+    }
+    if host.starts_with("[::1]") {
+        return projects_port_suffix_ok(host[5..host.len()])
+    }
+    false
+}
+
+priv fn projects_remote_is_local(address: str) -> bool {
+    address == "127.0.0.1" || address == "::1" || address == "::ffff:127.0.0.1"
+}
+
+priv fn projects_hex_value(b: u8) -> Option<u8> {
+    if b >= 48u8 && b <= 57u8 { return .Some(b - 48u8) }
+    if b >= 65u8 && b <= 70u8 { return .Some(b - 55u8) }
+    if b >= 97u8 && b <= 102u8 { return .Some(b - 87u8) }
+    .None
+}
+
+priv fn projects_decode_component(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == 43u8 {
+            out.push_byte(32)
+            i += 1
+        } else if b == 37u8 && i + 2 < text.len() {
+            let hi = projects_hex_value(text.byte(i + 1))
+            let lo = projects_hex_value(text.byte(i + 2))
+            match (hi, lo) {
+                (.Some(h), .Some(l)) => {
+                    out.push_byte(h * 16 + l)
+                    i += 3
+                }
+                _ => {
+                    out.push_byte(b)
+                    i += 1
+                }
+            }
+        } else {
+            out.push_byte(b)
+            i += 1
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of()).clone()
+}
+
+priv fn projects_split_url(raw: str) -> (str, str) {
+    let clean = raw
+    for i in 0..raw.len() {
+        if raw.byte(i) == 35u8 {
+            clean = raw[0..i]
+            break
+        }
+    }
+    let mut_path = clean
+    let mut_query = ""
+    for i in 0..clean.len() {
+        if clean.byte(i) == 63u8 {
+            mut_path = clean[0..i]
+            mut_query = clean[i + 1..clean.len()]
+            break
+        }
+    }
+    let path = if mut_path.starts_with("http://") || mut_path.starts_with("https://") {
+        let scheme_end: u64 = if mut_path.starts_with("https://") { 8 } else { 7 }
+        let slash_pos: Option<u64> = .None
+        for i in scheme_end..mut_path.len() {
+            if mut_path.byte(i) == 47u8 {
+                slash_pos = .Some(i)
+                break
+            }
+        }
+        match slash_pos {
+            .Some(at) => mut_path[at..mut_path.len()].clone(),
+            .None => "/",
+        }
+    } else if mut_path.is_empty() {
+        "/"
+    } else if mut_path.starts_with("/") {
+        mut_path.clone()
+    } else {
+        "/${mut_path}"
+    }
+    (path, mut_query.clone())
+}
+
+priv fn projects_query_value(raw: str, wanted: str) -> Option<str> {
+    let (_, query) = projects_split_url(raw)
+    if query.is_empty() { return .None }
+    let pairs = query.split("&")
+    for pair in pairs {
+        let key_part = pair
+        let value_part = ""
+        for i in 0..pair.len() {
+            if pair.byte(i) == 61u8 {
+                key_part = pair[0..i]
+                value_part = pair[i + 1..pair.len()]
+                break
+            }
+        }
+        let key = projects_decode_component(key_part)
+        if key == wanted {
+            return .Some(projects_decode_component(value_part))
+        }
+    }
+    .None
+}
+
+pub fn projects_url_pathname(raw: str) -> str {
+    let (path, _) = projects_split_url(raw)
+    path
+}
+
+pub fn projects_classify_request(request: ProjectsRequest) -> ProjectsRouteDecision {
+    let h = request.headers.clone()
+    let local = projects_host_is_local_regex(h.host) &&
+        projects_remote_is_local(request.connection.remote_address)
+    let pathname = projects_url_pathname(h.url)
+    let file = projects_query_value(h.url, "file")
+    let preview = projects_query_value(h.url, "thumbnail") == .Some("1") &&
+        h.method == "GET"
+    let image = pathname == "/" && preview &&
+        h.sec_fetch_site.clone() == .Some("same-origin") &&
+        h.sec_fetch_dest.clone() == .Some("image")
+    if !local {
+        return .Error { status: 403, message: "Use the local Humanoit editor." }
+    }
+    if !image && h.x_humanoit.clone() != .Some("projects") {
+        return .Error { status: 403, message: "Use the local Humanoit editor." }
+    }
+    if h.origin is .Some(_) || h.method != "GET" {
+        let scheme = if request.connection.encrypted { "https" } else { "http" }
+        let expected = "${scheme}://${h.host}"
+        match h.origin {
+            .Some(value) => if value != expected {
+                return .Error { status: 403, message: "Use the local Humanoit editor." }
+            },
+            .None => return .Error { status: 403, message: "Use the local Humanoit editor." },
+        }
+    }
+    if pathname == "/hairstyles" {
+        if h.method != "GET" {
+            return .Error { status: 405, message: "The Hairstyles folder is read-only." }
+        }
+        return .Hairstyles {
+            file,
+            preview,
+            expected_version: h.project_version,
+        }
+    }
+    if pathname != "/" {
+        return .Error { status: 404, message: "Unknown project request." }
+    }
+    let listing = h.method == "GET" && file.is_none() && !preview
+    let exporting = h.method == "POST" && match file.clone() {
+        .Some(name) => name.ends_with(".glb") && projects_valid_asset(name),
+        .None => false,
+    }
+    let mesh = h.method == "GET" && !preview &&
+        projects_query_value(h.url, "mesh") == .Some("1")
+    if mesh {
+        match file.clone() {
+            .Some(name) => if !projects_valid_asset(name) {
+                return .Error { status: 400, message: "Choose an OBJ or GLB filename." }
+            },
+            .None => return .Error { status: 400, message: "Choose an OBJ or GLB filename." },
+        }
+    }
+    if !mesh && !listing && !exporting {
+        match file.clone() {
+            .Some(name) => if !projects_valid(name) {
+                return .Error { status: 400, message: "Choose a valid project filename." }
+            },
+            .None => return .Error { status: 400, message: "Choose a valid project filename." },
+        }
+    }
+    if listing { return .List }
+    if h.method == "GET" {
+        let name = match file {
+            .Some(value) => value,
+            .None => return .Error { status: 400, message: "Choose a valid project filename." },
+        }
+        return .Read { file: name, preview, mesh }
+    }
+    if h.method != "POST" ||
+       (!exporting && match file.clone() {
+           .Some(name) => !name.ends_with(".humanoit"),
+           .None => true,
+       }) ||
+       h.content_type.clone() != .Some("application/octet-stream") {
+        return .Error { status: 400, message: "Save as a .humanoit project." }
+    }
+    let name = match file {
+        .Some(value) => value,
+        .None => return .Error { status: 400, message: "Choose a valid project filename." },
+    }
+    .Save { file: name, exporting, expected_version: h.project_version }
+}
+
+pub fn projects_revisions_new() -> ProjectsRevisions {
+    ProjectsRevisions { entries: Vec.new<(str, ProjectsKnown)>() }
+}
+
+pub fn projects_revisions_lookup(revs: ProjectsRevisions, key: str) -> Option<ProjectsKnown> {
+    for pair in revs.entries {
+        if pair.0 == key { return .Some(pair.1.clone()) }
+    }
+    .None
+}
+
+pub fn projects_revisions_remember(
+    revs: ProjectsRevisions,
+    file: str,
+    stat: ProjectsStat,
+    bytes: [u8],
+    windows: bool,
+) -> ProjectsRevisions {
+    let key = projects_version(stat, windows)
+    let next = Vec.new<(str, ProjectsKnown)>()
+    for pair in revs.entries {
+        if pair.0 != key { next.push((pair.0.clone(), pair.1.clone())) }
+    }
+    next.push((key, ProjectsKnown {
+        file: file.clone(),
+        stamp: projects_stamp(stat, windows),
+        hash: projects_mw_sha256_hex(bytes),
+    }))
+    while next.len() > 256 {
+        let trimmed = Vec.new<(str, ProjectsKnown)>()
+        for i in 1..next.len() { trimmed.push((next[i].0.clone(), next[i].1.clone())) }
+        next = trimmed
+    }
+    ProjectsRevisions { entries: next }
+}
+
+pub fn projects_revisions_check(
+    revs: ProjectsRevisions,
+    file: str,
+    stat: ProjectsStat,
+    is_file: bool,
+    expected: str,
+    current: Option<ProjectsInspectResult>,
+    final_stat: Option<ProjectsStat>,
+    windows: bool,
+) fails { ProjectsError } {
+    if !is_file { fail projects_conflict() }
+    let current_version = projects_version(stat, windows)
+    if current_version == expected { return }
+    let prior = match projects_revisions_lookup(revs, expected) {
+        .Some(value) => value,
+        .None => fail projects_conflict(),
+    }
+    if prior.file != file || prior.stamp != projects_stamp(stat, windows) {
+        fail projects_conflict()
+    }
+    let observed = match current {
+        .Some(value) => value,
+        .None => fail projects_conflict(),
+    }
+    if observed.row.version != current_version ||
+       projects_mw_sha256_hex(observed.bytes) != prior.hash {
+        fail projects_conflict()
+    }
+    let last = match final_stat {
+        .Some(value) => value,
+        .None => fail projects_conflict(),
+    }
+    if projects_version(last, windows) != observed.row.version {
+        fail projects_conflict()
+    }
+}
+
+priv fn projects_expected_truthy(expected: Option<str>) -> bool {
+    match expected {
+        .Some(value) => !value.is_empty(),
+        .None => false,
+    }
+}
+
+pub fn projects_save_plan(
+    file: str,
+    expected: Option<str>,
+    bytes: [u8],
+    audit: ProjectsBundleAudit,
+) -> ProjectsSavePlan fails { ProjectsError } {
+    let exporting = file.ends_with(".glb")
+    if exporting {
+        if projects_expected_truthy(expected) {
+            fail .Problem { status: 409, message: "GLB exports require a new filename." }
+        }
+        projects_validate_glb(file, bytes)?
+        return ProjectsSavePlan { exporting: true, has_thumbnail: false }
+    }
+    let has_thumb = projects_validate_bundle(audit)?
+    ProjectsSavePlan { exporting: false, has_thumbnail: has_thumb }
+}
+
+pub fn projects_save_lock_name(file: str) -> str {
+    let lower = file.ascii_lower_str()
+    let digest = projects_mw_sha256_hex(std.bytes.of_str(lower).view_of())
+    ".${digest}.lock"
+}
+
+pub fn projects_save_temp_name(id: str) -> str {
+    ".${id}.tmp"
+}
+
+pub fn projects_rename_decision(
+    succeeded: bool,
+    windows: bool,
+    tries: u64,
+    code: Option<str>,
+) -> ProjectsRenameDecision {
+    if succeeded { return .Done }
+    let retryable = match code.clone() {
+        .Some(value) => value == "EPERM" || value == "EACCES" || value == "EBUSY",
+        .None => false,
+    }
+    if windows && tries != 20 && retryable { return .Retry { delay_ms: 50 } }
+    .Fail { code: code.clone() }
+}
+
+pub fn projects_should_remove_temp(code: Option<str>) -> bool {
+    match code {
+        .Some(value) => value != "EEXIST",
+        .None => true,
+    }
+}
+
+pub fn projects_save_eexist_error(code: Option<str>) -> Option<ProjectsError> {
+    match code {
+        .Some(value) => if value == "EEXIST" {
+            .Some(.Problem { status: 409, message: "That project name is already in use. Choose a different name." })
+        } else { .None },
+        .None => .None,
+    }
+}
+
+pub fn projects_security_headers() -> Vec<(str, str)> {
+    [
+        ("Cache-Control", "no-store"),
+        ("X-Content-Type-Options", "nosniff"),
+        ("Cross-Origin-Resource-Policy", "same-origin"),
+    ]
+}
+
+pub fn projects_thrown_reply(
+    destroyed: bool,
+    problem_status: Option<u16>,
+    problem_message: Option<str>,
+    code: Option<str>,
+) -> ProjectsErrorReplyView {
+    if destroyed {
+        return ProjectsErrorReplyView { status: 0, error: "", destroyed: true }
+    }
+    match (problem_status, problem_message) {
+        (.Some(status), .Some(message)) => return ProjectsErrorReplyView {
+            status, error: message.clone(), destroyed: false,
+        },
+        _ => {}
+    }
+    match code {
+        .Some(value) => {
+            if value == "ENOENT" || value == "ELOOP" {
+                return ProjectsErrorReplyView {
+                    status: 404, error: "Project not found.", destroyed: false,
+                }
+            }
+            if value == "ENOSPC" {
+                return ProjectsErrorReplyView {
+                    status: 507, error: "Not enough disk space to save this project.", destroyed: false,
+                }
+            }
+        }
+        .None => {}
+    }
+    ProjectsErrorReplyView {
+        status: 500,
+        error: "Could not access the Humanoit Projects folder.",
+        destroyed: false,
+    }
+}
+
+pub fn projects_hairstyles_validate_query(file: Option<str>, preview: bool) -> Option<ProjectsError> {
+    let listing = file.is_none() && !preview
+    if listing { return .None }
+    match file {
+        .Some(value) => if projects_valid_hairstyle(value) { .None } else {
+            .Some(projects_problem(400, "Choose a valid .hair filename."))
+        },
+        .None => .Some(projects_problem(400, "Choose a valid .hair filename.")),
+    }
+}
+
+pub fn projects_route_kind(decision: ProjectsRouteDecision) -> str {
+    match decision {
+        .Error { .. } => "error",
+        .Hairstyles { .. } => "hairstyles",
+        .List => "list",
+        .Read { .. } => "read",
+        .Save { .. } => "save",
+    }
+}
+
+priv fn projects_route_view(decision: ProjectsRouteDecision) -> ProjectsRouteView {
+    match decision {
+        .Error { status, message } => ProjectsRouteView {
+            kind: "error", status, message: message.clone(), file: "", hasFile: false,
+            preview: false, mesh: false, exporting: false,
+            expectedVersion: "", hasExpectedVersion: false,
+        },
+        .Hairstyles { file, preview, expected_version } => {
+            let (text, has_file) = match file {
+                .Some(value) => (value.clone(), true),
+                .None => ("", false),
+            }
+            let (expected, has_expected) = match expected_version {
+                .Some(value) => (value.clone(), true),
+                .None => ("", false),
+            }
+            ProjectsRouteView {
+                kind: "hairstyles", status: 200, message: "", file: text,
+                hasFile: has_file, preview, mesh: false, exporting: false,
+                expectedVersion: expected, hasExpectedVersion: has_expected,
+            }
+        }
+        .List => ProjectsRouteView {
+            kind: "list", status: 200, message: "", file: "", hasFile: false,
+            preview: false, mesh: false, exporting: false,
+            expectedVersion: "", hasExpectedVersion: false,
+        },
+        .Read { file, preview, mesh } => ProjectsRouteView {
+            kind: "read", status: 200, message: "", file: file.clone(), hasFile: true,
+            preview, mesh, exporting: false,
+            expectedVersion: "", hasExpectedVersion: false,
+        },
+        .Save { file, exporting, expected_version } => {
+            let (expected, has_expected) = match expected_version {
+                .Some(value) => (value.clone(), true),
+                .None => ("", false),
+            }
+            ProjectsRouteView {
+                kind: "save", status: 200, message: "", file: file.clone(), hasFile: true,
+                preview: false, mesh: false, exporting,
+                expectedVersion: expected, hasExpectedVersion: has_expected,
+            }
+        }
+    }
+}
+
+priv fn projects_decode_base64(text: str) -> Option<Vec<u8>> {
+    if text.is_empty() { return .Some(Vec.new<u8>()) }
+    if text.len() % 4 != 0 { return .None }
+    let encoded = std.bytes.of_str(text)
+    let raw = std.enc.base64_decode_vec(encoded.view_of(), .Standard) catch {
+        std.Malformed { .. } => return .None,
+    }
+    .Some(raw)
+}
+
+priv fn projects_mw_request(operation: str, request: std.json.Cursor) -> Option<str> fails { std.json.Bad } {
+    if !(request.kind()? is .Object) { return .None }
+    if operation == "filename" {
+        let name = request.opt_str("name")? ?? ""
+        let kind = request.opt_str("kind")? ?? "project"
+        if kind == "preview" {
+            return .Some(std.json.encode(ProjectsFilenameView {
+                valid: projects_valid_hairstyle(name),
+                name: projects_hairstyle_preview_name(name),
+            }))
+        }
+        let valid = if kind == "asset" {
+            projects_valid_asset(name)
+        } else if kind == "hairstyle" {
+            projects_valid_hairstyle(name)
+        } else {
+            projects_valid(name)
+        }
+        return .Some(std.json.encode(ProjectsFilenameView { valid, name }))
+    }
+    if operation == "route" {
+        let headers = ProjectsHeaders {
+            host: request.opt_str("host")? ?? "",
+            origin: request.opt_str("origin")?,
+            method: request.opt_str("method")? ?? "GET",
+            url: request.opt_str("url")? ?? "/",
+            x_humanoit: request.opt_str("xHumanoit")?,
+            sec_fetch_site: request.opt_str("secFetchSite")?,
+            sec_fetch_dest: request.opt_str("secFetchDest")?,
+            content_type: request.opt_str("contentType")?,
+            project_version: request.opt_str("projectVersion")?,
+        }
+        let connection = ProjectsConnection {
+            remote_address: request.opt_str("remoteAddress")? ?? "",
+            encrypted: request.opt_bool("encrypted")? ?? false,
+        }
+        let decision = projects_classify_request(ProjectsRequest { headers, connection })
+        return .Some(std.json.encode(projects_route_view(decision)))
+    }
+    if operation == "stat" {
+        let stat = ProjectsStat {
+            dev: request.opt_u64("dev")? ?? 0,
+            ino: request.opt_u64("ino")? ?? 0,
+            size: request.opt_u64("size")? ?? 0,
+            mtime_ns: request.opt_i64("mtimeNs")? ?? 0,
+            ctime_ns: request.opt_i64("ctimeNs")? ?? 0,
+            mtime_ms: request.opt_i64("mtimeMs")? ?? 0,
+        }
+        let file = request.opt_str("file")? ?? ""
+        let windows = request.opt_bool("windows")? ?? false
+        let row = projects_metadata(file, stat, request.opt_bool("hasThumbnail")? ?? false, windows)
+        return .Some(std.json.encode(ProjectsStatView {
+            stamp: projects_stamp(stat, windows),
+            version: row.version,
+            updated: row.updated,
+            name: row.name,
+        }))
+    }
+    if operation == "inspect" {
+        let stat = ProjectsStat {
+            dev: request.opt_u64("dev")? ?? 0,
+            ino: request.opt_u64("ino")? ?? 0,
+            size: request.opt_u64("size")? ?? 0,
+            mtime_ns: request.opt_i64("mtimeNs")? ?? 0,
+            ctime_ns: request.opt_i64("ctimeNs")? ?? 0,
+            mtime_ms: request.opt_i64("mtimeMs")? ?? 0,
+        }
+        let file = request.opt_str("file")? ?? ""
+        let read = request.opt_bool("read")? ?? false
+        let is_file = request.opt_bool("isFile")? ?? true
+        let bytes = match projects_decode_base64(request.opt_str("bytesBase64")? ?? "") {
+            .Some(value) => value,
+            .None => return .None,
+        }
+        let windows = request.opt_bool("windows")? ?? false
+        let stat_after: Option<ProjectsStat> = if read {
+            .Some(ProjectsStat {
+                dev: request.opt_u64("afterDev")? ?? stat.dev,
+                ino: request.opt_u64("afterIno")? ?? stat.ino,
+                size: request.opt_u64("afterSize")? ?? stat.size,
+                mtime_ns: request.opt_i64("afterMtimeNs")? ?? stat.mtime_ns,
+                ctime_ns: request.opt_i64("afterCtimeNs")? ?? stat.ctime_ns,
+                mtime_ms: request.opt_i64("afterMtimeMs")? ?? stat.mtime_ms,
+            })
+        } else { .None }
+        let result = try projects_inspect_decision(ProjectsInspectInput {
+            file: file.clone(), read, is_file, stat, stat_after, bytes,
+        }, windows)
+        if result.is_err() {
+            let error = result.err() ?? projects_problem(500, "Unknown")
+            return .Some(std.json.encode(ProjectsInspectView {
+                ok: false,
+                status: projects_error_status(error),
+                error: projects_error_message(error),
+                file: "", name: "", version: "",
+                size: 0, updated: 0, hasThumbnail: false, length: 0,
+            }))
+        }
+        let inspected = result.ok() ?? ProjectsInspectResult {
+            row: ProjectsRow { file: "", name: "", updated: 0, size: 0, version: "", hasThumbnail: false },
+            bytes: Vec.new<u8>(), stat,
+        }
+        return .Some(std.json.encode(ProjectsInspectView {
+            ok: true,
+            status: 200,
+            error: "",
+            file: inspected.row.file,
+            name: inspected.row.name,
+            version: inspected.row.version,
+            size: inspected.row.size,
+            updated: inspected.row.updated,
+            hasThumbnail: inspected.row.hasThumbnail,
+            length: inspected.bytes.len(),
+        }))
+    }
+    if operation == "save_plan" {
+        let file = request.opt_str("file")? ?? ""
+        let expected = request.opt_str("expected")?
+        let bytes = match projects_decode_base64(request.opt_str("bytesBase64")? ?? "") {
+            .Some(value) => value,
+            .None => return .None,
+        }
+        let audit = ProjectsBundleAudit {
+            document_valid: request.opt_bool("documentValid")? ?? true,
+            libraries_valid: request.opt_bool("librariesValid")? ?? true,
+            attachments_valid: request.opt_bool("attachmentsValid")? ?? true,
+            thumbnail_valid: request.opt_bool("thumbnailValid")? ?? true,
+            thumbnail_present: request.opt_bool("thumbnailPresent")? ?? false,
+        }
+        let result = try projects_save_plan(file, expected, bytes, audit)
+        if result.is_err() {
+            let error = result.err() ?? projects_problem(400, "Invalid save")
+            return .Some(std.json.encode(ProjectsSavePlanView {
+                ok: false,
+                status: projects_error_status(error),
+                error: projects_error_message(error),
+                exporting: false, hasThumbnail: false,
+            }))
+        }
+        let plan = result.ok() ?? ProjectsSavePlan { exporting: false, has_thumbnail: false }
+        return .Some(std.json.encode(ProjectsSavePlanView {
+            ok: true, status: 200, error: "", exporting: plan.exporting,
+            hasThumbnail: plan.has_thumbnail,
+        }))
+    }
+    if operation == "error_reply" {
+        let reply = projects_thrown_reply(
+            request.opt_bool("destroyed")? ?? false,
+            request.opt_u64("problemStatus")?.map({ move x => x.to_u16() }),
+            request.opt_str("problemMessage")?,
+            request.opt_str("code")?,
+        )
+        return .Some(std.json.encode(reply))
+    } else {
+        .None
+    }
+}
+
+pub fn projects_request_json(operation: str, input: [u8]) -> Option<str> {
+    let cursor = std.json.Cursor.new(input)
+    let .Some(doc) = cursor.next_doc() ?? .None else { return .None }
+    if !cursor.at_end() { return .None }
+    projects_mw_request(operation, doc) ?? .None
+}

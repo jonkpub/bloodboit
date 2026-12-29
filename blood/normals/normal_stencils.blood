@@ -1,0 +1,161 @@
+// Port of src/state/normal-stencils.js
+namespace humanoit.normals
+
+@derive(std.Json)
+pub struct NormalLevel {
+    pub copies: Vec<u16> = []
+    pub drivers: Vec<u16> = []
+    pub weights: Vec<f32> = []
+    pub offsets: Vec<f32> = []
+    pub sizes: Vec<u8> = []
+    pub neighbors: Vec<u16> = []
+}
+
+priv fn ns_f32_at(values: [f32], index: u64) -> f32 {
+    if index < values.len() { values[index] } else { std.f32.from_bits(0x7fc00000) }
+}
+
+pub fn project_samples(level: NormalLevel, source: [f32], count: u64) -> Vec<f32> fails { NormalError } {
+    let copies = level.copies
+    let drivers = level.drivers
+    let weights = level.weights
+    let offsets = level.offsets
+    if source.len() % 3 != 0 || copies.len() != count { fail NormalError.InvalidStateNormalFrames }
+    let free_count: u64 = 0
+    let i: u64 = 0
+    while i < copies.len() {
+        if 3 * copies[i].to_u64() > source.len() { fail NormalError.InvalidStateNormalFrames }
+        if copies[i] == 0 { free_count += 1 }
+        i += 1
+    }
+    if drivers.len() != 3 * free_count { fail NormalError.InvalidStateNormalFrames }
+    i = 0
+    while i < drivers.len() {
+        if 3 * drivers[i].to_u64() >= source.len() { fail NormalError.InvalidStateNormalFrames }
+        i += 1
+    }
+    if weights.len() != drivers.len() || offsets.len() != drivers.len() {
+        fail NormalError.InvalidStateNormalFrames
+    }
+    i = 0
+    while i < weights.len() {
+        if !weights[i].is_finite() || !offsets[i].is_finite() {
+            fail NormalError.InvalidStateNormalFrames
+        }
+        i += 1
+    }
+    let fitted = transfer_frames(drivers, weights, offsets, source)?
+    let points = Vec.filled<f32>(3 * count, 0.0)
+    let at: u64 = 0
+    let k: u64 = 0
+    while at < count {
+        let id = copies[at]
+        let start = if id != 0 { 3 * (id.to_u64() - 1) } else { k }
+        let axis: u64 = 0
+        while axis < 3 {
+            let value = if id != 0 {
+                ns_f32_at(source, start + axis)
+            } else {
+                ns_f32_at(fitted, start + axis)
+            }
+            points[3 * at + axis] = value
+            axis += 1
+        }
+        if id == 0 { k += 3 }
+        at += 1
+    }
+    points
+}
+
+pub fn stencil_normals(level: NormalLevel, source: [f32], count: u64) -> Vec<f32> fails { NormalError } {
+    let points = project_samples(level, source, count)?
+    sample_areas_unit(level, points, count)?
+}
+
+priv fn ns_sample_areas(level: NormalLevel, p: [f32], count: u64, unit: bool) -> Vec<f64> fails { NormalError } {
+    let sizes = level.sizes
+    let neighbors = level.neighbors
+    if sizes.len() != count || p.len() != 3 * count { fail NormalError.InvalidStateNormalRings }
+    let total: u64 = 0
+    let i: u64 = 0
+    while i < sizes.len() {
+        if sizes[i] < 3 { fail NormalError.InvalidStateNormalRings }
+        total += sizes[i].to_u64()
+        i += 1
+    }
+    if neighbors.len() != total { fail NormalError.InvalidStateNormalRings }
+    i = 0
+    while i < neighbors.len() {
+        if neighbors[i].to_u64() >= count { fail NormalError.InvalidStateNormalRings }
+        i += 1
+    }
+    let out = Vec.filled<f64>(3 * count, 0.0)
+    let vertex: u64 = 0
+    let k: u64 = 0
+    while vertex < count {
+        let a = 3 * vertex
+        let end = k + sizes[vertex].to_u64()
+        let b_start = 3 * neighbors[end - 1].to_u64()
+        let mut_bx = p[b_start].to_f64() - p[a].to_f64()
+        let mut_by = p[b_start + 1].to_f64() - p[a + 1].to_f64()
+        let mut_bz = p[b_start + 2].to_f64() - p[a + 2].to_f64()
+        let mut_b = b_start
+        let x: Vec<f64> = [0.0, 0.0, 0.0]
+        let y: Vec<f64> = [0.0]
+        let z: Vec<f64> = [0.0]
+        while k < end {
+            let c_index = 3 * neighbors[k].to_u64()
+            if c_index == a || mut_b == c_index { fail NormalError.InvalidStateNormalRing }
+            let cx = p[c_index].to_f64() - p[a].to_f64()
+            let cy = p[c_index + 1].to_f64() - p[a + 1].to_f64()
+            let cz = p[c_index + 2].to_f64() - p[a + 2].to_f64()
+            x[0] += mut_by * cz - mut_bz * cy
+            y[0] += mut_bz * cx - mut_bx * cz
+            z[0] += mut_bx * cy - mut_by * cx
+            mut_bx = cx
+            mut_by = cy
+            mut_bz = cz
+            mut_b = c_index
+            k += 1
+        }
+        let mut_inv: f64 = 1.0
+        if unit {
+            let len = nf_hypot3(x[0], y[0], z[0])
+            let denom = if len == 0.0 || len.is_nan() { 1.0 } else { len }
+            mut_inv = 1.0 / denom
+        }
+        let vx = x[0] * mut_inv
+        let vy = y[0] * mut_inv
+        let vz = z[0] * mut_inv
+        if unit {
+            out[a] = vx.to_f32().to_f64()
+            out[a + 1] = vy.to_f32().to_f64()
+            out[a + 2] = vz.to_f32().to_f64()
+        } else {
+            out[a] = vx
+            out[a + 1] = vy
+            out[a + 2] = vz
+        }
+        vertex += 1
+    }
+    out
+}
+
+pub fn sample_areas(level: NormalLevel, p: [f32], count: u64, unit: bool) -> Vec<f64> fails { NormalError } {
+    ns_sample_areas(level, p, count, unit)?
+}
+
+pub fn sample_areas_raw(level: NormalLevel, p: [f32], count: u64) -> Vec<f64> fails { NormalError } {
+    ns_sample_areas(level, p, count, false)?
+}
+
+pub fn sample_areas_unit(level: NormalLevel, p: [f32], count: u64) -> Vec<f32> fails { NormalError } {
+    let raw = ns_sample_areas(level, p, count, true)?
+    let out = Vec.filled<f32>(raw.len(), 0.0)
+    let i: u64 = 0
+    while i < raw.len() {
+        out[i] = raw[i].to_f32()
+        i += 1
+    }
+    out
+}

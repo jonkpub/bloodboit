@@ -1,13 +1,13 @@
 import assert from 'node:assert/strict'
 import {execFileSync} from 'node:child_process'
 import {createHash} from 'node:crypto'
-import {mkdtemp,readFile,readdir,realpath,rm} from 'node:fs/promises'
+import {mkdir,mkdtemp,readFile,readdir,realpath,rm} from 'node:fs/promises'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 import test from 'node:test'
 import {fileURLToPath} from 'node:url'
 import {unzipSync} from 'fflate'
-import {stageShared,selectTargets} from '../../companion/build.mjs'
+import {stageNativeMcp,stageShared,selectTargets} from '../../companion/build.mjs'
 import {buildCli} from '../../companion/cli-build.mjs'
 
 test('package target selection and runtime pins',()=>{
@@ -113,8 +113,34 @@ test('a staged companion and MCP run outside the checkout without npm, private d
   assert.equal(status.paired,false)
   const request={jsonrpc:'2.0',id:1,method:'initialize',
     params:{protocolVersion:'2025-06-18',capabilities:{},clientInfo:{name:'staging-test',version:'1'}}}
-  const answer=execFileSync(mcp.command,[...mcp.args,origin],{...options,input:JSON.stringify(request)+'\n'})
-  const {result}=JSON.parse(answer)
-  assert.equal(result.serverInfo.name,'humanoit')
-  assert.equal(result.instructions,await read('mcp/SKILL.md'))
+  const invoke=engine=>execFileSync(mcp.command,[...mcp.args,origin],{
+    ...options,env:{...options.env,HUMANOIT_MCP_ENGINE:engine},input:JSON.stringify(request)+'\n',stdio:'pipe',
+  })
+  const hello=engine=>JSON.parse(invoke(engine)).result
+  const portable=hello('auto')
+  assert.equal(portable.serverInfo.name,'humanoit')
+  assert.equal(portable.instructions,await read('mcp/SKILL.md'))
+  assert.deepEqual(hello('sdk'),portable)
+  assert.throws(()=>invoke('native'),/ENOENT/)
+  assert.throws(()=>invoke('other'),/HUMANOIT_MCP_ENGINE/)
+  for(const target of [{platform:'windows',arch:'x64'},{platform:'macos',arch:'x64'}])
+    assert.equal(await stageNativeMcp(stage,target),false)
+
+  const supported=process.platform==='darwin'&&process.arch==='arm64'
+  const included=await stageNativeMcp(stage,{platform:'macos',arch:'arm64'})
+  assert.equal(included,supported)
+  if(included){
+    const native=hello('native')
+    assert.equal(native.instructions,portable.instructions)
+    assert.deepEqual(native.serverInfo,portable.serverInfo)
+    assert.equal(native.protocolVersion,portable.protocolVersion)
+    assert.deepEqual(hello('auto'),native)
+    assert.deepEqual(hello('sdk'),portable)
+  }
+  // Never hide a damaged or substituted executable by changing transports.
+  const path=join(stage,'output','humanoit-mcp'+(process.platform==='win32'?'.exe':''))
+  if(included)await rm(path)
+  await mkdir(path,{recursive:true})
+  assert.throws(()=>invoke('auto'),/regular Humanoit MCP executable/)
+  assert.deepEqual(hello('sdk'),portable)
 })

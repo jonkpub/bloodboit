@@ -1,0 +1,472 @@
+// Port of services/managed-python.mjs
+namespace humanoit.assets
+
+// Only run from the explicit Companion setup action. A private managed Python
+// keeps the user's Python, PATH, registry and other Companion features intact.
+
+pub const MANAGED_PY_VERSION: str = "0.12.23"
+pub const MANAGED_PY_PYTHON_VERSION: str = "3.12.15"
+pub const MANAGED_PY_UNSUPPORTED: str = "Unsupported platform for automatic Python installation."
+pub const MANAGED_PY_STAGE_DOWNLOAD: str = "Downloading the Python installer"
+pub const MANAGED_PY_STAGE_CHECKING: str = "Checking the installed Python packages"
+pub const MANAGED_PY_UV_BASE: str = "https://github.com/astral-sh/uv/releases/download/"
+
+pub struct ManagedPythonTarget {
+    pub archive: str
+    pub size: u64
+    pub sha256: str
+    pub wheels: str
+}
+
+pub struct ManagedPythonDownloadPlan {
+    pub url: str
+    pub archive: str
+    pub size: u64
+    pub sha256: str
+}
+
+pub struct ManagedPythonCommand {
+    pub program: str
+    pub args: Vec<str>
+    pub timeout_ms: u64
+    pub cwd: str
+    pub windows_hide: bool
+}
+
+pub enum UvChunkDecision {
+    Accept { next: u64 }
+    Overflow
+}
+
+pub enum ManagedPythonCatchKind {
+    Unwrapped
+    Wrapped { message: str }
+}
+
+pub struct ManagedPythonFailure {
+    pub name: str = ""
+    pub stderr: Option<str> = .None
+    pub code: Option<str> = .None
+    pub is_type_error: bool = false
+    pub signal_aborted: bool = false
+}
+
+@derive(std.Json)
+pub struct ManagedPythonTargetView {
+    pub key: str
+    pub archive: str
+    pub size: u64
+    pub sha256: str
+    pub wheels: str
+}
+
+@derive(std.Json)
+pub struct ManagedPythonTargetsView {
+    pub version: str
+    pub pythonVersion: str
+    pub targets: Vec<ManagedPythonTargetView>
+}
+
+@derive(std.Json)
+pub struct ManagedPythonPathView {
+    pub python: str
+    pub root: str
+}
+
+@derive(std.Json)
+pub struct ManagedPythonDownloadView {
+    pub url: str
+    pub archive: str
+    pub size: u64
+    pub sha256: str
+    pub binaryName: str
+}
+
+@derive(std.Json)
+pub struct ManagedPythonEnvView {
+    pub key: str
+    pub value: str
+}
+
+@derive(std.Json)
+pub struct ManagedPythonEnvResult {
+    pub env: Vec<ManagedPythonEnvView>
+}
+
+@derive(std.Json)
+pub struct ManagedPythonFailureView {
+    pub wrapped: bool
+    pub message: str
+}
+
+@derive(std.Json)
+pub struct ManagedPythonChunkView {
+    pub accept: bool
+    pub next: u64
+}
+
+pub fn managed_python_target(key: str) -> Option<ManagedPythonTarget> {
+    match key {
+        "darwin-arm64" => .Some(ManagedPythonTarget {
+            archive: "uv-aarch64-apple-darwin.tar.gz",
+            size: 17044217,
+            sha256: "50487ae565ccd96e499056b4674d438f4c53170202617b4c759defe0c6a1b544",
+            wheels: "macos-arm64",
+        }),
+        "darwin-x64" => .Some(ManagedPythonTarget {
+            archive: "uv-x86_64-apple-darwin.tar.gz",
+            size: 21263712,
+            sha256: "960da44cb4b73685206ddd250b19e0a117fa41095710c1038f081f5cb613efb4",
+            wheels: "macos-x64",
+        }),
+        "win32-x64" => .Some(ManagedPythonTarget {
+            archive: "uv-x86_64-pc-windows-msvc.zip",
+            size: 18043715,
+            sha256: "75d05de6762778c31ee183398de7dd15093fad0ed90b1f236d8205ea5ec00c90",
+            wheels: "windows-x64",
+        }),
+        "linux-x64" => .Some(ManagedPythonTarget {
+            archive: "uv-x86_64-unknown-linux-gnu.tar.gz",
+            size: 19906150,
+            sha256: "9167d72b3319674b6303c4cbe071854bba13ebdf3d76b1a7cbdc175471fb66d6",
+            wheels: "linux-x64",
+        }),
+        "linux-arm64" => .Some(ManagedPythonTarget {
+            archive: "uv-aarch64-unknown-linux-gnu.tar.gz",
+            size: 18965616,
+            sha256: "6524bd338177ed50d035d39354e12545e993bbeba2ecbddf0480c5b3a81d313f",
+            wheels: "linux-arm64",
+        }),
+        _ => .None,
+    }
+}
+
+pub fn managed_python_target_keys() -> Vec<str> {
+    [
+        "darwin-arm64", "darwin-x64", "win32-x64", "linux-x64", "linux-arm64"
+    ]
+}
+
+pub fn managed_python_targets() -> Vec<(str, ManagedPythonTarget)> {
+    let out = Vec.new<(str, ManagedPythonTarget)>()
+    for key in managed_python_target_keys() {
+        if managed_python_target(key) is .Some(target) {
+            out.push((key.clone(), target))
+        }
+    }
+    out
+}
+
+priv fn managed_py_join(a: str, b: str) -> str {
+    std.path.join(a, b)
+}
+
+pub fn managed_python(home: str, platform: str) -> str {
+    let env = managed_py_join(home, "env")
+    let venv = managed_py_join(env, ".venv")
+    let tail = if platform == "win32" { "Scripts/python.exe" } else { "bin/python" }
+    match tail {
+        "Scripts/python.exe" => managed_py_join(managed_py_join(venv, "Scripts"), "python.exe"),
+        _ => managed_py_join(managed_py_join(venv, "bin"), "python"),
+    }
+}
+
+pub fn managed_python_root(home: str) -> str {
+    managed_py_join(home, "env")
+}
+
+pub fn managed_python_work_prefix(home: str) -> str {
+    managed_py_join(managed_python_root(home), ".setup-")
+}
+
+pub fn managed_python_system_dir(windows: bool, system_root: Option<str>) -> str {
+    if windows {
+        let root = match system_root {
+            .Some(value) => value.clone(),
+            .None => "C:\\Windows",
+        }
+        managed_py_join(root, "System32")
+    } else {
+        "/usr/bin"
+    }
+}
+
+pub fn managed_python_download_plan(target: ManagedPythonTarget) -> ManagedPythonDownloadPlan {
+    ManagedPythonDownloadPlan {
+        url: "${MANAGED_PY_UV_BASE}${MANAGED_PY_VERSION}/${target.archive}",
+        archive: target.archive.clone(),
+        size: target.size,
+        sha256: target.sha256.clone(),
+    }
+}
+
+pub fn managed_python_uv_binary_name(target: ManagedPythonTarget, windows: bool) -> str {
+    if windows { return "uv.exe" }
+    let stem = target.archive[0..target.archive.len() - 7]
+    "${stem}/uv"
+}
+
+pub fn managed_python_uv_http_error(ok: bool) -> Option<str> {
+    if ok { return .None }
+    .Some("Could not download the Python installer. Check access to GitHub and try again.")
+}
+
+pub fn managed_python_uv_chunk(current: u64, max: u64, chunk_len: u64) -> UvChunkDecision {
+    if chunk_len > max - current {
+        return .Overflow
+    }
+    .Accept { next: current + chunk_len }
+}
+
+pub fn managed_python_sha256_hex(bytes: [u8]) -> str {
+    let hash = std.crypto.sha256(bytes)
+    std.enc.hex_str(hash)
+}
+
+pub fn managed_python_uv_final_error(written: u64, target: ManagedPythonTarget, digest: str) -> Option<str> {
+    if written != target.size || digest != target.sha256 {
+        return .Some("The Python installer failed its integrity check. Try setup again.")
+    }
+    .None
+}
+
+pub fn managed_python_env(
+    work: str,
+    root: str,
+    windows: bool,
+    system_root: Option<str>,
+) -> Vec<(str, str)> {
+    let system = managed_python_system_dir(windows, system_root)
+    let env = Vec.new<(str, str)>()
+    env.push(("LANG", "en_US.UTF-8"))
+    env.push(("HOME", work.clone()))
+    env.push(("TMPDIR", work.clone()))
+    env.push(("PATH", system))
+    env.push(("UV_NO_CONFIG", "1"))
+    env.push(("UV_NO_PROGRESS", "1"))
+    env.push(("UV_CACHE_DIR", managed_py_join(work, "cache")))
+    env.push(("UV_PYTHON_INSTALL_DIR", managed_py_join(root, "python")))
+    env.push(("UV_HTTP_TIMEOUT", "240"))
+    env.push(("HF_HUB_OFFLINE", "1"))
+    env.push(("HF_HUB_DISABLE_TELEMETRY", "1"))
+    if windows {
+        let win_root = match system_root {
+            .Some(value) => value.clone(),
+            .None => "C:\\Windows",
+        }
+        env.push(("SystemRoot", win_root))
+        env.push(("USERPROFILE", work.clone()))
+        env.push(("TEMP", work.clone()))
+        env.push(("TMP", work.clone()))
+        env.push(("LOCALAPPDATA", work.clone()))
+        env.push(("APPDATA", work.clone()))
+    }
+    env
+}
+
+priv fn managed_py_cmd(program: str, args: Vec<str>, cwd: str, timeout_ms: u64) -> ManagedPythonCommand {
+    ManagedPythonCommand {
+        program: program.clone(),
+        args: args.clone(),
+        timeout_ms,
+        cwd: cwd.clone(),
+        windows_hide: true,
+    }
+}
+
+pub fn managed_python_commands(
+    home: str,
+    windows: bool,
+    system_root: Option<str>,
+    work: str,
+    target: ManagedPythonTarget,
+    requirements: str,
+) -> Vec<ManagedPythonCommand> {
+    let root = managed_python_root(home)
+    let system = managed_python_system_dir(windows, system_root)
+    let python = managed_python(home, if windows { "win32" } else { "other" })
+    let binary = managed_python_uv_binary_name(target, windows)
+    let uv = managed_py_join(work, binary)
+    let tar = managed_py_join(system, if windows { "tar.exe" } else { "tar" })
+    let out = Vec.new<ManagedPythonCommand>()
+
+    let extract_args = Vec.new<str>()
+    extract_args.push("-xf")
+    extract_args.push(target.archive.clone())
+    extract_args.push(binary)
+    out.push(managed_py_cmd(tar, extract_args, work, 300000))
+
+    let install_args = Vec.new<str>()
+    install_args.push("python")
+    install_args.push("install")
+    install_args.push("--no-bin")
+    install_args.push("--no-registry")
+    install_args.push(MANAGED_PY_PYTHON_VERSION.clone())
+    out.push(managed_py_cmd(uv, install_args, work, 300000))
+
+    let venv_args = Vec.new<str>()
+    venv_args.push("venv")
+    venv_args.push("--managed-python")
+    venv_args.push("--no-python-downloads")
+    venv_args.push("--python")
+    venv_args.push(MANAGED_PY_PYTHON_VERSION.clone())
+    venv_args.push("--allow-existing")
+    venv_args.push(managed_py_join(root, ".venv"))
+    out.push(managed_py_cmd(uv, venv_args, work, 300000))
+
+    let pip_args = Vec.new<str>()
+    pip_args.push("pip")
+    pip_args.push("install")
+    pip_args.push("--python")
+    pip_args.push(python.clone())
+    pip_args.push("--no-index")
+    pip_args.push("--require-hashes")
+    pip_args.push("--no-build")
+    pip_args.push("--requirements")
+    pip_args.push(requirements.clone())
+    out.push(managed_py_cmd(uv, pip_args, work, 3600000))
+
+    let check_args = Vec.new<str>()
+    check_args.push("pip")
+    check_args.push("check")
+    check_args.push("--python")
+    check_args.push(python)
+    out.push(managed_py_cmd(uv, check_args, work, 300000))
+    out
+}
+
+pub fn managed_python_install_stage() -> str {
+    "Installing Python ${MANAGED_PY_PYTHON_VERSION}"
+}
+
+pub fn managed_python_stage_messages() -> Vec<str> {
+    let out = Vec.new<str>()
+    out.push(MANAGED_PY_STAGE_DOWNLOAD.clone())
+    out.push(managed_python_install_stage())
+    out.push(MANAGED_PY_STAGE_CHECKING.clone())
+    out
+}
+
+priv fn managed_py_all_lower(s: str) -> str {
+    s.ascii_lower_str()
+}
+
+pub fn managed_python_storage_error(stderr: str) -> bool {
+    let lower = managed_py_all_lower(stderr)
+    lower.contains("no space") || lower.contains("disk full") || lower.contains("not enough space")
+}
+
+pub fn managed_python_catch(
+    action: str,
+    windows: bool,
+    failure: ManagedPythonFailure,
+) -> ManagedPythonCatchKind {
+    if failure.signal_aborted { return .Unwrapped }
+    if failure.name == "AbortError" { return .Unwrapped }
+    if failure.stderr.is_none() && failure.code.is_none() && !failure.is_type_error {
+        return .Unwrapped
+    }
+    let storage = match failure.stderr {
+        .Some(text) => managed_python_storage_error(text),
+        .None => false,
+    }
+    let advice = if storage {
+        "Free up disk space and try setup again."
+    } else if windows && action.starts_with("Checking") {
+        "Check the Microsoft Visual C++ x64 runtime, then try again."
+    } else {
+        "Check your connection and free disk space, then try setup again."
+    }
+    .Wrapped { message: "${action} failed. ${advice}" }
+}
+
+priv fn managed_py_request(operation: str, request: std.json.Cursor) -> Option<str> fails { std.json.Bad } {
+    if !(request.kind()? is .Object) { return .None }
+    if operation == "targets" {
+        let rows = Vec.new<ManagedPythonTargetView>()
+        for pair in managed_python_targets() {
+            let target = pair.1
+            rows.push(ManagedPythonTargetView {
+                key: pair.0.clone(),
+                archive: target.archive.clone(),
+                size: target.size,
+                sha256: target.sha256.clone(),
+                wheels: target.wheels.clone(),
+            })
+        }
+        return .Some(std.json.encode(ManagedPythonTargetsView {
+            version: MANAGED_PY_VERSION,
+            pythonVersion: MANAGED_PY_PYTHON_VERSION,
+            targets: rows,
+        }))
+    }
+    if operation == "paths" {
+        let home = request.opt_str("home")? ?? ""
+        let platform = request.opt_str("platform")? ?? "darwin"
+        if home.is_empty() { return .None }
+        return .Some(std.json.encode(ManagedPythonPathView {
+            python: managed_python(home, platform),
+            root: managed_python_root(home),
+        }))
+    }
+    if operation == "download_plan" {
+        let platform = request.opt_str("platform")? ?? ""
+        let arch = request.opt_str("arch")? ?? ""
+        let key = "${platform}-${arch}"
+        let .Some(target) = managed_python_target(key) else { return .None }
+        let plan = managed_python_download_plan(target)
+        return .Some(std.json.encode(ManagedPythonDownloadView {
+            url: plan.url,
+            archive: plan.archive,
+            size: plan.size,
+            sha256: plan.sha256,
+            binaryName: managed_python_uv_binary_name(target, platform == "win32"),
+        }))
+    }
+    if operation == "env" {
+        let work = request.opt_str("work")? ?? ""
+        let root = request.opt_str("root")? ?? ""
+        if work.is_empty() || root.is_empty() { return .None }
+        let windows = request.opt_bool("windows")? ?? false
+        let system_root = request.opt_str("systemRoot")?
+        let rows = Vec.new<ManagedPythonEnvView>()
+        for pair in managed_python_env(work, root, windows, system_root) {
+            rows.push(ManagedPythonEnvView { key: pair.0.clone(), value: pair.1.clone() })
+        }
+        return .Some(std.json.encode(ManagedPythonEnvResult { env: rows }))
+    }
+    if operation == "failure" {
+        let action = request.opt_str("action")? ?? ""
+        if action.is_empty() { return .None }
+        let windows = request.opt_bool("windows")? ?? false
+        let failure = ManagedPythonFailure {
+            name: request.opt_str("name")? ?? "",
+            stderr: request.opt_str("stderr")?,
+            code: request.opt_str("code")?,
+            is_type_error: request.opt_bool("typeError")? ?? false,
+            signal_aborted: request.opt_bool("aborted")? ?? false,
+        }
+        match managed_python_catch(action, windows, failure) {
+            .Unwrapped => .Some(std.json.encode(ManagedPythonFailureView { wrapped: false, message: "" })),
+            .Wrapped { message } => .Some(std.json.encode(ManagedPythonFailureView { wrapped: true, message })),
+        }
+    } else if operation == "chunk" {
+        let current = request.opt_u64("current")? ?? 0
+        let max = request.opt_u64("max")? ?? 0
+        let chunk = request.opt_u64("chunk")? ?? 0
+        if current > max { return .None }
+        match managed_python_uv_chunk(current, max, chunk) {
+            .Overflow => .Some(std.json.encode(ManagedPythonChunkView { accept: false, next: current })),
+            .Accept { next } => .Some(std.json.encode(ManagedPythonChunkView { accept: true, next })),
+        }
+    } else {
+        .None
+    }
+}
+
+pub fn managed_python_request_json(operation: str, input: [u8]) -> Option<str> {
+    let cursor = std.json.Cursor.new(input)
+    let .Some(doc) = cursor.next_doc() ?? .None else { return .None }
+    if !cursor.at_end() { return .None }
+    managed_py_request(operation, doc) ?? .None
+}

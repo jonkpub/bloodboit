@@ -1,0 +1,187 @@
+// Port of src/platform/content.js
+// Tests for the port of src/platform/content.js
+namespace humanoit.platform
+
+priv fn cot_strings(items: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for item in items {
+        out.push(item.clone())
+    }
+    out
+}
+
+priv fn cot_item(id: str, kind: str, revision: str, keys: [str], distributable: bool) -> ContentItem {
+    ContentItem {
+        id: id.clone(),
+        revision: revision.clone(),
+        kind: kind.clone(),
+        title: "Item",
+        bytes: 3,
+        distributable,
+        bundled: false,
+        keys: cot_strings(keys),
+    }
+}
+
+priv fn cot_pin(bytes: u64, sha: str) -> ContentPin {
+    ContentPin { bytes, sha256: sha.clone() }
+}
+
+priv fn cot_record() -> ContentFileRecord {
+    let previous: Vec<ContentPin> = []
+    previous.push(cot_pin(4, "0000000000000000000000000000000000000000000000000000000000000000"))
+    ContentFileRecord {
+        primary: cot_pin(3, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"),
+        legacy: .Some(cot_pin(2, "1111111111111111111111111111111111111111111111111111111111111111")),
+        original: .None,
+        previous,
+    }
+}
+
+test "content support and library status only classify supported local responses" {
+    assert library_support(true, true, true, .Some(1)) == "offline"
+    assert library_support(false, false, false, .None) == "supported"
+    assert library_support(false, true, false, .Some(1)) == "offline"
+    assert library_support(false, true, true, .Some(1)) == "supported"
+    assert library_support(false, true, true, .Some(0)) == "upgrade"
+    assert library_support(false, true, true, .None) == "upgrade"
+    assert supports_library_protocol(.Some(1))
+    assert !supports_library_protocol(.None)
+
+    assert library_status("offline", false, "", 10)? == "offline"
+    assert library_status("upgrade", true, "{}", 10)? == "upgrade"
+    assert library_status("supported", true, "{\"installed\":false}", 10)? == "missing"
+    assert library_status("supported", true, "{\"installed\":true,\"bytes\":10}", 10)? == "installed"
+    let wrong_bytes = try { let _ = library_status("supported", true, "{\"installed\":true,\"bytes\":11}", 10)?; false } catch {
+        e => e == ContentError.UnexpectedStatus
+    }
+    assert wrong_bytes
+    let missing_bytes = try { let _ = library_status("supported", true, "{\"installed\":true}", 10)?; false } catch {
+        e => e == ContentError.UnexpectedStatus
+    }
+    assert missing_bytes
+    let check_failed = try { let _ = library_status("supported", false, "{}", 10)?; false } catch {
+        e => e == ContentError.LocalCheck
+    }
+    assert check_failed
+}
+
+test "content file plans select direct reads, indexed headers and foot fallbacks" {
+    let catalog: Vec<ContentCatalogEntry> = []
+    let first = cot_item("pack", "skin", "rev-1", ["Addons/foo/a.png", "Addons/foo/b.png"], true)
+    catalog.push(ContentCatalogEntry { item: first, index: 0 })
+    let feet_item = cot_item("footsie2", "feet", "rev-feet", ["Addons/footsie2/anatomy.bin"], true)
+    catalog.push(ContentCatalogEntry { item: feet_item, index: 1 })
+    match find_content_entry(catalog, "Addons/foo/b.png").unwrap_or(ContentCatalogEntry {
+        item: cot_item("x", "x", "x", [], false), index: 0
+    }) {
+        entry => assert entry.item.id == "pack" && entry.index == 0,
+    }
+    assert find_content_entry(catalog, "missing").is_none()
+    let bytes: Vec<u8> = []
+    bytes.push(7)
+    let direct = request_content_file_plan("Addons/foo/a.png", catalog.clone(), true, .Some(bytes))?
+    match direct {
+        .Direct => {},
+        _ => assert false,
+    }
+    let direct_missing = (try {
+        let _ = request_content_file_plan("Addons/foo/a.png", catalog.clone(), true, .None)?
+    }).is_err()
+    assert direct_missing
+    let read = request_content_file_plan("Addons/foo/a.png", catalog.clone(), false, .None)?
+    assert content_file_plan_header(read) == .Some("rev-1:0")
+    let unknown = try { let _ = request_content_file_plan("missing", catalog.clone(), false, .None)?; false } catch {
+        e => e == ContentError.UnknownFile
+    }
+    assert unknown
+
+    let local: Vec<LocalFeetItem> = local_feet_items()
+    let fallback = content_file_fallback("Addons/footsie2/anatomy.bin", 404, catalog.clone(), local.clone())
+    match fallback {
+        .Some(.Read { header, index, .. }) => {
+            assert header == "1364-780080f470f904bf0156b16cf62b3a446bd91c81e4a144ec5053b63f4aa2e582:0"
+            assert index == 0
+        },
+        _ => assert false,
+    }
+    assert content_file_fallback("Addons/footsie2/anatomy.bin", 200, catalog.clone(), local.clone()).is_none()
+    assert content_file_fallback("Addons/foo/a.png", 404, catalog.clone(), local.clone()).is_none()
+    assert content_file_fallback("Addons/foo/a.png", 404, catalog, local).is_none()
+}
+
+test "content hashes, image plans and library reminders keep error boundaries" {
+    let record = cot_record()
+    assert content_expected_hash(record, 3) ==
+        .Some("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+    assert content_expected_hash(record, 2) ==
+        .Some("1111111111111111111111111111111111111111111111111111111111111111")
+    assert content_expected_hash(record, 4) ==
+        .Some("0000000000000000000000000000000000000000000000000000000000000000")
+    assert content_expected_hash(record, 9).is_none()
+    assert content_matches_hash(record, 3, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+    assert !content_matches_hash(record, 3, "bad")
+
+    let unknown = try {
+        let _ = content_image_plan("Addons/x.png", false, false, false, false, .None)?
+        false
+    } catch { e => e == ContentError.UnknownFile }
+    assert unknown
+    match content_image_plan("Addons/foo/a.png", true, true, true, true, .Some("https://x/"))? {
+        .Direct { key } => assert key == "Addons/foo/a.png",
+        _ => assert false,
+    }
+    match content_image_plan("Addons/foo/a.png", true, false, true, true, .None)? {
+        .Companion { key } => assert key == "Addons/foo/a.png",
+        _ => assert false,
+    }
+    match content_image_plan("Addons/foo/a.png", true, false, true, false, .Some("https://x/"))? {
+        .Fetch { url } => assert url == "https://x/foo/a.png",
+        _ => assert false,
+    }
+    match content_image_plan("Addons/foo/a.png", true, false, false, false, .Some(""))? {
+        .Fetch { url } => assert url == "./foo/a.png",
+        _ => assert false,
+    }
+    let abc: Vec<u8> = []
+    abc.push(97)
+    abc.push(98)
+    abc.push(99)
+    let image = content_image_companion("Addons/x.png", true, abc.clone(), record)?
+    assert image.len() == 3
+    let invalid = try {
+        let bad: Vec<u8> = []
+        bad.push(120)
+        let _ = content_image_companion("Addons/x.png", true, bad, record)?
+        false
+    } catch { e => e == ContentError.InvalidFile }
+    assert invalid
+    let unavailable = try {
+        let _ = content_image_companion("Addons/x.png", false, abc.clone(), record)?
+        false
+    } catch { e => e == ContentError.FileUnavailable }
+    assert unavailable
+    assert content_image_fetch(true, abc.clone())?.len() == 3
+    let fetch_failed = try { let _ = content_image_fetch(false, abc)?; false } catch {
+        e => e == ContentError.FileUnavailable
+    }
+    assert fetch_failed
+
+    let revisions = ["rev-a", "rev-b"]
+    assert library_edition("supported", revisions) == "supported:rev-a:rev-b"
+    let marked = mark_library_seen(true, "supported", revisions, .None, false)
+    assert marked.dispatched
+    assert marked.event_name == "humanoit-library-seen"
+    assert marked.seen == .Some("supported:rev-a:rev-b")
+    let failed_write = mark_library_seen(true, "supported", revisions, .Some("old"), true)
+    assert failed_write.dispatched && failed_write.seen == .Some("old")
+    let offline = mark_library_seen(true, "offline", revisions, .None, false)
+    assert !offline.dispatched && offline.seen.is_none()
+    assert !has_new_content(true, true, "supported", revisions, .None, ["missing"])
+    assert !has_new_content(false, false, "supported", revisions, .None, ["missing"])
+    assert !has_new_content(false, true, "offline", revisions, .None, ["missing"])
+    assert !has_new_content(false, true, "supported", revisions, marked.seen, ["missing"])
+    assert !has_new_content(false, true, "supported", revisions, .None, ["installed"])
+    assert has_new_content(false, true, "supported", revisions, .None, ["installed", "upgrade"])
+    assert has_new_content(false, true, "supported", revisions, .None, ["missing"])
+}
