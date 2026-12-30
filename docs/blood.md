@@ -287,6 +287,27 @@ seeking backwards through the start of the take. A zero authored joint
 angle locks that toe. `tests/platform/blood-sole.test.mjs` covers the live
 bindings with synthetic feet.
 
+`bind_toe_gaps` groups triangles with at least 85% influence from the
+same toe. `apply_toe_gaps` solves the four distances between free surfaces
+and moves the joints with the skin. Web vertices receive a blend of the
+neighboring shifts. The partition stays fixed while the bounds follow
+the current fit.
+
+`bind_relax` records the local hinges, skin weights and triangles for one
+side. `fitted_relax` evaluates the current pose against the floor. Lift
+inspection limits the five bends together if they would close a previously
+open gap to 65 micrometres or less. Manual springs update the working mesh
+in place. The local normal pass gathers all faces incident to the affected
+vertices, preserving authored normals beyond the edited region.
+
+`bind_air` records the sole samples and neutral foot pitch. `air_step`
+uses their current heights, joint transforms and keyed channels to plan
+both feet on each seek. A skipped frame keeps its identity. A processed
+frame carries `airToes` even when both soles stay planted. **Keep** adds
+the native hinge rotations to the existing local channels and stores the
+virtual tip bends in the editable controls. Run
+`node --test tests/platform/blood-toes.test.mjs` after rebuilding WASM.
+
 ### Pressure and garment contact
 
 `createPressure` binds the fitted mesh and stores the returned Blood history

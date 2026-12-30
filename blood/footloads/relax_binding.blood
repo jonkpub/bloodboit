@@ -1,0 +1,199 @@
+// A reusable material-space toe binding. Frames transfer only positions
+// touched by the five rays, together with the current joint transforms.
+namespace humanoit.footloads
+
+const toe_header: u64 = 5
+const ray_header: u64 = 16
+const toe_vertex: u64 = 5
+
+priv fn rotations_from_values(q: [f64]) -> Vec<Quat> {
+    let result = Vec.with_capacity<Quat>(q.len() / 4)
+    for i in 0..q.len() / 4 {
+        let k = 4 * i
+        result.push(quat(q[k], q[k + 1], q[k + 2], q[k + 3]))
+    }
+    result
+}
+
+priv fn store_rotation(q: Quat, mut values: [f64], k: u64) {
+    values[k] = q.x
+    values[k + 1] = q.y
+    values[k + 2] = q.z
+    values[k + 3] = q.w
+}
+
+priv fn material_skin(offsets: [u32], ids: [u32], weights: [f64], nodes: u64) -> Option<RelaxSkin> {
+    if offsets.is_empty() || offsets[0] != 0 || offsets[offsets.len() - 1].to_u64() != ids.len() ||
+        ids.len() != weights.len() || ids.len() > 24_000_000 || !finite_samples(weights) { return .None }
+    let starts = Vec.with_capacity<u64>(offsets.len())
+    let last = 0u64
+    for value in offsets {
+        if value.to_u64() < last { return .None }
+        last = value.to_u64()
+        starts.push(last)
+    }
+    let indices = Vec.with_capacity<u64>(ids.len())
+    for i in 0..ids.len() {
+        if ids[i].to_u64() >= nodes || weights[i] < 0.0 { return .None }
+        indices.push(ids[i].to_u64())
+    }
+    .Some(RelaxSkin { joint_ids: indices, weights: weights.to_vec(), offsets: starts })
+}
+
+// Keep only faces whose three corners belong to this digit. A shared
+// web triangle must never limit the clearance of two separate nail beds.
+priv fn clearance_patches(p: [f64], triangles: [u32], rays: [ToeRay], local: [u32]) -> Vec<Vec<u32>> {
+    let owner = Vec.filled<u8>(p.len() / 3, 5)
+    for ray in rays {
+        for v in ray.vertices {
+            if v.weight >= free_toe { owner[v.k / 3] = ray.d.to_u8() }
+        }
+    }
+    let patches = toe_triangles(owner, triangles)
+    for i in 0..patches.len() {
+        let order = surface_order(p, patches[i])
+        for j in 0..order.len() { order[j] = local[order[j].to_u64()] }
+        patches[i] = order
+    }
+    patches
+}
+
+/// Five header words: full vertex count, joint count, rotation count,
+/// right flag, gather count. Then the global gather indices, followed by
+/// five ray records, each with its own sparse weights and free faces.
+pub fn bind_relax(names: [u8], right: bool, p: [f64], joints: [f64], q: [f64],
+        offsets: [u32], ids: [u32], weights: [f64], triangles: [u32], mut out: [f64]) -> i32 {
+    let n = p.len() / 3
+    if n > 4_000_000 || p.len() != n * 3 || joints.len() % 3 != 0 || q.len() % 4 != 0 ||
+        offsets.len() != n + 1 || triangles.len() % 3 != 0 || triangles.len() > 3_000_000 ||
+        !valid_group(triangles, n) || !finite_samples(p) || !finite_samples(joints) || !finite_samples(q) {
+        return 0
+    }
+    let body = std.json.decode_bytes<RelaxBody>(names) ?? return 0
+    let count = body.joint_names.len()
+    if count > 1_000_000 { return 0 }
+    let skin = material_skin(offsets, ids, weights, count) ?? return 0
+    let model = RelaxModel {
+        rest_positions: p.to_vec(), rest_joints: joints.to_vec(), rest_rotations: rotations_from_values(q), skin
+    }
+    let rays = relax_bind_side(body, model, if right { "right" } else { "left" })
+    let local = Vec.filled<u32>(n, n.to_u32())
+    let gather = Vec.new<u64>()
+    let size = toe_header + 5 * ray_header
+    let joint_count = joints.len() / 3
+    let rotations = q.len() / 4
+    for ray in rays {
+        for slot in [ray.base, ray.tip, ray.ball] {
+            if slot != count && (slot >= joint_count || slot >= rotations) { return 0 }
+        }
+        size += toe_vertex * ray.vertices.len()
+        for v in ray.vertices {
+            let i = v.k / 3
+            if local[i].to_u64() == n {
+                local[i] = gather.len().to_u32()
+                gather.push(i)
+            }
+        }
+    }
+    let faces = clearance_patches(p, triangles, rays, local)
+    size += gather.len()
+    for patch in faces { size += patch.len() }
+    if size > 64_000_000 { return 0 }
+    let bytes = (8 * size).to_i32()
+    if out.len() < size { return bytes }
+    out[0] = n.to_f64()
+    out[1] = joint_count.to_f64()
+    out[2] = rotations.to_f64()
+    out[3] = if right { 1.0 } else { 0.0 }
+    out[4] = gather.len().to_f64()
+    let at = toe_header
+    for i in gather { out[at] = i.to_f64(); at += 1 }
+    for ray in rays {
+        let patch = faces[ray.d]
+        for slot in [ray.base, ray.tip, ray.ball] {
+            out[at] = if slot == count { -1.0 } else { slot.to_f64() }
+            at += 1
+        }
+        out[at] = ray.vertices.len().to_f64()
+        out[at + 1] = patch.len().to_f64()
+        store_rotation(ray.base_bind, mut out, at + 2)
+        store_rotation(ray.tip_bind, mut out, at + 6)
+        out[at + 10] = ray.pivot.x
+        out[at + 11] = ray.pivot.y
+        out[at + 12] = ray.pivot.z
+        at += ray_header - 3
+        for v in ray.vertices {
+            out[at] = local[v.k / 3].to_f64()
+            out[at + 1] = v.sum
+            out[at + 2] = v.weight
+            out[at + 3] = v.ip
+            out[at + 4] = v.dip
+            at += toe_vertex
+        }
+        for index in patch { out[at] = index.to_f64(); at += 1 }
+    }
+    if at != size || !finite_samples(out[0..size]) { return 0 }
+    bytes
+}
+
+priv struct FittedToes {
+    rays: Vec<ToeRay>
+    patches: Vec<Vec<u32>>
+}
+
+priv fn toe_index(value: f64, n: u64) -> Option<u64> {
+    if value == -1.0 { .Some(std.u64.MAX) } else { pad_slot(value, n) }
+}
+
+priv fn read_toes(plan: [f64], n: u64, joints: u64, rotations: u64) -> Option<FittedToes> {
+    if plan.len() < toe_header + n + 5 * ray_header || plan.len() > 64_000_000 ||
+        plan[1] != joints.to_f64() || plan[2] != rotations.to_f64() || plan[4] != n.to_f64() ||
+        (plan[3] != 0.0 && plan[3] != 1.0) || !finite_samples(plan) { return .None }
+    let size = pad_slot(plan[0], 4_000_001) ?? return .None
+    if n > size { return .None }
+    for i in 0..n {
+        let _ = pad_slot(plan[toe_header + i], size) ?? return .None
+    }
+    let count = std.num.min(joints, rotations)
+    let toes = FittedToes { rays: [], patches: [] }
+    let at = toe_header + n
+    for d in 0..5 {
+        if at + ray_header > plan.len() { return .None }
+        let base = toe_index(plan[at], count) ?? return .None
+        let tip = toe_index(plan[at + 1], count) ?? return .None
+        let ball = toe_index(plan[at + 2], count) ?? return .None
+        let points = pad_slot(plan[at + 3], n + 1) ?? return .None
+        let corners = pad_slot(plan[at + 4], 3_000_001) ?? return .None
+        if corners % 3 != 0 || at + ray_header + toe_vertex * points + corners > plan.len() { return .None }
+        let ray = ToeRay {
+            name: toe_name(d), d, base, tip, ball,
+            sign: if plan[3] == 0.0 { 1.0 } else { -1.0 },
+            base_bind: quat(plan[at + 5], plan[at + 6], plan[at + 7], plan[at + 8]),
+            tip_bind: quat(plan[at + 9], plan[at + 10], plan[at + 11], plan[at + 12]),
+            pivot: vec3(plan[at + 13], plan[at + 14], plan[at + 15]),
+            vertices: Vec.with_capacity(points)
+        }
+        at += ray_header
+        for _ in 0..points {
+            let i = pad_slot(plan[at], n) ?? return .None
+            let weight = plan[at + 2]
+            let sum = plan[at + 1]
+            if weight <= 0.0 || sum < weight || plan[at + 3] < 0.0 || plan[at + 3] > 1.0 ||
+                plan[at + 4] < 0.0 || plan[at + 4] > 1.0 { return .None }
+            ray.vertices.push(ToeRayVertex {
+                k: 3 * i, sum, weight, ip: plan[at + 3], dip: plan[at + 4], pad: 0.0
+            })
+            at += toe_vertex
+        }
+        let patch = Vec.with_capacity<u32>(corners)
+        for _ in 0..corners {
+            let index = pad_slot(plan[at], n) ?? return .None
+            patch.push(index.to_u32())
+            at += 1
+        }
+        toes.rays.push(move ray)
+        toes.patches.push(move patch)
+    }
+    if at != plan.len() { return .None }
+    .Some(toes)
+}

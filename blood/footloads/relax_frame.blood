@@ -1,0 +1,115 @@
+// Evaluate the bound rays against the unmodified pose. Only the manual
+// fitting pass feeds a ray's weighted skin change into the next ray.
+namespace humanoit.footloads
+
+@derive(std.Json)
+priv struct ToePass {
+    amount: f64
+    profile: RelaxProfile
+    digits: Digits = Digits {}
+    inspect: bool = false
+    manual: bool = false
+    narrow: bool = false
+}
+
+priv fn ray_pass(rays: [ToeRay], source: RelaxFrame, params: ToePass, cap: f64) -> RelaxOutcome {
+    let frame = source.clone()
+    let record = DigitValues {}
+    if params.manual {
+        // Shared web vertices must see the preceding ray's rounded store.
+        // Each joint belongs to just one ray; its pose remains independent.
+        let progress = source.clone()
+        for ray in rays {
+            if !relax_bend(progress, mut frame, ray, params.amount,
+                    params.profile, mut record, cap, params.narrow) { continue }
+            for v in ray.vertices {
+                for i in 0..3 { progress.positions[v.k + i] = frame.positions[v.k + i] }
+            }
+        }
+    } else {
+        for ray in rays {
+            let _ = relax_bend(source, mut frame, ray, params.amount, params.profile,
+                mut record, cap, params.narrow)
+        }
+    }
+    RelaxOutcome { frame, record }
+}
+
+priv fn touching(patches: [Vec<u32>], p: [f64], mask: u32) -> u32 {
+    let flags = 0u32
+    for i in 0..4 {
+        let bit = 1u32 << i.to_u32()
+        if mask & bit == 0 || patches[i].is_empty() || patches[i + 1].is_empty() { continue }
+        let a = ordered_patch(p, patches[i])
+        let b = ordered_patch(p, patches[i + 1])
+        let (gap, _) = gap_at(a, b, vec3(1.0, 0.0, 0.0), 0.0)
+        if gap <= 0.000065 { flags |= bit }
+    }
+    flags
+}
+
+// Opposing individual curl multipliers may fold a rising toe through a
+// neighbor. Limit travel together, preserving contacts already at rest.
+priv fn limited_pass(toes: FittedToes, source: RelaxFrame, params: ToePass) -> RelaxOutcome {
+    let result = ray_pass(toes.rays, source, params, 1.0)
+    if !params.inspect || params.profile.spring is .None { return result }
+    let contact = touching(toes.patches, result.frame.positions, 15)
+    if contact == 0 { return result }
+    let affected = contact ^ touching(toes.patches, source.positions, contact)
+    if affected == 0 { return result }
+    let low = 0.0
+    let high = 1.0
+    for _ in 0..8 {
+        let mid = (low + high) * 0.5
+        let trial = ray_pass(toes.rays, source, params, mid)
+        if touching(toes.patches, trial.frame.positions, affected) == 0 { low = mid } else { high = mid }
+    }
+    ray_pass(toes.rays, source, params, low)
+}
+
+/// The position array is a compact gather of the skin samples named by
+/// bind_relax. Joint and rotation indices remain in the fitted rig. Each
+/// ray returns a presence flag and MTP, IP and terminal angles in degrees.
+pub fn fitted_relax(plan: [f64], options: [u8], euler: [f64], mut p: [f64],
+        mut joints: [f64], mut q: [f64], mut angles: [f64]) -> bool {
+    if p.len() % 3 != 0 || p.len() > 12_000_000 || joints.len() % 3 != 0 || q.len() % 4 != 0 ||
+        euler.len() % 3 != 0 || angles.len() != 21 || !finite_samples(euler) || !finite_samples(p) ||
+        !finite_samples(joints) || !finite_samples(q) { return false }
+    let params = std.json.decode_bytes<ToePass>(options) ?? return false
+    if !params.amount.is_finite() || params.amount < 0.0 { return false }
+    if params.profile.spring is .Some(sp) {
+        if sp.rest.len() != 5 || !finite_samples(sp.rest) || sp.k <= 0.0 ||
+            sp.damping < 0.0 || sp.yield_m <= 0.0 { return false }
+    }
+    let toes = read_toes(plan, p.len() / 3, joints.len() / 3, q.len() / 4) ?? return false
+    let source = RelaxFrame {
+        positions: p.to_vec(), joints: joints.to_vec(), rotations: rotations_from_values(q),
+        pose_euler: euler.to_vec(), digits: params.digits.clone()
+    }
+    let result = limited_pass(toes, source, params)
+    let frame = result.frame
+    if !finite_samples(frame.positions) || !finite_samples(frame.joints) { return false }
+    for rotation in frame.rotations {
+        if !rotation.x.is_finite() || !rotation.y.is_finite() ||
+            !rotation.z.is_finite() || !rotation.w.is_finite() { return false }
+    }
+    let values: [f64; 21] = [0.0; 21]
+    for i in 0..5 {
+        let name = toe_name(i)
+        if result.record.lookup("${name}Ip") is .Some(ip) {
+            let k = 4 * i + 1
+            values[0] = 1.0
+            values[k] = 1.0
+            values[k + 1] = result.record.lookup("${name}Mtp") ?? 0.0
+            values[k + 2] = ip
+            values[k + 3] = result.record.lookup("${name}Dip") ?? 0.0
+        }
+    }
+    if !finite_samples(values) { return false }
+    for i in 0..21 { angles[i] = values[i] }
+    if values[0] == 0.0 { return true }
+    for i in 0..p.len() { p[i] = frame.positions[i] }
+    for i in 0..joints.len() { joints[i] = frame.joints[i] }
+    for i in 0..frame.rotations.len() { store_rotation(frame.rotations[i], mut q, 4 * i) }
+    true
+}

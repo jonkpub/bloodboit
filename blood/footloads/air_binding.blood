@@ -1,0 +1,78 @@
+// The editor holds the fitted body. Transfer only sampled sole heights
+// and joint poses per frame; every seek uses the same rest pitch.
+namespace humanoit.footloads
+
+const air_header: u64 = 30
+const air_side_words: u64 = 14
+
+/// Two sizes and two records (sole count, ankle, ball, rest pitch, ten
+/// toe joints), then the Y offsets for the left and right soles.
+pub fn bind_air(names: [u8], anchor: [f64], joints: [f64], mut out: [f64]) -> i32 {
+    if anchor.len() % 3 != 0 || anchor.len() > 12_000_000 || joints.len() % 3 != 0 ||
+        joints.len() > 3_000_000 || !finite_samples(anchor) || !finite_samples(joints) { return 0 }
+    let body = std.json.decode_bytes<RelaxBody>(names) ?? return 0
+    let feet = air_feet(body.joint_names, anchor, joints)
+    let words = air_header + feet[0].sole.len() + feet[1].sole.len()
+    let bytes = (words * 8).to_i32()
+    if out.len() < words { return bytes }
+    let count = joints.len() / 3
+    out[0] = anchor.len().to_f64()
+    out[1] = count.to_f64()
+    let at = air_header
+    for foot in feet {
+        let h = 2 + foot.index * air_side_words
+        out[h] = foot.sole.len().to_f64()
+        out[h + 1] = std.num.min(foot.ankle, count).to_f64()
+        out[h + 2] = std.num.min(foot.ball, count).to_f64()
+        out[h + 3] = foot.neutral
+        for i in 0..5 {
+            out[h + 4 + 2 * i] = std.num.min(foot.rays[i][0], count).to_f64()
+            out[h + 5 + 2 * i] = std.num.min(foot.rays[i][1], count).to_f64()
+        }
+        for k in foot.sole { out[at] = k.to_f64(); at += 1 }
+    }
+    bytes
+}
+
+priv fn read_air_foot(i: u64, h: [f64], count: u64) -> Option<AirFoot> {
+    let ankle = pad_slot(h[1], count + 1) ?? return .None
+    let ball = pad_slot(h[2], count + 1) ?? return .None
+    let rays = Vec.with_capacity<[u64; 2]>(5)
+    for d in 0..5 {
+        let base = pad_slot(h[4 + 2 * d], count + 1) ?? return .None
+        let tip = pad_slot(h[5 + 2 * d], count + 1) ?? return .None
+        rays.push([base, tip])
+    }
+    .Some(AirFoot { side: air_side(i), index: i, ankle, ball, neutral: h[3], rays, sole: [] })
+}
+
+/// A JSON null means preserve source identity. An object with both
+/// commands null still marks the pose as processed through contact.
+pub fn air_step(plan: [f64], settings: [u8], heights: [f64], joints: [f64], euler: [f64]) -> Option<str> {
+    if plan.len() != air_header + heights.len() || heights.len() > 4_000_000 ||
+        joints.len() % 3 != 0 || euler.len() % 3 != 0 || plan[1] * 3.0 != joints.len().to_f64() ||
+        !finite_samples(plan) || !finite_samples(heights) || !finite_samples(joints) || !finite_samples(euler) {
+        return .None
+    }
+    let full = pad_slot(plan[0], 12_000_001) ?? return .None
+    if full % 3 != 0 || heights.len() > full / 3 { return .None }
+    let state = std.json.decode_bytes<AirState>(settings) ?? return .None
+    let feet = Vec.with_capacity<AirFoot>(2)
+    let low: [f64; 2] = [std.f64.INFINITY; 2]
+    let at = 0u64
+    for i in 0..2 {
+        let h = 2 + i * air_side_words
+        let size = pad_slot(plan[h], heights.len() + 1) ?? return .None
+        if at + size > heights.len() { return .None }
+        let foot = read_air_foot(i, plan[h..h + air_side_words], joints.len() / 3) ?? return .None
+        feet.push(foot)
+        for _ in 0..size {
+            let k = pad_slot(plan[air_header + at], full) ?? return .None
+            if k % 3 != 1 { return .None }
+            low[i] = low[i].min(heights[at])
+            at += 1
+        }
+    }
+    if at != heights.len() { return .None }
+    .Some(std.json.encode(air_turns(feet, state, joints, euler, low[0], low[1])))
+}

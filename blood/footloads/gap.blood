@@ -1,0 +1,294 @@
+// Distance and signed rate of change of the gap between two triangle
+// surfaces. Build the partition on the first fit, then refit its bounds.
+// All edits during one spacing search are translations of the right side.
+namespace humanoit.footloads
+
+priv struct GapFace {
+    a: Vec3
+    b: Vec3
+    c: Vec3
+}
+
+@derive(Copy)
+priv struct GapBox {
+    lo: Vec3
+    hi: Vec3
+}
+
+priv struct GapTree {
+    faces: Vec<GapFace>
+    bounds: Vec<GapBox>
+}
+
+@derive(Copy)
+priv struct SplitKey {
+    face: u64
+    rank: u64
+    sum: Vec3
+}
+
+priv fn enclose(box: GapBox, p: Vec3) -> GapBox {
+    let a = box.lo
+    let b = box.hi
+    GapBox {
+        lo: vec3(a.x.min(p.x), a.y.min(p.y), a.z.min(p.z))
+        hi: vec3(b.x.max(p.x), b.y.max(p.y), b.z.max(p.z))
+    }
+}
+
+priv fn split_value(p: Vec3, axis: u64) -> f64 {
+    if axis == 0 { p.x } else if axis == 1 { p.y } else { p.z }
+}
+
+// Preserve the previous split order when two face centres coincide.
+priv fn split_surface(mut keys: Vec<SplitKey>, indices: [u32], mut out: [u32]) {
+    if keys.len() == 1 {
+        let j = keys[0].face * 3
+        for i in 0..3 { out[i] = indices[j + i] }
+        return
+    }
+    let first = keys[0].sum.scale(1.0 / 3.0)
+    let box = GapBox { lo: first, hi: first }
+    for i in 0..keys.len() {
+        keys[i].rank = i
+        box = enclose(box, keys[i].sum.scale(1.0 / 3.0))
+    }
+    let span = box.hi.sub(box.lo)
+    let axis: u64 = if span.x > span.y && span.x > span.z { 0 } else if span.y > span.z { 1 } else { 2 }
+    keys.sort_by { a, b =>
+        let x = split_value(a.sum, axis)
+        let y = split_value(b.sum, axis)
+        if x < y { .Less } else if x > y { .Greater } else { a.rank.cmp(b.rank) }
+    }
+    let half = keys.len() / 2
+    let left = keys.slice(0, half)
+    let right = keys.slice(half, keys.len())
+    split_surface(mut left, indices, mut out[0..3 * half])
+    let end = out.len()
+    split_surface(mut right, indices, mut out[3 * half..end])
+}
+
+priv fn surface_order(p: [f64], indices: [u32]) -> Vec<u32> {
+    if indices.is_empty() { return [] }
+    let keys = Vec.with_capacity<SplitKey>(indices.len() / 3)
+    for i in 0..indices.len() / 3 {
+        let a = read_vec3(p, indices[3 * i].to_u64())
+        let b = read_vec3(p, indices[3 * i + 1].to_u64())
+        let c = read_vec3(p, indices[3 * i + 2].to_u64())
+        keys.push(SplitKey { face: i, rank: i, sum: a.add(b).add(c) })
+    }
+    let order = Vec.filled<u32>(indices.len(), 0)
+    split_surface(mut keys, indices, mut order)
+    order
+}
+
+/// Bind a gap patch addressed by xyz offsets and patch-local triangles.
+/// The resulting array is the xyz offset of every ordered corner.
+pub fn gap_order(p: [f64], offsets: [u32], indices: [u32], mut out: [u32]) -> bool {
+    if p.len() % 3 != 0 || indices.len() > 3_000_000 || indices.len() % 3 != 0 ||
+        !valid_group(indices, offsets.len()) || out.len() != indices.len() { return false }
+    for offset in offsets {
+        let k = offset.to_u64()
+        if k % 3 != 0 || k + 2 >= p.len() || !finite_samples(p[k..k + 3]) { return false }
+    }
+    let refs = Vec.with_capacity<u32>(indices.len())
+    for i in indices { refs.push(offsets[i.to_u64()] / 3) }
+    let order = surface_order(p, refs)
+    for i in 0..order.len() { out[i] = order[i] * 3 }
+    true
+}
+
+// Balanced preorder: a subtree with n faces owns precisely 2n-1 boxes.
+priv fn refit_boxes(faces: [GapFace], mut boxes: [GapBox]) -> GapBox {
+    let box: GapBox = if faces.len() == 1 {
+        let f = faces[0]
+        enclose(enclose(GapBox { lo: f.a, hi: f.a }, f.b), f.c)
+    } else {
+        let half = faces.len() / 2
+        let a = refit_boxes(faces[0..half], mut boxes[1..2 * half])
+        let end = boxes.len()
+        let b = refit_boxes(faces[half..faces.len()], mut boxes[2 * half..end])
+        enclose(enclose(a, b.lo), b.hi)
+    }
+    boxes[0] = box
+    box
+}
+
+priv fn gap_tree(move faces: Vec<GapFace>) -> GapTree {
+    if faces.is_empty() { return GapTree { faces, bounds: [] } }
+    let empty = GapBox { lo: vec3_zero(), hi: vec3_zero() }
+    let bounds = Vec.filled<GapBox>(2 * faces.len() - 1, empty)
+    let _ = refit_boxes(faces, mut bounds)
+    GapTree { faces, bounds }
+}
+
+priv fn gap_bound(a: GapBox, b: GapBox, shift: Vec3) -> f64 {
+    let min = a.lo.sub(b.hi).sub(shift)
+    let max = b.lo.add(shift).sub(a.hi)
+    vec3(0.0f64.max(min.x).max(max.x), 0.0f64.max(min.y).max(max.y),
+        0.0f64.max(min.z).max(max.z)).length_sq()
+}
+
+// Classify the closest point by vertex, edge and interior regions.
+priv fn nearest_on_face(f: GapFace, p: Vec3) -> Vec3 {
+    let ab = f.b.sub(f.a)
+    let ac = f.c.sub(f.a)
+    let pa = p.sub(f.a)
+    let ax = ab.dot(pa)
+    let ay = ac.dot(pa)
+    if ax <= 0.0 && ay <= 0.0 { return f.a }
+    let pb = p.sub(f.b)
+    let bx = ab.dot(pb)
+    let by = ac.dot(pb)
+    if bx >= 0.0 && by <= bx { return f.b }
+    let c = ax * by - bx * ay
+    if c <= 0.0 && ax >= 0.0 && bx <= 0.0 && ax > bx { return f.a.add_scaled(ab, ax / (ax - bx)) }
+    let pc = p.sub(f.c)
+    let cx = ab.dot(pc)
+    let cy = ac.dot(pc)
+    if cy >= 0.0 && cx <= cy { return f.c }
+    let b = cx * ay - ax * cy
+    if b <= 0.0 && ay >= 0.0 && cy <= 0.0 && ay > cy { return f.a.add_scaled(ac, ay / (ay - cy)) }
+    let a = bx * cy - cx * by
+    let u = by - bx
+    let v = cx - cy
+    if a <= 0.0 && u >= 0.0 && v >= 0.0 && u + v > 0.0 {
+        return f.b.add_scaled(f.c.sub(f.b), u / (u + v))
+    }
+    if a + b + c == 0.0 { return f.a }
+    let inv = 1.0 / (a + b + c)
+    f.a.add_scaled(ab, b * inv).add_scaled(ac, c * inv)
+}
+
+priv fn pierces(p: Vec3, direction: Vec3, f: GapFace) -> bool {
+    let ab = f.b.sub(f.a)
+    let ac = f.c.sub(f.a)
+    let normal = ab.cross(ac)
+    let dot = direction.dot(normal)
+    if dot == 0.0 { return false }
+    let sign = if dot < 0.0 { -1.0 } else { 1.0 }
+    let diff = p.sub(f.a)
+    let u = sign * direction.dot(diff.cross(ac))
+    let v = sign * direction.dot(ab.cross(diff))
+    if u < 0.0 || v < 0.0 || u + v > dot.abs() { return false }
+    let hit = -sign * diff.dot(normal)
+    hit >= 0.0 && p.distance_sq_to(p.add_scaled(direction, hit / dot.abs())) <= direction.length_sq()
+}
+
+@derive(Copy)
+priv struct GapSearch {
+    axis: Vec3
+    shift: Vec3
+    sq: f64
+    rate: f64
+}
+
+priv fn consider(mut best: GapSearch, delta: Vec3) {
+    let sq = delta.length_sq()
+    if sq < best.sq {
+        best.sq = sq
+        best.rate = delta.dot(best.axis)
+    }
+}
+
+priv fn interior_pair(mut best: GapSearch, p: Vec3, u: Vec3, a: Vec3, b: Vec3) {
+    let v = b.sub(a)
+    let r = a.sub(p)
+    let uu = u.length_sq()
+    let uv = u.dot(v)
+    let vv = v.length_sq()
+    let ur = u.dot(r)
+    let vr = v.dot(r)
+    let det = uu * vv - uv * uv
+    let s = vv * ur - uv * vr
+    let t = uv * ur - uu * vr
+    if det > 1e-24 && s > 0.0 && s < det && t > 0.0 && t < det {
+        consider(mut best, r.add_scaled(v, t / det).add_scaled(u, -s / det))
+    }
+}
+
+priv fn test_edge(mut best: GapSearch, p: Vec3, end: Vec3, face: GapFace, sign: f64, cross: bool) {
+    if best.sq == 0.0 { return }
+    consider(mut best, nearest_on_face(face, p).sub(p).scale(sign))
+    let u = end.sub(p)
+    if cross && pierces(p, u, face) { best.sq = 0.0 }
+    if sign < 0.0 || best.sq == 0.0 { return }
+    interior_pair(mut best, p, u, face.a, face.b)
+    interior_pair(mut best, p, u, face.b, face.c)
+    interior_pair(mut best, p, u, face.c, face.a)
+}
+
+@derive(Copy)
+priv struct GapRange {
+    box: u64
+    first: u64
+    size: u64
+}
+
+priv fn children(root: GapRange) -> (GapRange, GapRange) {
+    let half = root.size / 2
+    (GapRange { box: root.box + 1, first: root.first, size: half },
+        GapRange { box: root.box + 2 * half, first: root.first + half, size: root.size - half })
+}
+
+priv fn nearest_pair(a: GapTree, b: GapTree, l: GapRange, r: GapRange, mut best: GapSearch) {
+    let left = a.bounds[l.box]
+    let right = b.bounds[r.box]
+    let lower = gap_bound(left, right, best.shift)
+    if lower >= best.sq { return }
+    if l.size == 1 && r.size == 1 {
+        let x = a.faces[l.first]
+        let y = b.faces[r.first]
+        let shift = best.shift
+        let moved = GapFace { a: y.a.add(shift), b: y.b.add(shift), c: y.c.add(shift) }
+        let cross = lower == 0.0
+        test_edge(mut best, x.a, x.b, moved, 1.0, cross)
+        test_edge(mut best, x.b, x.c, moved, 1.0, cross)
+        test_edge(mut best, x.c, x.a, moved, 1.0, cross)
+        test_edge(mut best, moved.a, moved.b, x, -1.0, cross)
+        test_edge(mut best, moved.b, moved.c, x, -1.0, cross)
+        test_edge(mut best, moved.c, moved.a, x, -1.0, cross)
+    } else if l.size >= r.size {
+        let (x, y) = children(l)
+        let first = gap_bound(a.bounds[x.box], right, best.shift) < gap_bound(a.bounds[y.box], right, best.shift)
+        nearest_pair(a, b, if first { x } else { y }, r, mut best)
+        nearest_pair(a, b, if first { y } else { x }, r, mut best)
+    } else {
+        let (x, y) = children(r)
+        let first = gap_bound(left, b.bounds[x.box], best.shift) < gap_bound(left, b.bounds[y.box], best.shift)
+        nearest_pair(a, b, l, if first { x } else { y }, mut best)
+        nearest_pair(a, b, l, if first { y } else { x }, mut best)
+    }
+}
+
+priv fn gap_at(a: GapTree, b: GapTree, axis: Vec3, step: f64) -> (f64, f64) {
+    let best = GapSearch { axis, shift: axis.scale(step), sq: std.f64.INFINITY, rate: 0.0 }
+    let l = GapRange { box: 0, first: 0, size: a.faces.len() }
+    let r = GapRange { box: 0, first: 0, size: b.faces.len() }
+    if l.size > 0 && r.size > 0 { nearest_pair(a, b, l, r, mut best) }
+    let distance = best.sq.sqrt()
+    (distance, if distance > 0.0 { best.rate / distance } else { 0.0 })
+}
+
+priv fn unpack_surface(p: [f64]) -> GapTree {
+    let faces = Vec.with_capacity<GapFace>(p.len() / 9)
+    for i in 0..p.len() / 9 {
+        let k = 3 * i
+        faces.push(GapFace { a: read_vec3(p, k), b: read_vec3(p, k + 1), c: read_vec3(p, k + 2) })
+    }
+    gap_tree(move faces)
+}
+
+/// Surfaces contain the fitted XYZ coordinates for each ordered triangle.
+/// Return the minimum Euclidean distance and its signed axial derivative.
+pub fn skin_gap(left: [f64], right: [f64], axis: [f64], step: f64, mut out: [f64]) -> bool {
+    if axis.len() != 3 || !finite_samples(axis) || !step.is_finite() || out.len() != 2 ||
+        left.is_empty() || right.is_empty() || left.len() % 9 != 0 || right.len() % 9 != 0 ||
+        left.len() > 9_000_000 || right.len() > 9_000_000 ||
+        !finite_samples(left) || !finite_samples(right) { return false }
+    let (distance, slope) = gap_at(unpack_surface(left), unpack_surface(right), read_vec3(axis, 0), step)
+    if !distance.is_finite() || !slope.is_finite() { return false }
+    out[0] = distance
+    out[1] = slope
+    true
+}

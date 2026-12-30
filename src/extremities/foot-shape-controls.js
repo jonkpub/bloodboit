@@ -1,8 +1,10 @@
+import {engine} from '../blood.js'
+
 // Zero is the neutral multiplier, so older saves need no migration and a
 // mirrored foot can opt out of an inherited setting with an explicit zero.
 export const gapKeys=['toeGap12','toeGap23','toeGap34','toeGap45']
 export function gapFactor(c,i){
-  return c?Math.min(2,Math.max(.25,(1+.01*c.toeGapScale)*(1+.01*c[gapKeys[i]]))):1
+  return c?engine.humanoit_gap_factor(c.toeGapScale??0,c[gapKeys[i]]??0):1
 }
 export function addFootShapeControls(shape){
   const prop=(id,label,min=-100,max=100)=>shape('Feet','Proportions',id,label,min,max)

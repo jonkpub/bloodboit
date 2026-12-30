@@ -194,73 +194,40 @@ pub struct AirToes {
     pub rest_digits: Digits
 }
 
-priv fn find_joint_index(names: Vec<str>, name: str) -> i64 {
-    let i: u64 = 0
-    while i < names.len() {
-        if names[i] == name {
-            return i.to_i64()
-        }
-        i += 1
-    }
-    -1
-}
-
 priv fn air_grade(joints: [f64], ankle: u64, ball: u64) -> f64 {
-    let ax = if ankle + 2 < joints.len() { joints[ankle] } else { 0.0 }
-    let ay = if ankle + 1 < joints.len() { joints[ankle + 1] } else { 0.0 }
-    let az = if ankle + 2 < joints.len() { joints[ankle + 2] } else { 0.0 }
-    let bx = if ball + 2 < joints.len() { joints[ball] } else { 0.0 }
-    let by = if ball + 1 < joints.len() { joints[ball + 1] } else { 0.0 }
-    let bz = if ball + 2 < joints.len() { joints[ball + 2] } else { 0.0 }
-    let denom = 0.001f64.max(hypot3(ax - bx, ay - by, az - bz))
-    (ay - by) / denom
+    if ankle >= joints.len() / 3 || ball >= joints.len() / 3 { return 0.0 }
+    let axis = read_vec3(joints, ankle).sub(read_vec3(joints, ball))
+    axis.y / 0.001f64.max(axis.length())
 }
 
-// An airborne toe can still be part of a heel strike, toe-off or swing.
-// Measure clearance of the entire sole and pitch relative to this foot's
-// own rest frame. Absolute-time inputs keep a seek identical to playback.
-pub fn create_air_toes(
-    body: AirBody,
-    model: AirModel,
-    digits_override: Option<Digits>
-) -> AirToes {
-    let digits: Digits = (digits_override ?? model.digits.clone()).clone()
-    let feet: Vec<AirFoot> = Vec.new()
-    let fi: u64 = 0
-    while fi < 2 {
-        let side = air_side(fi)
-        let suffix = if fi != 0 { "_r" } else { "_l" }
-        let sole: Vec<u64> = Vec.new()
-        let mut_k: u64 = 1
-        while mut_k < body.anchor.len() {
-            let y = body.anchor[mut_k]
-            let x = body.anchor[mut_k - 1]
-            let right_match = if fi != 0 { x < 0.0 } else { !(x < 0.0) }
-            if y < 0.132 && right_match {
-                sole.push(mut_k)
-            }
-            mut_k += 3
+priv fn air_feet(names: Vec<str>, anchor: [f64], joints: [f64]) -> Vec<AirFoot> {
+    let feet = Vec.with_capacity<AirFoot>(2)
+    let missing = joints.len() / 3
+    for i in 0..2 {
+        let suffix = if i == 0 { "_l" } else { "_r" }
+        let sole = Vec.new<u64>()
+        for v in 0..anchor.len() / 3 {
+            if anchor[3 * v + 1] < 0.132 && (anchor[3 * v] < 0.0) == (i == 1) { sole.push(3 * v + 1) }
         }
-        let ankle_j = find_joint_index(body.joint_names, "foot${suffix}")
-        let ball_j = find_joint_index(body.joint_names, "ball${suffix}")
-        let ankle = if ankle_j >= 0 { (ankle_j * 3).to_u64() } else { 0 }
-        let ball = if ball_j >= 0 { (ball_j * 3).to_u64() } else { 0 }
-        let neutral = air_grade(model.rest_joints, ankle, ball)
-        let rays: Vec<[u64; 2]> = Vec.new()
-        let ti: u64 = 0
-        while ti < 5 {
-            let name = toe_name(ti)
-            let b = find_joint_index(body.joint_names, "${name}_01${suffix}")
-            let t = find_joint_index(body.joint_names, "${name}_02${suffix}")
+        let ankle = find_joint(names, "foot${suffix}") ?? missing
+        let ball = find_joint(names, "ball${suffix}") ?? missing
+        let neutral = air_grade(joints, ankle, ball)
+        let rays = Vec.with_capacity<[u64; 2]>(5)
+        for d in 0..5 {
+            let name = toe_name(d)
             rays.push([
-                if b >= 0 { b.to_u64() } else { 0 },
-                if t >= 0 { t.to_u64() } else { 0 }
+                find_joint(names, "${name}_01${suffix}") ?? missing,
+                find_joint(names, "${name}_02${suffix}") ?? missing
             ])
-            ti += 1
         }
-        feet.push(AirFoot { side, index: fi, sole, ankle, ball, neutral, rays })
-        fi += 1
+        feet.push(AirFoot { side: air_side(i), index: i, sole, ankle, ball, neutral, rays })
     }
+    feet
+}
+
+pub fn create_air_toes(body: AirBody, model: AirModel, digits_override: Option<Digits>) -> AirToes {
+    let digits = (digits_override ?? model.digits).clone()
+    let feet = air_feet(body.joint_names, body.anchor, model.rest_joints)
     let relax_body = RelaxBody { joint_names: body.joint_names.clone() }
     let relax_model = RelaxModel {
         rest_positions: model.rest_positions.clone()
@@ -273,139 +240,120 @@ pub fn create_air_toes(
     AirToes { feet, digits, relax, rest_digits }
 }
 
-pub fn air_toes_apply(air: AirToes, source: AirFrame, moving: bool) -> AirFrame {
-    let digits = air.digits
-    if source.seated || source.baked || source.air_toes {
-        return source.clone()
+// A stable marker keeps the stocking toe envelope bound through contact.
+// Retain no previous-frame state: a seek must give the same pose as play.
+@derive(std.Json)
+priv struct AirState {
+    digits: Digits
+    moving: bool = false
+    seated: bool = false
+    baked: bool = false
+    applied: bool = false
+    planted: bool = false
+    right_toe: bool = false
+    stance: Option<f64> = .None
+    has_spring_pose: bool = false
+    settled_left: bool = false
+    settled_right: bool = false
+}
+
+@derive(std.Json)
+priv struct AirTurn {
+    amount: f64
+    profile: RelaxProfile
+}
+
+@derive(std.Json)
+priv struct AirTurns {
+    left: Option<AirTurn>
+    right: Option<AirTurn>
+}
+
+priv fn air_skip(s: AirState) -> bool {
+    if s.seated || s.baked || s.applied { return true }
+    if !s.moving && s.has_spring_pose &&
+        (s.settled_left || !relax_enabled(s.digits, "left")) &&
+        (s.settled_right || !relax_enabled(s.digits, "right")) { return true }
+    s.stance is .Some(_) && !has_spring(s.digits, "left") && !has_spring(s.digits, "right")
+}
+
+// A heel strike and a swing can have the same clearance at the toes.
+// Use the full sole minimum and pitch relative to this foot's own rest.
+priv fn air_turn(foot: AirFoot, s: AirState, joints: [f64], euler: [f64],
+        low: f64, floor: f64) -> Option<AirTurn> {
+    let right = foot.index == 1
+    let settled = if right { s.settled_right } else { s.settled_left }
+    if (!s.moving && s.has_spring_pose && settled) || (right && s.right_toe) { return .None }
+    let side = foot.side
+    if spring_profile(s.digits, side, .None) is .Some(sp) {
+        let sign = if right { -1.0 } else { 1.0 }
+        let load = 0.5 + sign * (s.stance ?? 0.0) * 0.32
+        return .Some(AirTurn {
+            amount: 1.0, profile: RelaxProfile { spring: .Some(sp), floor, load, moving: s.moving }
+        })
     }
-    let settled = !moving && source.has_spring_pose
-    if settled && !(
-        (!source.settled_left && relax_enabled(digits, "left")) ||
-        (!source.settled_right && relax_enabled(digits, "right"))
-    ) {
-        return source.clone()
+    let profile = rest_profile(s.digits, side)
+    if !profile.enabled || s.stance is .Some(_) { return .None }
+    let clear = smooth_range(0.012, 0.058, low - floor)
+    if clear == 0.0 { return .None }
+    let release = if s.moving {
+        let pitch = air_grade(joints, foot.ankle, foot.ball) - foot.neutral
+        0.28 + 0.72 * smooth_range(0.025, 0.18, pitch)
+    } else { 1.0 }
+    let locks = toe_bend_locks(s.digits, side)
+    let active = false
+    for d in 0..5 {
+        let pair = foot.rays[d]
+        if locks[d] || air_keyed(euler, pair[0]) || air_keyed(euler, pair[1]) { profile.curl[d] = 0.0 }
+        if profile.curl[d] != 0.0 { active = true }
     }
-    if source.stance is .Some(_) && !(has_spring(digits, "left") || has_spring(digits, "right")) {
-        return source.clone()
-    }
-    let gap: Vec<f64> = Vec.new()
-    let fi: u64 = 0
-    while fi < air.feet.len() {
-        let mut_y: f64 = std.f64.INFINITY
-        let sole = air.feet[fi].sole
-        let si: u64 = 0
-        while si < sole.len() {
-            let k = sole[si]
-            if k < source.positions.len() {
-                let y = source.positions[k]
-                if y < mut_y { mut_y = y }
-            }
-            si += 1
-        }
-        gap.push(mut_y)
-        fi += 1
-    }
+    if !active { return .None }
+    .Some(AirTurn {
+        amount: clear * release, profile: RelaxProfile { curl: profile.curl, tip: profile.tip }
+    })
+}
+
+priv fn air_turns(feet: [AirFoot], s: AirState, joints: [f64], euler: [f64],
+        left: f64, right: f64) -> Option<AirTurns> {
+    if air_skip(s) || feet.len() != 2 { return .None }
     // A planted clip may still be waiting for the leg solver to register
     // its support plane. Don't curl both feet above a translated floor.
-    let floor = if source.planted { gap[0].min(gap[1]) } else { 0.0 }
-    let mut_pose_left: Option<DigitValues> = Option.None
-    let mut_pose_right: Option<DigitValues> = Option.None
-    let mut_frame = source.clone()
-    let mut_i: u64 = 0
-    while mut_i < air.feet.len() {
-        let foot = air.feet[mut_i]
-        let side = foot.side
-        let settled_side = if mut_i == 0 { source.settled_left } else { source.settled_right }
-        if (settled && settled_side) || (mut_i == 1 && source.right_toe) {
-            mut_i += 1
-            continue
-        }
-        let spring = spring_profile(digits, side, Option.None)
-        if spring is .Some(sp) {
-            let sway = source.stance ?? 0.0
-            let dir: f64 = if mut_i != 0 { -1.0 } else { 1.0 }
-            let load = 0.5 + dir * sway * 0.32
-            let relax_source = make_relax_frame(mut_frame, digits)
-            let profile = RelaxProfile {
-                spring: Option.Some(sp)
-                floor
-                load
-                moving
-                curl: Vec.new()
-                tip: 45.0
-                applied: Option.None
-            }
-            let outcome = toe_relax_apply(air.relax, relax_source, side, 1.0, profile)
-            mut_frame = apply_relax_frame(mut_frame, outcome.frame)
-            if mut_i == 0 {
-                mut_pose_left = Option.Some(outcome.record)
-            } else {
-                mut_pose_right = Option.Some(outcome.record)
-            }
-            mut_i += 1
-            continue
-        }
-        let profile = rest_profile(digits, side)
-        if !profile.enabled || source.stance is .Some(_) {
-            mut_i += 1
-            continue
-        }
-        let clear = smooth_range(0.012, 0.058, gap[mut_i] - floor)
-        if clear == 0.0 {
-            mut_i += 1
-            continue
-        }
-        // Keep a level or toe-up passing foot nearly open. A downward
-        // pointing toe with room beneath it can approach its full rest pose.
-        let release = if moving {
-            0.28 + 0.72 * smooth_range(0.025, 0.18, air_grade(source.joints, foot.ankle, foot.ball) - foot.neutral)
-        } else {
-            1.0
-        }
-        let amount = clear * release
-        let locks = toe_bend_locks(digits, side)
-        let curls = profile.curl.clone()
-        let mut_curl = Vec.new()
-        let mut_any = false
-        let d: u64 = 0
-        while d < 5 {
-            let pair = foot.rays[d]
-            let mut_zero = locks[d] ||
-                air_keyed(source.pose_euler, pair[0]) ||
-                air_keyed(source.pose_euler, pair[1])
-            let value = if mut_zero { 0.0 } else { curls[d] }
-            if value != 0.0 { mut_any = true }
-            mut_curl.push(value)
-            d += 1
-        }
-        if mut_any {
-            let relax_source = make_relax_frame(mut_frame, digits)
-            let rp = RelaxProfile {
-                spring: Option.None
-                floor: 0.0
-                load: 0.0
-                moving: false
-                curl: mut_curl
-                tip: profile.tip
-                applied: Option.None
-            }
-            let outcome = toe_relax_apply(air.relax, relax_source, side, amount, rp)
-            mut_frame = apply_relax_frame(mut_frame, outcome.frame)
-            if mut_i == 0 {
-                mut_pose_left = Option.Some(outcome.record)
-            } else {
-                mut_pose_right = Option.Some(outcome.record)
-            }
-        }
-        mut_i += 1
+    let bottom = left.min(right)
+    let floor = if s.planted && bottom.is_finite() { bottom } else { 0.0 }
+    .Some(AirTurns {
+        left: air_turn(feet[0], s, joints, euler, left, floor)
+        right: air_turn(feet[1], s, joints, euler, right, floor)
+    })
+}
+
+priv fn sole_low(foot: AirFoot, p: [f64]) -> f64 {
+    let low = std.f64.INFINITY
+    for k in foot.sole { if k < p.len() { low = low.min(p[k]) } }
+    low
+}
+
+pub fn air_toes_apply(air: AirToes, source: AirFrame, moving: bool) -> AirFrame {
+    let state = AirState {
+        digits: air.digits.clone(), moving, seated: source.seated, baked: source.baked, applied: source.air_toes,
+        planted: source.planted, right_toe: source.right_toe, stance: source.stance,
+        has_spring_pose: source.has_spring_pose, settled_left: source.settled_left, settled_right: source.settled_right
     }
-    // A stable marker keeps the stocking toe envelope bound while the foot
-    // passes through contact, and keeps Dynamics from adding the pose twice.
-    let mut_out = mut_frame.clone()
-    mut_out.air_toes = true
-    mut_out.air_toe_pose_left = mut_pose_left
-    mut_out.air_toe_pose_right = mut_pose_right
-    mut_out
+    if air.feet.len() != 2 { return source.clone() }
+    let turns = air_turns(air.feet, state, source.joints, source.pose_euler,
+        sole_low(air.feet[0], source.positions), sole_low(air.feet[1], source.positions)) ?? return source.clone()
+    let frame = source.clone()
+    if turns.left is .Some(t) {
+        let result = toe_relax_apply(air.relax, make_relax_frame(frame, air.digits), "left", t.amount, t.profile)
+        frame = apply_relax_frame(frame, result.frame)
+        frame.air_toe_pose_left = .Some(result.record)
+    }
+    if turns.right is .Some(t) {
+        let result = toe_relax_apply(air.relax, make_relax_frame(frame, air.digits), "right", t.amount, t.profile)
+        frame = apply_relax_frame(frame, result.frame)
+        frame.air_toe_pose_right = .Some(result.record)
+    }
+    frame.air_toes = true
+    frame
 }
 
 priv fn relax_enabled(digits: Digits, side: str) -> bool {

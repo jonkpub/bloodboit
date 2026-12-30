@@ -1,4 +1,4 @@
-// Port of src/extremities/relax.js (core toe relaxation; see final notes for omissions)
+// Joint-relative toe relaxation and loaded pad seating.
 namespace humanoit.footloads
 
 const relax_rad: f64 = 0.017453292519943295
@@ -53,6 +53,7 @@ pub struct RelaxProfile {
     pub applied: Option<DigitValues> = .None
 }
 
+@derive(Copy)
 pub struct ToeRayVertex {
     pub k: u64
     pub sum: f64
@@ -84,23 +85,31 @@ pub struct RelaxOutcome {
     pub record: DigitValues
 }
 
-priv fn relax_rot(rotations: [Quat], i: u64) -> Quat {
-    if i < rotations.len() {
-        rotations[i].normalize()
-    } else {
-        Quat.identity()
-    }
+// Use the poser's unit-quaternion contract here. A true inverse divides
+// by the squared norm again and can turn a fully spent hinge into a
+// fractional extra bend, triggering a spurious reshading pass.
+priv fn pose_q(q: Quat) -> humanoit.ik.Quat { humanoit.ik.Quat.new(q.x, q.y, q.z, q.w) }
+
+priv fn stored_q(q: humanoit.ik.Quat) -> Quat { quat(q.x, q.y, q.z, q.w) }
+
+priv fn relax_rot(rotations: [Quat], i: u64) -> humanoit.ik.Quat {
+    if i < rotations.len() { pose_q(rotations[i]).normalized() } else { humanoit.ik.Quat.identity() }
 }
 
-priv fn relax_local(rotations: [Quat], i: u64, parent: u64) -> Quat {
-    relax_rot(rotations, parent).invert().mul(relax_rot(rotations, i))
+priv fn relax_local(rotations: [Quat], i: u64, parent: u64) -> humanoit.ik.Quat {
+    relax_rot(rotations, parent).invert().multiply(relax_rot(rotations, i))
 }
 
-priv fn relax_lateral(q: Quat) -> Vec3 {
-    vec3(0.0, 0.0, 1.0).rotate(q)
+priv fn posed_vector(v: Vec3, q: humanoit.ik.Quat) -> Vec3 {
+    let p = humanoit.ik.Vec3.new(v.x, v.y, v.z).apply_quat(q)
+    vec3(p.x, p.y, p.z)
 }
 
-priv fn relax_flex(delta: Quat) -> f64 {
+priv fn relax_lateral(q: humanoit.ik.Quat) -> Vec3 {
+    posed_vector(vec3(0.0, 0.0, 1.0), q)
+}
+
+priv fn relax_flex(delta: humanoit.ik.Quat) -> f64 {
     if delta.w < 0.0 {
         2.0 * delta.z.atan2(-delta.w) / relax_rad
     } else {
@@ -126,15 +135,16 @@ priv fn find_joint(names: Vec<str>, name: str) -> Option<u64> {
 priv fn relax_bind_side(body: RelaxBody, model: RelaxModel, side: str) -> Vec<ToeRay> {
     let sign = if side == "left" { 1.0 } else { -1.0 }
     let suffix = if sign > 0.0 { "l" } else { "r" }
-    let ball = find_joint(body.joint_names, "ball_${suffix}") ?? 0
+    let missing = body.joint_names.len()
+    let ball = find_joint(body.joint_names, "ball_${suffix}") ?? missing
     let rays: Vec<ToeRay> = Vec.new()
     let ti: u64 = 0
     while ti < 5 {
         let name = toe_name(ti)
-        let base = find_joint(body.joint_names, "${name}_01_${suffix}") ?? 0
-        let tip = find_joint(body.joint_names, "${name}_02_${suffix}") ?? 0
-        let base_bind = relax_local(model.rest_rotations, base, ball).invert()
-        let tip_bind = relax_local(model.rest_rotations, tip, base).invert()
+        let base = find_joint(body.joint_names, "${name}_01_${suffix}") ?? missing
+        let tip = find_joint(body.joint_names, "${name}_02_${suffix}") ?? missing
+        let base_bind = stored_q(relax_local(model.rest_rotations, base, ball).invert())
+        let tip_bind = stored_q(relax_local(model.rest_rotations, tip, base).invert())
         rays.push(ToeRay {
             name
             d: ti
@@ -149,57 +159,41 @@ priv fn relax_bind_side(body: RelaxBody, model: RelaxModel, side: str) -> Vec<To
         })
         ti += 1
     }
-    let vcount = model.rest_positions.len() / 3
-    let vi: u64 = 0
-    while vi < vcount {
-        let start = if vi < model.skin.offsets.len() { model.skin.offsets[vi] } else { 0 }
-        let end = if vi + 1 < model.skin.offsets.len() { model.skin.offsets[vi + 1] } else { start }
-        let mut_sum: f64 = 0.0
-        let mut_j = start
-        while mut_j < end && mut_j < model.skin.joint_ids.len() {
-            let id = model.skin.joint_ids[mut_j]
-            let mut_r: i64 = -1
-            let ri: u64 = 0
-            while ri < 5 {
-                if id == rays[ri].base || id == rays[ri].tip {
-                    mut_r = ri.to_i64()
-                }
-                ri += 1
-            }
-            if mut_r >= 0 && mut_j < model.skin.weights.len() {
-                mut_sum += model.skin.weights[mut_j]
-            }
-            mut_j += 1
+    // Each bind vertex can be shared by multiple rays. Sum the whole
+    // digital contribution first, so they share the available floor gap.
+    let owner = Vec.filled<u8>(body.joint_names.len(), 5)
+    for d in 0..5 {
+        let ray = rays[d]
+        if ray.base < owner.len() && ray.tip < owner.len() {
+            owner[ray.base] = d.to_u8()
+            owner[ray.tip] = d.to_u8()
         }
-        if mut_sum != 0.0 {
-            let mut_j2 = start
-            while mut_j2 < end && mut_j2 < model.skin.joint_ids.len() && mut_j2 < model.skin.weights.len() {
-                let id = model.skin.joint_ids[mut_j2]
-                let w = model.skin.weights[mut_j2]
-                let ri: u64 = 0
-                while ri < 5 {
-                    if w != 0.0 && (id == rays[ri].base || id == rays[ri].tip) {
-                        let mut_ray = rays[ri].clone()
-                        let k = 3 * vi
-                        let last = mut_ray.vertices.len()
-                        if last == 0 || mut_ray.vertices[last - 1].k != k {
-                            mut_ray.vertices.push(ToeRayVertex {
-                                k, sum: mut_sum, weight: 0.0, ip: 0.0, dip: 0.0, pad: 0.0
-                            })
-                        }
-                        let idx = mut_ray.vertices.len() - 1
-                        mut_ray.vertices[idx].weight += w
-                        if id == mut_ray.tip {
-                            mut_ray.vertices[idx].ip += w
-                        }
-                        rays[ri] = mut_ray
-                    }
-                    ri += 1
-                }
-                mut_j2 += 1
-            }
+    }
+    let skin = model.skin
+    for i in 0..model.rest_positions.len() / 3 {
+        if i + 1 >= skin.offsets.len() { break }
+        let first = skin.offsets[i]
+        let end = std.num.min(skin.offsets[i + 1], std.num.min(skin.joint_ids.len(), skin.weights.len()))
+        if first >= end { continue }
+        let sum = 0.0
+        for j in first..end {
+            let id = skin.joint_ids[j]
+            if id < owner.len() && owner[id] < 5 { sum += skin.weights[j] }
         }
-        vi += 1
+        if sum <= 0.0 { continue }
+        for j in first..end {
+            let id = skin.joint_ids[j]
+            if id >= owner.len() || owner[id] == 5 || skin.weights[j] == 0.0 { continue }
+            let d = owner[id].to_u64()
+            let k = 3 * i
+            let n = rays[d].vertices.len()
+            if n == 0 || rays[d].vertices[n - 1].k != k {
+                rays[d].vertices.push(ToeRayVertex { k, sum, weight: 0.0, ip: 0.0, dip: 0.0, pad: 0.0 })
+            }
+            let slot = rays[d].vertices.len() - 1
+            rays[d].vertices[slot].weight += skin.weights[j]
+            if id == rays[d].tip { rays[d].vertices[slot].ip += skin.weights[j] }
+        }
     }
     let ri: u64 = 0
     while ri < rays.len() {
@@ -211,7 +205,7 @@ priv fn relax_bind_side(body: RelaxBody, model: RelaxModel, side: str) -> Vec<To
         while mut_vi < mut_ray.vertices.len() {
             let v = mut_ray.vertices[mut_vi]
             let ip = if v.weight != 0.0 { v.ip / v.weight } else { 0.0 }
-            let p0 = flat_point(model.rest_positions, v.k / 3).sub(origin).rotate(inv).scale(mut_ray.sign)
+            let p0 = posed_vector(flat_point(model.rest_positions, v.k / 3).sub(origin), inv).scale(mut_ray.sign)
             mut_ray.vertices[mut_vi].ip = ip
             mut_ray.vertices[mut_vi].dip = p0.x
             mut_ray.vertices[mut_vi].pad = smooth_range(-0.001, -0.006, p0.y)
@@ -251,93 +245,84 @@ pub fn create_toe_relax(body: RelaxBody, model: RelaxModel) -> ToeRelaxSet {
     ToeRelaxSet { rays }
 }
 
+@derive(Copy)
 priv struct PosePass {
-    pub ok: bool
-    pub extension: f64
+    ok: bool
+    extension: f64
 }
 
-priv fn relax_pose_pass(
-    source: RelaxFrame,
-    ray: ToeRay,
-    root: Quat,
-    hinge: Quat,
-    final_q: Quat,
-    axis: Vec3,
-    start: Vec3,
-    middle: Vec3,
-    end: Vec3,
-    mtp: f64,
-    ip: f64,
-    dip: f64,
-    write: bool,
-    seat: bool,
-    extension_in: f64,
-    floor: f64,
-    mut out_positions: [f64],
-    mut out_rotations: [Quat],
-    mut out_joints: [f64]
-) -> PosePass {
+priv struct ToeTurns {
+    start: Vec3
+    middle: Vec3
+    end: Vec3
+    axis: Vec3
+    distal: Vec3
+    mtp: f64
+    ip: f64
+    dip: f64
+}
+
+priv fn turn_matrix(q: Quat, origin: Vec3) -> humanoit.rig.Mat4 {
+    let t = origin.sub(posed_vector(origin, pose_q(q)))
+    let rotation = humanoit.rig.Quat { x: q.x, y: q.y, z: q.z, w: q.w }
+    humanoit.rig.mat4_compose(humanoit.rig.v3(t.x, t.y, t.z), rotation, humanoit.rig.v3(1.0, 1.0, 1.0))
+}
+
+priv fn turn_point(m: humanoit.rig.Mat4, p: Vec3) -> Vec3 {
+    let v = humanoit.rig.mat4_apply(m, humanoit.rig.v3(p.x, p.y, p.z))
+    vec3(v.x, v.y, v.z)
+}
+
+priv fn relax_pose_pass(source: RelaxFrame, mut out: RelaxFrame, ray: ToeRay,
+        turns: ToeTurns, scale: f64, floor: f64, narrow: bool, write: bool, seat: bool) -> PosePass {
+    let angle = -relax_rad * scale
+    let axis = turns.axis
+    let root = Quat.from_axis_angle(axis, angle * turns.mtp)
+    let hinge = Quat.from_axis_angle(turns.distal, angle * turns.ip)
+    let tip = Quat.from_axis_angle(turns.distal, angle * turns.dip)
+    let m = turn_matrix(root, turns.start)
+    let n = humanoit.rig.mat4_mul(m, turn_matrix(hinge, turns.middle))
+    let o = humanoit.rig.mat4_mul(n, turn_matrix(tip, turns.end))
     let p = source.positions
-    let mut_extension = extension_in
-    let ok = true
-    let vi: u64 = 0
-    while vi < ray.vertices.len() {
-        let v = ray.vertices[vi]
+    let extension: f64 = 0.0
+    for v in ray.vertices {
         let k = v.k
-        if k + 2 < p.len() {
-            let pv = vec3(p[k], p[k + 1], p[k + 2])
-            let x0 = start.add(root.rotate(pv.sub(start)))
-            let x1 = start.add(root.rotate(middle.add(hinge.rotate(pv.sub(middle))).sub(start)))
-            let mut_x = x0.lerp(x1, v.ip)
-            if v.dip != 0.0 {
-                let o = start.add(root.rotate(middle.add(hinge.rotate(end.add(final_q.rotate(pv.sub(end))).sub(middle))).sub(start)))
-                mut_x = mut_x.lerp(o, v.dip)
-            }
-            if !write {
-                let limit = p[k + 1] - 0.0f64.max(p[k + 1] - floor) / v.sum
-                if mut_x.y < limit {
-                    if !seat {
-                        return PosePass { ok: false, extension: mut_extension }
-                    }
-                    // Every distal sample shares the MTP rotation after blending.
-                    // Its height above the base follows h + u cos(t) + v sin(t).
-                    // Solve the first ascending crossing for each loaded sample.
-                    let rel = mut_x.sub(start)
-                    let h = axis.y * rel.dot(axis)
-                    let u = rel.y - h
-                    let vv = axis.z * rel.x - axis.x * rel.z
-                    if vv > 0.0 {
-                        let goal = clamp((limit - start.y - h) / hypot2(u, vv), -1.0, 1.0)
-                        let ext = goal.asin() - u.atan2(vv)
-                        if ext > mut_extension { mut_extension = ext }
-                    }
-                }
-            } else {
-                if k + 2 < out_positions.len() {
-                    out_positions[k] += (mut_x.x - p[k]) * v.weight
-                    out_positions[k + 1] += (mut_x.y - p[k + 1]) * v.weight
-                    out_positions[k + 2] += (mut_x.z - p[k + 2]) * v.weight
-                }
-            }
+        if k + 2 >= p.len() || k + 2 >= out.positions.len() { continue }
+        let point = vec3(p[k], p[k + 1], p[k + 2])
+        let next = turn_point(m, point).lerp(turn_point(n, point), v.ip)
+        if v.dip != 0.0 { next = next.lerp(turn_point(o, point), v.dip) }
+        if write {
+            let delta = next.sub(point).scale(v.weight)
+            out.positions[k] = humanoit.math.stored(out.positions[k] + delta.x, narrow)
+            out.positions[k + 1] = humanoit.math.stored(out.positions[k + 1] + delta.y, narrow)
+            out.positions[k + 2] = humanoit.math.stored(out.positions[k + 2] + delta.z, narrow)
+            continue
         }
-        vi += 1
-    }
-    if write && ok {
-        if ray.base < out_rotations.len() {
-            out_rotations[ray.base] = root.mul(relax_rot(source.rotations, ray.base)).normalize()
-        }
-        if ray.tip < out_rotations.len() {
-            out_rotations[ray.tip] = root.mul(hinge).mul(relax_rot(source.rotations, ray.tip)).normalize()
-        }
-        let moved = start.add(root.rotate(middle.sub(start)))
-        let jk = 3 * ray.tip
-        if jk + 2 < out_joints.len() {
-            out_joints[jk] = moved.x
-            out_joints[jk + 1] = moved.y
-            out_joints[jk + 2] = moved.z
+        let limit = point.y - 0.0f64.max(point.y - floor) / v.sum
+        if next.y >= limit { continue }
+        if !seat { return PosePass { ok: false, extension } }
+        // After blending, every distal point still shares the same MTP
+        // rotation. Find its first ascending crossing of the floor.
+        let rel = next.sub(turns.start)
+        let h = axis.y * rel.dot(axis)
+        let u = rel.y - h
+        let w = axis.z * rel.x - axis.x * rel.z
+        if w > 0.0 {
+            let goal = clamp((limit - turns.start.y - h) / hypot2(u, w), -1.0, 1.0)
+            extension = extension.max(goal.asin() - u.atan2(w))
         }
     }
-    PosePass { ok, extension: mut_extension }
+    if write {
+        out.rotations[ray.base] = stored_q(pose_q(root).multiply(relax_rot(source.rotations, ray.base)).normalized())
+        let distal = pose_q(root).multiply(pose_q(hinge)).multiply(relax_rot(source.rotations, ray.tip))
+        out.rotations[ray.tip] = stored_q(distal.normalized())
+        let moved = turn_point(m, turns.middle)
+        let k = 3 * ray.tip
+        out.joints[k] = moved.x
+        out.joints[k + 1] = moved.y
+        out.joints[k + 2] = moved.z
+    }
+    PosePass { ok: true, extension }
 }
 
 priv fn relax_bend(
@@ -346,10 +331,13 @@ priv fn relax_bend(
     ray: ToeRay,
     amount: f64,
     profile: RelaxProfile,
-    record_in: DigitValues,
-    limit: f64
-) -> (bool, DigitValues) {
-    let record = record_in.clone()
+    mut record: DigitValues,
+    limit: f64,
+    narrow: bool
+) -> bool {
+    if ray.base >= source.rotations.len() || ray.tip >= source.rotations.len() ||
+        ray.ball >= source.rotations.len() || ray.base >= source.joints.len() / 3 ||
+        ray.tip >= source.joints.len() / 3 { return false }
     let spring = profile.spring
     let name = ray.name
     let d = ray.d
@@ -361,7 +349,7 @@ priv fn relax_bend(
         relax_default_curl_at(d)
     }
     if mut_curl == 0.0 {
-        return (false, record.clone())
+        return false
     }
     if spring is .Some(_) {
         let base_key = 3 * ray.base + 2
@@ -369,7 +357,7 @@ priv fn relax_bend(
         let base_locked = base_key < source.pose_euler.len() && source.pose_euler[base_key].abs() > 1e-6
         let tip_locked = tip_key < source.pose_euler.len() && source.pose_euler[tip_key].abs() > 1e-6
         if base_locked || tip_locked {
-            return (false, record.clone())
+            return false
         }
     }
     let r = source.rotations
@@ -378,15 +366,15 @@ priv fn relax_bend(
     let b = relax_rot(r, ray.tip)
     let start = flat_point(j, ray.base)
     let middle = flat_point(j, ray.tip)
-    let end = ray.pivot.rotate(b).add(middle)
+    let end = posed_vector(ray.pivot, b).add(middle)
     // Release the central toes first. Angle targets use lift progress, so
     // reversing the preview or seeking a frame never accumulates rotations.
     let t = smooth_range(relax_release_at(d), 1.0, amount) * limit
     if t == 0.0 {
-        return (false, record.clone())
+        return false
     }
-    let base_used = relax_flex(ray.base_bind.mul(relax_local(r, ray.base, ray.ball)))
-    let tip_used = relax_flex(ray.tip_bind.mul(relax_local(r, ray.tip, ray.base)))
+    let base_used = relax_flex(pose_q(ray.base_bind).multiply(relax_local(r, ray.base, ray.ball)))
+    let tip_used = relax_flex(pose_q(ray.tip_bind).multiply(relax_local(r, ray.tip, ray.base)))
     let floor = profile.floor
     let mut_contact: f64 = 0.0
     let mut_tip_target: Option<f64> = Option.None
@@ -411,7 +399,7 @@ priv fn relax_bend(
             vi += 1
         }
         if !mut_low.is_finite() {
-            return (false, record.clone())
+            return false
         }
         let gap = 0.0f64.max(mut_low - floor)
         mut_contact = smooth_range(0.003, 0.001, gap)
@@ -423,7 +411,7 @@ priv fn relax_bend(
         let extension = -base_used - applied_mtp
         mut_curl = supported_curl(sp, d, profile.load * mut_contact, gap, arm, depth, extension, profile.moving)
         if mut_curl == 0.0 {
-            return (false, record.clone())
+            return false
         }
         // Lift starts on the editor's loaded pose. Include only the remaining
         // travel, returning the opposed base and distal hinges as it releases.
@@ -461,79 +449,39 @@ priv fn relax_bend(
         mut_dip = relax_budget(source_val, used_dip, -12.0, room) * t
     }
     if mut_mtp == 0.0 && ip == 0.0 && mut_dip == 0.0 {
-        return (false, record.clone())
+        return false
     }
-    let axis = relax_lateral(a)
-    let angle = -relax_rad
-    let root = Quat.from_axis_angle(axis, angle * mut_mtp)
-    let hinge = Quat.from_axis_angle(relax_lateral(b), angle * ip)
-    let final_q = Quat.from_axis_angle(relax_lateral(b), angle * mut_dip)
-    // The flexing middle joint must lift when the distal pad is on the
-    // floor. Find the least base extension which seats the fitted skin.
-    let mut_extension: f64 = 0.0
+    let turns = ToeTurns {
+        start, middle, end, axis: relax_lateral(a), distal: relax_lateral(b),
+        mtp: mut_mtp, ip, dip: mut_dip
+    }
     if spring is .Some(_) {
-        let seat = relax_pose_pass(
-            source, ray, root, hinge, final_q, axis, start, middle, end,
-            mut_mtp, ip, mut_dip, false, true, mut_extension, floor,
-            mut out.positions, mut out.rotations, mut out.joints
-        )
-        mut_extension = seat.extension
-        if mut_extension > 0.0 {
-            let floor_limit = -(23.0f64.min(ip * 0.86));
-            let candidate = mut_mtp - mut_extension / relax_rad - 0.00001
-            mut_mtp = relax_budget(candidate.max(floor_limit), base_used, -63.0, max_mtp)
+        let seat = relax_pose_pass(source, mut out, ray, turns, 1.0, floor, narrow, false, true)
+        if seat.extension > 0.0 {
+            let candidate = turns.mtp - seat.extension / relax_rad - 0.00001
+            turns.mtp = relax_budget(candidate.max(-(23.0f64.min(ip * 0.86))), base_used, -63.0, max_mtp)
         }
     }
-    // Reduce the bend itself on contact instead of clipping the skin flat.
-    let mut_scale: f64 = 1.0
-    let check = relax_pose_pass(
-        source, ray, root, hinge, final_q, axis, start, middle, end,
-        mut_mtp, ip, mut_dip, false, false, mut_extension, floor,
-        mut out.positions, mut out.rotations, mut out.joints
-    )
-    if !check.ok {
-        let mut_lo: f64 = 0.0
-        let mut_hi: f64 = 1.0
-        let bi: u64 = 0
-        while bi < 9 {
-            let mid = (mut_lo + mut_hi) * 0.5
-            let root2 = Quat.from_axis_angle(axis, angle * mut_mtp * mid)
-            let hinge2 = Quat.from_axis_angle(relax_lateral(b), angle * ip * mid)
-            let final2 = Quat.from_axis_angle(relax_lateral(b), angle * mut_dip * mid)
-            let pass = relax_pose_pass(
-                source, ray, root2, hinge2, final2, axis, start, middle, end,
-                mut_mtp * mid, ip * mid, mut_dip * mid, false, false, mut_extension, floor,
-                mut out.positions, mut out.rotations, mut out.joints
-            )
-            if pass.ok {
-                mut_lo = mid
-            } else {
-                mut_hi = mid
-            }
-            bi += 1
+    // Rebuild the transform with the seated MTP angle on every trial.
+    // Reduce the bend itself on contact so that the skin stays rounded.
+    let scale: f64 = 1.0
+    if !relax_pose_pass(source, mut out, ray, turns, scale, floor, narrow, false, false).ok {
+        let lo: f64 = 0.0
+        let hi: f64 = 1.0
+        for _ in 0..9 {
+            let mid = (lo + hi) * 0.5
+            if relax_pose_pass(source, mut out, ray, turns, mid, floor, narrow, false, false).ok {
+                lo = mid
+            } else { hi = mid }
         }
-        mut_scale = mut_lo
+        scale = lo
     }
-    if mut_scale == 0.0 {
-        return (false, record.clone())
-    }
-    let root3 = Quat.from_axis_angle(axis, angle * mut_mtp * mut_scale)
-    let hinge3 = Quat.from_axis_angle(relax_lateral(b), angle * ip * mut_scale)
-    let final3 = Quat.from_axis_angle(relax_lateral(b), angle * mut_dip * mut_scale)
-    let written = relax_pose_pass(
-        source, ray, root3, hinge3, final3, axis, start, middle, end,
-        mut_mtp * mut_scale, ip * mut_scale, mut_dip * mut_scale, true, false, mut_extension, floor,
-        mut out.positions, mut out.rotations, mut out.joints
-    )
-    if !written.ok {
-        return (false, record.clone())
-    }
-    record.set("${name}Mtp", Option.Some(-mut_mtp * mut_scale))
-    record.set("${name}Ip", Option.Some(ip * mut_scale))
-    if d != 0 {
-        record.set("${name}Dip", Option.Some(mut_dip * mut_scale))
-    }
-    (true, record.clone())
+    if scale == 0.0 { return false }
+    let _ = relax_pose_pass(source, mut out, ray, turns, scale, floor, narrow, true, false)
+    record.set("${name}Mtp", .Some(-turns.mtp * scale))
+    record.set("${name}Ip", .Some(ip * scale))
+    if d != 0 { record.set("${name}Dip", .Some(turns.dip * scale)) }
+    true
 }
 
 priv fn source_side_record(ray: ToeRay) -> str {
@@ -547,32 +495,10 @@ pub fn toe_relax_apply(
     amount: f64,
     profile: RelaxProfile
 ) -> RelaxOutcome {
-    let mut_record = DigitValues {}
-    if !(amount > 0.0) {
-        return RelaxOutcome { frame: source.clone(), record: mut_record }
+    let index = if side == "left" { 0u64 } else { 1u64 }
+    if amount <= 0.0 || index >= relax.rays.len() {
+        return RelaxOutcome { frame: source.clone(), record: DigitValues {} }
     }
-    let side_index = if side == "left" { 0 } else { 1 }
-    let out = RelaxFrame {
-        positions: source.positions.clone()
-        joints: source.joints.clone()
-        rotations: source.rotations.clone()
-        pose_euler: source.pose_euler.clone()
-        digits: source.digits.clone()
-        normals: source.normals.clone()
-    }
-    let mut_changed = false
-    let rays = relax.rays[side_index]
-    let ri: u64 = 0
-    while ri < rays.len() {
-        let (changed, next_record) = relax_bend(source, mut out, rays[ri], amount, profile, mut_record.clone(), 1.0)
-        if changed {
-            mut_changed = true
-        }
-        mut_record = next_record
-        ri += 1
-    }
-    if !mut_changed {
-        return RelaxOutcome { frame: source.clone(), record: mut_record }
-    }
-    RelaxOutcome { frame: out, record: mut_record }
+    let pass = ToePass { amount, profile: profile.clone() }
+    ray_pass(relax.rays[index], source, pass, 1.0)
 }

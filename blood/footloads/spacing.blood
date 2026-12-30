@@ -1,0 +1,182 @@
+// The separation search moves only faces dominated by a single toe.
+// Solve four signed distances while holding the web out of the search.
+namespace humanoit.footloads
+
+const free_toe: f64 = 0.85
+
+pub fn gap_factor(scale: f64, pair: f64) -> f64 {
+    clamp((1.0 + 0.01 * scale) * (1.0 + 0.01 * pair), 0.25, 2.0)
+}
+
+pub fn gap_settings(c: [f64], fitted: bool, mut factors: [f64]) -> bool {
+    if c.len() != 10 || factors.len() != 4 || !finite_samples(c) { return false }
+    let active = fitted
+    for value in c { if value != 0.0 { active = true } }
+    for i in 0..4 { factors[i] = if active { gap_factor(c[0], c[i + 1]) } else { 0.0 } }
+    true
+}
+
+priv fn ordered_patch(p: [f64], order: [u32]) -> GapTree {
+    let faces = Vec.with_capacity<GapFace>(order.len() / 3)
+    for i in 0..order.len() / 3 {
+        faces.push(GapFace {
+            a: read_vec3(p, order[3 * i].to_u64())
+            b: read_vec3(p, order[3 * i + 1].to_u64())
+            c: read_vec3(p, order[3 * i + 2].to_u64())
+        })
+    }
+    gap_tree(move faces)
+}
+
+priv fn toe_triangles(owners: [u8], triangles: [u32]) -> Vec<Vec<u32>> {
+    let faces = Vec.new<Vec<u32>>()
+    for _ in 0..5 { faces.push([]) }
+    for i in 0..triangles.len() / 3 {
+        let a = triangles[3 * i]
+        let b = triangles[3 * i + 1]
+        let c = triangles[3 * i + 2]
+        let d = owners[a.to_u64()]
+        if d < 5 && owners[b.to_u64()] == d && owners[c.to_u64()] == d {
+            faces[d.to_u64()].push(a)
+            faces[d.to_u64()].push(b)
+            faces[d.to_u64()].push(c)
+        }
+    }
+    faces
+}
+
+// Each row holds an xyz offset followed by five accumulated skin weights.
+priv fn valid_toe_rows(rows: [f64], n: u64) -> bool {
+    if rows.len() % 6 != 0 || rows.len() > 6 * n || !finite_samples(rows) { return false }
+    let seen = Vec.filled<u8>(n, 0)
+    for i in 0..rows.len() / 6 {
+        let k = pad_slot(rows[i * 6], 3 * n) ?? return false
+        if k % 3 != 0 || seen[k / 3] != 0 { return false }
+        seen[k / 3] = 1
+        for j in 1..6 { if rows[i * 6 + j] < 0.0 { return false } }
+    }
+    true
+}
+
+/// Store the balanced triangle order of each free digit in a single plan.
+/// Six header words: size of the fitted mesh and five corner counts.
+pub fn bind_toe_gaps(p: [f64], triangles: [u32], rows: [f64], mut out: [u32]) -> i32 {
+    let n = p.len() / 3
+    if n > 4_000_000 || p.len() != n * 3 || triangles.len() % 3 != 0 ||
+        triangles.len() > 24_000_000 || !finite_samples(p) || !valid_group(triangles, n) ||
+        !valid_toe_rows(rows, n) { return 0 }
+    let owners = Vec.filled<u8>(n, 5)
+    for i in 0..rows.len() / 6 {
+        for d in 0..5 {
+            if rows[6 * i + 1 + d] >= free_toe { owners[rows[6 * i].to_u64() / 3] = d.to_u8() }
+        }
+    }
+    let surfaces = toe_triangles(owners, triangles)
+    let size = 6u64
+    for faces in surfaces {
+        if faces.len() > 3_000_000 { return 0 }
+        size += faces.len()
+    }
+    let bytes = (size * 4).to_i32()
+    if out.len() < size { return bytes }
+    out[0] = n.to_u32()
+    let at = 6u64
+    for d in 0..5 {
+        let order = surface_order(p, surfaces[d])
+        out[1 + d] = order.len().to_u32()
+        for k in order {
+            out[at] = k
+            at += 1
+        }
+    }
+    bytes
+}
+
+// Inverse solve on the translated surface. Features can change, so
+// remeasure the signed derivative after each bounded step.
+priv fn separation(a: GapTree, b: GapTree, axis: Vec3, factor: f64) -> f64 {
+    if a.faces.is_empty() || b.faces.is_empty() { return 0.0 }
+    let travel = 0.0
+    let target = 0.0
+    let best = 0.0
+    let error = std.f64.INFINITY
+    for i in 0..7 {
+        let (gap, slope) = gap_at(a, b, axis, travel)
+        if i == 0 && gap < 0.00004 {
+            let low = 0.0
+            let high = 0.006
+            for _ in 0..12 {
+                let mid = (low + high) * 0.5
+                let (clearance, _) = gap_at(a, b, axis, mid)
+                if clearance < 0.0001 * factor { low = mid } else { high = mid }
+            }
+            return high
+        }
+        if gap < 1e-6 { break }
+        if i == 0 { target = gap.min(0.00004).max(gap * factor) }
+        let delta = target - gap
+        if delta.abs() >= error { break }
+        error = delta.abs()
+        best = travel
+        if error < 0.000002 { break }
+        let change = clamp(delta / 0.25f64.max(slope), -0.85 * gap, 0.003)
+        travel = clamp(travel + change, -0.003, 0.003)
+        if (travel - best).abs() < 1e-7 { break }
+    }
+    best
+}
+
+priv fn move_toes(rows: [f64], axis: Vec3, offsets: [f64], mut p: [f64]) {
+    for i in 0..rows.len() / 6 {
+        let k = rows[6 * i].to_u64()
+        let weight: f64 = 0.0
+        let delta: f64 = 0.0
+        for d in 0..5 {
+            let w = rows[6 * i + 1 + d]
+            if w >= free_toe {
+                weight = 1.0
+                delta = offsets[d]
+                break
+            }
+            weight += w
+            delta += w * offsets[d]
+        }
+        if weight <= 0.0 { continue }
+        let shift = delta * smooth_range(0.0, free_toe, weight) / weight
+        p[k] += shift * axis.x
+        p[k + 2] += shift * axis.z
+    }
+}
+
+/// Integrate the four differences around a common centre. Each toe moves
+/// with both pivots and its nail; only web vertices blend translations.
+pub fn apply_toe_gaps(plan: [u32], skin: [f64], bones: [f64], across: [f64], factors: [f64],
+        mut p: [f64], mut joints: [f64]) -> bool {
+    let n = p.len() / 3
+    if n > 4_000_000 || p.len() % 3 != 0 || joints.len() % 3 != 0 || plan.len() < 6 ||
+        plan[0].to_u64() != n || across.len() != 3 || !finite_samples(across) ||
+        factors.len() != 4 || !finite_samples(factors) || !finite_samples(p) || !finite_samples(joints) ||
+        !valid_toe_rows(skin, n) || !valid_toe_rows(bones, joints.len() / 3) { return false }
+    for f in factors { if f < 0.25 || f > 2.0 { return false } }
+    let at = 6u64
+    let patches = Vec.new<GapTree>()
+    for d in 0..5 {
+        let size = plan[1 + d].to_u64()
+        if size % 3 != 0 || size > 3_000_000 || at + size > plan.len() ||
+            !valid_group(plan[at..at + size], n) { return false }
+        patches.push(ordered_patch(p, plan[at..at + size]))
+        at += size
+    }
+    if at != plan.len() { return false }
+    let axis = read_vec3(across, 0)
+    let offsets = Vec.filled<f64>(5, 0.0)
+    let total = 0.0
+    for d in 0..4 {
+        offsets[d + 1] = offsets[d] + separation(patches[d], patches[d + 1], axis, factors[d])
+        total += offsets[d + 1]
+    }
+    for i in 0..5 { offsets[i] -= total / 5.0 }
+    move_toes(skin, axis, offsets, mut p)
+    move_toes(bones, axis, offsets, mut joints)
+    finite_samples(p) && finite_samples(joints)
+}
