@@ -21,7 +21,11 @@ priv struct FingerCapsule {
 
 priv fn rotation_at(rotations: [Quat], i: u64) -> Quat {
     if i < rotations.len() {
-        rotations[i].normalize()
+        // Preserve the rounded components of a posed Float32 quaternion.
+        // Correct large drift only; a second normalization moves a pad at a seam.
+        let q = rotations[i]
+        let norm = q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w
+        if (norm - 1.0).abs() < 1e-6 { q } else { q.normalize() }
     } else {
         Quat.identity()
     }
@@ -35,31 +39,42 @@ pub fn roll_finger_pads(
     arms: Vec<u64>,
     compliance: f64
 ) -> FingerFrame {
-    if !(compliance > 0.0) {
-        return frame.clone()
+    let out = frame.clone()
+    let sides = Vec.filled<u8>(frame.pressure.len(), 0)
+    let vertices = Vec.with_capacity<u32>(arms.len())
+    for i in arms {
+        if i >= sides.len() || i > std.u32.MAX.to_u64() { return out }
+        sides[i] = match ids.side_of(i) { "l" => 1, "r" => 2, _ => 0 }
+        vertices.push(i.to_u32())
     }
-    let p = frame.positions.clone()
-    let pressure = frame.pressure.clone()
-    let joints = frame.joints.clone()
-    let rotations = frame.rotations.clone()
+    let _ = roll_pads(ids, frame.joints, frame.rotations, sides, vertices, compliance,
+        mut out.positions, mut out.pressure)
+    out
+}
+
+/// Apply to borrowed host buffers; the native and web adapters share the
+/// same tapered segments and the travel already spent by the tip contacts.
+pub fn roll_pads(ids: JointIds, joints: [f64], rotations: [Quat], side_codes: [u8], arms: [u32],
+        compliance: f64, mut p: [f64], mut pressure: [f64]) -> bool {
+    if p.len() != 3 * pressure.len() || pressure.len() != side_codes.len() ||
+       joints.len() % 3 != 0 || !valid_group(arms, pressure.len()) || !compliance.is_finite() { return false }
+    if compliance <= 0.0 { return true }
     let sides = ["l", "r"]
     let si: u64 = 0
     while si < 2 {
         let side = sides[si]
-        let wrist = if ids.lookup("hand_${side}") is .Some(wi) {
-            flat_point(joints, wi)
-        } else {
-            vec3_zero()
+        let .Some(wi) = ids.lookup("hand_${side}") else {
+            si += 1
+            continue
         }
+        let wrist = flat_point(joints, wi)
         let candidates: Vec<u64> = Vec.new()
-        let ai: u64 = 0
-        while ai < arms.len() {
-            let i = arms[ai]
-            if ids.side_of(i) != side &&
+        for vertex in arms {
+            let i = vertex.to_u64()
+            if side_codes[i] != (si + 1).to_u8() &&
                 flat_point(p, i).distance_sq_to(wrist) < 0.245 * 0.245 {
                 candidates.push(i)
             }
-            ai += 1
         }
         if candidates.len() != 0 {
             let pads: Vec<FingerCapsule> = Vec.new()
@@ -165,5 +180,5 @@ pub fn roll_finger_pads(
         }
         si += 1
     }
-    FingerFrame { positions: p, joints, rotations, pressure }
+    true
 }

@@ -40,7 +40,6 @@ priv struct PalmPatch {
     pub side: str
     pub arm: Vec<u64>
     pub vertex_ids: Vec<u64>
-    pub vertices: Vec<Vec3>
     pub faces: Vec<[u64; 3]>
 }
 
@@ -80,17 +79,6 @@ priv fn palm_joint_allowed(joint: str) -> bool {
         joint.contains("_metacarpal_") || joint.contains("_palm_")
 }
 
-priv fn palm_vertex_lookup(ids: [u64], id: u64) -> Option<u64> {
-    let i: u64 = 0
-    while i < ids.len() {
-        if ids[i] == id {
-            return Option.Some(i)
-        }
-        i += 1
-    }
-    Option.None
-}
-
 // Bind once in the open hand. Curled fingers must never become palm samples.
 priv fn palm_bind(
     body: PalmBody,
@@ -105,12 +93,11 @@ priv fn palm_bind(
     }
     let rest = rest_opt ?? PalmBasis { wrist: vec3_zero(), length: 0.0, z: vec3_zero(), x: vec3_zero(), y: vec3_zero() }
     let vertex_ids: Vec<u64> = Vec.new()
-    let vertices: Vec<Vec3> = Vec.new()
     let arm: Vec<u64> = Vec.new()
     let ai: u64 = 0
     while ai < regions.arms.len() {
         let i = regions.arms[ai]
-        if ids.side_of(i) != side {
+        if i < model.rest_positions.len() / 3 && ids.side_of(i) != side {
             arm.push(i)
         }
         ai += 1
@@ -118,8 +105,8 @@ priv fn palm_bind(
     let hi: u64 = 0
     while hi < regions.hands.len() {
         let i = regions.hands[hi]
-        if ids.side_of(i) == side {
-            let offset_index = if i < model.skin_offsets.len() { model.skin_offsets[i] } else { 0 }
+        if i < model.rest_positions.len() / 3 && i < model.skin_offsets.len() && ids.side_of(i) == side {
+            let offset_index = model.skin_offsets[i]
             if offset_index < model.skin_joint_ids.len() {
                 let joint_id = model.skin_joint_ids[offset_index]
                 if joint_id < body.joint_names.len() {
@@ -128,7 +115,6 @@ priv fn palm_bind(
                         let v = palm_local(rest, model.rest_positions, i)
                         if v.y >= 0.0 && v.y < 1.12 * rest.length && v.z > 0.0 {
                             vertex_ids.push(i)
-                            vertices.push(v)
                         }
                     }
                 }
@@ -136,22 +122,26 @@ priv fn palm_bind(
         }
         hi += 1
     }
+    // One indexed lookup per corner. Linear searches through every sample
+    // for every body triangle make a dense palm expensive to bind.
+    let lookup = Vec.filled<u64>(model.rest_positions.len() / 3, std.u64.MAX)
+    for i in 0..vertex_ids.len() { lookup[vertex_ids[i]] = i }
     let faces: Vec<[u64; 3]> = Vec.new()
     let t = body.triangles
     let k: u64 = 0
     while k + 2 < t.len() {
-        if palm_vertex_lookup(vertex_ids, t[k]) is .Some(a) {
-            if palm_vertex_lookup(vertex_ids, t[k + 1]) is .Some(b) &&
-                palm_vertex_lookup(vertex_ids, t[k + 2]) is .Some(c) {
-                faces.push([a, b, c])
-            }
+        if t[k] < lookup.len() && t[k + 1] < lookup.len() && t[k + 2] < lookup.len() {
+            let a = lookup[t[k]]
+            let b = lookup[t[k + 1]]
+            let c = lookup[t[k + 2]]
+            if a != std.u64.MAX && b != std.u64.MAX && c != std.u64.MAX { faces.push([a, b, c]) }
         }
         k += 3
     }
     if faces.len() == 0 {
         return Option.None
     }
-    Option.Some(PalmPatch { side: side.clone(), arm, vertex_ids, vertices, faces })
+    Option.Some(PalmPatch { side: side.clone(), arm, vertex_ids, faces })
 }
 
 pub fn create_palm_contact(
@@ -182,9 +172,14 @@ pub fn palm_contact_apply(
     ids: JointIds,
     softness: f64
 ) -> PalmFrame {
-    let joints = frame.joints.clone()
-    let mut_p = frame.positions.clone()
-    let mut_pressure = frame.pressure.clone()
+    let out = frame.clone()
+    apply_palms(contact, ids, frame.joints, softness, mut out.positions, mut out.pressure)
+    out
+}
+
+pub fn apply_palms(contact: PalmContact, ids: JointIds, joints: [f64], softness: f64,
+        mut p: [f64], mut pressure: [f64]) {
+    if softness <= 0.0 || !softness.is_finite() { return }
     let pi: u64 = 0
     while pi < contact.patches.len() {
         let patch = contact.patches[pi]
@@ -194,7 +189,7 @@ pub fn palm_contact_apply(
             let ai: u64 = 0
             while ai < patch.arm.len() {
                 let i = patch.arm[ai]
-                if flat_point(mut_p, i).distance_sq_to(axis.wrist) < r2 {
+                if flat_point(p, i).distance_sq_to(axis.wrist) < r2 {
                     candidates.push(i)
                 }
                 ai += 1
@@ -203,7 +198,7 @@ pub fn palm_contact_apply(
                 let local: Vec<Vec3> = Vec.new()
                 let vi: u64 = 0
                 while vi < patch.vertex_ids.len() {
-                    local.push(palm_local(axis, mut_p, patch.vertex_ids[vi]))
+                    local.push(palm_local(axis, p, patch.vertex_ids[vi]))
                     vi += 1
                 }
                 let bins: Vec<Vec<u64>> = Vec.new()
@@ -219,10 +214,10 @@ pub fn palm_contact_apply(
                     let a = local[face[0]]
                     let bpt = local[face[1]]
                     let c = local[face[2]]
-                    let from = fn_col(a.x.min(bpt.x).min(c.x), axis.length)
-                    let to = fn_col(a.x.max(bpt.x).max(c.x), axis.length)
-                    let start_row = fn_row(a.y.min(bpt.y).min(c.y), axis.length)
-                    let end_row = fn_row(a.y.max(bpt.y).max(c.y), axis.length)
+                    let from = palm_col(a.x.min(bpt.x).min(c.x), axis.length)
+                    let to = palm_col(a.x.max(bpt.x).max(c.x), axis.length)
+                    let start_row = palm_row(a.y.min(bpt.y).min(c.y), axis.length)
+                    let end_row = palm_row(a.y.max(bpt.y).max(c.y), axis.length)
                     let mut_j = start_row
                     while mut_j <= end_row {
                         let mut_k = from
@@ -240,12 +235,12 @@ pub fn palm_contact_apply(
                 let ci: u64 = 0
                 while ci < candidates.len() {
                     let i = candidates[ci]
-                    let q = palm_local(axis, mut_p, i)
+                    let q = palm_local(axis, p, i)
                     if q.z > 0.0 && q.y > 0.0 && q.y <= axis.length * 1.2 {
                         // Intersect a line through the arm vertex with the actual posed
                         // triangles. Use the outer envelope once, even on a shared edge.
                         let mut_depth: f64 = 0.0
-                        let bin_id = 16 * fn_row(q.y, axis.length) + fn_col(q.x, axis.length)
+                        let bin_id = 16 * palm_row(q.y, axis.length) + palm_col(q.x, axis.length)
                         let face_list = bins[bin_id]
                         let bi: u64 = 0
                         while bi < face_list.len() {
@@ -277,17 +272,17 @@ pub fn palm_contact_apply(
                         // Don't add a second dent where a finger already moved the surface.
                         let fade = smooth((0.012 - mut_depth) / 0.006) * smooth(q.z / 0.004)
                         let move_amount = 0.004f64.min(mut_depth * clamp01(softness)) * fade
-                        let old_pressure = if i < mut_pressure.len() { mut_pressure[i] } else { 0.0 }
+                        let old_pressure = if i < pressure.len() { pressure[i] } else { 0.0 }
                         let extra = move_amount - 0.004 * old_pressure
                         if extra > 0.0 {
                             let k = 3 * i
-                            if k + 2 < mut_p.len() {
-                                mut_p[k] += axis.z.x * extra
-                                mut_p[k + 1] += axis.z.y * extra
-                                mut_p[k + 2] += axis.z.z * extra
+                            if k + 2 < p.len() {
+                                p[k] += axis.z.x * extra
+                                p[k + 1] += axis.z.y * extra
+                                p[k + 2] += axis.z.z * extra
                             }
-                            if i < mut_pressure.len() {
-                                mut_pressure[i] = move_amount / 0.004
+                            if i < pressure.len() {
+                                pressure[i] = move_amount / 0.004
                             }
                         }
                     }
@@ -297,13 +292,12 @@ pub fn palm_contact_apply(
         }
         pi += 1
     }
-    PalmFrame { positions: mut_p, joints, pressure: mut_pressure }
 }
 
-priv fn fn_col(x: f64, length: f64) -> u64 {
+priv fn palm_col(x: f64, length: f64) -> u64 {
     palm_cell(0.5 + x / (length * 1.4))
 }
 
-priv fn fn_row(y: f64, length: f64) -> u64 {
+priv fn palm_row(y: f64, length: f64) -> u64 {
     palm_cell(y / length)
 }

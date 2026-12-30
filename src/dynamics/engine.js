@@ -1,7 +1,8 @@
 import {Quaternion,Vector3,Matrix4} from 'three'
 import {normals} from '../math/mesh.js'
 import {localNormals} from '../extremities/local-normals.js'
-import {at,clamp,smooth,zone,handContact} from './contact.js'
+import {at,clamp,smooth,zone} from './contact.js'
+import {bindHandContacts,handContact} from './hand-bindings.js'
 import {createPalmContact} from './palm.js'
 import {airToes} from './air-toes.js'
 import {bindSupportAudit} from './support-audit.js'
@@ -86,6 +87,7 @@ export function createDynamics(body,model){
     const heel=at(model.restJoints,l.c),axis=at(model.restJoints,l.ball).sub(heel).normalize()
     l.heel=l.points.filter(i=>v.fromArray(model.restPositions,i*3).sub(heel).dot(axis)<.05)
   }
+  const hands=bindHandContacts(ids)
   let history,palms,audit
   function reset(){history=null;solvePressure.reset()}
   // Outside the dynamics lab, only apply the worn garment's contact.
@@ -374,9 +376,9 @@ export function createDynamics(body,model){
         }
       }
     }
-    const touch=s.self&&s.softness>0?handContact(frame,regions,ids,softness('hands'),pressure):{count:0}
+    const touch=s.self&&s.softness>0?handContact(frame,regions,ids,softness('hands'),pressure,hands):{count:0}
     if(s.palm&&s.softness>0&&s.hands>0&&s.arms>0){
-      palms??=createPalmContact(body,model,ids,regions)
+      palms??=createPalmContact(body,model,ids,regions,hands)
       palms(frame,Math.min(softness('hands'),softness('arms')),pressure)
     }
     for(const [index,leg] of legs.entries()){
@@ -421,7 +423,7 @@ export function createDynamics(body,model){
       }
       leg.state.contactSamples=area
     }
-    if(s.self&&input?.fingerRoll===true)rollFingerPads(frame,ids,regions,Math.min(softness('hands'),softness('arms')),pressure)
+    if(s.self&&input?.fingerRoll===true)rollFingerPads(frame,ids,regions,Math.min(softness('hands'),softness('arms')),pressure,hands)
     if(s.calfVolume&&tools.probe&&ids.zone[tools.probe.vertex]==='legs'){
       const {vertex,depth,radius}=tools.probe
       const travel=Math.min(.48*radius,depth*softness('legs'))

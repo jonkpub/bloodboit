@@ -1,0 +1,106 @@
+// Whole-body mechanics in world space (m, kg, s). The segment fractions,
+// centres and transverse radii follow Winter table 4.1. The trunk is a
+// rectangular lamina. Its second radius follows the fitted shoulder width.
+namespace humanoit.dynamics
+
+@derive(Copy, std.Json)
+priv struct CarrySettings {
+    carriedMass: f64 = 0.0
+    carryForward: f64 = 20.0
+    carrySide: f64 = 0.0
+    carryHeight: f64 = 30.0
+}
+
+@derive(Copy, std.Json)
+priv struct Cargo { kg: f64, front: f64, side: f64, height: f64 }
+
+priv fn carry_settings(settings: CarrySettings) -> Cargo {
+    Cargo {
+        kg: clamp3(settings.carriedMass, 0.0, 60.0)
+        front: 0.01 * clamp3(settings.carryForward, -60.0, 60.0)
+        side: 0.01 * clamp3(settings.carrySide, -60.0, 60.0)
+        height: 0.01 * clamp3(settings.carryHeight, -30.0, 90.0)
+    }
+}
+
+@derive(std.Json)
+priv struct BodyModel {
+    markers: Vec<str>
+    links: Vec<str>
+    defaults: CarrySettings
+}
+
+priv fn body_model() -> BodyModel {
+    let markers: Vec<str> = ["neck_01", "head"]
+    let links: Vec<str> = ["trunk", "head"]
+    for side in ["l", "r"] {
+        for part in ["thigh", "calf", "foot", "ball", "upperarm", "lowerarm", "hand", "middle_01"] {
+            markers.push("${part}_$side")
+        }
+        for part in ["upperarm", "forearm", "hand", "thigh", "shank", "foot"] {
+            links.push("${part}_$side")
+        }
+    }
+    BodyModel { markers, links, defaults: CarrySettings {} }
+}
+
+pub fn finite_rows(row: [f64]) -> bool {
+    for x in row { if !x.is_finite() { return false } }
+    true
+}
+
+priv fn store3(mut row: [f64], offset: u64, point: (f64, f64, f64)) {
+    row[offset] = point.0
+    row[offset + 1] = point.1
+    row[offset + 2] = point.2
+}
+
+priv fn body_unit(p: (f64, f64, f64)) -> (f64, f64, f64) {
+    vec_scale(p, 1.0 / vec_len(p).maximum(1e-9))
+}
+
+// A captured link retains its rest radius even if a key stretches the limb.
+priv fn capture_link(mut out: [f64], radii: [f64], i: u64, a: (f64, f64, f64), b: (f64, f64, f64),
+        fraction: f64, centre: f64, radius: f64) {
+    let k = 14 + 11 * i
+    let line = vec_sub(b, a)
+    out[k] = fraction
+    out[k + 1] = if radii.is_empty() { radius * vec_len(line) } else { radii[i + 1] }
+    store3(mut out, k + 2, vec_add(a, vec_scale(line, centre)))
+    store3(mut out, k + 5, body_unit(line))
+    store3(mut out, k + 8, a)
+}
+
+/// Input: 18 XYZ markers in body_model order. Output: hip, left, front,
+/// up, width, radius, then 14 links of fraction, radius, centre, axis, pivot.
+pub fn capture_body(joints: [f64], radii: [f64], mut out: [f64]) -> bool {
+    if joints.len() != 54 || out.len() != 168 || (!radii.is_empty() && radii.len() != 15) ||
+        !finite_rows(joints) || !finite_rows(radii) { return false }
+    for r in radii { if r < 0.0 { return false } }
+    let hip = vec_scale(vec_add(at3(joints, 2), at3(joints, 10)), 0.5)
+    let shoulder = vec_scale(vec_add(at3(joints, 6), at3(joints, 14)), 0.5)
+    let width = vec_sub(at3(joints, 6), at3(joints, 14))
+    let up = body_unit(vec_sub(shoulder, hip))
+    let front = body_unit(vec_cross(width, up))
+    let left = vec_cross(up, front)
+    if vec_len(left) <= 0.99 { return false }
+    store3(mut out, 0, hip)
+    store3(mut out, 3, left)
+    store3(mut out, 6, front)
+    store3(mut out, 9, up)
+    out[12] = vec_len(width)
+    out[13] = if radii.is_empty() { out[12] / (12.0f64).sqrt() } else { radii[0] }
+    capture_link(mut out, radii, 0, hip, shoulder, 0.497, 0.5, 1.0 / (12.0f64).sqrt())
+    capture_link(mut out, radii, 1, at3(joints, 0), at3(joints, 1), 0.081, 1.0, 0.495)
+    for side in 0..2 {
+        let i = 2 + 6 * side
+        let j = 2 + 8 * side
+        capture_link(mut out, radii, i, at3(joints, j + 4), at3(joints, j + 5), 0.028, 0.436, 0.322)
+        capture_link(mut out, radii, i + 1, at3(joints, j + 5), at3(joints, j + 6), 0.016, 0.430, 0.303)
+        capture_link(mut out, radii, i + 2, at3(joints, j + 6), at3(joints, j + 7), 0.006, 0.506, 0.297)
+        capture_link(mut out, radii, i + 3, at3(joints, j), at3(joints, j + 1), 0.100, 0.433, 0.323)
+        capture_link(mut out, radii, i + 4, at3(joints, j + 1), at3(joints, j + 2), 0.0465, 0.433, 0.302)
+        capture_link(mut out, radii, i + 5, at3(joints, j + 2), at3(joints, j + 3), 0.0145, 0.500, 0.475)
+    }
+    finite_rows(out)
+}

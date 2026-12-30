@@ -1,32 +1,19 @@
-// Dense positive-definite systems of a few internal coordinates. Factor
-// the lower triangle in place so a fitted stiffness can be reused.
+// The lower triangle holds L; the caller can reuse its storage for
+// multiple right-hand sides without retaining a WebAssembly allocation.
+import {engine,input,inOut,invoke} from '../blood.js'
+
 export function factor(a,n){
-  for(let i=0;i<n;i++){
-    const k=i*n
-    for(let j=0;j<=i;j++){
-      const h=j*n
-      let x=a[k+j]
-      for(let t=0;t<j;t++)x-=a[k+t]*a[h+t]
-      if(i===j){
-        if(!(x>0))throw RangeError('Non-positive stiffness pivot')
-        a[k+j]=Math.sqrt(x)
-      }else a[k+j]=x/a[h+j]
-    }
+  if(!Number.isInteger(n)||n<0||a.length!==n*n)throw RangeError('Invalid stiffness dimensions')
+  try{
+    invoke(engine.humanoit_stiffness_factor,n,inOut(Float64Array,a))
+  }catch(cause){
+    throw RangeError('Non-positive stiffness pivot',{cause})
   }
   return a
 }
 
 export function substitute(l,b){
-  const n=b.length
-  for(let i=0;i<n;i++){
-    let x=b[i]
-    for(let j=0;j<i;j++)x-=l[i*n+j]*b[j]
-    b[i]=x/l[i*n+i]
-  }
-  for(let i=n-1;i>=0;i--){
-    let x=b[i]
-    for(let j=i+1;j<n;j++)x-=l[j*n+i]*b[j]
-    b[i]=x/l[i*n+i]
-  }
+  if(l.length!==b.length*b.length)throw RangeError('Invalid stiffness dimensions')
+  invoke(engine.humanoit_stiffness_solve,input(Float64Array,l),inOut(Float64Array,b))
   return b
 }

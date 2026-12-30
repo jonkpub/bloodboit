@@ -1,0 +1,140 @@
+// Inverse dynamics uses world-space finite differences. Velocities live
+// halfway between two samples, so their derivative spans two intervals.
+namespace humanoit.dynamics
+
+priv struct LinkRate {
+    v: (f64, f64, f64)
+    acceleration: (f64, f64, f64)
+    force: (f64, f64, f64)
+    angular: (f64, f64, f64)
+    spin: (f64, f64, f64)
+}
+
+priv fn link_rate(p: (f64, f64, f64), axis: (f64, f64, f64), mass: f64, inertia: f64, gravity: f64,
+        dt: f64, span: f64, before: [f64], extra: (f64, f64, f64)) -> LinkRate {
+    let zero = (0.0f64, 0.0f64, 0.0f64)
+    let v = if dt > 0.0 { vec_scale(sub3(p, flat3(before, 0)), 1.0 / dt) } else { zero }
+    let acceleration = if span > 0.0 { vec_scale(sub3(v, flat3(before, 6)), 1.0 / span) } else { zero }
+    let force = vec_scale(add3(acceleration, (0.0, gravity, 0.0)), mass)
+    let drive = if dt > 0.0 { vec_scale(cross3(flat3(before, 3), axis), inertia / dt) } else { zero }
+    let angular = add3(drive, extra)
+    let spin = if span > 0.0 { vec_scale(sub3(angular, flat3(before, 9)), 1.0 / span) } else { zero }
+    LinkRate { v, acceleration, force, angular, spin }
+}
+
+/// Standalone segment measurement for the lower-leg solver. History rows
+/// store centre, axis, velocity and angular momentum, all in world axes.
+pub fn link_momentum(values: [f64], before: [f64], mut out: [f64]) -> bool {
+    if values.len() != 14 || out.len() != 15 || !finite_rows(values) || !finite_rows(before) { return false }
+    let dt = values[9]
+    let span = values[10]
+    if dt < 0.0 || span < 0.0 || before.len() != (if dt > 0.0 { 12u64 } else { 0u64 }) ||
+        (dt == 0.0 && span != 0.0) || values[6] < 0.0 || values[7] < 0.0 { return false }
+    let link = link_rate(flat3(values, 0), flat3(values, 3), values[6], values[7],
+        values[8], dt, span, before, flat3(values, 11))
+    store3(mut out, 0, link.v)
+    store3(mut out, 3, link.acceleration)
+    store3(mut out, 6, link.force)
+    store3(mut out, 9, link.angular)
+    store3(mut out, 12, link.spin)
+    finite_rows(out)
+}
+
+/// Sum forces and moments about the requested point. Rows: p, force, spin.
+pub fn sum_momentum(links: [f64], about: [f64], mut out: [f64]) -> bool {
+    if links.len() % 9 != 0 || about.len() != 3 || out.len() != 6 ||
+        !finite_rows(links) || !finite_rows(about) { return false }
+    let origin = flat3(about, 0)
+    let force = (0.0f64, 0.0f64, 0.0f64)
+    let moment = force
+    for i in 0..links.len() / 9 {
+        let k = 9 * i
+        let f = flat3(links, k + 3)
+        let spin = flat3(links, k + 6)
+        force = add3(force, f)
+        moment = add3(moment, add3(spin, cross3(sub3(flat3(links, k), origin), f)))
+    }
+    store3(mut out, 0, force)
+    store3(mut out, 3, moment)
+    finite_rows(out)
+}
+
+// Rotation of the carrier about world axes. An instantaneous half turn
+// has no recoverable direction, so it contributes no signed angular step.
+priv fn carrier_step(before: [f64], pose: [f64]) -> (f64, f64, f64) {
+    let a = flat3(before, 2)
+    let b = flat3(before, 17)
+    let c = cross3(a, b)
+    let left = flat3(pose, 3)
+    let up = flat3(pose, 9)
+    let front = flat3(pose, 6)
+    let axis = add3(add3(cross3(a, left), cross3(b, up)), cross3(c, front))
+    let s = vec_len(axis)
+    if s < 1e-12 { return (0.0, 0.0, 0.0) }
+    let angle = s.atan2(dot3(a, left) + dot3(b, up) + dot3(c, front) - 1.0)
+    vec_scale(axis, angle / s)
+}
+
+/// pose comes from capture_body. Controls: time, body mass, gravity, cargo
+/// mass and forward, sideways and vertical offsets in the carrier frame.
+/// History: time, dt, left, speed, omega, pivot, then a row per segment.
+pub fn body_momentum(pose: [f64], control: [f64], before: [f64], mut out: [f64]) -> bool {
+    if pose.len() != 168 || control.len() != 7 || !finite_rows(pose) ||
+        !finite_rows(control) || !finite_rows(before) { return false }
+    let mass = control[1]
+    let load = control[3]
+    let total = mass + load
+    if mass < 0.0 || load < 0.0 || total <= 0.0 || pose[13] < 0.0 { return false }
+    let count = if load > 0.0 { 15u64 } else { 14u64 }
+    if out.len() != 27 + count * 13 || (!before.is_empty() && before.len() != 14 + count * 12) { return false }
+    if !before.is_empty() && (before[1] < 0.0 || before[1] > 0.12) { return false }
+    let elapsed = if before.is_empty() { 0.0 } else { control[0] - before[0] }
+    let dt = if elapsed > 0.0 && elapsed <= 0.12 { elapsed } else { 0.0 }
+    let span = if dt > 0.0 && before[1] > 0.0 { 0.5 * (dt + before[1]) } else { 0.0 }
+    let zero = (0.0f64, 0.0f64, 0.0f64)
+    let hip = flat3(pose, 0)
+    let left = flat3(pose, 3)
+    let speed = if dt > 0.0 { vec_scale(sub3(hip, flat3(before, 11)), 1.0 / dt) } else { zero }
+    let omega = if dt > 0.0 { vec_scale(carrier_step(before, pose), 1.0 / dt) } else { zero }
+    // Average the two half-step velocities to avoid injecting energy.
+    let travel = if span > 0.0 { vec_scale(add3(speed, flat3(before, 5)), 0.5 * span) } else { zero }
+    let turn = if span > 0.0 { vec_scale(add3(omega, flat3(before, 8)), 0.5 * span) } else { zero }
+    let payload = add3(hip, add3(vec_scale(flat3(pose, 6), control[4]),
+        add3(vec_scale(flat3(pose, 9), control[6]), vec_scale(left, control[5]))))
+    let centre = zero
+    let rows = Vec.filled<f64>(count * 9, 0.0)
+    for i in 0..count {
+        let k = 14 + i * 11
+        let m = if i == 14 { load } else { mass * pose[k] }
+        let r = if i == 14 { 0.0 } else { pose[k + 1] }
+        if m < 0.0 || r < 0.0 { return false }
+        let p = if i == 14 { payload } else { flat3(pose, k + 2) }
+        let axis = if i == 14 { zero } else { flat3(pose, k + 5) }
+        let extra = if dt > 0.0 && i == 0 {
+            vec_scale(cross3(flat3(before, 2), left), m * pose[13] * pose[13] / dt)
+        } else { zero }
+        let offset = if dt > 0.0 { 14 + 12 * i } else { 0u64 }
+        let l = link_rate(p, axis, m, m * r * r, control[2], dt, span, before[offset..before.len()], extra)
+        centre = add3(centre, vec_scale(p, m / total))
+        store3(mut rows, i * 9, p)
+        store3(mut rows, i * 9 + 3, l.force)
+        store3(mut rows, i * 9 + 6, l.spin)
+        let j = 27 + 13 * i
+        out[j] = m
+        store3(mut out, j + 1, l.v)
+        store3(mut out, j + 4, l.angular)
+        store3(mut out, j + 7, l.spin)
+        store3(mut out, j + 10, l.force)
+    }
+    out[0] = dt
+    out[1] = span
+    out[2] = total
+    store3(mut out, 3, speed)
+    store3(mut out, 6, omega)
+    store3(mut out, 9, travel)
+    store3(mut out, 12, turn)
+    store3(mut out, 15, payload)
+    store3(mut out, 18, centre)
+    let about: [f64; 3] = [centre.0, centre.1, centre.2]
+    sum_momentum(rows, about, mut out[21..27]) && finite_rows(out)
+}

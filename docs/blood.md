@@ -194,6 +194,7 @@ changing a shared library.
 | `digitpanel/` | Hand and foot cameras, gallery lighting, nail status, lash pigments and eye playback transitions. |
 | `motion/`, `motioncapture/` | Shared gaze and eyelid motion, voice curves, facial CSV templates, parsing and interpolation. The host owns media attachments and playback clocks. |
 | `skin/` | Skin files, tone and identity controls, pigment optics, surface uniforms, face and body maps, texture layouts and expression detail. |
+| `dynamics/`, `footloads/` | Fitted hand contact, ankle and muscle response, whole-body momentum, ground reaction, stiffness solves, support guides and surface traction. |
 | `seated/` | Seated motion, expression binding, support and arm corrections, pose caching and hair motion packet encoding. |
 | `webcompanion/` | Browser permission decisions, service compatibility, route checks, approval timing and project request metadata. The browser holds credentials, file bodies and network handles. |
 | `autofiles/` | Active-folder checks, project pagination, save and recovery plans, export prerequisites and receipts. The editor performs file and rendering operations. |
@@ -221,16 +222,43 @@ integrations are in progress:
 - `assembly/` reads body and face models with the shared `dna/` parser.
   `facemesh/`, `scan/` and `epicshape/` handle fitted surfaces, scan input
   and shape controls. `survey/` also provides body reports and corrections.
-- `calf/` and `footloads/` model lower-leg and foot mechanics. `groomdesign/`
-  handles hair authoring. `presets/` and `catalog/` cover preset data and
-  catalog operations.
-- `hair/`, `head/` and `dynamics/` cover strand selection, head surfaces
-  and contact. `companion/`, `services/` and `deploy/`
-  contain host and release logic.
+- `calf/` and `footloads/` also model calf deformation and plantar loading.
+  `dynamics/` includes garment pressure and surface refinement.
+- `groomdesign/`, `hair/` and `head/` handle hair and head surfaces.
+  `presets/` and `catalog/` cover preset data and catalog operations.
+- `companion/`, `services/` and `deploy/` contain host and release logic.
 
 The browser and Node hosts still run the application, WebGL renderer,
 network listeners, filesystem integrations and release scripts. The full
 character workflow requires separately installed assets.
+
+### Live contact and support
+
+The editor binds each hand against the open mesh once. It keeps the joint
+indices and selected palm triangles for the lifetime of that fit. Each
+tip can displace a sample by up to 4 mm. The palm and rolling finger
+passes subtract the displacement already recorded in the pressure field.
+The host retains its position and pressure arrays between calls.
+
+`dynamics.capture_body` reads 18 markers in the order returned by
+`dynamics.body_model`. Bind once without radii, then reuse the resulting
+trunk radius and 14 segment radii for each pose. Lengths use metres, mass
+uses kilograms and time uses seconds. `dynamics.body_momentum` evaluates
+link velocities between keys. After two consecutive intervals, apply the
+new forces and moments to the middle pose. Start fresh on a seek, a gap
+over 120 ms, or a change in mass, gravity or carried load.
+
+`dynamics.normal_support` estimates the available normal impulse. Pass
+its result to `dynamics.ground_support` with the two fitted soles and
+contact weights in left, right order. The result reports applied loads,
+the remaining force and moment, and work at the pelvis. During flight
+both lists of ground contacts are empty. The ankle solver keeps its own
+muscle history per side.
+
+Run `blood --frozen test blood/dynamics blood/footloads --engine native`
+for the native calculations. After `npm run build:wasm`, run
+`node --test tests/platform/blood-{ankle,contact,support}.test.mjs` in
+Bash or Zsh to check the live bindings with synthetic rigs.
 
 ### Fitting a rig for playback
 

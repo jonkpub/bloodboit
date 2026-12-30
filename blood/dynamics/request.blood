@@ -1,0 +1,101 @@
+// Small contact controls and temporal state are ordinary JSON. The surfaces
+// use typed buffers. All calculations belong to the same native solvers.
+namespace humanoit.dynamics
+
+@derive(std.Json)
+priv struct DiscInput {
+    point: Vec<f64>
+    inward: Vec<f64>
+    mode: str
+    offset: f64 = 0.0
+    radius: f64
+}
+
+priv fn disc_tool(d: DiscInput) -> Option<SupportTool> {
+    let mode: SupportMode = match d.mode {
+        "floor" => SupportMode.Floor,
+        "level" => .Level,
+        "wall" => .Wall,
+        "tangent" => .Tangent,
+        _ => return .None,
+    }
+    if d.point.len() != 3 || d.inward.len() != 3 || d.radius <= 0.0 { return .None }
+    .Some(SupportTool {
+        point: (d.point[0], d.point[1], d.point[2])
+        inward: (d.inward[0], d.inward[1], d.inward[2])
+        mode, offset: d.offset, radius: d.radius
+    })
+}
+
+@derive(std.Json)
+priv struct ImpulseState {
+    speed: Vec<f64>
+    deficit: f64
+    discarded: f64
+    slew: f64
+    normal: f64
+    pace: Option<Pace> = .None
+}
+
+@derive(std.Json)
+priv struct ImpulseInput {
+    speed: Vec<f64>
+    dt: f64
+    mass: f64
+    vertical: f64
+    gravity: f64
+    contact: Vec<f64>
+    prior: Option<ImpulseState> = .None
+}
+
+priv fn impulse(d: ImpulseInput) -> Option<str> {
+    if d.speed.len() != 3 || d.contact.len() != 2 || d.mass <= 0.0 || d.dt < 0.0 || d.gravity < 0.0 { return .None }
+    for c in d.contact { if c < 0.0 || c > 1.0 { return .None } }
+    let speed = (d.speed[0], d.speed[1], d.speed[2])
+    let body = SupportBody { dt: d.dt, mass: d.mass, force: (0.0, d.vertical, 0.0), speed }
+    let prior: Option<NormalSupport> = .None
+    if d.dt > 0.0 && d.prior is .Some(p) {
+        if p.speed.len() != 3 || p.slew < 0.0 { return .None }
+        let pace = p.pace
+        if pace is .Some(step) {
+            if step.side > 2 || step.prior > 2 || step.stance < 0.0 ||
+                step.stance_time < 0.0 || step.air < 0.0 || step.duration < 0.0 { return .None }
+            let state = step
+            state.has_stance = step.side != 0
+            pace = .Some(state)
+        }
+        prior = .Some(NormalSupport {
+            speed: (p.speed[0], p.speed[1], p.speed[2]), pace
+            normal: p.normal, deficit: p.deficit, discarded: p.discarded, slew: p.slew
+        })
+    }
+    let s = normal_support(body, [d.contact[0], d.contact[1]], d.gravity, prior)
+    if !(s.normal + s.deficit + s.discarded + s.slew).is_finite() { return .None }
+    .Some(std.json.encode(ImpulseState {
+        speed: d.speed.clone(), normal: s.normal, deficit: s.deficit, discarded: s.discarded
+        slew: s.slew, pace: s.pace
+    }))
+}
+
+pub fn request(operation: str, input: [u8]) -> Option<str> {
+    match operation {
+        "body_model" => .Some(std.json.encode(body_model())),
+        "cargo" => {
+            let settings = std.json.decode_bytes<CarrySettings>(input) ?? return .None
+            .Some(std.json.encode(carry_settings(settings)))
+        },
+        "root_driver" => driver_request(input),
+        "proximal_loads" => proximal_request(input),
+        "ground_support" => ground_request(input),
+        "normal_support" => impulse(std.json.decode_bytes<ImpulseInput>(input) ?? return .None),
+        "support_disc" => {
+            let d = std.json.decode_bytes<DiscInput>(input) ?? return .None
+            let disc = support_disc(disc_tool(d) ?? return .None)
+            let (x, y, z) = disc.center
+            let (a, b, c) = disc.axis
+            let values: Vec<f64> = [x, y, z, a, b, c, disc.radius]
+            .Some(std.json.encode(values))
+        },
+        _ => .None,
+    }
+}

@@ -1,0 +1,78 @@
+// Cold setup and standalone stride analysis. The editor uses the same
+// fitted units in the typed per-frame solver.
+namespace humanoit.footloads
+
+@derive(std.Json)
+priv struct BalanceInput {
+    links: LegLinks
+    ankle: Vec3
+    knee: Vec3
+    ball: Vec3
+    contacts: Vec<ContactForce> = Vec.new()
+    gravity: f64 = 9.81
+    time: f64
+    forward: Option<Forward> = .None
+    last: Option<LegBalance> = .None
+}
+
+@derive(std.Json)
+priv struct FibreSample {
+    unit: FibreUnit
+    path: FibrePath
+    activation: f64
+    previous: f64 = 0.0
+    dt: f64 = 0.0
+}
+
+priv fn valid_motor(u: FibreUnit) -> bool {
+    u.l0 > 0.0 && u.tendon > 0.0 && u.max >= 0.0 && u.width >= 0.0 && u.width < 0.6 * u.l0 &&
+        (u.l0 + u.tendon + u.width + u.max).is_finite()
+}
+
+priv fn fitted_request(operation: str, doc: std.json.Cursor) -> Option<str> fails { std.json.Bad } {
+    match operation {
+        "segments" => {
+            let mass = doc.field("mass")?.as_f64()?
+            let foot = doc.field("foot")?.as_f64()?
+            let shin = doc.field("shin")?.as_f64()?
+            if !(mass >= 0.0 && foot > 0.0 && shin > 0.0 && (mass + foot + shin).is_finite()) { return .None }
+            .Some(std.json.encode(segments(mass, foot, shin)))
+        },
+        "leg_balance" => {
+            let b = doc.decode<BalanceInput>()?
+            if b.contacts.len() > 65536 { return .None }
+            let result = leg_balance(b.links, b.ankle, b.knee, b.ball, b.contacts,
+                b.gravity, b.time, b.forward, b.last)
+            .Some(std.json.encode(result))
+        },
+        "ankle_units" => {
+            let length = doc.field("length")?.as_f64()?
+            let scale = doc.field("area_scale")?.as_f64()?
+            let offsets = doc.field("offsets")?.decode<AnkleOffsets>()?
+            if !valid_ankle_setup(length, scale, offsets) { return .None }
+            let units = ankle_units(length, scale, offsets)
+            for u in units { if !valid_motor(as_fibre(u)) { return .None } }
+            .Some(std.json.encode(units))
+        },
+        "ankle_path" => {
+            let unit = doc.field("unit")?.decode<AnkleUnit>()?
+            let angle = doc.field("angle")?.as_f64()?
+            let knee = doc.field("knee")?.as_f64()?
+            if !valid_motor(as_fibre(unit)) || unit.scale <= 0.0 || !(unit.scale + angle + knee).is_finite() { return .None }
+            .Some(std.json.encode(ankle_path(unit, angle, knee)))
+        },
+        "equilibrium" | "availability" => {
+            let s = doc.decode<FibreSample>()?
+            if !valid_motor(s.unit) || s.dt < 0.0 || s.activation < 0.0 || s.activation > 1.0 ||
+                (s.dt > 0.0 && s.previous <= 0.0) ||
+                !(s.previous + s.dt + s.activation + s.path.arm + s.path.knee_arm + s.path.projection).is_finite() {
+                return .None
+            }
+            if operation == "availability" {
+                return .Some(std.json.encode(availability(s.unit, s.path, s.activation, s.previous, s.dt)))
+            }
+            .Some(std.json.encode(equilibrium(s.unit, s.path, s.activation, s.previous, s.dt)))
+        },
+        _ => .None
+    }
+}

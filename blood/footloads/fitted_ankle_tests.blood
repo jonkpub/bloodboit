@@ -1,0 +1,68 @@
+namespace humanoit.footloads
+
+test "live muscle and pedal outputs agree with the fitted units and reject truncated history" {
+    let units = ankle_units(0.4, 0.93, AnkleOffsets { soleus: 0.08 })
+    let fields = Vec.new<f64>()
+    for u in units {
+        for v in [u.l0, u.width, u.tendon, u.scale, u.max, if u.posterior { 1.0 } else { 0.0 },
+            if u.biarticular { 1.0 } else { 0.0 }] { fields.push(v) }
+    }
+    let out = Vec.filled<f64>(93, std.f64.NAN)
+    let command: [f64; 6] = [0.14, 0.1, 0.0, 1.0, 0.0, 0.36]
+    assert fitted_ankle(fields, [], command, mut out)
+    let a = solve_ankle(units, AnkleInput { angle: 0.14, knee: 0.1, command: .Some(0.36), time: 1.0 }, .None)?
+    assert out[4] == a.torque && out[7] == a.achilles
+    let history: Vec<f64> = [a.time, a.angle, a.omega]
+    for f in a.fibres {
+        history.push(f.activation)
+        history.push(f.fibre)
+        history.push(-1.0)
+    }
+    let dt = 1.0 / 120.0
+    let pedal: [f64; 8] = [dt, 0.56, 10.0, 0.22, 3.0, 0.45, 0.0, 0.0]
+    let b = pedal_step(units, a, PedalInput { dt, command: 0.56, load: 10.0 })?
+    assert fitted_ankle(fields, history, pedal, mut out)
+    assert out[10] == b.omega && out[11] == b.net && out[12] == b.stop
+    assert out[17] == b.fibres[0].fibre
+    assert !fitted_ankle(fields, [], pedal, mut out)
+    assert !fitted_ankle(fields, history[0..14], command, mut out)
+    fields[0] = 0.0
+    assert !fitted_ankle(fields, history, command, mut out)
+}
+
+test "the native fitted endpoints use the same links, series equilibrium and tendon capacity" {
+    let data = request("ankle_units", "{\"length\":0.4,\"area_scale\":1,\"offsets\":{}}") ?? ""
+    let units = std.json.decode<Vec<AnkleUnit>>(data)?
+    assert units.len() == 4
+    let unit = std.json.encode(units[0])
+    let path = request("ankle_path", "{\"unit\":${unit},\"angle\":0.14,\"knee\":0.1}") ?? ""
+    let sample = "{\"unit\":${unit},\"path\":${path},\"activation\":0.36}"
+    assert request("equilibrium", sample).is_some()
+    assert request("availability", sample).is_some()
+    let links = request("segments", "{\"mass\":72,\"foot\":0.14,\"shin\":0.4}") ?? ""
+    assert links.contains("shank")
+    assert request("segments", "{\"mass\":72,\"foot\":0,\"shin\":0.4}").is_none()
+}
+
+test "a fitted leg rejects fractional flags, impossible muscle history and short output" {
+    let fields: Vec<f64> = [0.06, 0.01, 0.25, 1.0, 0.0, 1.0, 0.0]
+    let controls: [f64; 5] = [0.4, 0.2, 12.0, 1.01, 0.12]
+    let history: Vec<f64> = [1.0, 0.4, 0.0, 0.4, 0.06, 0.0]
+    let out = Vec.filled<f64>(33, 71.0)
+    for i in 0..fields.len() {
+        let values = fields.clone()
+        values[i] = [0.0f64, 0.04, -0.1, 0.0, -1.0, 0.25, std.f64.NAN][i]
+        assert !fitted_ankle(values, history, controls, mut out)
+    }
+    for i in 0..history.len() {
+        let raw = history.clone()
+        raw[i] = [std.f64.NAN, std.f64.NAN, std.f64.NAN, 1.1, 0.0, -0.2][i]
+        assert !fitted_ankle(fields, raw, controls, mut out)
+    }
+    assert !fitted_ankle(fields, [], controls[0..4], mut out)
+    assert !fitted_ankle(fields, [], controls, mut out[0..32])
+    assert !fitted_ankle(fields[0..6], [], controls, mut out)
+    for v in out { assert v == 71.0 }
+    assert fitted_ankle(fields, history, controls, mut out)
+    assert out[4] == 0.0 && out[6] == 12.0
+}

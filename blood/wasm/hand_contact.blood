@@ -1,0 +1,90 @@
+// Live self-contact. Bind triangle membership in the open hand; only
+// posed positions, rotations and pressure change during playback.
+namespace humanoit.wasm
+
+priv fn contact_buffers(sides: [u8], joints: [f64], positions: [f64]) -> bool {
+    if joints.len() % 3 != 0 || positions.len() != sides.len() * 3 { return false }
+    for code in sides { if code > 2 { return false } }
+    humanoit.dynamics.finite_rows(joints) && humanoit.dynamics.finite_rows(positions)
+}
+
+@export("humanoit_hand_tips")
+pub fn hand_tips(compliance: f64, single: bool, slots: [i32], sides: [u8], joints: [f64],
+        torso: [u32], arms: [u32], legs: [u32], hands: [u32], mut p: [f64],
+        mut pressure: [f64], mut result: [f64]) -> bool {
+    if result.len() != 2 || !contact_buffers(sides, joints, p) || !humanoit.dynamics.finite_rows(pressure) { return false }
+    let ids = humanoit.footloads.hand_ids(slots, joints.len() / 3) ?? return false
+    let hit = humanoit.footloads.tip_contact(ids, joints, sides, torso, arms, legs, hands,
+        compliance, single, mut p, mut pressure) ?? return false
+    result[0] = hit.count.to_f64()
+    result[1] = hit.max_overlap
+    true
+}
+
+@export("humanoit_hand_roll")
+pub fn hand_roll(compliance: f64, slots: [i32], sides: [u8], joints: [f64], rotations: [f64],
+        arms: [u32], mut p: [f64], mut pressure: [f64]) -> bool {
+    if rotations.len() % 4 != 0 || rotations.len() / 4 != joints.len() / 3 ||
+       !contact_buffers(sides, joints, p) || !humanoit.dynamics.finite_rows(rotations) ||
+       !humanoit.dynamics.finite_rows(pressure) { return false }
+    let ids = humanoit.footloads.hand_ids(slots, joints.len() / 3) ?? return false
+    let q = Vec.with_capacity<humanoit.footloads.Quat>(rotations.len() / 4)
+    for i in 0..rotations.len() / 4 {
+        let k = 4 * i
+        q.push(humanoit.footloads.quat(rotations[k], rotations[k + 1], rotations[k + 2], rotations[k + 3]))
+    }
+    humanoit.footloads.roll_pads(ids, joints, q, sides, arms, compliance, mut p, mut pressure)
+}
+
+priv fn palm_indices(input: [u32], limit: u64) -> Option<Vec<u64>> {
+    let out = Vec.with_capacity<u64>(input.len())
+    for i in input {
+        if i.to_u64() >= limit { return .None }
+        out.push(i.to_u64())
+    }
+    .Some(move out)
+}
+
+@export("humanoit_palm_bind")
+pub fn palm_bind(slots: [i32], sides: [u8], joints: [f64], positions: [f64],
+        names: [u8], triangles: [u32], offsets: [u32], influences: [u32],
+        arms: [u32], hands: [u32], mut data: [u32]) -> bool {
+    let count = sides.len()
+    if !contact_buffers(sides, joints, positions) || triangles.len() % 3 != 0 ||
+       names.len() > 4_000_000 || arms.len() > count || hands.len() > count { return false }
+    let ids = humanoit.footloads.hand_ids(slots, joints.len() / 3) ?? return false
+    for code in sides {
+        ids.side.push(match code { 1 => "l", 2 => "r", _ => "" })
+    }
+    let joint_names = std.json.Cursor.new(names).decode<Vec<str>>() ?? return false
+    let skin_joint_ids = palm_indices(influences, joint_names.len()) ?? return false
+    for i in hands {
+        if i.to_u64() >= offsets.len() || offsets[i.to_u64()].to_u64() >= influences.len() { return false }
+    }
+    let body = humanoit.footloads.PalmBody {
+        joint_names: move joint_names, triangles: palm_indices(triangles, count) ?? return false
+    }
+    let model = humanoit.footloads.PalmModel {
+        rest_positions: positions.to_vec(), rest_joints: joints.to_vec()
+        skin_joint_ids: move skin_joint_ids
+        skin_offsets: palm_indices(offsets, influences.len() + 1) ?? return false
+    }
+    let regions = humanoit.footloads.PalmRegions {
+        arms: palm_indices(arms, count) ?? return false
+        hands: palm_indices(hands, count) ?? return false
+    }
+    let plan = humanoit.footloads.create_palm_contact(body, model, ids, regions)
+    plan.write(mut data)
+}
+
+@export("humanoit_palm_apply")
+pub fn palm_apply(softness: f64, slots: [i32], data: [u32], joints: [f64],
+        mut p: [f64], mut pressure: [f64]) -> bool {
+    if !softness.is_finite() || p.len() != 3 * pressure.len() || joints.len() % 3 != 0 { return false }
+    let ids = humanoit.footloads.hand_ids(slots, joints.len() / 3) ?? return false
+    if !humanoit.dynamics.finite_rows(joints) || !humanoit.dynamics.finite_rows(p) ||
+        !humanoit.dynamics.finite_rows(pressure) { return false }
+    let plan = humanoit.footloads.PalmContact.read(data, pressure.len()) ?? return false
+    humanoit.footloads.apply_palms(plan, ids, joints, softness, mut p, mut pressure)
+    true
+}

@@ -1,0 +1,100 @@
+// Compact live ankle state. The fitted units may have different lengths,
+// strength and attachment offsets. Preserve caller order through playback.
+namespace humanoit.footloads
+
+priv fn motor_units(values: [f64]) -> Option<Vec<AnkleUnit>> {
+    if values.is_empty() || values.len() % 7 != 0 || values.len() > 7 * 64 { return .None }
+    let units = Vec.with_capacity<AnkleUnit>(values.len() / 7)
+    for i in 0..values.len() / 7 {
+        let a = i * 7
+        for flag in values[a + 5..a + 7] {
+            if flag != 0.0 && flag != 1.0 { return .None }
+        }
+        let u = AnkleUnit {
+            name: "", l0: values[a], width: values[a + 1], tendon: values[a + 2]
+            scale: values[a + 3], max: values[a + 4]
+            posterior: values[a + 5] != 0.0, biarticular: values[a + 6] != 0.0
+        }
+        if !valid_motor(as_fibre(u)) || !u.scale.is_finite() || u.scale <= 0.0 { return .None }
+        units.push(move u)
+    }
+    .Some(move units)
+}
+
+// Only activation, fibre length and the optional belly confidence carry
+// across a step. Keep absent confidence distinct from zero confidence.
+priv fn motor_history(raw: [f64], count: u64) -> Option<AnkleResult> {
+    if raw.len() != 3 + 3 * count { return .None }
+    for v in raw { if !v.is_finite() { return .None } }
+    let fibres = Vec.with_capacity<FibreResult>(count)
+    for i in 0..count {
+        let k = 3 + i * 3
+        let confidence = raw[k + 2]
+        if raw[k] < 0.0 || raw[k] > 1.0 || raw[k + 1] <= 0.0 { return .None }
+        if confidence != -1.0 && (confidence < 0.0 || confidence > 1.0) { return .None }
+        let belly: Option<Belly> = if confidence == -1.0 { .None } else {
+            .Some(Belly { confidence, activation: 0.0, ratio: 0.0, fibre: 0.0, slack: 0.0 })
+        }
+        fibres.push(FibreResult {
+            name: "", activation: raw[k], fibre: raw[k + 1], belly
+            force: 0.0, active: 0.0, passive: 0.0, ratio: 0.0, velocity: 0.0, slack: 0.0
+            strain: 0.0, extension: 0.0, energy: 0.0, moment: 0.0, knee_moment: 0.0, arm: 0.0, error: 0.0
+        })
+    }
+    .Some(AnkleResult {
+        time: raw[0], angle: raw[1], omega: raw[2], fibres: move fibres
+        knee: 0.0, input: 0.0, torque: 0.0, moment: 0.0, residual: 0.0
+        achilles: 0.0, knee_moment: 0.0, energy: 0.0
+    })
+}
+
+priv fn write_motor(result: AnkleResult, mut out: [f64]) -> bool {
+    if out.len() != 13 + 20 * result.fibres.len() { return false }
+    let state = [result.time, result.angle, result.knee, result.input, result.torque,
+        result.moment, result.residual, result.achilles, result.knee_moment, result.energy,
+        result.omega, result.net, result.stop]
+    for j in 0..state.len() { out[j] = state[j] }
+    for i in 0..result.fibres.len() {
+        let f = result.fibres[i]
+        let row = [f.activation, f.force, f.active, f.passive, f.fibre, f.ratio, f.velocity,
+            f.slack, f.strain, f.extension, f.energy, f.moment, f.knee_moment, f.arm, f.error]
+        let k = 13 + i * 20
+        for j in 0..row.len() { out[k + j] = row[j] }
+        if f.belly is .Some(b) {
+            out[k + 15] = b.confidence
+            out[k + 16] = b.activation
+            out[k + 17] = b.ratio
+            out[k + 18] = b.fibre
+            out[k + 19] = b.slack
+        } else {
+            out[k + 15] = -1.0
+            for j in 16..20 { out[k + j] = 0.0 }
+        }
+    }
+    for v in out { if !v.is_finite() { return false } }
+    true
+}
+
+pub fn fitted_ankle(values: [f64], history: [f64], control: [f64], mut out: [f64]) -> bool {
+    let units = motor_units(values) ?? return false
+    if out.len() != 13 + 20 * units.len() { return false }
+    for v in control { if !v.is_finite() { return false } }
+    let last = motor_history(history, units.len())
+    if !history.is_empty() && last.is_none() { return false }
+    if control.len() == 8 {
+        let prior = last ?? return false
+        let input = PedalInput {
+            dt: control[0], command: control[1], load: control[2], inertia: control[3]
+            damping: control[4], limit: control[5], minimum: control[6], knee: control[7]
+        }
+        let result = pedal_step(units, prior, input) ?? return false
+        return write_motor(result, mut out)
+    }
+    if control.len() != 5 && control.len() != 6 { return false }
+    let input = AnkleInput {
+        angle: control[0], knee: control[1], moment: control[2], time: control[3], brace: control[4]
+        command: if control.len() == 6 { .Some(control[5]) } else { .None }
+    }
+    let result = solve_ankle(units, input, last) ?? return false
+    write_motor(result, mut out)
+}

@@ -1,19 +1,12 @@
 import {Vector3} from 'three'
-import {clamp,smooth} from './contact.js'
+import {request} from '../blood.js'
+import {smooth} from './contact.js'
 
 // The pick is a point in posed model space, not a vertex to follow.
 // Reuse exactly the same disc for the guide and for offline samples.
-export function supportDisc(tool){
-  const center=new Vector3().fromArray(tool.point)
-  const axis=new Vector3().fromArray(tool.inward).normalize()
-  if(tool.mode==='floor'||tool.mode==='level')axis.set(0,1,0)
-  if(tool.mode==='wall'){
-    if(Math.abs(axis.x)>Math.abs(axis.z))axis.set(Math.sign(axis.x),0,0)
-    else axis.set(0,0,axis.z>0?1:-1)
-  }
-  if(tool.mode==='floor')center.y=0
-  else center.addScaledVector(axis,tool.offset*.001)
-  return {center,axis,radius:tool.radius*.001}
+export function supportDisc({point,inward,mode='tangent',offset=0,radius}){
+  const values=request('dynamics.support_disc',{point,inward,mode,offset,radius})
+  return {center:new Vector3().fromArray(values),axis:new Vector3().fromArray(values,3),radius:values[6]}
 }
 
 // A broad, one-sided load, evaluated after the smaller pressure tools.

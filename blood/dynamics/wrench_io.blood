@@ -1,0 +1,196 @@
+// Public requests use arrays for world-space coordinates. Validate each
+// triple here, before the mechanics solver takes any indexed samples.
+namespace humanoit.dynamics
+
+priv fn xyz(row: [f64]) -> Option<(f64, f64, f64)> {
+    if row.len() != 3 || !(row[0] + row[1] + row[2]).is_finite() { return .None }
+    .Some((row[0], row[1], row[2]))
+}
+
+priv fn components(p: (f64, f64, f64)) -> Vec<f64> { [p.0, p.1, p.2] }
+
+@derive(std.Json)
+priv struct LinkInput {
+    name: str
+    p: Vec<f64>
+    pivot: Vec<f64>
+    force: Vec<f64>
+    spin: Vec<f64>
+}
+
+@derive(std.Json)
+priv struct WrenchInput {
+    centre: Vec<f64>
+    force: Vec<f64>
+    moment: Vec<f64>
+    duration: f64
+    travel: Vec<f64>
+    turn: Vec<f64>
+    links: Vec<LinkInput>
+}
+
+@derive(std.Json)
+priv struct GroundInput {
+    body: WrenchInput
+    soles: Vec<Sole>
+    contact: Vec<f64>
+    friction: f64
+    previous: Option<RootDriver> = .None
+    total: Option<f64> = .None
+}
+
+@derive(std.Json)
+priv struct ForcePair {
+    force: Vec<f64>
+    moment: Vec<f64>
+}
+
+@derive(std.Json)
+priv struct PatchOutput {
+    id: u32
+    name: str
+    p: Vec<f64>
+    k: f64
+    sink: f64
+    normal: f64
+    force: Vec<f64>
+}
+
+@derive(std.Json)
+priv struct HipOutput {
+    p: Vec<f64>
+    force: Vec<f64>
+    spin: Vec<f64>
+}
+
+@derive(std.Json)
+priv struct TransferOutput {
+    arms: Vec<ForcePair>
+    hips: Vec<HipOutput>
+    upper: ForcePair
+    pelvis: ForcePair
+}
+
+@derive(std.Json)
+priv struct GroundOutput {
+    contacts: Vec<Vec<PatchOutput>>
+    cop: Option<Vec<f64>>
+    applied: ForcePair
+    residual: ForcePair
+    transfer: TransferOutput
+    driver: RootDriver
+}
+
+priv fn pair(w: Wrench) -> ForcePair {
+    ForcePair { force: components(w.force), moment: components(w.moment) }
+}
+
+priv fn pad_output(cells: [ContactCell]) -> Vec<PatchOutput> {
+    let out = Vec.with_capacity<PatchOutput>(cells.len())
+    for c in cells {
+        out.push(PatchOutput {
+            id: c.id, name: c.name.clone(), p: components(c.p), k: c.k,
+            sink: c.sink, normal: c.normal, force: components(c.force)
+        })
+    }
+    out
+}
+
+priv fn transfer_output(t: Transfer) -> TransferOutput {
+    let arms = Vec.with_capacity<ForcePair>(t.arms.len())
+    let hips = Vec.with_capacity<HipOutput>(t.hips.len())
+    for a in t.arms { arms.push(pair(a)) }
+    for h in t.hips {
+        hips.push(HipOutput { p: components(h.p), force: components(h.force), spin: components(h.spin) })
+    }
+    TransferOutput { arms, hips, upper: pair(t.upper), pelvis: pair(t.pelvis) }
+}
+
+priv fn body_links(raw: WrenchInput) -> Option<WrenchBody> {
+    if raw.links.is_empty() || raw.links.len() > 256 || raw.duration < 0.0 { return .None }
+    let links = Vec.with_capacity<BodyLink>(raw.links.len())
+    for l in raw.links {
+        links.push(BodyLink {
+            name: l.name.clone(), p: xyz(l.p) ?? return .None, pivot: xyz(l.pivot) ?? return .None
+            force: xyz(l.force) ?? return .None, spin: xyz(l.spin) ?? return .None
+        })
+    }
+    .Some(WrenchBody {
+        centre: xyz(raw.centre) ?? return .None, force: xyz(raw.force) ?? return .None
+        moment: xyz(raw.moment) ?? return .None, links, duration: raw.duration
+        travel: xyz(raw.travel) ?? return .None, turn: xyz(raw.turn) ?? return .None
+    })
+}
+
+priv fn ground_request(data: [u8]) -> Option<str> {
+    let d = std.json.decode_bytes<GroundInput>(data) ?? return .None
+    if d.contact.len() != 2 || d.soles.len() != 2 || d.friction < 0.0 { return .None }
+    if d.total is .Some(load) && load < 0.0 { return .None }
+    for i in 0..2 {
+        if d.contact[i] < 0.0 || d.contact[i] > 1.0 || d.soles[i].patches.len() > 512 { return .None }
+    }
+    let body = body_links(d.body) ?? return .None
+    let s = ground_support(body, d.soles, [d.contact[0], d.contact[1]], d.friction, d.previous, d.total)
+    let contacts: Vec<Vec<PatchOutput>> = [pad_output(s.contacts.left), pad_output(s.contacts.right)]
+    let cop: Option<Vec<f64>> = if s.cop is .Some(c) { .Some(components(c)) } else { .None }
+    .Some(std.json.encode(GroundOutput {
+        contacts, cop, applied: pair(s.applied), residual: pair(s.residual)
+        transfer: transfer_output(s.transfer), driver: s.driver
+    }))
+}
+
+@derive(std.Json)
+priv struct WorkInput {
+    duration: f64
+    travel: Vec<f64>
+    turn: Vec<f64>
+    pelvis: ForcePair
+    prior: Option<RootDriver> = .None
+}
+
+priv fn driver_request(data: [u8]) -> Option<str> {
+    let d = std.json.decode_bytes<WorkInput>(data) ?? return .None
+    if d.duration < 0.0 { return .None }
+    let zero = (0.0f64, 0.0f64, 0.0f64)
+    let body = WrenchBody {
+        centre: zero, force: zero, moment: zero, links: [], duration: d.duration
+        travel: xyz(d.travel) ?? return .None, turn: xyz(d.turn) ?? return .None
+    }
+    let pelvis = Wrench { force: xyz(d.pelvis.force) ?? return .None, moment: xyz(d.pelvis.moment) ?? return .None }
+    .Some(std.json.encode(root_driver(body, pelvis, d.prior)))
+}
+
+@derive(std.Json)
+priv struct CellInput {
+    p: Vec<f64>
+    force: Vec<f64>
+}
+
+@derive(std.Json)
+priv struct TransferInput {
+    body: WrenchInput
+    contacts: Vec<Vec<CellInput>>
+}
+
+priv fn foot_cells(entries: [CellInput]) -> Option<Vec<ContactCell>> {
+    if entries.len() > 512 { return .None }
+    let out = Vec.with_capacity<ContactCell>(entries.len())
+    for c in entries {
+        out.push(ContactCell {
+            id: 0, name: "", p: xyz(c.p) ?? return .None, k: 0.0, sink: 0.0
+            normal: 0.0, force: xyz(c.force) ?? return .None
+        })
+    }
+    .Some(out)
+}
+
+priv fn proximal_request(data: [u8]) -> Option<str> {
+    let d = std.json.decode_bytes<TransferInput>(data) ?? return .None
+    if d.contacts.len() != 2 { return .None }
+    let body = body_links(d.body) ?? return .None
+    let contacts = GroundContacts {
+        left: foot_cells(d.contacts[0]) ?? return .None
+        right: foot_cells(d.contacts[1]) ?? return .None
+    }
+    .Some(std.json.encode(transfer_output(proximal_loads(body, contacts))))
+}
