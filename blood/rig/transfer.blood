@@ -1,0 +1,197 @@
+// Weighted least-squares translation corrections for a fitted face. The
+// skinning matrix is constant throughout a clip. Factor once, then reuse
+// the sparse triangular columns for every axis of every sample.
+namespace humanoit.rig
+
+pub const MAX_TRANSFER_JOINTS: u64 = 2048
+
+pub struct SkinFactor {
+    pub inverse: Vec<f64>
+    pub offsets: Vec<u32>
+    pub rows: Vec<u32>
+    pub gains: Vec<f64>
+}
+
+priv fn bad_fit() -> RigError {
+    RigError { message: "Invalid facial skin weights or solve dimensions." }
+}
+
+/// Factor the upper triangle of a symmetric matrix in the original joint
+/// order. Damping limits movement along weakly constrained directions.
+pub fn factor_skin(matrix: [f64], n: u64) -> SkinFactor fails { RigError } {
+    if n == 0 || n > MAX_TRANSFER_JOINTS || matrix.len() != n * n { fail bad_fit() }
+    let work = matrix.to_vec()
+    for i in 0..n {
+        for j in i..n { if !work[i * n + j].is_finite() { fail bad_fit() } }
+        work[i * n + i] = work[i * n + i] * 1.003 + 0.02
+    }
+    let f = SkinFactor {
+        inverse: Vec.with_capacity<f64>(n), offsets: [0], rows: [], gains: []
+    }
+    let active = Vec.with_capacity<u64>(n)
+    for k in 0..n {
+        let row = k * n
+        let d = work[row + k]
+        if !(d > 0.0) || !(1.0 / d).is_finite() || !d.is_finite() {
+            fail RigError { message: "The animation skin matrix is singular." }
+        }
+        let v = 1.0 / d
+        f.inverse.push(v)
+        active.clear()
+        for i in (k + 1)..n {
+            let w = work[row + i]
+            if !w.is_finite() { fail bad_fit() }
+            if w.abs() > 1.0e-14 { active.push(i) }
+        }
+        for a in 0..active.len() {
+            let i = active[a]
+            let gain = work[row + i] * v
+            if !gain.is_finite() { fail bad_fit() }
+            f.rows.push(i.to_u32())
+            f.gains.push(gain)
+            for b in a..active.len() {
+                let j = active[b]
+                work[i * n + j] -= gain * work[row + j]
+            }
+        }
+        f.offsets.push(f.rows.len().to_u32())
+    }
+    f
+}
+
+priv fn fit_layout(n: u64, offsets: [u32], ids: [u16], weights: [f64], importance: [f64]) -> bool {
+    if n == 0 || n > MAX_TRANSFER_JOINTS || offsets.len() != importance.len() + 1 ||
+       importance.len() > 2_097_152 || offsets[0] != 0 || ids.len() != weights.len() ||
+       ids.len() > 8_388_608 || offsets[importance.len()].to_u64() != ids.len() { return false }
+    for i in 0..importance.len() {
+        let a = offsets[i].to_u64()
+        let b = offsets[i + 1].to_u64()
+        if b < a || b - a > 256 || !importance[i].is_finite() || importance[i] < 0.0 { return false }
+    }
+    for i in 0..ids.len() {
+        if ids[i].to_u64() >= n || !weights[i].is_finite() || weights[i] < 0.0 { return false }
+    }
+    true
+}
+
+/// Form WᵀDW directly from the fitted sparse weights. Rows with no facial
+/// joint contribute nothing; shared body bones are excluded by the caller.
+pub fn factor_influences(n: u64, offsets: [u32], ids: [u16], weights: [f64],
+        importance: [f64]) -> SkinFactor fails { RigError } {
+    if !fit_layout(n, offsets, ids, weights, importance) { fail bad_fit() }
+    let matrix = Vec.filled<f64>(n * n, 0.0)
+    for i in 0..importance.len() {
+        let start = offsets[i].to_u64()
+        let end = offsets[i + 1].to_u64()
+        for a in start..end {
+            let k = ids[a].to_u64()
+            for b in start..end {
+                let j = ids[b].to_u64()
+                if j >= k { matrix[k * n + j] += weights[a] * weights[b] * importance[i] }
+            }
+        }
+    }
+    factor_skin(matrix, n)?
+}
+
+/// Solve three interleaved axes in place. Check the sparse representation
+/// before following any indices supplied by a host.
+pub fn solve_skin(inverse: [f64], offsets: [u32], rows: [u32], gains: [f64],
+        mut rhs: [f64]) -> bool {
+    let n = inverse.len()
+    if n == 0 || n > MAX_TRANSFER_JOINTS || rhs.len() != n * 3 || offsets.len() != n + 1 ||
+       offsets[0] != 0 || rows.len() != gains.len() || offsets[n].to_u64() != rows.len() ||
+       rows.len() > n * (n - 1) / 2 { return false }
+    for i in 0..n {
+        let a = offsets[i].to_u64()
+        let b = offsets[i + 1].to_u64()
+        if a > b || b > rows.len() || !inverse[i].is_finite() || inverse[i] <= 0.0 { return false }
+        let previous = i
+        for k in a..b {
+            let row = rows[k].to_u64()
+            if row <= previous || row >= n || !gains[k].is_finite() { return false }
+            previous = row
+        }
+    }
+    for i in 0..n {
+        for k in offsets[i].to_u64()..offsets[i + 1].to_u64() {
+            let j = 3 * rows[k].to_u64()
+            for axis in 0..3 { rhs[j + axis] -= gains[k] * rhs[3 * i + axis] }
+        }
+    }
+    for back in 0..n {
+        let i = n - 1 - back
+        for axis in 0..3 { rhs[3 * i + axis] *= inverse[i] }
+        for k in offsets[i].to_u64()..offsets[i + 1].to_u64() {
+            let j = 3 * rows[k].to_u64()
+            for axis in 0..3 { rhs[3 * i + axis] -= gains[k] * rhs[j + axis] }
+        }
+    }
+    for v in rhs { if !v.is_finite() { return false } }
+    true
+}
+
+pub fn SkinFactor.solve(f: SkinFactor, mut rhs: [f64]) -> bool {
+    solve_skin(f.inverse, f.offsets, f.rows, f.gains, mut rhs)
+}
+
+priv fn transfer_matrix(data: [f64], at: u64) -> Mat4 {
+    let m = mat4_identity()
+    for k in 0..16 { m.e[k] = data[at + k] }
+    m
+}
+
+/// Fit the discrepancy between the posed preview and the exported skin.
+/// Both coordinate arrays use metres. Transforms are column-major and the
+/// correction buffer contains only the unshared facial joints.
+pub fn transfer_skin(points: [f32], target: [f32], offsets: [u32], ids: [u16],
+        weights: [f64], importance: [f64], world: [f64], bind_inverses: [f64],
+        inverse: [f64], starts: [u32], rows: [u32], gains: [f64], mut corrections: [f64]) -> bool {
+    let n = inverse.len()
+    if !fit_layout(n, offsets, ids, weights, importance) || points.len() != importance.len() * 3 ||
+       points.len() != target.len() || world.len() != n * 16 || bind_inverses.len() != n * 16 ||
+       corrections.len() != n * 3 { return false }
+    let palette = Vec.filled<f64>(12 * n, 0.0)
+    for i in 0..n {
+        let m = mat4_mul(transfer_matrix(world, 16 * i), transfer_matrix(bind_inverses, 16 * i))
+        for axis in 0..3 {
+            let k = i * 12 + axis * 4
+            for c in 0..4 { palette[k + c] = m.e[axis + 4 * c] }
+            palette[k + axis] -= 1.0
+            palette[k + 3] += corrections[i * 3 + axis]
+            for c in 0..4 { if !palette[k + c].is_finite() { return false } }
+        }
+    }
+    let rhs = Vec.filled<f64>(3 * n, 0.0)
+    for i in 0..importance.len() {
+        let a = offsets[i].to_u64()
+        let b = offsets[i + 1].to_u64()
+        if a == b { continue }
+        let x = points[3 * i].to_f64()
+        let y = points[3 * i + 1].to_f64()
+        let z = points[3 * i + 2].to_f64()
+        for axis in 0..3 {
+            let residual = target[3 * i + axis].to_f64() - points[3 * i + axis].to_f64()
+            for j in a..b {
+                let k = ids[j].to_u64() * 12 + 4 * axis
+                residual -= weights[j] * (palette[k] * x + palette[k + 1] * y + palette[k + 2] * z + palette[k + 3])
+            }
+            for j in a..b {
+                let k = 3 * ids[j].to_u64()
+                rhs[k + axis] += residual * (weights[j] * importance[i])
+            }
+        }
+    }
+    if !solve_skin(inverse, starts, rows, gains, mut rhs) { return false }
+    for i in 0..n {
+        let k = i * 3
+        let delta = v3(rhs[k], rhs[k + 1], rhs[k + 2])
+        let length_sq = v3_length_sq(delta)
+        if length_sq > 1.0e-13 {
+            let len = length_sq.sqrt()
+            let scale = len.minimum(0.008)
+            for j in k..(k + 3) { corrections[j] += rhs[j] * (1.0 / len) * scale }
+        }
+    }
+    true
+}

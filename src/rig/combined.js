@@ -1,5 +1,6 @@
 // Attach the local facial hierarchy to a neutral body. Only the 27 shared
 // body names are reused. A facial joint always remains independently posed.
+import {joinedWeights} from './weight-rows.js'
 import {fitDisplacements} from './alignment.js'
 import * as T from 'three'
 import {follower} from '../portrait/surface.js'
@@ -84,7 +85,7 @@ export function joinRig(base,b,m,settings){
   const expressionFrame=accessoryFrames(b,m,space)
   const p=new T.Vector3(),q=new T.Quaternion(),r=new T.Quaternion(),e=new T.Euler(0,0,0,'ZYX')
   const scale=new T.Vector3(1,1,1),local=new T.Matrix4()
-  const turn=Math.PI/180,weights=face.skinWeights
+  const turn=Math.PI/180
   for(let i=0;i<map.length;i++){
     if(map[i]!==-1){reused.push(i);continue}
     const j=i*9
@@ -143,36 +144,8 @@ export function joinRig(base,b,m,settings){
     }
     correct(raw,transfer)
   }
-  // Source skin weights are not sorted. Gather each sparse row once, add
-  // repeated joint IDs, then keep the four strongest for Three's skinning.
-  const cache=new Array(LIDS+LASH)
-  const full=new Array(LIDS+LASH)
-  let trimmed=0
-  function influences(id){
-    if(cache[id])return cache[id]
-    const row=new Map()
-    const add=(k,v)=>{if(v>0)row.set(k,v+(row.get(k)||0))}
-    const mask=id<HEAD?face.mask[id]:1
-    let covered=0
-    for(let z=face.skinOffsets[id];z<face.skinOffsets[id+1];z++){
-      const k=map[face.skinIds[z]]
-      if(id<HEAD&&k<count)continue
-      const w=weights[z]*mask
-      add(k,w);covered+=w
-    }
-    if(id<HEAD&&covered<.999999){
-      const {offsets,jointIds,weights}=m.skin
-      for(let z=offsets[id];z<offsets[id+1];z++)add(jointIds[z],weights[z]*(1-covered))
-    }
-    if(!row.size)add(b.jointNames.indexOf('head'),1)
-    const order=[...row].sort((a,b)=>b[1]-a[1]||a[0]-b[0])
-    full[id]=order
-    const top=order.slice(0,4).map(a=>a.slice())
-    const sum=top.reduce((s,item)=>s+item[1],0)
-    if(order.length>4)trimmed++
-    for(const k of top)k[1]/=sum
-    return cache[id]=top
-  }
+  const joined=joinedWeights(count,b.jointNames.indexOf('head'),map,face,m.skin)
+  const {full,influences,rows:weightRows}=joined
   const mapping=new Map(),bodyRows=[]
   function skin(g,name,shapes){
     const ids=layouts(name,g,m,b)
@@ -279,9 +252,9 @@ export function joinRig(base,b,m,settings){
   }
   const {parents,fieldOffsets,fieldIds,fieldGains}=face
   const motionField=fieldOffsets&&{parents,fieldOffsets,fieldIds,fieldGains}
-  return {root,bones,skeleton,bind,count,map,unique,reused,expression,skin,space,mapping,full,influences,bodyRows,motionField,
+  return {root,bones,skeleton,bind,count,map,unique,reused,expression,skin,space,mapping,weightRows,full,influences,bodyRows,motionField,
     segmentDrivers:b.segmentDrivers,
-    get stats(){return {joints:bones.length,body:count,face:map.length,shared:reused.length,trimmed}}}
+    get stats(){return {joints:bones.length,body:count,face:map.length,shared:reused.length,trimmed:joined.trimmed}}}
 }
 function faceParentMatrix(face,i){
   const j=9*face.parents[i],a=face.bindRot

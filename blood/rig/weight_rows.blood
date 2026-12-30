@@ -1,0 +1,207 @@
+// Joining a face has two distinct outputs. A four-weight player needs
+// a normalized short list. A full export also needs the original sparse
+// weights, with the shared body budget preserved along the neck seam.
+namespace humanoit.rig
+
+pub struct WeightRows {
+    pub offsets: Vec<u32> = [0]
+    pub joints: Vec<u32> = []
+    pub weights: Vec<f64> = []
+}
+
+pub struct JoinedWeights {
+    pub all: WeightRows
+    pub four: Vec<f64>
+}
+
+priv fn bad_rows() -> RigError { RigError { message: "Invalid joint weights or binding layout." } }
+
+priv fn check_rows(offsets: [u32], ids: [u32], weights: [f64], count: u64) -> bool {
+    if offsets.is_empty() || offsets.len() > 2_097_153 || offsets[0] != 0 ||
+       ids.len() != weights.len() || ids.len() > 8_388_608 ||
+       offsets[offsets.len() - 1].to_u64() != ids.len() { return false }
+    for i in 1..offsets.len() {
+        if offsets[i] < offsets[i - 1] || offsets[i] - offsets[i - 1] > 512 { return false }
+    }
+    for i in 0..ids.len() {
+        if ids[i].to_u64() >= count || !weights[i].is_finite() || weights[i] < 0.0 { return false }
+    }
+    true
+}
+
+priv fn order_row(mut list: Vec<Influence>) {
+    list.sort_by { a, b =>
+        if a.weight > b.weight { .Less }
+        else if a.weight < b.weight { .Greater }
+        else if a.bone < b.bone { .Less }
+        else if a.bone > b.bone { .Greater }
+        else { .Equal }
+    }
+}
+
+priv fn WeightRows.finish(mut out: WeightRows, mut list: Vec<Influence>, normalize: bool) fails { RigError } {
+    let sum = 0.0
+    for pair in list { sum += pair.weight }
+    if !sum.is_finite() || (sum <= 0.0 && !list.is_empty()) || out.joints.len() + list.len() > 16_777_216 {
+        fail bad_rows()
+    }
+    if normalize { for pair in mut list { pair.weight /= sum } }
+    order_row(mut list)
+    for pair in list {
+        out.joints.push(pair.bone.to_u32())
+        out.weights.push(pair.weight)
+    }
+    out.offsets.push(out.joints.len().to_u32())
+    list.clear()
+}
+
+priv fn gather(mut list: Vec<Influence>, mut lookup: Vec<u32>, joint: u64, amount: f64) {
+    if !(amount > 0.0) { return }
+    let slot = lookup[joint]
+    if slot == 0 {
+        list.push(Influence { bone: joint, weight: amount })
+        lookup[joint] = list.len().to_u32()
+    } else {
+        list[slot.to_u64() - 1].weight += amount
+    }
+}
+
+/// Replace shared head influences with the fitted body skin. The mask
+/// controls how much of the original facial contribution remains. The full
+/// row is retained for fitting, including influences beyond the first four.
+pub fn join_weights(count: u64, head_joint: u64, head_vertices: u64, vertices: u64,
+        map: [i32], mask: [f64], face_offsets: [u32], face_ids: [u32], face_weights: [f64],
+        body_offsets: [u32], body_ids: [u32], body_weights: [f64]) -> JoinedWeights fails { RigError } {
+    if count == 0 || head_joint >= count || count > 65536 || map.len() > 65536 ||
+       vertices == 0 || vertices > 2_097_152 || head_vertices > vertices || mask.len() < head_vertices ||
+       !check_rows(face_offsets, face_ids, face_weights, map.len()) ||
+       !check_rows(body_offsets, body_ids, body_weights, count) ||
+       body_offsets.len() <= head_vertices { fail bad_rows() }
+    let limit = std.num.min(count + map.len(), 65536)
+    for id in map { if id < 0 || id.to_u64() >= limit { fail bad_rows() } }
+    let lookup = Vec.filled<u32>(limit, 0)
+    let list = Vec.new<Influence>()
+    let all = WeightRows {}
+    let four = Vec.filled<f64>(4 * vertices, 0.0)
+    for i in 0..vertices {
+        let head = i < head_vertices
+        let gate = if head { mask[i] } else { 1.0 }
+        if !gate.is_finite() || gate < 0.0 { fail bad_rows() }
+        let covered = 0.0
+        if i + 1 < face_offsets.len() {
+            for j in face_offsets[i].to_u64()..face_offsets[i + 1].to_u64() {
+                let joint = map[face_ids[j].to_u64()].to_u64()
+                if head && joint < count { continue }
+                let amount = face_weights[j] * gate
+                gather(mut list, mut lookup, joint, amount)
+                covered += amount
+            }
+        }
+        if head && covered < 0.999999 {
+            for j in body_offsets[i].to_u64()..body_offsets[i + 1].to_u64() {
+                gather(mut list, mut lookup, body_ids[j].to_u64(), body_weights[j] * (1.0 - covered))
+            }
+        }
+        if list.is_empty() { list.push(Influence { bone: head_joint, weight: 1.0 }) }
+        for pair in list { lookup[pair.bone] = 0 }
+        let first = all.joints.len()
+        all.finish(mut list, false)?
+        let length = std.num.min(all.joints.len() - first, 4)
+        let sum = 0.0
+        for j in 0..length { sum += all.weights[first + j] }
+        for j in 0..length { four[4 * i + j] = all.weights[first + j] / sum }
+    }
+    JoinedWeights { all: move all, four: move four }
+}
+
+/// Resolve every facial joint to its first shared ancestor. Facial joints
+/// are in parent order; body hierarchy order does not affect the seam.
+pub fn body_roots(count: u64, parents: [i32]) -> Vec<u64> fails { RigError } {
+    if count == 0 || count > parents.len() || parents.len() > 65536 { fail bad_rows() }
+    let family = Vec.with_capacity<u64>(parents.len())
+    for i in 0..parents.len() {
+        if i < count { family.push(i) }
+        else {
+            if parents[i] < 0 || parents[i].to_u64() >= i { fail bad_rows() }
+            family.push(family[parents[i].to_u64()])
+        }
+    }
+    family
+}
+
+/// Return body rows followed by facial rows. Each facial joint is descended
+/// from exactly one shared body bone. Keep that bone's share of the total
+/// even when an expression has hundreds of additional facial drivers.
+pub fn multi_weights(count: u64, head_vertices: u64, parents: [i32],
+        offsets: [u32], ids: [u32], weights: [f64],
+        body_offsets: [u32], body_ids: [u32], body_weights: [f64]) -> WeightRows fails { RigError } {
+    if count == 0 || count > parents.len() || parents.len() > 65536 ||
+       !check_rows(offsets, ids, weights, parents.len()) ||
+       !check_rows(body_offsets, body_ids, body_weights, count) ||
+       head_vertices >= body_offsets.len() || head_vertices >= offsets.len() { fail bad_rows() }
+    let family = body_roots(count, parents)?
+    let out = WeightRows {}
+    let list = Vec.new<Influence>()
+    let body = body_offsets.len() - 1
+    for i in 0..body {
+        for j in body_offsets[i].to_u64()..body_offsets[i + 1].to_u64() {
+            if body_weights[j] > 0.0 {
+                list.push(Influence { bone: body_ids[j].to_u64(), weight: body_weights[j] })
+            }
+        }
+        out.finish(mut list, true)?
+    }
+    let used = Vec.filled<f64>(count, 0.0)
+    let budget = Vec.filled<f64>(count, 0.0)
+    for i in 0..(offsets.len() - 1) {
+        let a = offsets[i].to_u64()
+        let b = offsets[i + 1].to_u64()
+        if i < head_vertices {
+            let first = out.offsets[i].to_u64()
+            let end = out.offsets[i + 1].to_u64()
+            for k in first..end { budget[out.joints[k].to_u64()] = out.weights[k] }
+            for j in a..b {
+                let joint = ids[j].to_u64()
+                if joint >= count { used[family[joint]] += weights[j] }
+            }
+            for j in a..b {
+                let joint = ids[j].to_u64()
+                if joint < count || weights[j] <= 0.0 { continue }
+                let root = family[joint]
+                if budget[root] > 0.0 {
+                    let w = weights[j] * (budget[root] / used[root]).minimum(1.0)
+                    list.push(Influence { bone: joint, weight: w })
+                }
+            }
+            for k in first..end {
+                let joint = out.joints[k].to_u64()
+                let w = out.weights[k] - used[joint]
+                if w > 1.0e-8 { list.push(Influence { bone: joint, weight: w }) }
+                budget[joint] = 0.0
+            }
+            for j in a..b { used[family[ids[j].to_u64()]] = 0.0 }
+        } else {
+            for j in a..b { list.push(Influence { bone: ids[j].to_u64(), weight: weights[j] }) }
+        }
+        out.finish(mut list, true)?
+    }
+    out
+}
+
+/// A joined binding can be sliced without copying the complete source mesh
+/// into every pose batch. Validate sparse offsets before following indices.
+pub fn influence_rows(offsets: [u32], ids: [u32], weights: [f64], start: u64, end: u64,
+        count: u64) -> Vec<Vec<Influence>> fails { RigError } {
+    if start > end || end >= offsets.len() || !check_rows(offsets, ids, weights, count) {
+        fail bad_rows()
+    }
+    let rows = Vec.with_capacity<Vec<Influence>>(end - start)
+    for i in start..end {
+        let a = offsets[i].to_u64()
+        let b = offsets[i + 1].to_u64()
+        let row = Vec.with_capacity<Influence>(b - a)
+        for j in a..b { row.push(Influence { bone: ids[j].to_u64(), weight: weights[j] }) }
+        rows.push(move row)
+    }
+    rows
+}

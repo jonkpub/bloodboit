@@ -3,6 +3,7 @@
 // The primary DNA files retain the complete original weight tables.
 import {Matrix3,Matrix4,Vector3} from 'three'
 import {HEAD,LEFT,RIGHT,LIDS,LASH} from '../head/archive.js'
+import {reduceSamples} from './fit-weights.js'
 import {poseRaw,mappedPoses} from './morphs.js'
 import {engine,input,inOut,output,invoke} from '../blood.js'
 
@@ -48,7 +49,7 @@ function vertices(m,space){
 export async function reduceWeights(rig,b,m,settings,options={}){
   const {progress,lambda=1,fit=0.85,metric}=options
   const raw=mappedPoses(b.head).map(entry=>poseRaw(b.head.rawControls,entry.channels))
-  const count=raw.length,dim=3*count,stride=12*count
+  const count=raw.length,stride=12*count
   const pose=b.head.previewPose(settings),neutral=pose(new Float32Array(263)),target=new Float32Array(neutral.length)
   const ref=new Float32Array(neutral.length*count),posesWorld=new Float32Array(rig.bones.length*stride)
   const pos=vertices(m,rig.space)
@@ -79,51 +80,8 @@ export async function reduceWeights(rig,b,m,settings,options={}){
     }
     rig.root.updateMatrixWorld(true)
   }
-  const G=new Float64Array(limit*limit),w=new Float64Array(limit)
   // Reuse the canonical expression samples to guard against overfitting
   // portable strand weights to the selected clip.
   if(rig.fiberFit)rig.fiberFit.reference={data:posesWorld,count}
-  const rows=new Float64Array(dim*limit),pred=new Float64Array(dim)
-  const packed=new Float64Array(dim*limit),used=new Uint8Array(dim),index=new Int32Array(dim)
-  let changed=0,omitted=0
-  for(let idx=0;idx<pos.length/3;idx++){
-    if(progress&&idx%4096===0)await progress(.4+.6*idx/(pos.length/3))
-    const top=rig.influences(idx),all=metric?.mix(idx,rig.full[idx])||rig.full[idx],n=Math.min(limit,all.length)
-    if(n<2||all.every(a=>a[0]<rig.count))continue
-    const j=idx*3,X=pos[j],Y=pos[j+1],Z=pos[j+2],at=idx*dim
-    let max=0
-    pred.fill(0)
-    for(let a=0;a<all.length;a++){
-      const [bone,weight]=all[a]
-      for(let k=0,i=bone*stride;k<dim;k++,i+=4){
-        const d=posesWorld[i]*X+posesWorld[i+1]*Y+posesWorld[i+2]*Z+posesWorld[i+3]
-        pred[k]+=d*weight
-        if(a<n)rows[a*dim+k]=d
-        if(Math.abs(d)>max)max=Math.abs(d)
-      }
-    }
-    if(max<.02&&(!metric||idx>=HEAD))continue
-    for(let k=0;k<dim;k++)pred[k]+=fit*(ref[at+k]-pred[k])
-    for(let a=0;a<n;a++)for(let k=0;k<dim;k++)rows[a*dim+k]-=pred[k]
-    const moving=compactRows(rows,n,dim,used,index,packed)
-    for(let a=0;a<n;a++){
-      for(let c=0;c<=a;c++){
-        let dot=0
-        for(let k=0,x=a*moving,y=c*moving;k<moving;k++)dot+=packed[x+k]*packed[y+k]
-        // Regularise towards the unmodified DNA weights. Give the body
-        // portion of neck seams a high penalty to preserve body motion.
-        const pa=!metric&&all[a][0]<rig.count?250:lambda,pc=!metric&&all[c][0]<rig.count?250:lambda
-        G[a*n+c]=G[c*n+a]=dot+(a===c?pa:0)-pa*all[a][1]-pc*all[c][1]
-      }
-    }
-    if(metric&&idx<HEAD)metric.add(idx,all,n,G,.45)
-    bestFour(G,n,w)
-    top.length=0
-    for(let a=0;a<n;a++)if(w[a]>0)top.push([all[a][0],w[a]])
-    top.sort((a,b)=>b[1]-a[1])
-    if(!top.length||top.length>4||!top.every(item=>Number.isFinite(item[1])))throw Error('Unstable skin reduction')
-    if(all.length>limit)omitted++
-    changed++
-  }
-  return {changed,omitted}
+  return reduceSamples(rig,pos,ref,posesWorld,count,{progress,metric,fit,lambda})
 }

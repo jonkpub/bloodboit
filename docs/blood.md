@@ -201,6 +201,20 @@ The browser and Node hosts still run the application, WebGL renderer,
 network listeners, filesystem integrations and release scripts. The full
 character workflow requires separately installed assets.
 
+### Fitting a rig for playback
+
+The editor joins the head and body in `humanoit.rig`. A full skin preserves
+each shared ancestor's contribution through its facial descendants. For
+players limited to four weights, Blood evaluates sampled body and face motion,
+including finger gestures and five idle samples. It fits each row in batches of
+up to 4,096 vertices. The editor can cancel between batches.
+
+Recorded expressions use a sparse factorization shared across the clip.
+The solver adjusts only the unshared facial joints and limits a correction
+to 8 mm per sample. The editable source binding stays unchanged. The
+[public rig tests](../tests/platform/blood-rig.test.mjs) cover both playback
+profiles and run with synthetic data.
+
 ## Verify a change
 
 Blood tests live alongside the implementation in `*_tests.blood`. Use the
@@ -208,7 +222,7 @@ native engine for the whole workspace. For a focused run, for example:
 
 ```sh
 blood --frozen test blood/character --engine native
-node --test tests/platform/blood-character.test.mjs
+node --test tests/platform/blood-character.test.mjs tests/platform/blood-rig.test.mjs
 ```
 
 To exercise the gallery, eye preview and Companion adapters without a

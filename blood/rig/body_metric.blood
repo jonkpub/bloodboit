@@ -1,0 +1,164 @@
+// Preserve the neck seam and finger motion when fitting a four-influence
+// player. Calibration poses are followed by five samples of ordinary idle
+// motion. The same metric applies to expression fitting on the welded head.
+namespace humanoit.rig
+
+pub const IDLE_POSES: u64 = 5
+
+pub struct BodyMetric {
+    priv palette: Vec<f64>
+    priv family: Vec<u64>
+    priv fingers: Vec<u8>
+    priv positions: Vec<f64>
+    priv skin: WeightRows
+    priv target: Vec<f64>
+    priv delta: Vec<f64>
+    priv packed: Vec<f64>
+    priv used: Vec<u8>
+    priv index: Vec<i32>
+}
+
+priv fn bad_metric() -> RigError { RigError { message: "Invalid body motion samples or skin weights." } }
+
+/// Input frames have three affine rows per bone, in metres. Transpose into
+/// bone order once per batch and accumulate fitting errors in millimetres.
+pub fn body_metric(parents: [i32], fingers: [u8], frames: [f64], positions: [f64],
+        offsets: [u32], ids: [u32], weights: [f64]) -> BodyMetric fails { RigError } {
+    let count = fingers.len()
+    let family = body_roots(count, parents)?
+    if !check_rows(offsets, ids, weights, count) || positions.len() != (offsets.len() - 1) * 3 ||
+       frames.len() % (12 * count) != 0 || frames.len() > 8_388_608 { fail bad_metric() }
+    for value in positions { if !value.is_finite() { fail bad_metric() } }
+    let samples = frames.len() / (12 * count)
+    if samples > 512 { fail bad_metric() }
+    let dim = samples * 3
+    let palette = Vec.with_capacity<f64>(frames.len())
+    for i in 0..count {
+        for t in 0..samples {
+            let from = (t * count + i) * 12
+            for k in from..(from + 12) {
+                let value = frames[k] * 1000.0
+                if !value.is_finite() { fail bad_metric() }
+                palette.push(value)
+            }
+        }
+    }
+    BodyMetric {
+        palette: move palette, family: move family, fingers: fingers.to_vec(), positions: positions.to_vec()
+        skin: WeightRows { offsets: offsets.to_vec(), joints: ids.to_vec(), weights: weights.to_vec() }
+        target: Vec.filled<f64>(dim, 0.0), delta: Vec.filled<f64>(dim * WEIGHT_LIMIT, 0.0)
+        packed: Vec.filled<f64>(dim * WEIGHT_LIMIT, 0.0), used: Vec.filled<u8>(dim, 0)
+        index: Vec.filled<i32>(dim, 0)
+    }
+}
+
+priv fn rigid_row(m: BodyMetric, id: u64, row: [Influence]) -> bool {
+    let a = m.skin.offsets[id].to_u64()
+    if m.skin.offsets[id + 1].to_u64() != a + 1 { return false }
+    let joint = m.skin.joints[a].to_u64()
+    for v in row { if m.family[v.bone] != joint { return false } }
+    true
+}
+
+priv fn motion_cost(mut m: BodyMetric, id: u64, row: [Influence], n: u64, mut g: [f64], factor: f64) -> bool {
+    if rigid_row(m, id, row) { return false }
+    let dim = m.target.len()
+    let width = dim * 4
+    let x = m.positions[id * 3]
+    let y = m.positions[id * 3 + 1]
+    let z = m.positions[id * 3 + 2]
+    for k in 0..dim { m.target[k] = 0.0 }
+    for j in m.skin.offsets[id].to_u64()..m.skin.offsets[id + 1].to_u64() {
+        let base = width * m.skin.joints[j].to_u64()
+        let w = m.skin.weights[j]
+        for k in 0..dim {
+            let q = base + 4 * k
+            m.target[k] += w * (x * m.palette[q] + y * m.palette[q + 1] + z * m.palette[q + 2] + m.palette[q + 3])
+        }
+    }
+    let extra = id >= HEAD && dim >= IDLE_POSES * 3 && n > 0 &&
+        row[0].bone < m.fingers.len() && m.fingers[row[0].bone] != 0
+    for i in 0..n {
+        let base = width * m.family[row[i].bone]
+        for k in 0..dim {
+            let q = base + 4 * k
+            let d = x * m.palette[q] + y * m.palette[q + 1] + z * m.palette[q + 2] + m.palette[q + 3] - m.target[k]
+            // Double the residual, giving the trailing samples four times
+            // the squared weight only for rows led by a finger joint.
+            m.delta[i * dim + k] = if extra && k + 3 * IDLE_POSES >= dim { d * 2.0 } else { d }
+        }
+    }
+    let moving = compact_rows(m.delta, n, dim, mut m.used, mut m.index, mut m.packed)
+    for i in 0..n {
+        for j in 0..=i {
+            let dot = 0.0
+            for k in 0..moving { dot += m.packed[i * moving + k] * m.packed[j * moving + k] }
+            let value = g[i * n + j] + factor * dot
+            g[i * n + j] = value
+            g[j * n + i] = value
+        }
+    }
+    true
+}
+
+impl ReduceMetric for BodyMetric {
+    fn mix_row(mut m: BodyMetric, idx: u64, full: [Influence]) -> Vec<Influence> {
+        let out = full.to_vec()
+        if idx >= HEAD || idx >= m.skin.offsets.len() - 1 { return out }
+        for v in full { if v.bone >= m.family.len() { return out } }
+        if rigid_row(m, idx, full) { return out }
+        for k in m.skin.offsets[idx].to_u64()..m.skin.offsets[idx + 1].to_u64() {
+            let joint = m.skin.joints[k].to_u64()
+            let found = for v in out { if v.bone == joint { break true } } else { false }
+            if !found { out.push(Influence { bone: joint, weight: 0.0 }) }
+        }
+        out
+    }
+
+    fn add_row(mut m: BodyMetric, idx: u64, all: [Influence], n: u64, mut g: [f64], factor: f64) {
+        // A custom caller can request rows outside the sampled body.
+        // Leave its existing cost unchanged in that case.
+        let _ = m.add(idx, all, n, mut g, factor) ?? false
+    }
+}
+
+/// Evaluate a row independently for diagnostics or a custom weight fit.
+pub fn BodyMetric.add(mut m: BodyMetric, id: u64, row: [Influence], n: u64, mut g: [f64],
+        factor: f64) -> bool fails { RigError } {
+    if id >= m.skin.offsets.len() - 1 || n > WEIGHT_LIMIT || n > row.len() ||
+       g.len() < n * n || !factor.is_finite() { fail bad_metric() }
+    for v in row { if v.bone >= m.family.len() { fail bad_metric() } }
+    motion_cost(mut m, id, row, n, mut g, factor)
+}
+
+/// Rows of four weights or fewer already fit the player. An empty result
+/// row tells the host to keep the original binding.
+pub fn BodyMetric.fit(mut m: BodyMetric, start: u64, end: u64) -> Vec<Vec<Influence>> fails { RigError } {
+    if start > end || end >= m.skin.offsets.len() { fail bad_metric() }
+    let out = Vec.with_capacity<Vec<Influence>>(end - start)
+    let g = Vec.filled<f64>(WEIGHT_LIMIT * WEIGHT_LIMIT, 0.0)
+    let w = Vec.filled<f64>(WEIGHT_LIMIT, 0.0)
+    let row = Vec.with_capacity<Influence>(WEIGHT_LIMIT)
+    for id in start..end {
+        let a = m.skin.offsets[id].to_u64()
+        let b = m.skin.offsets[id + 1].to_u64()
+        let n = b - a
+        if n <= 4 { out.push([]); continue }
+        if n > WEIGHT_LIMIT { fail bad_metric() }
+        row.clear()
+        for i in a..b {
+            row.push(Influence { bone: m.skin.joints[i].to_u64(), weight: m.skin.weights[i] })
+        }
+        for i in 0..n {
+            for j in 0..=i {
+                let value = (if i == j { 1.0 } else { 0.0 }) - row[i].weight - row[j].weight
+                g[i * n + j] = value
+                g[j * n + i] = value
+            }
+        }
+        let _ = motion_cost(mut m, id, row, n, mut g, 1.0)
+        best_four_into(g, n, mut w)
+        out.push(reduced_row(row, n, w)?)
+    }
+    out
+}

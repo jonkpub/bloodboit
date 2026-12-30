@@ -1,45 +1,24 @@
 import {BufferAttribute} from 'three'
 import {HEAD} from '../head/archive.js'
+import {multiWeights,pairs} from './weight-rows.js'
 
-// Each FACIAL joint is below exactly one of the shared body bones. Keep
-// that ancestor's body weight as the budget for its entire face branch.
-// This preserves the body deformation at the neck seam even on deep bends.
+// The Blood solver returns normalized body rows followed by facial rows.
+// Preserve lazy row access and the statistics of the exported meshes.
 export function multiWeightLayout(rig,b,m){
-  const family=new Uint16Array(rig.bones.length)
-  const index=new Map(rig.bones.map((bone,i)=>[bone,i]))
-  for(const [i,bone] of rig.bones.entries())family[i]=i<rig.count?i:family[index.get(bone.parent)]
-  const {offsets,weights,jointIds}=m.skin
-  const rows=new Array(b.anchor.length/3),faceRows=[]
-  const budget=new Float64Array(rig.count),used=budget.slice()
+  const rows=multiWeights(rig,m.skin),start=m.skin.offsets.length-1
+  const cache=new Array(rows.offsets.length-1)
   let maximum=0,sets=1
-  function store(list){
-    const sum=list.reduce((v,a)=>v+a[1],0)
-    if(!Number.isFinite(sum)||sum<=0)throw Error('Invalid multi-weight vertex.')
-    for(const entry of list)entry[1]/=sum
-    maximum=Math.max(maximum,list.length)
-    return list.sort((a,b)=>b[1]-a[1]||a[0]-b[0])
-  }
   function body(id){
-    if(rows[id])return rows[id]
-    const list=[]
-    for(let j=offsets[id];j<offsets[id+1];j++)if(weights[j]>0)list.push([jointIds[j],weights[j]])
-    return rows[id]=store(list)
+    if(cache[id])return cache[id]
+    const row=pairs(rows,id)
+    maximum=Math.max(maximum,row.length)
+    return cache[id]=row
   }
   function face(id){
-    if(faceRows[id])return faceRows[id]
+    if(cache[start+id])return cache[start+id]
     rig.influences(id)
-    const all=rig.full[id]
-    if(id>=HEAD)return faceRows[id]=store(all.map(a=>a.slice()))
-    const source=body(id),list=[]
-    used.fill(0);budget.fill(0)
-    for(const [k,w] of source)budget[k]=w
-    for(const [k,w] of all)if(k>=rig.count)used[family[k]]+=w
-    for(const [k,w] of all)if(k>=rig.count){
-      const root=family[k]
-      if(budget[root]>0)list.push([k,w*Math.min(1,budget[root]/used[root])])
-    }
-    for(const [k,w] of source)if(w-used[k]>1e-8)list.push([k,w-used[k]])
-    return faceRows[id]=store(list)
+    if(id<HEAD)body(id)
+    return body(start+id)
   }
   function apply(g,name){
     const ids=rig.mapping.get(name)

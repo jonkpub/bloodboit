@@ -1,58 +1,40 @@
 // Fit a translation correction to the original facial preview. Rotations,
 // scales, the bind pose and the DNA stay unchanged. This conversion is local
 // to a baked animation. The base pose evaluator remains the source of truth.
-import {Matrix3,Matrix4,Vector3,Group} from 'three'
+import {Matrix3,Vector3,Group} from 'three'
 import {HEAD,LEFT,RIGHT,LIDS,LASH} from '../head/archive.js'
 import {follower} from '../portrait/surface.js'
 import {restDentition} from '../head/dental-envelope.js'
 import {biteTransfer} from './dental-transfer.js'
 
-// Sparse LDL' of the fixed skin-weight normal matrix. Factor once per clip,
-// then solve three translation components at each key. Damping limits the
-// motion of nearly redundant or weakly weighted joints.
+import {engine,input,output,inOut,invoke} from '../blood.js'
+
+// Pack the fixed sparse factor once. Keep the compact arrays in the host
+// so independent animation jobs can interleave on the same WASM instance.
+function factor(n,matrix,offsets=[],ids=[],weights=[],importance=[]){
+  if(!Number.isSafeInteger(n)||n<1||n>2048)throw RangeError('Invalid facial joint count.')
+  const capacity=n*(n-1)/2
+  const inverse=new Float64Array(n),starts=new Uint32Array(n+1)
+  const rows=new Uint32Array(capacity),gains=new Float64Array(capacity)
+  try{
+    invoke(engine.humanoit_rig_factor_skin,input(Float64Array,matrix),input(Uint32Array,offsets),
+      input(Uint16Array,ids),input(Float64Array,weights),input(Float64Array,importance),
+      output(Float64Array,inverse),output(Uint32Array,starts),output(Uint32Array,rows),output(Float64Array,gains))
+  }catch(cause){throw Error('The animation skin matrix is singular.',{cause})}
+  return [input(Float64Array,inverse),input(Uint32Array,starts),
+    input(Uint32Array,rows.slice(0,starts[n])),input(Float64Array,gains.slice(0,starts[n]))]
+}
+
 export function factorSkin(matrix,n){
-  const indices=[],values=[],start=new Uint32Array(n+1)
-  const inv=new Float64Array(n),active=new Uint16Array(n)
-  for(let i=0;i<n;i++)matrix[i*n+i]=matrix[i*n+i]*1.003+.02
-  for(let k=0;k<n;k++){
-    const o=k*n,d=matrix[o+k]
-    if(!(d>0))throw Error('The animation skin matrix is singular.')
-    const v=inv[k]=1/d
-    let count=0
-    for(let i=k+1;i<n;i++)if(Math.abs(matrix[o+i])>1e-14)active[count++]=i
-    for(let a=0;a<count;a++){
-      const i=active[a],f=matrix[o+i]*v
-      indices.push(3*i);values.push(f)
-      for(let b=a;b<count;b++){
-        const j=active[b]
-        matrix[i*n+j]-=f*matrix[o+j]
-      }
-    }
-    start[k+1]=indices.length
-  }
-  const ids=new Uint16Array(indices),weights=new Float64Array(values)
+  const terms=factor(n,matrix)
   return rhs=>{
-    for(let i=0;i<n;i++){
-      const j=3*i,x=rhs[j],y=rhs[j+1],z=rhs[j+2]
-      for(let t=start[i];t<start[i+1];t++){
-        const k=ids[t],w=weights[t]
-        rhs[k]-=w*x;rhs[k+1]-=w*y;rhs[k+2]-=w*z
-      }
-    }
-    for(let i=n-1;i>=0;i--){
-      const j=3*i
-      let x=rhs[j]*inv[i],y=rhs[j+1]*inv[i],z=rhs[j+2]*inv[i]
-      for(let t=start[i];t<start[i+1];t++){
-        const k=ids[t],w=weights[t]
-        x-=w*rhs[k];y-=w*rhs[k+1];z-=w*rhs[k+2]
-      }
-      rhs[j]=x;rhs[j+1]=y;rhs[j+2]=z
-    }
+    invoke(engine.humanoit_rig_solve_skin,...terms,inOut(Float64Array,rhs))
     return rhs
   }
 }
 export function facialTransfer(rig,b,m,settings){
   const N=LIDS+LASH,n=rig.bones.length-rig.count
+  if(n<1||n>2048)throw RangeError('Invalid facial joint count.')
   const lower=m.head.layout?.jaws?.[1]
   const bite=settings?.faceFidelity===true&&lower&&biteTransfer(m.head)
   // A rigid pin represents many procedural crown vertices. Preserve their
@@ -62,21 +44,21 @@ export function facialTransfer(rig,b,m,settings){
     const {ids}=m.head.layout.jaws[i]
     for(const id of ids)importance[HEAD+id]=(end-start)/ids.length
   }
-  const matrix=new Float64Array(n*n),offsets=new Uint32Array(N+1)
+  const offsets=new Uint32Array(N+1)
   const keys=[],values=[]
   for(let i=0;i<N;i++){
     const row=rig.multi?rig.multi.face(i):rig.influences(i)
     for(const [joint,w] of row){
       const k=joint-rig.count
       if(k<0)continue
+      if(!Number.isInteger(k)||k>=n)throw RangeError('Unknown facial joint.')
       keys.push(k);values.push(w)
-      for(const [other,q] of row)if(other>=joint)matrix[k*n+other-rig.count]+=w*q*importance[i]
     }
     offsets[i+1]=keys.length
   }
-  const solve=factorSkin(matrix,n),rhs=new Float64Array(n*3)
   const ids=new Uint16Array(keys),weights=new Float64Array(values)
-  const u=new Vector3(),v=u.clone(),trans=new Matrix4()
+  const terms=factor(n,[],offsets,ids,weights,importance)
+  const u=new Vector3(),v=u.clone()
   const pose=b.head.previewPose(settings),source=pose(new Float32Array(263)),dst=source.slice()
   const rot=new Matrix3().setFromMatrix4(rig.space.root)
   const extra=[['teeth',HEAD],['eyeLeft',LEFT],['eyeRight',RIGHT],['lashes',LIDS]]
@@ -115,40 +97,20 @@ export function facialTransfer(rig,b,m,settings){
     }
   }
   const mouth=target.subarray(HEAD*3,LEFT*3)
-  const palette=new Float64Array(n*12)
+  const matrices=new Float64Array(n*16),bind=new Float64Array(n*16),delta=new Float64Array(n*3)
+  for(let i=0;i<n;i++)rig.skeleton.boneInverses[i+rig.count].toArray(bind,i*16)
   return function(raw,world,corrections){
     if(!raw.some(Boolean))return
     desired(raw)
     const clearance=bite&&bite(mouth,HEAD<rig.space.faceEnd?rig.space.model:group.matrix)
     for(let i=0;i<n;i++){
-      const id=i+rig.count,delta=corrections[id]
-      const a=trans.multiplyMatrices(world[id],rig.skeleton.boneInverses[id]).elements
-      for(let row=0;row<3;row++){
-        const j=12*i+4*row
-        palette[j]=a[row]-(row===0);palette[j+1]=a[row+4]-(row===1);palette[j+2]=a[row+8]-(row===2)
-        palette[j+3]=a[row+12]+delta.getComponent(row)
-      }
+      world[i+rig.count].toArray(matrices,i*16)
+      corrections[i+rig.count].toArray(delta,i*3)
     }
-    rhs.fill(0)
-    for(let i=0,j=0;i<N;i++,j+=3){
-      const x=points[j],y=points[j+1],z=points[j+2]
-      let a=target[j]-x,b=target[j+1]-y,c=target[j+2]-z
-      for(let t=offsets[i];t<offsets[i+1];t++){
-        const k=ids[t]*12,w=weights[t]
-        a-=w*(palette[k]*x+palette[k+1]*y+palette[k+2]*z+palette[k+3])
-        b-=w*(palette[k+4]*x+palette[k+5]*y+palette[k+6]*z+palette[k+7])
-        c-=w*(palette[k+8]*x+palette[k+9]*y+palette[k+10]*z+palette[k+11])
-      }
-      for(let t=offsets[i];t<offsets[i+1];t++){
-        const k=ids[t]*3,w=weights[t]*importance[i]
-        rhs[k]+=a*w;rhs[k+1]+=b*w;rhs[k+2]+=c*w
-      }
-    }
-    solve(rhs)
-    for(let i=0;i<n;i++){
-      u.fromArray(rhs,i*3)
-      if(u.lengthSq()>1e-13)corrections[i+rig.count].add(u.clampLength(0,.008))
-    }
+    invoke(engine.humanoit_rig_transfer_skin,input(Float32Array,points),input(Float32Array,target),
+      input(Uint32Array,offsets),input(Uint16Array,ids),input(Float64Array,weights),input(Float64Array,importance),
+      input(Float64Array,matrices),input(Float64Array,bind),...terms,inOut(Float64Array,delta))
+    for(let i=0;i<n;i++)corrections[i+rig.count].fromArray(delta,3*i)
     if(bite)corrections[driver].add(clearance)
   }
 }

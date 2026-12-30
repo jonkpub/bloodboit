@@ -1,0 +1,93 @@
+// Keep progress and cancellation on the host. Each call fits a bounded,
+// contiguous block against the same motion samples and skin rows.
+namespace humanoit.wasm
+
+priv fn fitted(rows: Vec<Vec<humanoit.rig.Influence>>, omitted: u64,
+        mut lengths: [u32], mut ids: [u32], mut values: [f64]) -> bool {
+    if lengths.len() != rows.len() + 1 || ids.len() != rows.len() * 4 ||
+       values.len() != ids.len() { return false }
+    for i in 0..rows.len() {
+        if rows[i].len() > 4 { return false }
+        lengths[i] = rows[i].len().to_u32()
+        for j in 0..rows[i].len() {
+            ids[4 * i + j] = rows[i][j].bone.to_u32()
+            values[4 * i + j] = rows[i][j].weight
+        }
+    }
+    lengths[rows.len()] = omitted.to_u32()
+    true
+}
+
+@export("humanoit_rig_fit_body")
+pub fn rig_fit_body(first: u32, last: u32, parents: [i32], fingers: [u8], frames: [f64],
+        positions: [f64], offsets: [u32], ids: [u32], weights: [f64],
+        mut lengths: [u32], mut joints: [u32], mut values: [f64]) -> bool {
+    let start = first.to_u64()
+    let end = last.to_u64()
+    if start > end || end - start > 4096 { return false }
+    let metric = humanoit.rig.body_metric(parents, fingers, frames, positions, offsets, ids, weights) ?? return false
+    let out = metric.fit(start, end) ?? return false
+    fitted(out, 0, mut lengths, mut joints, mut values)
+}
+
+@export("humanoit_rig_motion_row")
+pub fn rig_motion_row(vertex: u32, size: u32, factor: f64, mix: bool, row_ids: [u32],
+        row_weights: [f64], parents: [i32], fingers: [u8], frames: [f64],
+        positions: [f64], offsets: [u32], ids: [u32], weights: [f64],
+        mut g: [f64], mut status: [u32]) -> bool {
+    let idx = vertex.to_u64()
+    if idx + 1 >= offsets.len() || row_ids.len() != row_weights.len() ||
+       row_ids.len() > 1024 || status.is_empty() { return false }
+    let metric = humanoit.rig.body_metric(parents, fingers, frames, positions, offsets, ids, weights) ?? return false
+    let row = Vec.with_capacity<humanoit.rig.Influence>(row_ids.len())
+    for i in 0..row_ids.len() {
+        if row_ids[i].to_u64() >= parents.len() { return false }
+        row.push(humanoit.rig.Influence { bone: row_ids[i].to_u64(), weight: row_weights[i] })
+    }
+    if mix {
+        let all = humanoit.rig.ReduceMetric.mix_row(mut metric, idx, row)
+        let n = all.len() - row.len()
+        if n >= status.len() { return false }
+        status[0] = n.to_u32()
+        for i in 0..n { status[i + 1] = all[row.len() + i].bone.to_u32() }
+    } else {
+        let used = metric.add(idx, row, size.to_u64(), mut g, factor) ?? return false
+        status[0] = if used { 1 } else { 0 }
+    }
+    true
+}
+
+priv fn block_progress(_fraction: f64) {}
+
+@export("humanoit_rig_fit_face")
+pub fn rig_fit_face(first: u32, body_count: u32, samples: u32, lambda: f64, fit: f64,
+        pos: [f32], target: [f32], palette: [f32], fo: [u32], fi: [u32], fw: [f64],
+        parents: [i32], fingers: [u8], frames: [f64], positions: [f64],
+        offsets: [u32], ids: [u32], weights: [f64],
+        mut lengths: [u32], mut joints: [u32], mut values: [f64]) -> bool {
+    let count = samples.to_u64()
+    let body = body_count.to_u64()
+    let start = first.to_u64()
+    let n = pos.len() / 3
+    let end = start + n
+    if n > 4096 || end > humanoit.rig.VERTICES || count == 0 || count > 512 { return false }
+    let nb = palette.len() / (12 * count)
+    if nb == 0 || nb > 65536 || body > nb { return false }
+    let rows = humanoit.rig.influence_rows(fo, fi, fw, start, end, nb) ?? return false
+    let top = Vec.filled<Vec<humanoit.rig.Influence>>(n, [])
+    let options = humanoit.rig.ReduceOptions { lambda, fit }
+    let result = if parents.is_empty() {
+        let metric = humanoit.rig.NoMetric {}
+        humanoit.rig.reduce_samples(pos, target, palette, count, start, body, rows, mut top,
+            options, false, mut metric, block_progress) ?? return false
+    } else {
+        if parents.len() != nb || fingers.len() != body || offsets.len() <= std.num.min(end, humanoit.rig.HEAD) {
+            return false
+        }
+        let metric = humanoit.rig.body_metric(parents, fingers, frames, positions, offsets, ids, weights) ?? return false
+        humanoit.rig.reduce_samples(pos, target, palette, count, start, body, rows, mut top,
+            options, true, mut metric, block_progress) ?? return false
+    }
+    let (_, omitted) = result
+    fitted(top, omitted, mut lengths, mut joints, mut values)
+}
