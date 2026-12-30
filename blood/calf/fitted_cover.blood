@@ -1,0 +1,151 @@
+// Project the first intersection on 48 rays through each transverse
+// plane. The posed mesh can fold back over a knee or pass behind a heel.
+namespace humanoit.calf
+
+const cover_rays: u64 = 48
+const cover_rows: u64 = 108
+const heel_steps: u64 = 9
+
+/// Use one compact index per participating skin vertex. Both sides keep
+/// the original triangle order and the first corner's ownership.
+pub fn bind_leg_cover(anchor: [f64], triangles: [u32], right: bool, mut out: [u32]) -> i32 {
+    if anchor.len() % 3 != 0 || anchor.len() > 12_000_000 || triangles.len() % 3 != 0 ||
+        triangles.len() > 24_000_000 || !finite_vec(anchor) { return 0 }
+    let sign: f64 = if right { -1.0 } else { 1.0 }
+    let lookup = Vec.filled<u32>(anchor.len() / 3, std.u32.MAX)
+    let vertices = Vec.new<u32>()
+    let faces = Vec.new<u32>()
+    for i in 0..triangles.len() / 3 {
+        let k = 3 * i
+        for j in 0..3 { if triangles[k + j].to_u64() >= lookup.len() { return 0 } }
+        let a = 3 * triangles[k].to_u64()
+        if sign * anchor[a] <= 0.0 || anchor[a + 1] >= 0.6 { continue }
+        for j in 0..3 {
+            let idx = triangles[k + j].to_u64()
+            if lookup[idx] == std.u32.MAX {
+                lookup[idx] = vertices.len().to_u32()
+                vertices.push((3 * idx).to_u32())
+            }
+            faces.push(lookup[idx])
+        }
+    }
+    let size = 2 + vertices.len() + faces.len()
+    if out.len() >= size {
+        out[0] = anchor.len().to_u32()
+        out[1] = vertices.len().to_u32()
+        for i in 0..vertices.len() { out[i + 2] = vertices[i] }
+        for i in 0..faces.len() { out[i + 2 + vertices.len()] = faces[i] }
+    }
+    (4 * size).to_i32()
+}
+
+priv fn cover_segment(a: Vec3, b: Vec3, c: Vec3, station: f64, x0: f64, z0: f64,
+        rays: [(f64, f64)], mut distances: [f32]) {
+    let d = if station < b.y { a } else { c }
+    let u = (station - a.y) / (c.y - a.y)
+    let w = (station - d.y) / (b.y - d.y)
+    let x = mix(a.x, c.x, u) - x0
+    let z = mix(a.z, c.z, u) - z0
+    let dx = mix(d.x, b.x, w) - x0 - x
+    let dz = mix(d.z, b.z, w) - z0 - z
+    let area = x * dz - z * dx
+    let first = 0u64
+    let last = cover_rays - 1
+    // Conservatively cull opposite quadrants, keeping the cardinal rays
+    // and any segment crossing the seam between the last and first ray.
+    if area.abs() > 1e-12 {
+        let eps: f64 = 1e-10
+        let above = z > eps && z + dz > eps
+        let below = z < -eps && z + dz < -eps
+        if above { last = 24 }
+        if below { first = 24 }
+        if x < -eps && x + dx < -eps {
+            first = std.num.max(first, 12)
+            last = std.num.min(last, 36)
+        } else if x > eps && x + dx > eps {
+            if below { first = 36 }
+            if above { last = 12 }
+        }
+    }
+    for r in first..=last {
+        let v = rays[r]
+        let den = v.0 * dz - v.1 * dx
+        if den == 0.0 { continue }
+        let f = (x * v.1 - z * v.0) / den
+        if f < 0.0 || f > 1.0 { continue }
+        let hit = area / den
+        if hit > 0.0 && hit < distances[r].to_f64() { distances[r] = hit.to_f32() }
+    }
+}
+
+/// Row triplets contain a signed station and the local section centre.
+/// Non-intersecting rays retain positive infinity for the skin fallback.
+pub fn leg_cover(plan: [u32], positions: [f64], frame: [f64], rows: [f64], mut out: [f32]) -> bool {
+    let space = volume_space(frame) ?? return false
+    if plan.len() < 2 || positions.len() != plan[0].to_u64() || positions.len() % 3 != 0 ||
+        positions.len() > 12_000_000 || rows.len() % 3 != 0 || rows.len() > 3 * cover_rows ||
+        !finite_vec(rows) || out.len() != cover_rays * (rows.len() / 3) { return false }
+    let vertices = plan[1].to_u64()
+    let start = 2 + vertices
+    if vertices > positions.len() / 3 || start > plan.len() ||
+        (plan.len() - start) % 3 != 0 || plan.len() - start > 24_000_000 { return false }
+    let by_height = Vec.filled<u64>(cover_rows, cover_rows)
+    for i in 0..rows.len() / 3 {
+        let h = field_index(rows[3 * i] + heel_steps.to_f64(), cover_rows) ?? return false
+        if by_height[h] != cover_rows { return false }
+        by_height[h] = i
+    }
+    let rays = Vec.with_capacity<(f64, f64)>(cover_rays)
+    for i in 0..cover_rays {
+        let angle = i.to_f64() * (std.f64.PI * 2.0) / cover_rays.to_f64()
+        rays.push((angle.cos(), angle.sin()))
+    }
+    let local = Vec.with_capacity<Vec3>(vertices)
+    for i in 0..vertices {
+        let k = plan[2 + i].to_u64()
+        if k % 3 != 0 || k >= positions.len() { return false }
+        let v = v3_sub(row3(positions, k), space.ankle)
+        let x = v3_dot(v, space.out).to_f32()
+        let y = (100.0 * v3_dot(v, space.up) / space.length).to_f32()
+        let z = v3_dot(v, space.front).to_f32()
+        if !x.is_finite() || !y.is_finite() || !z.is_finite() { return false }
+        local.push(v3(x.to_f64(), y.to_f64(), z.to_f64()))
+    }
+    for v in mut out { v = std.f32.INFINITY }
+    for i in 0..(plan.len() - start) / 3 {
+        let k = start + 3 * i
+        let ia = plan[k].to_u64()
+        let ib = plan[k + 1].to_u64()
+        let ic = plan[k + 2].to_u64()
+        if ia >= vertices || ib >= vertices || ic >= vertices { return false }
+        let a = local[ia]
+        let b = local[ib]
+        let c = local[ic]
+        if a.y > b.y {
+            let temp = a
+            a = b
+            b = temp
+        }
+        if b.y > c.y {
+            let temp = b
+            b = c
+            c = temp
+        }
+        if a.y > b.y {
+            let temp = a
+            a = b
+            b = temp
+        }
+        let station = a.y.ceil().max(-heel_steps.to_f64())
+        while station <= 98.0 && station < c.y {
+            let row = by_height[(station + heel_steps.to_f64()).to_u64()]
+            if row != cover_rows {
+                let at = row * cover_rays
+                cover_segment(a, b, c, station, rows[3 * row + 1], rows[3 * row + 2], rays,
+                    mut out[at..at + cover_rays])
+            }
+            station += 1.0
+        }
+    }
+    true
+}

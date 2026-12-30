@@ -1,98 +1,90 @@
-import {Quaternion,Vector3} from 'three'
-import {profile} from './lower-leg-contours.js'
+import {Vector3} from 'three'
+import {collect,engine,input,invoke,output} from '../blood.js'
 
-// Heel sections run from back to front. Each row gives depth, centre
-// (lateral, vertical) and half axes in the fitted local frame. The rear
-// pole of the tuberosity is also the end of the Achilles path.
-const calcaneus=[
-  [-.815,0,-.659,0,0],[-.747,.01,-.629,.354,.119],[-.596,.018,-.593,.557,.191],
-  [-.401,.004,-.599,.585,.201],[-.199,-.042,-.586,.562,.186],[-.04,-.047,-.571,.556,.158],
-  [.135,.04,-.553,.481,.151],[.24,.094,-.561,.392,.137],[.403,.14,-.548,.42,.119],
-  [.497,.137,-.544,.31,.089],[.531,.115,-.538,0,0]]
-const talus=[
-  [-.353,.05,-.274,0,0],[-.269,.057,-.263,.366,.091],[-.166,.037,-.229,.503,.142],
-  [-.042,0,-.212,.524,.174],[.101,-.015,-.22,.519,.164],[.19,-.033,-.237,.445,.128],
-  [.265,-.069,-.274,.357,.087],[.355,-.15,-.293,.409,.102],[.425,-.164,-.308,.289,.077],
-  [.454,-.169,-.314,0,0]]
+const values=a=>input(Float64Array,a)
+const axes=s=>[...s.ankle,...s.out,...s.up,...s.front,s.length]
+const rotation=(q,i)=>[q[4*i],q[4*i+1],q[4*i+2],q[4*i+3]]
+const bindings=new WeakMap()
 
-// Both the surface response and the inspector use the same point on
-// the neutral heel, transported by the native foot rotation.
+// Share the fitted posterior pole between surface excursion and the
+// anatomical parts. Only the latter need the two polygonal landmarks.
 export function bindHeel(basis,map,section,ids,rest){
-  const v=new Vector3(),inv=new Quaternion()
-  if(rest.rotations)inv.fromArray(rest.rotations,4*ids.foot).invert()
-  let depth=0,height=0
-  for(const i of map){
-    v.fromArray(rest.positions,3*i).sub(basis.ankle)
-    if(v.dot(basis.front)>.015||v.dot(basis.up)>0)continue
-    height=Math.max(height,-v.dot(basis.up))
-    depth=Math.max(depth,-v.dot(basis.front))
-  }
-  if(height<.02||depth<.012)return
-  const [x,,width]=section(0,true)
+  const initial=axes(basis),size=new Float64Array(3)
+  invoke(engine.humanoit_heel_dimensions,values(initial),input(Uint32Array,map),
+    values(rest.positions),output(Float64Array,size))
+  if(!size[0])return
+  const [,depth,height]=size,[x,,width]=section(0,true)
+  const data=[...initial,depth,height,x,width]
+  const bind=rest.rotations&&rotation(rest.rotations,ids.foot)
   function local(xOffset,y,z){
-    return new Vector3().addScaledVector(basis.out,x+xOffset*width)
-      .addScaledVector(basis.up,y*height).addScaledVector(basis.front,z*depth)
+    const dataOut=new Float64Array(3)
+    invoke(engine.humanoit_heel_local,values(data),xOffset,y,z,output(Float64Array,dataOut))
+    return new Vector3().fromArray(dataOut)
   }
-  const [z,u,y]=calcaneus[0]
-  const bindPoint=local(u,y,z)
+  function pose(frame,space,state){
+    const turns=frame.rotations&&bind?[...bind,...rotation(frame.rotations,ids.foot)]:[]
+    invoke(engine.humanoit_pose_heel,values(data),values([...space.ankle,...space.up]),values(turns),
+      output(Float64Array,state))
+  }
+  const scratch=new Float64Array(16)
   function locate(frame,space,target,rot){
-    if(frame.rotations&&rest.rotations)rot.fromArray(frame.rotations,4*ids.foot).multiply(inv)
-    else rot.setFromUnitVectors(basis.up,space.up)
-    return target.copy(bindPoint).applyQuaternion(rot).add(space.ankle)
+    pose(frame,space,scratch)
+    rot.fromArray(scratch,3)
+    return target.fromArray(scratch)
   }
-  return {depth,local,locate}
+  const heel={depth,local,locate}
+  bindings.set(heel,{data,pose})
+  return heel
 }
 
-// Two rigid landmarks, not a replacement for the detailed foot study.
-export function heelAttachment({basis,heel}){
+export function calfExcursion(rest,{basis,sections,ids},heel){
+  function joints(frame,space){
+    return [...space.knee,...rotation(frame.rotations,ids.thigh),...rotation(frame.rotations,ids.foot)]
+  }
+  const plan=new Float64Array(heel&&rest.rotations?22:0)
+  if(plan.length)invoke(engine.humanoit_bind_excursion,values(bindings.get(heel).data),values(sections),
+    values(joints(rest,basis)),output(Float64Array,plan))
+  const out=new Float64Array(4)
+  return (frame,space,drive,impact)=>{
+    const current=plan.length&&frame.rotations?joints(frame,space):[]
+    invoke(engine.humanoit_leg_excursion,values(plan),values(axes(space)),values(current),
+      drive.gastro,Number.isFinite(impact)?impact:0,output(Float64Array,out))
+    drive.slide=out[2]
+    return {delta:{medial:out[0],lateral:out[1]},impact:out[3]}
+  }
+}
+
+export function heelAttachment({heel}){
   if(!heel)return
-  const {local,depth,locate}=heel
-  const v=new Vector3(),rot=new Quaternion()
-  function bone(label,rows){
-    const count=24,rings=28,n=count*rings
-    const bind=new Float32Array((n+2)*3),indices=[]
-    const first=rows[0],last=rows.at(-1)
-    local(first[1],first[2],first[0]).toArray(bind,n*3)
-    local(last[1],last[2],last[0]).toArray(bind,(n+1)*3)
-    for(let j=0;j<rings;j++){
-      const z=first[0]+(last[0]-first[0])*(j+1)/(rings+1)
-      const [x,y,w,h]=profile(rows,z)
-      for(let i=0;i<count;i++){
-        const angle=2*Math.PI*i/count,a=j*count+i,b=j*count+(i+1)%count
-        local(x+w*Math.cos(angle),y+h*Math.sin(angle),z).toArray(bind,3*a)
-        if(!j)indices.push(n,b,a)
-        if(j===rings-1)indices.push(n+1,a,b)
-        else indices.push(a,b,a+count,b,b+count,a+count)
-      }
-    }
-    if(v.crossVectors(basis.out,basis.up).dot(basis.front)<0)indices.reverse()
-    const part={kind:'bone',label,positions:bind.slice(),indices:Uint32Array.from(indices)}
-    return {part,bind}
+  const {data,pose}=bindings.get(heel)
+  const mesh=collect(engine.humanoit_heel_mesh,Float64Array,12288,values(data))
+  const [vertexSize,indexSize]=mesh
+  let k=2
+  function bone(label){
+    const bind=Float32Array.from(mesh.subarray(k,k+vertexSize))
+    k+=vertexSize
+    const indices=Uint32Array.from(mesh.subarray(k,k+indexSize))
+    k+=indexSize
+    return {bind,part:{kind:'bone',label,positions:bind.slice(),indices}}
   }
-  const bones=[
-    bone('Talus · ankle landmark',talus),
-    bone('Calcaneus · heel landmark',calcaneus)
-  ]
-  const insertion=new Vector3(),rear=new Vector3(),across=new Vector3(),proximal=new Vector3()
-  function update(frame,space){
-    locate(frame,space,insertion,rot)
+  const bones=[bone('Talus · ankle landmark'),bone('Calcaneus · heel landmark')]
+  const state=new Float64Array(16),insertion=new Vector3()
+  const ground=new Float64Array(1),point=new Float64Array(3)
+  function update(frame,space,attachment){
+    pose(frame,space,state)
+    if(attachment){attachment.set(state);attachment[16]=heel.depth}
+    insertion.fromArray(state)
+    const transform=[...space.ankle,...state.subarray(3,7)]
     for(const {bind,part} of bones){
-      for(let i=0;i<bind.length;i+=3){
-        v.fromArray(bind,i).applyQuaternion(rot).add(space.ankle).toArray(part.positions,i)
-        part.ground=Math.min(part.ground,v.y*1000)
-      }
+      invoke(engine.humanoit_move_heel,input(Float32Array,bind),values(transform),
+        output(Float32Array,part.positions),output(Float64Array,ground))
+      part.ground=Math.min(part.ground,ground[0])
     }
-    rear.copy(basis.front).negate().applyQuaternion(rot)
-    across.copy(basis.out).applyQuaternion(rot)
-    proximal.copy(basis.up).applyQuaternion(rot)
   }
-  // Fan the insertion over the posterior surface, not through the heel.
-  // The distal cap centre is the contact point on the calcaneus.
   function attach(target,ankleRing,offset,t,x,z){
-    return target.fromArray(ankleRing,offset).lerp(insertion,t)
-      // Keep the last ring proximal to its cap. If both lie in the
-      // insertion plane, the fan folds through the anterior wall.
-      .addScaledVector(proximal,t*.0025).addScaledVector(across,t*x).addScaledVector(rear,t*(.0016-z*.3+depth*.085*(1-t)))
+    const start=[ankleRing[offset],ankleRing[offset+1],ankleRing[offset+2]]
+    invoke(engine.humanoit_heel_attachment,values(state),values(start),heel.depth,t,x,z,output(Float64Array,point))
+    return target.fromArray(point)
   }
   return {parts:bones.map(b=>b.part),update,attach,insertion}
 }

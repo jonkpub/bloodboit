@@ -1,0 +1,144 @@
+// Build each ring in transverse space, then transform its clipped
+// vertices into the current frame. The ankle ring precedes insertion.
+namespace humanoit.calf
+
+priv fn read_inspector_section(rows: [f64], at: u64) -> Sec4 {
+    Sec4 { cx: rows[at], cz: rows[at + 1], rx: rows[at + 2], rz: rows[at + 3] }
+}
+
+priv fn inspector_point(mut p: [f32], index: u64, v: Vec3) -> bool {
+    let k = 3 * index
+    p[k] = v.x.to_f32()
+    p[k + 1] = v.y.to_f32()
+    p[k + 2] = v.z.to_f32()
+    p[k].is_finite() && p[k + 1].is_finite() && p[k + 2].is_finite()
+}
+
+priv fn attach_inspector(heel: [f64], band: InspectorBand, plane: u64, t: f64, section: Sec4,
+        ring: InspectorRing, mut positions: [f32], mut report: [f64]) -> bool {
+    let origin = band.first + (heel_steps - band.low) * band.count
+    let dest = band.first + (plane - band.low) * band.count
+    for i in 0..band.count {
+        let angle = 2.0 * std.f64.PI * i.to_f64() / band.count.to_f64()
+        let x = ring.w * section.rx * angle.cos()
+        let z = ring.d * section.rz * angle.sin()
+        let j = 3 * (origin + i)
+        let ankle = v3(positions[j].to_f64(), positions[j + 1].to_f64(), positions[j + 2].to_f64())
+        let p = heel_fan(ankle, heel, heel[16], -t * 100.0 / heel_steps.to_f64(), x, z)
+        if !inspector_point(mut positions, dest + i, p) { return false }
+        report[2] = report[2].min(1000.0 * p.y)
+    }
+    plane != band.low || inspector_point(mut positions, band.cap, row3(heel, 0))
+}
+
+priv fn inspector_surface(id: u64, band: InspectorBand, plane: u64, rings: [InspectorRing],
+        sheet: PosteriorSheet, limits: [Vec3], section: Sec4, origin: Vec3, space: VolumeSpace,
+        cover: [f32], gap: f64, mut positions: [f32], mut report: [f64]) -> bool {
+    let ring = rings[id]
+    let first = band.first + (plane - band.low) * band.count
+    let n = band.count + (if plane == band.low || plane == band.high { 1u64 } else { 0u64 })
+    let tau = std.f64.PI * 2.0
+    for i in 0..n {
+        let cap = i == band.count
+        let angle = tau * i.to_f64() / band.count.to_f64()
+        let c = if cap { 0.0 } else { angle.cos() }
+        let s = if cap { 0.0 } else { angle.sin() }
+        let x = ring.w * c
+        let y = ring.d * s
+        let f = inspector_clip(limits, x, y)
+        let h = (ring.u + x * f) * section.rx
+        let k = if ring.posterior {
+            -posterior_depth(id, rings, sheet, ring.u + x, c, s) * section.rz
+        } else { (ring.v + y * f) * section.rz }
+        if !h.is_finite() || !k.is_finite() { return false }
+        let radius = leg_radius(h, k)
+        let bin = (1.0 + k.atan2(h) / tau) * cover_rays.to_f64()
+        let ray = bin.floor().to_u64()
+        let depth = mix(cover[ray % cover_rays].to_f64(), cover[(ray + 1) % cover_rays].to_f64(),
+            bin - ray.to_f64())
+        let skin = if depth.is_finite() { depth } else { section.rx.min(section.rz) }
+        let bound = (skin - gap).max(0.002)
+        let shrink = if !ring.bone && radius > bound - 0.004 && radius > 0.0 {
+            (bound - 0.004 * (-(radius - bound + 0.004) / 0.004).exp()) / radius
+        } else { 1.0 }
+        let at = if !cap { first + i } else if plane == band.low { band.cap } else { band.cap + 1 }
+        let q = v3_add(origin, v3_scale(space.out, h * shrink))
+        let v = v3_add(q, v3_scale(space.front, k * shrink))
+        if !inspector_point(mut positions, at, v) { return false }
+        report[1] = report[1].min(1000.0 * (skin - radius * shrink))
+        report[2] = report[2].min(1000.0 * positions[3 * at + 1].to_f64())
+    }
+    true
+}
+
+priv fn inspector_report(drive: CalfDrive, names: [InspectorName], delta: (f64, f64), mut report: [f64]) {
+    for i in 0..inspector_parts {
+        let at = 5 * i
+        let force = muscle_drive(drive, names[i].key, names[i].layer)
+        report[at] = force
+        report[at + 1] = std.f64.INFINITY
+        report[at + 2] = std.f64.INFINITY
+        report[at + 3] = if names[i].kind == "pad" { force } else { 0.0 }
+        report[at + 4] = if i == inspector_medial { 1000.0 * delta.0 } else if i == inspector_lateral {
+            1000.0 * delta.1
+        } else { 0.0 }
+    }
+}
+
+/// Sections and radial cover are ordered by signed station (-9 to 98).
+/// Each report row holds activation, minimum cover and ground in mm,
+/// pad pressure and the excursion of the corresponding head in mm.
+pub fn inspector_frame(plan: [f64], sections: [f64], frame: [f64], forces: [f64], scales: [f64],
+        cover: [f32], heel: [f64], kneel: bool, mut positions: [f32], mut report: [f64]) -> bool {
+    let space = volume_space(frame) ?? return false
+    let bands = inspector_bands(plan, positions.len() / 3) ?? return false
+    if positions.len() % 3 != 0 || sections.len() != cover_rows * 8 || forces.len() != 10 ||
+        scales.len() != 3 * fibre_row_count || cover.len() != cover_rows * cover_rays ||
+        (!heel.is_empty() && heel.len() != 17) || report.len() != 5 * inspector_parts ||
+        !finite_vec(sections) || !finite_vec(forces) || !finite_vec(heel) || !finite_vec(scales) { return false }
+    for v in cover { if !(v >= 0.0) { return false } }
+    let drive = CalfDrive {
+        gastro: forces[0], soleus: forces[1], achilles: forces[2], anterior: forces[3], lateral: forces[4]
+        medial: .Some(forces[5]), lateral_head: .Some(forces[6])
+    }
+    let names = inspector_catalog()
+    inspector_report(drive, names, (forces[8], forces[9]), mut report)
+    let rings = Vec.filled<InspectorRing>(inspector_parts, InspectorRing {})
+    let limits = Vec.filled<Vec3>(inspector_parts * inspector_parts, v3_zero())
+    let count = Vec.filled<u64>(inspector_parts, 0)
+    let gap: f64 = if kneel { 0.0035 } else { 0.002 }
+    for step in 0..cover_rows {
+        let plane = if step < cover_rows - heel_steps { step + heel_steps } else { cover_rows - 1 - step }
+        let t = (plane.to_f64() - heel_steps.to_f64()) / 100.0
+        let section = read_inspector_section(sections, 8 * plane)
+        let cortex = read_inspector_section(sections, 8 * plane + 4)
+        if section.rx <= 0.0 || section.rz <= 0.0 { return false }
+        let rays = cover[plane * cover_rays..(plane + 1) * cover_rays]
+        let base = v3_add(space.ankle, v3_scale(space.up, t * space.length))
+        let origin = v3_add(v3_add(base, v3_scale(space.out, section.cx)), v3_scale(space.front, section.cz))
+        for id in 0..inspector_parts {
+            rings[id] = inspector_ring(id, names[id], bands[id], plane, t, plan, section, cortex,
+                space.length, report[5 * id])
+            count[id] = 0
+        }
+        let sheet = posterior_section(mut rings, bands, t, rays[36].to_f64(), section.rz, scales, drive, forces[7])
+        for id in 0..inspector_parts {
+            if !rings[id].active || rings[id].posterior { continue }
+            for j in 0..id {
+                if !rings[j].active || rings[j].posterior { continue }
+                inspector_separate(rings[j], rings[id], j, id, mut limits, mut count)
+            }
+        }
+        for id in 0..inspector_parts {
+            if !rings[id].active { continue }
+            let start = id * inspector_parts
+            let k = 5 * id
+            if plane < heel_steps && !heel.is_empty() {
+                if !attach_inspector(heel, bands[id], plane, t, section, rings[id],
+                        mut positions, mut report[k..k + 5]) { return false }
+            } else if !inspector_surface(id, bands[id], plane, rings, sheet, limits[start..start + count[id]],
+                    section, origin, space, rays, gap, mut positions, mut report[k..k + 5]) { return false }
+        }
+    }
+    finite_vec(report)
+}

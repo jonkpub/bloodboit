@@ -13,6 +13,7 @@ pub struct LowerLeg {
     pub transmission: f64
     pub padding: f64
     pub padded: bool
+    pub excursion: Option<LegExcursion> = .None
     pub anchor: Vec<f64>
 }
 
@@ -22,6 +23,7 @@ pub struct LowerLegSample {
     pub support: Option<(f64, f64)>
     pub load: f64
     pub impact: f64
+    pub delta: (f64, f64)
 }
 
 @derive(Copy, std.Json)
@@ -48,7 +50,7 @@ pub fn empty_digits() -> Digits {
 pub fn leg_value_response(digits: Digits, side: u64) -> f64 {
     let local = if side == 0 { digits.left.calf_response } else { digits.right.calf_response }
     let raw: Option<f64> = if local.is_some() { local } else { digits.calf_response }
-    if raw is .Some(v) && v.is_finite() { clamp(v, 0.0, 100.0) } else { 0.0 }
+    leg_gain(raw ?? 0.0)
 }
 
 pub fn leg_value_stiffness(digits: Digits, side: u64) -> Option<f64> {
@@ -94,19 +96,31 @@ pub fn leg_axes(
     sign: f64,
     bind: Option<LegBasis>
 ) -> LegBasis {
-    let ankle = joint_at(joints, ids.2)
-    let knee = joint_at(joints, ids.1)
+    let q: Option<Quat> = if has_rotations && rotations.len() >= 4 * ids.1 + 4 {
+        .Some(leg_quat(rotations, 4 * ids.1))
+    } else { .None }
+    let reference: Option<(Quat, Vec3)> = if bind is .Some(b) && b.q is .Some(qb) {
+        .Some((qb, b.front))
+    } else { .None }
+    shin_frame(joint_at(joints, ids.0), joint_at(joints, ids.1), joint_at(joints, ids.2),
+        joint_at(joints, ids.3), q, sign, reference)
+}
+
+// Retain the rig's authored Float32 quaternion. Re-normalizing before
+// multiplying by the bind inverse changes the projected foot pitch.
+priv fn leg_quat(values: [f64], i: u64) -> Quat {
+    Quat { x: values[i], y: values[i + 1], z: values[i + 2], w: values[i + 3] }
+}
+
+priv fn shin_frame(hip: Vec3, knee: Vec3, ankle: Vec3, ball: Vec3, q: Option<Quat>, sign: f64,
+        reference: Option<(Quat, Vec3)>) -> LegBasis {
     let raw_up = v3_sub(knee, ankle)
     let length = norm3(v3_t(raw_up))
     let up = v3_scale(raw_up, if length != 0.0 { 1.0 / length } else { 0.0 })
-    let hip = joint_at(joints, ids.0)
-    let toe = v3_sub(joint_at(joints, ids.3), ankle)
+    let toe = v3_sub(ball, ankle)
     let thigh = v3_sub(hip, knee)
-    let q: Option<Quat> = if has_rotations && rotations.len() >= 4 * ids.1 + 4 {
-        .Some(quat_from_array(rotations, 4 * ids.1))
-    } else { .None }
-    let front = if q is .Some(qf) && bind is .Some(b) && b.q is .Some(qb) {
-        quat_rotate(quat_mul(qf, quat_invert(qb)), b.front)
+    let front = if q is .Some(qf) && reference is .Some(r) {
+        quat_rotate(quat_mul(qf, quat_invert(r.0)), r.1)
     } else {
         toe
     }
@@ -114,7 +128,7 @@ pub fn leg_axes(
     let fr_len = norm3(v3_t(front))
     front = v3_scale(front, if fr_len != 0.0 { 1.0 / fr_len } else { 0.0 })
     let out = v3_scale(v3_cross(up, front), sign)
-    let lateral_reach = (v3_dot(toe, front) * v3_dot(toe, front) + v3_dot(toe, out) * v3_dot(toe, out)).sqrt()
+    let lateral_reach = leg_radius(v3_dot(toe, front), v3_dot(toe, out))
     let pitch = (-v3_dot(toe, up)).atan2(lateral_reach)
     let flexion = (-v3_dot(thigh, front)).atan2(v3_dot(thigh, up))
     LegBasis { hip, ankle, knee, up, front, out, length, q, pitch, flexion }
@@ -141,15 +155,24 @@ pub fn lower_leg_find(body_joint_names: [str], index: u64) -> Option<(u64, u64, 
     .Some((found[0], found[1], found[2], found[3]))
 }
 
+// Scale before squaring to match the rig's two-coordinate Math.hypot.
+priv fn leg_radius(x: f64, z: f64) -> f64 {
+    let scale = x.abs().max(z.abs())
+    if scale == 0.0 { return 0.0 }
+    let a = x / scale
+    let b = z / scale
+    scale * (a * a + b * b).sqrt()
+}
+
 priv fn sample_leg_point(
     k: u64, t: f64, x: f64, z: f64, anchor: [f64], length: f64,
-    layout: CalfLayout, sections: [Sec4]
+    layout: CalfLayout, sections: [Sec4], achilles: [Ctrl], outer_path: [Ctrl]
 ) -> Option<SurfacePoint> {
     if t <= 0.085 || t >= 0.94 { return .None }
     let sec = section_at(sections, t)
     let u = (x - sec.cx) / sec.rx
     let w = (z - sec.cz) / sec.rz
-    let r = (u * u + w * w).sqrt()
+    let r = leg_radius(u, w)
     if r < 0.2 { return .None }
     let a = u / r
     let b = w / r
@@ -158,13 +181,11 @@ priv fn sample_leg_point(
     let size = fade * radius
     let r0 = if radius / (0.115 * length) < 1.0 { radius / (0.115 * length) } else { 1.0 }
     let relief = r0 * (1.0 + r0 * (1.0 - r0))
-    let modes = surface_modes(t, a, b, layout)
+    let modes = contour_modes(t, a, b, layout, achilles, outer_path)
     let active = modes.active
     active.ankle *= relief * smooth(0.153, 0.173, anchor[k + 1]) * smooth(0.09, 0.177, t)
-    let weights: Vec<f64> = []
-    for v in modes.static_modes {
-        weights.push(v * size)
-    }
+    let weights = modes.static_modes
+    for v in mut weights { v *= size }
     let height = (t - 0.38) / 0.24
     let belly = smooth(0.22, -0.7, b) * smooth(0.24, 0.54, t) * smooth(0.933, 0.724, t)
     let balance = size * smooth(0.82, -0.18, b) * (0.26 + 0.74 * (-height * height).exp())
@@ -189,17 +210,55 @@ pub fn lower_leg(
     padding: f64
 ) -> Option<LowerLeg> {
     let ids = lower_leg_find(body_joint_names, index) ?? return .None
+    if index > 1 || rest_joints.len() % 3 != 0 || !finite_vec(rest_joints) { return .None }
+    for id in [ids.0, ids.1, ids.2, ids.3] {
+        if id >= rest_joints.len() / 3 { return .None }
+    }
+    if has_rotations && (rest_rotations.len() < 4 * ids.1 + 4 || !finite_vec(rest_rotations)) { return .None }
     let sign = if index != 0 { -1.0 } else { 1.0 }
     let basis = leg_axes(rest_joints, rest_rotations, has_rotations, ids, sign, .None)
-    if !(basis.length > 0.01) { return .None }
-    let out_len2 = v3_dot(basis.out, basis.out)
-    if !(out_len2 > 0.9) { return .None }
     let layout = shifted_layout(.None)
+    let fit = fit_leg(body_anchor, body_triangles, rest_positions, [], basis, sign, layout) ?? return .None
+    let fibres = calf_fibres_new(fit.sections, basis.length, fit.points, fit.area, layout)
+    let transmission = calf_transmission(padding)
+    let excursion: Option<LegExcursion> = if has_rotations {
+        native_excursion(basis, fit.map, fit.sections, rest_positions, rest_rotations, ids.0, ids.2)
+    } else { .None }
+    .Some(LowerLeg {
+        index, ids, basis, section_rows: fit.sections, layout, points: fit.points, map: fit.map
+        fibres, transmission, padding, padded: false, excursion, anchor: body_anchor.to_vec()
+    })
+}
+
+priv struct LegFit {
+    pub sections: Vec<Sec4>
+    pub map: Vec<u64>
+    pub watched: Vec<u64>
+    pub points: Vec<SurfacePoint>
+    pub area: f64
+}
+
+priv fn leg_normal(p: [f64], a: u64, b: u64, c: u64) -> Vec3 {
+    let va = row3(p, a)
+    v3_cross(v3_sub(row3(p, b), va), v3_sub(row3(p, c), va))
+}
+
+// The contour modes conserve first-order volume on the muscle envelope.
+// Sliding and passive balance use normals on the actual outer surface.
+priv fn fit_leg(body_anchor: [f64], body_triangles: [u64], rest_positions: [f64], outer: [f64],
+        basis: LegBasis, sign: f64, layout: CalfLayout) -> Option<LegFit> {
+    if body_anchor.len() % 3 != 0 || body_anchor.len() > 12_000_000 ||
+        body_triangles.len() % 3 != 0 || body_triangles.len() > 24_000_000 ||
+        rest_positions.len() != body_anchor.len() || (!outer.is_empty() && outer.len() != body_anchor.len()) ||
+        !finite_vec(body_anchor) || !finite_vec(rest_positions) || !finite_vec(outer) { return .None }
+    if !(basis.length > 0.01) || !(v3_dot(basis.out, basis.out) > 0.9) { return .None }
+    let watched: Vec<u64> = []
     let map: Vec<u64> = []
     let samples: Vec<(u64, f64, f64, f64)> = []
     let k: u64 = 0
     while k + 2 < body_anchor.len() {
         if body_anchor[k] * sign > 0.0 && body_anchor[k + 1] <= 0.67 {
+            watched.push(k / 3)
             if body_anchor[k + 1] <= 0.6 {
                 let p = Vec3 { x: rest_positions[k], y: rest_positions[k + 1], z: rest_positions[k + 2] }
                 let sub = v3_sub(p, basis.ankle)
@@ -210,6 +269,7 @@ pub fn lower_leg(
                         let x = v3_dot(sub, basis.out)
                         let z = v3_dot(sub, basis.front)
                         if z.abs() <= 0.31 * basis.length {
+                            if samples.len() >= 500_000 { return .None }
                             samples.push((k, t, x, z))
                         }
                     }
@@ -254,106 +314,55 @@ pub fn lower_leg(
         })
         ri += 1
     }
-    let points: Vec<SurfacePoint> = []
+    let points = Vec.with_capacity<SurfacePoint>(samples.len())
+    let achilles = path_achilles()
+    let outer_path = path_outer()
     for q in samples {
-        let maybe = sample_leg_point(q.0, q.1, q.2, q.3, body_anchor, basis.length, layout, sections)
+        let maybe = sample_leg_point(q.0, q.1, q.2, q.3, body_anchor, basis.length, layout, sections, achilles, outer_path)
         if maybe is .Some(point) {
             points.push(point)
         }
     }
-    let lookup: Map<u64, u64> = Map.new()
-    let pi: u64 = 0
-    while pi < points.len() {
-        lookup.insert(points[pi].k, pi)
-        pi += 1
-    }
-    let sum = Vec.filled<f64>(3, 0.0)
+    if points.is_empty() { return .None }
+    let count = body_anchor.len() / 3
+    let lookup = Vec.filled<u64>(count, points.len())
+    for i in 0..points.len() { lookup[points[i].k / 3] = i }
+    let sum: [f64; 3] = [0.0, 0.0, 0.0]
     let area = 0.0
-    let t: u64 = 0
-    while t + 2 < body_triangles.len() {
-        let a = 3 * body_triangles[t]
-        let b = 3 * body_triangles[t + 1]
-        let c = 3 * body_triangles[t + 2]
-        let has_a = lookup.contains(a)
-        let has_b = lookup.contains(b)
-        let has_c = lookup.contains(c)
-        if has_a || has_b || has_c {
-            let va = Vec3 { x: rest_positions[a], y: rest_positions[a + 1], z: rest_positions[a + 2] }
-            let vb = Vec3 { x: rest_positions[b], y: rest_positions[b + 1], z: rest_positions[b + 2] }
-            let vc = Vec3 { x: rest_positions[c], y: rest_positions[c + 1], z: rest_positions[c + 2] }
-            let n = v3_cross(v3_sub(vb, va), v3_sub(vc, va))
-            let x = v3_dot(n, basis.out)
-            let z = v3_dot(n, basis.front)
-            let nx = x
-            let ny = v3_dot(n, basis.up)
-            let nz = z
-            for kv in [a, b, c] {
-                let found = lookup.lookup(kv)
-                if found is .Some(idx) {
-                    let pt = points[idx].clone()
-                    let weight = x * pt.a + z * pt.b
-                    points[idx].nx += nx
-                    points[idx].ny += ny
-                    points[idx].nz += nz
-                    points[idx].flux += weight
-                    area += weight * pt.balance
-                    let j: u64 = 0
-                    while j < sum.len() {
-                        sum[j] += weight * pt.weights[j]
-                        j += 1
-                    }
-                }
-            }
+    for i in 0..body_triangles.len() / 3 {
+        let a = body_triangles[3 * i]
+        let b = body_triangles[3 * i + 1]
+        let c = body_triangles[3 * i + 2]
+        if a >= count || b >= count || c >= count { return .None }
+        if lookup[a] == points.len() && lookup[b] == points.len() && lookup[c] == points.len() { continue }
+        let n = leg_normal(rest_positions, 3 * a, 3 * b, 3 * c)
+        let x = v3_dot(n, basis.out)
+        let z = v3_dot(n, basis.front)
+        let skin = if outer.is_empty() { n } else { leg_normal(outer, 3 * a, 3 * b, 3 * c) }
+        let nx = v3_dot(skin, basis.out)
+        let ny = v3_dot(skin, basis.up)
+        let nz = v3_dot(skin, basis.front)
+        for idx in [lookup[a], lookup[b], lookup[c]] {
+            if idx == points.len() { continue }
+            let weight = x * points[idx].a + z * points[idx].b
+            points[idx].nx += nx
+            points[idx].ny += ny
+            points[idx].nz += nz
+            points[idx].flux += weight
+            area += weight * points[idx].balance
+            for j in 0..3 { sum[j] += weight * points[idx].weights[j] }
         }
-        t += 3
     }
-    if area.abs() < 1e-10 { return .None }
-    pi = 0
-    while pi < points.len() {
-        let bal = points[pi].balance
-        let j: u64 = 0
-        while j < sum.len() {
-            points[pi].weights[j] -= bal * sum[j] / area
-            j += 1
-        }
-        pi += 1
+    if area.abs() < 1e-10 || !area.is_finite() { return .None }
+    for pt in mut points {
+        for j in 0..3 { pt.weights[j] -= pt.balance * sum[j] / area }
     }
-    let fibres = calf_fibres_new(sections, basis.length, points, area, layout.clone())
-    let transmission = calf_transmission(padding)
-    .Some(LowerLeg {
-        index, ids, basis, section_rows: sections, layout, points, map,
-        fibres, transmission, padding, padded: false, anchor: body_anchor.to_vec(),
-    })
+    .Some(LegFit { sections, map, watched, points, area })
 }
 
 pub fn lower_leg_axes_for(leg: LowerLeg, joints: [f64], rotations: [f64], has_rotations: bool) -> LegBasis {
     let sign = if leg.index != 0 { -1.0 } else { 1.0 }
     leg_axes(joints, rotations, has_rotations, leg.ids, sign, .Some(leg.basis))
-}
-
-priv fn plantar_contact(
-    anchor: [f64], map: [u64], pressure: Vec<f64>, positions: [f64]
-) -> Option<(f64, f64)> {
-    let heel: Vec<u64> = []
-    let forefoot: Vec<u64> = []
-    for idx in map {
-        if anchor[3 * idx + 1] > 0.05 { continue }
-        if anchor[3 * idx + 2] < 0.019 { heel.push(idx) }
-        if anchor[3 * idx + 2] >= 0.074 { forefoot.push(idx) }
-    }
-    if heel.len() == 0 || forefoot.len() == 0 { return .None }
-    let h = 0.0
-    for idx in heel {
-        if idx < pressure.len() && pressure[idx] > h && positions[3 * idx + 1] < 0.025 { h = pressure[idx] }
-    }
-    let f = 0.0
-    for idx in forefoot {
-        if idx < pressure.len() && pressure[idx] > f && positions[3 * idx + 1] < 0.025 { f = pressure[idx] }
-    }
-    .Some((
-        if h < 1.0 { h } else { 1.0 },
-        if f < 1.0 { f } else { 1.0 },
-    ))
 }
 
 priv fn unit01(x: f64) -> f64 { clamp(x, 0.0, 1.0) }
@@ -364,8 +373,11 @@ pub fn lower_leg_drive(
     load: f64,
     support: Option<(f64, f64)>
 ) -> CalfDrive {
-    let pitch = frame.pitch - bind.pitch
-    let flex = unit01((frame.flexion - bind.flexion) / 1.45)
+    pose_drive(frame.pitch - bind.pitch, frame.flexion - bind.flexion, load, support)
+}
+
+priv fn pose_drive(pitch: f64, bend: f64, load: f64, support: Option<(f64, f64)>) -> CalfDrive {
+    let flex = unit01(bend / 1.45)
     let lift = unit01(pitch / 0.52)
     let reach = unit01(-pitch / 0.48)
     let weight = clamp(load, 0.0, 2.0)
@@ -379,13 +391,14 @@ pub fn lower_leg_drive(
     let anterior = unit01(reach * (1.0 - 0.3 * (if weight < 1.0 { weight } else { 1.0 })) - 0.18 * push)
     let lateral = unit01(0.45 * effort + 0.38 * transfer + 0.16 * reach)
     let achilles = unit01(0.49 * gastro + 0.51 * soleus)
-    let free = smooth(2.49, 1.61, frame.flexion - bind.flexion)
+    let free = smooth(2.49, 1.61, bend)
     let drive = empty_calf_drive()
     drive.gastro = gastro
     drive.soleus = soleus
     drive.anterior = anterior
     drive.lateral = lateral
     drive.achilles = achilles
+    drive.flex = flex
     drive.free = free
     drive.reach = reach
     drive.lift = lift
@@ -409,25 +422,19 @@ pub fn lower_leg_sample(
     impact: f64
 ) -> LowerLegSample {
     let space = lower_leg_axes_for(leg, frame_joints, frame_rotations, has_rotations)
-    let load = 0.0
     let provided = if leg.index == 0 { load_left } else { load_right }
-    if has_loads && provided.is_finite() {
-        load = provided
-    } else {
-        let floor = std.f64.INFINITY
-        for idx in leg.map {
-            if leg.anchor[3 * idx + 1] < 0.145 {
-                let y = frame_positions[3 * idx + 1]
-                if y < floor { floor = y }
-            }
-        }
-        load = smooth(0.027, 0.003, floor) * (if seated { 0.18 } else { 1.0 })
-    }
-    let support: Option<(f64, f64)> = if has_pressure {
-        plantar_contact(leg.anchor, leg.map, pressure, frame_positions)
-    } else { Option.None }
+    let explicit: Option<f64> = if has_loads { .Some(provided) } else { .None }
+    let sites = plantar_sites(leg.anchor, leg.map)
+    let s = support_values(sites, frame_positions, pressure, has_pressure, explicit, seated)
+    let load = s.0
+    let support = s.1
     let drive = lower_leg_drive(leg.basis, space, load, support)
-    drive.slide = 0.0
+    let delta: (f64, f64) = if leg.excursion is .Some(fit) && has_rotations &&
+        frame_rotations.len() / 4 > std.num.max(leg.ids.0, leg.ids.2) {
+        excursion_delta(fit, leg_space(space), space.knee, leg_quat(frame_rotations, 4 * leg.ids.0),
+            leg_quat(frame_rotations, 4 * leg.ids.2))
+    } else { (0.0, 0.0) }
+    drive.slide = tendon_slide(delta, leg.basis.length, drive.gastro)
     let impact_value = if has_impact { unit01(impact) } else { 0.0 }
-    LowerLegSample { space, drive, support, load, impact: impact_value }
+    LowerLegSample { space, drive, support, load, impact: impact_value, delta }
 }

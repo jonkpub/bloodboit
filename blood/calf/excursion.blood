@@ -1,0 +1,117 @@
+// Path lengths use the shank's local guide and the thigh rotation.
+// Translate both origins and the heel together without creating slide.
+namespace humanoit.calf
+
+pub struct LegExcursion {
+    pub upper: Quat
+    pub lower: Quat
+    pub attachment: Vec3
+    pub guide_x: f64
+    pub guide_z: f64
+    pub medial: Vec3
+    pub lateral: Vec3
+    pub length: f64
+    pub neutral: (f64, f64)
+}
+
+priv fn tendon_origin(path: [Ctrl], sec: Sec4, basis: VolumeSpace) -> Vec3 {
+    let p = contour_profile(path, 96.0)
+    let x = v3_scale(basis.out, sec.cx + p.0 * sec.rx)
+    let z = v3_scale(basis.front, sec.cz + p.1 * sec.rz)
+    v3_add(v3_add(x, z), v3_scale(basis.up, 0.038 * basis.length))
+}
+
+priv fn tendon_lengths(fit: LegExcursion, space: VolumeSpace, knee: Vec3, thigh: Quat, foot: Quat) -> (f64, f64) {
+    let tip = v3_add(quat_rotate(quat_mul(foot, fit.lower), fit.attachment), space.ankle)
+    let guide = v3_add(space.ankle, v3_scale(space.up, 0.16 * space.length))
+    guide = v3_add(guide, v3_scale(space.out, fit.guide_x))
+    guide = v3_add(guide, v3_scale(space.front, fit.guide_z))
+    let distal = norm3(v3_t(v3_sub(tip, guide)))
+    let rot = quat_mul(thigh, fit.upper)
+    let medial = v3_add(quat_rotate(rot, fit.medial), knee)
+    let lateral = v3_add(quat_rotate(rot, fit.lateral), knee)
+    (distal + norm3(v3_t(v3_sub(medial, guide))), distal + norm3(v3_t(v3_sub(lateral, guide))))
+}
+
+priv fn tendon_bind(h: HeelFrame, sections: [Sec4], knee: Vec3, thigh: Quat, foot: Quat) -> LegExcursion {
+    let guide = contour_profile(path_achilles(), 16.0)
+    let lo = section_at(sections, 0.16)
+    let hi = section_at(sections, 0.96)
+    let pole = heel_calcaneus()[0]
+    let fit = LegExcursion {
+        upper: quat_invert(thigh), lower: quat_invert(foot), attachment: heel_offset(h, pole.x, pole.z, pole.t)
+        guide_x: lo.cx + guide.0 * lo.rx, guide_z: lo.cz + guide.1 * lo.rz
+        medial: tendon_origin(path_medial(), hi, h.basis), lateral: tendon_origin(path_lateral(), hi, h.basis)
+        length: h.basis.length, neutral: (0.0, 0.0)
+    }
+    fit.neutral = tendon_lengths(fit, h.basis, knee, thigh, foot)
+    fit
+}
+
+priv fn excursion_delta(fit: LegExcursion, space: VolumeSpace, knee: Vec3, thigh: Quat, foot: Quat) -> (f64, f64) {
+    let d = tendon_lengths(fit, space, knee, thigh, foot)
+    (d.0 - fit.neutral.0, d.1 - fit.neutral.1)
+}
+
+priv fn tendon_slide(delta: (f64, f64), length: f64, gastro: f64) -> f64 {
+    let shortening = clamp(-(delta.0 + delta.1) / (0.14 * length), -1.0, 1.0)
+    shortening * (0.4 + 0.6 * gastro)
+}
+
+priv fn leg_space(b: LegBasis) -> VolumeSpace {
+    VolumeSpace { ankle: b.ankle, out: b.out, up: b.up, front: b.front, length: b.length }
+}
+
+priv fn native_excursion(basis: LegBasis, map: [u64], sections: [Sec4], positions: [f64],
+        rotations: [f64], thigh: u64, foot: u64) -> Option<LegExcursion> {
+    if rotations.len() / 4 <= std.num.max(thigh, foot) { return .None }
+    let space = leg_space(basis)
+    let size = heel_extent(space, map, positions) ?? return .None
+    if size.0 < 0.012 || size.1 < 0.02 { return .None }
+    let sec = section_at(sections, 0.0)
+    let heel = HeelFrame { basis: space, depth: size.0, height: size.1, center: sec.cx, width: sec.rx }
+    .Some(tendon_bind(heel, sections, basis.knee, leg_quat(rotations, 4 * thigh), leg_quat(rotations, 4 * foot)))
+}
+
+pub fn bind_excursion(heel: [f64], sections: [f64], frame: [f64], mut out: [f64]) -> bool {
+    let h = heel_frame(heel) ?? return false
+    let rows = read_sections(sections) ?? return false
+    if frame.len() != 11 || out.len() != 22 || !finite_vec(frame) { return false }
+    let fit = tendon_bind(h, rows, row3(frame, 0), leg_quat(frame, 3), leg_quat(frame, 7))
+    let head: [f64; 8] = [fit.upper.x, fit.upper.y, fit.upper.z, fit.upper.w,
+        fit.lower.x, fit.lower.y, fit.lower.z, fit.lower.w]
+    let k = copy_values(mut out, 0, head)
+    write3(mut out, k, fit.attachment)
+    out[11] = fit.guide_x
+    out[12] = fit.guide_z
+    write3(mut out, 13, fit.medial)
+    write3(mut out, 16, fit.lateral)
+    out[19] = fit.length
+    out[20] = fit.neutral.0
+    out[21] = fit.neutral.1
+    finite_vec(out)
+}
+
+/// Missing thigh/foot rotations disable excursion but retain the pose.
+pub fn leg_excursion(plan: [f64], space: [f64], frame: [f64], gastro: f64, impact: f64, mut out: [f64]) -> bool {
+    if !finite_vec(plan) || !finite_vec(frame) || !gastro.is_finite() || !impact.is_finite() || out.len() != 4 ||
+        (!plan.is_empty() && plan.len() != 22) || (!frame.is_empty() && frame.len() != 11) { return false }
+    let d: (f64, f64) = (0.0, 0.0)
+    let slide = 0.0
+    if !plan.is_empty() && !frame.is_empty() {
+        let s = volume_space(space) ?? return false
+        if plan[19] <= 0.0 { return false }
+        let fit = LegExcursion {
+            upper: leg_quat(plan, 0), lower: leg_quat(plan, 4), attachment: row3(plan, 8)
+            guide_x: plan[11], guide_z: plan[12], medial: row3(plan, 13), lateral: row3(plan, 16)
+            length: plan[19], neutral: (plan[20], plan[21])
+        }
+        d = excursion_delta(fit, s, row3(frame, 0), leg_quat(frame, 3), leg_quat(frame, 7))
+        slide = tendon_slide(d, fit.length, gastro)
+    }
+    out[0] = d.0
+    out[1] = d.1
+    out[2] = slide
+    out[3] = unit01(impact)
+    finite_vec(out)
+}

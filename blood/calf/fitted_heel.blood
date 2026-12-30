@@ -1,0 +1,222 @@
+// The posterior pole of the fitted calcaneus is also the distal
+// attachment for the two gastrocnemius paths and the Achilles fan.
+namespace humanoit.calf
+
+priv fn heel_talus() -> Vec<Ctrl> {
+    [
+        ctrl(-0.353, 0.05, -0.274, 0.0, 0.0),
+        ctrl(-0.269, 0.057, -0.263, 0.366, 0.091),
+        ctrl(-0.166, 0.037, -0.229, 0.503, 0.142),
+        ctrl(-0.042, 0.0, -0.212, 0.524, 0.174),
+        ctrl(0.101, -0.015, -0.22, 0.519, 0.164),
+        ctrl(0.19, -0.033, -0.237, 0.445, 0.128),
+        ctrl(0.265, -0.069, -0.274, 0.357, 0.087),
+        ctrl(0.355, -0.15, -0.293, 0.409, 0.102),
+        ctrl(0.425, -0.164, -0.308, 0.289, 0.077),
+        ctrl(0.454, -0.169, -0.314, 0.0, 0.0),
+    ]
+}
+
+priv fn heel_calcaneus() -> Vec<Ctrl> {
+    [
+        ctrl(-0.815, 0.0, -0.659, 0.0, 0.0),
+        ctrl(-0.747, 0.01, -0.629, 0.354, 0.119),
+        ctrl(-0.596, 0.018, -0.593, 0.557, 0.191),
+        ctrl(-0.401, 0.004, -0.599, 0.585, 0.201),
+        ctrl(-0.199, -0.042, -0.586, 0.562, 0.186),
+        ctrl(-0.04, -0.047, -0.571, 0.556, 0.158),
+        ctrl(0.135, 0.04, -0.553, 0.481, 0.151),
+        ctrl(0.24, 0.094, -0.561, 0.392, 0.137),
+        ctrl(0.403, 0.14, -0.548, 0.42, 0.119),
+        ctrl(0.497, 0.137, -0.544, 0.31, 0.089),
+        ctrl(0.531, 0.115, -0.538, 0.0, 0.0),
+    ]
+}
+
+pub fn heel_dimensions(frame: [f64], map: [u32], positions: [f64], mut out: [f64]) -> bool {
+    let basis = volume_space(frame) ?? return false
+    if positions.len() % 3 != 0 || out.len() != 3 { return false }
+    let ids = Vec.with_capacity<u64>(map.len())
+    for idx in map { ids.push(idx.to_u64()) }
+    let size = heel_extent(basis, ids, positions) ?? return false
+    out[0] = if size.1 >= 0.02 && size.0 >= 0.012 { 1.0 } else { 0.0 }
+    out[1] = size.0
+    out[2] = size.1
+    true
+}
+
+priv fn heel_extent(basis: VolumeSpace, map: [u64], positions: [f64]) -> Option<(f64, f64)> {
+    let depth: f64 = 0.0
+    let height: f64 = 0.0
+    for i in map {
+        if i >= positions.len() / 3 { return .None }
+        let v = v3_sub(row3(positions, 3 * i), basis.ankle)
+        let z = v3_dot(v, basis.front)
+        let y = v3_dot(v, basis.up)
+        if !y.is_finite() || !z.is_finite() { return .None }
+        if z > 0.015 || y > 0.0 { continue }
+        height = height.max(-y)
+        depth = depth.max(-z)
+    }
+    .Some((depth, height))
+}
+
+priv struct HeelFrame {
+    pub basis: VolumeSpace
+    pub depth: f64
+    pub height: f64
+    pub center: f64
+    pub width: f64
+}
+
+priv fn heel_frame(data: [f64]) -> Option<HeelFrame> {
+    if data.len() != 17 || !finite_vec(data) || data[13] < 0.012 || data[14] < 0.02 { return .None }
+    let basis = volume_space(data[0..13]) ?? return .None
+    .Some(HeelFrame { basis, depth: data[13], height: data[14], center: data[15], width: data[16] })
+}
+
+priv fn heel_offset(h: HeelFrame, x: f64, y: f64, z: f64) -> Vec3 {
+    let u = v3_scale(h.basis.out, h.center + x * h.width)
+    let v = v3_add(u, v3_scale(h.basis.up, y * h.height))
+    v3_add(v, v3_scale(h.basis.front, z * h.depth))
+}
+
+pub fn heel_local(data: [f64], x: f64, y: f64, z: f64, mut out: [f64]) -> bool {
+    let h = heel_frame(data) ?? return false
+    if out.len() != 3 { return false }
+    write3(mut out, 0, heel_offset(h, x, y, z))
+    finite_vec(out)
+}
+
+priv fn shin_rotation(a: Vec3, b: Vec3) -> Quat {
+    let w = v3_dot(a, b) + 1.0
+    let v = v3_cross(a, b)
+    if w < 1e-8 {
+        w = 0.0
+        v = if a.x.abs() > a.z.abs() { v3(-a.y, a.x, 0.0) } else { v3(0.0, -a.z, a.y) }
+    }
+    let length = (v3_dot(v, v) + w * w).sqrt()
+    if length == 0.0 { return Quat { x: 0.0, y: 0.0, z: 0.0, w: 1.0 } }
+    let scale = 1.0 / length
+    Quat { x: v.x * scale, y: v.y * scale, z: v.z * scale, w: w * scale }
+}
+
+/// With no foot rotation, the shortest arc between the two shin axes
+/// keeps the attachment on the same side of the ankle, even upside down.
+pub fn pose_heel(data: [f64], pose: [f64], turns: [f64], mut out: [f64]) -> bool {
+    let h = heel_frame(data) ?? return false
+    if pose.len() != 6 || (!turns.is_empty() && turns.len() != 8) || out.len() != 16 ||
+        !finite_vec(pose) || !finite_vec(turns) { return false }
+    let q = if turns.is_empty() {
+        shin_rotation(h.basis.up, row3(pose, 3))
+    } else {
+        quat_mul(leg_quat(turns, 4), quat_invert(leg_quat(turns, 0)))
+    }
+    let rear = heel_calcaneus()[0]
+    let bind = heel_offset(h, rear.x, rear.z, rear.t)
+    write3(mut out, 0, v3_add(quat_rotate(q, bind), row3(pose, 0)))
+    out[3] = q.x
+    out[4] = q.y
+    out[5] = q.z
+    out[6] = q.w
+    write3(mut out, 7, quat_rotate(q, v3_scale(h.basis.front, -1.0)))
+    write3(mut out, 10, quat_rotate(q, h.basis.out))
+    write3(mut out, 13, quat_rotate(q, h.basis.up))
+    finite_vec(out)
+}
+
+const heel_around: u64 = 24
+const heel_rings: u64 = 28
+
+priv fn build_heel(h: HeelFrame, path: [Ctrl], mut out: [f64]) {
+    let n = heel_around * heel_rings
+    let first = path[0]
+    let last = path[path.len() - 1]
+    write3(mut out, 3 * n, heel_offset(h, first.x, first.z, first.t))
+    write3(mut out, 3 * n + 3, heel_offset(h, last.x, last.z, last.t))
+    let start = 3 * (n + 2)
+    let k = start
+    for j in 0..heel_rings {
+        let z = first.t + (last.t - first.t) * (j + 1).to_f64() / (heel_rings + 1).to_f64()
+        let row = contour_profile(path, z)
+        for i in 0..heel_around {
+            let angle = 2.0 * std.f64.PI * i.to_f64() / heel_around.to_f64()
+            let a = j * heel_around + i
+            let b = j * heel_around + (i + 1) % heel_around
+            write3(mut out, 3 * a, heel_offset(h, row.0 + row.2 * angle.cos(), row.1 + row.3 * angle.sin(), z))
+            if j == 0 {
+                out[k] = n.to_f64()
+                out[k + 1] = b.to_f64()
+                out[k + 2] = a.to_f64()
+                k += 3
+            }
+            if j == heel_rings - 1 {
+                out[k] = (n + 1).to_f64()
+                out[k + 1] = a.to_f64()
+                out[k + 2] = b.to_f64()
+                k += 3
+            } else {
+                let strip: [f64; 6] = [a.to_f64(), b.to_f64(), (a + heel_around).to_f64(),
+                    b.to_f64(), (b + heel_around).to_f64(), (a + heel_around).to_f64()]
+                k = copy_values(mut out, k, strip)
+            }
+        }
+    }
+    if v3_dot(v3_cross(h.basis.out, h.basis.up), h.basis.front) < 0.0 {
+        for i in 0..(k - start) / 2 {
+            let a = out[start + i]
+            out[start + i] = out[k - 1 - i]
+            out[k - 1 - i] = a
+        }
+    }
+}
+
+pub fn heel_mesh(data: [f64], mut out: [f64]) -> i32 {
+    let h = heel_frame(data) ?? return 0
+    let n = heel_around * heel_rings
+    let stride = 3 * (n + 2) + 6 * n
+    let size = 2 + 2 * stride
+    if out.len() >= size {
+        out[0] = (3 * (n + 2)).to_f64()
+        out[1] = (6 * n).to_f64()
+        build_heel(h, heel_talus(), mut out[2..2 + stride])
+        build_heel(h, heel_calcaneus(), mut out[2 + stride..size])
+        if !finite_vec(out[0..size]) { return 0 }
+    }
+    (8 * size).to_i32()
+}
+
+pub fn move_heel(bind: [f32], frame: [f64], mut positions: [f32], mut ground: [f64]) -> bool {
+    if bind.len() != positions.len() || bind.len() % 3 != 0 || bind.is_empty() ||
+        frame.len() != 7 || ground.len() != 1 || !finite_vec(frame) { return false }
+    let q = leg_quat(frame, 3)
+    let ankle = row3(frame, 0)
+    let low = std.f64.INFINITY
+    for i in 0..bind.len() / 3 {
+        let k = 3 * i
+        let v = v3(bind[k].to_f64(), bind[k + 1].to_f64(), bind[k + 2].to_f64())
+        let p = v3_add(quat_rotate(q, v), ankle)
+        positions[k] = p.x.to_f32()
+        positions[k + 1] = p.y.to_f32()
+        positions[k + 2] = p.z.to_f32()
+        if !positions[k].is_finite() || !positions[k + 1].is_finite() || !positions[k + 2].is_finite() { return false }
+        low = low.min(p.y * 1000.0)
+    }
+    ground[0] = low
+    true
+}
+
+// The contact pole is the cap centre. Keep the last ring just proximal
+// to it so the insertion cannot fold through the anterior wall.
+priv fn heel_fan(p: Vec3, state: [f64], depth: f64, t: f64, x: f64, z: f64) -> Vec3 {
+    let v = v3_add(p, v3_scale(v3_sub(row3(state, 0), p), t))
+    v = v3_add(v, v3_scale(row3(state, 13), t * 0.0025))
+    v = v3_add(v, v3_scale(row3(state, 10), t * x))
+    v3_add(v, v3_scale(row3(state, 7), t * (0.0016 - z * 0.3 + depth * 0.085 * (1.0 - t))))
+}
+
+pub fn heel_attachment(state: [f64], point: [f64], depth: f64, t: f64, x: f64, z: f64, mut out: [f64]) -> bool {
+    if state.len() != 16 || point.len() != 3 || out.len() != 3 || !finite_vec(state) { return false }
+    write3(mut out, 0, heel_fan(row3(point, 0), state, depth, t, x, z))
+    finite_vec(out)
+}

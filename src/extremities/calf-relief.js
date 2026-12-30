@@ -1,22 +1,29 @@
-import {calfTransmission,legValue} from './foot-response.js'
+import {engine,input,invoke,output} from '../blood.js'
+import {legValue} from './foot-response.js'
 
-// A cached drive already includes transmission. In a held pose there
-// may be no drive: preserve the contours but clear all previous tension.
+// The shader reads a pair of material states, including the original
+// transmission for a recorded drive. Retain all Three.js uniform objects.
 export function updateCalfRelief(uniforms,frame){
+  const data=[]
   for(let i=0;i<2;i++){
-    const d=frame.calfMotion?.[i]?.drive
-    const side=i?'right':'left',scale=.01*calfTransmission(frame.rest,i)
-    const amount=id=>scale*legValue(frame.digits,side,id)
-    const gain=d?.response??amount('calfResponse')
-    const force=uniforms.calfForce.value[i],fit=uniforms.calfFit.value[i]
-    const surface=uniforms.calfSurface.value[i]
-    const contours=uniforms.calfContours.value[i]
-    contours.set(amount('calfDefinition'),amount('shinMuscles'),amount('achillesTransition'))
-    const offset=(gain||contours.lengthSq())?frame.rest?.calfOffsets?.[i]:null
-    force.set(d?.medial??0,d?.lateralHead??0,d?.soleus??0,d?.achilles??0).multiplyScalar(gain)
-    uniforms.calfTravel.value[i].set(d?.medialTravel??0,d?.lateralTravel??0,d?.soleusTravel??0).multiplyScalar(gain)
-    fit.set(offset?.medial??0,offset?.lateral??0,offset?.soleus??0,gain*(d?.anterior??0))
-    surface.set(gain,gain*(d?.lateral??0),gain?(d?.slide??0):0,gain*(d?.reach??0))
+    const side=i?'right':'left'
+    const d=frame.calfMotion?.[i]?.drive,offset=frame.rest?.calfOffsets?.[i]
+    const amount=id=>legValue(frame.digits,side,id)
+    data.push(frame.rest?.calfPadding?.[i]??0,amount('calfDefinition'),amount('shinMuscles'),
+      amount('achillesTransition'),amount('calfResponse'),+(d?.response!=null),d?.response??0,
+      d?.medial??0,d?.lateralHead??0,d?.soleus??0,d?.achilles??0,d?.medialTravel??0,d?.lateralTravel??0,
+      d?.soleusTravel??0,offset?.medial??0,offset?.lateral??0,offset?.soleus??0,
+      d?.anterior??0,d?.lateral??0,d?.slide??0,d?.reach??0)
+  }
+  const result=new Float64Array(36)
+  invoke(engine.humanoit_calf_relief,input(Float64Array,data),output(Float64Array,result))
+  for(let i=0;i<2;i++){
+    const k=18*i
+    uniforms.calfForce.value[i].fromArray(result,k)
+    uniforms.calfTravel.value[i].fromArray(result,k+4)
+    uniforms.calfFit.value[i].fromArray(result,k+7)
+    uniforms.calfSurface.value[i].fromArray(result,k+11)
+    uniforms.calfContours.value[i].fromArray(result,k+15)
   }
 }
 

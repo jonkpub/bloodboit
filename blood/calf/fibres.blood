@@ -25,6 +25,7 @@ pub struct FibreLayer {
     pub rows: Vec<FibreRow>
 }
 
+@derive(Copy)
 pub struct FibreLink {
     pub point: u64
     pub layer: u64
@@ -52,21 +53,23 @@ pub fn muscle_drive(drive: CalfDrive, key: str, layer: str) -> f64 {
     0.0
 }
 
-priv fn make_fibre(id: u64, section_rows: [Sec4], layout: CalfLayout) -> FibreLayer {
-    let path = if id == 0 { layout.medial.clone() } else if id == 1 { layout.lateral.clone() } else { layout.soleus.clone() }
-    let peak = if id == 0 { layout.peak_medial } else if id == 1 { layout.peak_lateral } else { layout.peak_soleus }
+priv fn fibre_at(path: [Ctrl], i: u64) -> f64 {
+    clamp(i.to_f64() / FIBRE_SLICES.to_f64(), path[0].t / 100.0, path[path.len() - 1].t / 100.0)
+}
+
+priv fn make_fibre(id: u64, section_rows: [Sec4], path: [Ctrl], peak: f64, sampled: bool) -> FibreLayer {
     let deep = id == 2
     let lo = path[0].t / 100.0
     let last_t = path[path.len() - 1].t
     let hi = last_t / 100.0
-    let rows: Vec<FibreRow> = []
+    let rows = Vec.with_capacity<FibreRow>(FIBRE_SLICES + 1)
     let i: u64 = 0
     while i <= FIBRE_SLICES {
         let t = i.to_f64() / FIBRE_SLICES.to_f64()
-        let at = clamp(t, lo, hi)
+        let at = fibre_at(path, i)
         let tt = if at * 100.0 < last_t { at * 100.0 } else { last_t }
         let pr = contour_profile(path, tt)
-        let sec = section_at(section_rows, at)
+        let sec = if sampled { section_rows[id * (FIBRE_SLICES + 1) + i] } else { section_at(section_rows, at) }
         let radius = (sec.rx * sec.rz * pr.2 * pr.3).sqrt()
         let weight = smooth(lo, peak, t) * smooth(hi, peak, t)
         let tendon = smooth(0.065, lo, t) * smooth(peak + 0.045, lo, t)
@@ -125,7 +128,8 @@ priv fn fibre_update(mut layer: FibreLayer, drive: CalfDrive, glide: f64) -> () 
         let b = layer.rows[j + 1]
         let denom = b.t + b.shift - a.t - a.shift
         let u = (r.t - a.t - a.shift) / denom
-        lift[i] = mix(a.radius * a.scale, b.radius * b.scale, u) - r.radius
+        // Preserve the live material buffers at both smoothing boundaries.
+        lift[i] = (mix(a.radius * a.scale, b.radius * b.scale, u) - r.radius).to_f32().to_f64()
         i += 1
     }
     let fascia = Vec.filled<f64>(count, 0.0)
@@ -135,7 +139,7 @@ priv fn fibre_update(mut layer: FibreLayer, drive: CalfDrive, glide: f64) -> () 
         let b = if i + 2 < count { i + 2 } else { count - 1 }
         let i1 = if i >= 1 { i - 1 } else { 0 }
         let i2 = if i + 1 < count { i + 1 } else { count - 1 }
-        fascia[i] = (lift[a] + lift[b] + 4.0 * (lift[i1] + lift[i2]) + 6.0 * lift[i]) / 16.0
+        fascia[i] = ((lift[a] + lift[b] + 4.0 * (lift[i1] + lift[i2]) + 6.0 * lift[i]) / 16.0).to_f32().to_f64()
         i += 1
     }
     let w: u64 = if drive.medial.is_some() { 3 } else { 0 }
@@ -155,61 +159,66 @@ pub fn calf_fibres_new(
     area: f64,
     layout: CalfLayout
 ) -> CalfFibres {
-    let layers: Vec<FibreLayer> = [
-        make_fibre(0, section_rows, layout.clone()),
-        make_fibre(1, section_rows, layout.clone()),
-        make_fibre(2, section_rows, layout.clone()),
-    ]
+    let layers = new_layers(section_rows, layout, false)
     let links: Vec<FibreLink> = []
-    let pi: u64 = 0
-    while pi < points.len() {
-        let p = points[pi].clone()
-        let li: u64 = 0
-        while li < layers.len() {
-            let layer = layers[li].clone()
-            let k = p.t * FIBRE_SLICES.to_f64()
-            let ifloor = k.floor()
-            let i = if ifloor >= FIBRE_SLICES.to_f64() { FIBRE_SLICES - 1 } else { ifloor.to_u64() }
-            let u = k - i.to_f64()
-            let a = layer.rows[i]
-            let b = layer.rows[i + 1]
-            if a.weight != 0.0 || b.weight != 0.0 {
-                let x = mix(a.x, b.x, u)
-                let z = mix(a.z, b.z, u)
-                let w = mix(a.w, b.w, u)
-                let d = mix(a.d, b.d, u)
-                let dx = (p.a - x) / (w + 0.22)
-                let dz = (p.b - z) / (d + 0.23)
-                let gain = if layer.deep { 0.46 + 0.87 * p.a * p.a } else { 1.55 }
-                let weight = gain * (-0.77 * (dx * dx + dz * dz)).exp()
-                if weight > 0.002 {
-                    links.push(FibreLink { point: pi, layer: li, a: i, b: i + 1, u, weight })
-                }
-            }
-            li += 1
-        }
-        pi += 1
+    for i in 0..points.len() {
+        link_fibre(mut links, layers, i, points[i].t, points[i].a, points[i].b)
     }
     CalfFibres { layers, links, length, area }
 }
 
-pub fn calf_fibres_update(mut fibres: CalfFibres, drive: CalfDrive, glide: f64) {
-    let li: u64 = 0
-    while li < fibres.layers.len() {
-        let local_layer = fibres.layers[li].clone()
-        fibre_update(mut local_layer, drive, glide / fibres.length)
-        fibres.layers[li] = local_layer
-        li += 1
+priv fn new_layers(sections: [Sec4], layout: CalfLayout, sampled: bool) -> Vec<FibreLayer> {
+    [
+        make_fibre(0, sections, layout.medial, layout.peak_medial, sampled),
+        make_fibre(1, sections, layout.lateral, layout.peak_lateral, sampled),
+        make_fibre(2, sections, layout.soleus, layout.peak_soleus, sampled),
+    ]
+}
+
+priv fn link_fibre(mut links: Vec<FibreLink>, layers: [FibreLayer], point: u64, t: f64, x: f64, z: f64) {
+    let k = t * FIBRE_SLICES.to_f64()
+    let i = std.num.min(k.floor().to_u64(), FIBRE_SLICES - 1)
+    let u = k - i.to_f64()
+    for j in 0..layers.len() {
+        let a = layers[j].rows[i]
+        let b = layers[j].rows[i + 1]
+        if a.weight == 0.0 && b.weight == 0.0 { continue }
+        let dx = (x - mix(a.x, b.x, u)) / (mix(a.w, b.w, u) + 0.22)
+        let dz = (z - mix(a.z, b.z, u)) / (mix(a.d, b.d, u) + 0.23)
+        let gain = if layers[j].deep { 0.46 + 0.87 * x * x } else { 1.55 }
+        let weight = gain * (-0.77 * (dx * dx + dz * dz)).exp()
+        if weight > 0.002 { links.push(FibreLink { point, layer: j, a: i, b: i + 1, u, weight }) }
     }
 }
 
-pub fn calf_fibres_push(
-    mut fibres: CalfFibres,
-    mut points: [SurfacePoint],
-    drive: CalfDrive,
-    glide: f64
-) {
-    calf_fibres_update(mut fibres, drive.clone(), glide)
+pub fn calf_fibres_update(mut fibres: CalfFibres, drive: CalfDrive, glide: f64) {
+    let step = glide / fibres.length
+    for layer in mut fibres.layers { fibre_update(mut layer, drive, step) }
+}
+
+priv struct FibreCues {
+    pub loaded: bool
+    pub medial_value: f64
+    pub lateral_value: f64
+    pub cord: f64
+    pub inner: f64
+    pub outer: f64
+    pub medial: f64
+    pub lateral: f64
+    pub i_shift: f64
+    pub o_shift: f64
+    pub strap: f64
+    pub contour: f64
+    pub channel: f64
+    pub shin: f64
+    pub longus: f64
+    pub brevis: f64
+    pub ankle: f64
+    pub roll: f64
+    pub mm: f64
+}
+
+priv fn fibre_cues(drive: CalfDrive, length: f64) -> FibreCues {
     let loaded = drive.medial.is_some()
     let medial_value = drive.medial ?? drive.gastro
     let lateral_value = drive.lateral_head ?? drive.gastro
@@ -229,53 +238,61 @@ pub fn calf_fibres_push(
     let brevis = drive.brevis ?? drive.lateral
     let ankle = 0.29 + 1.33 * drive.lateral + 0.72 * drive.reach * (1.0 - drive.lateral)
     let roll = 3.27 * (longus - brevis)
-    let mm = fibres.length / 400.0 * free
-    let i: u64 = 0
-    while i < points.len() {
-        let p = points[i].clone()
-        let m = p.active_modes
-        let border = m.lip * mix(inner, outer, m.outer_mix) + m.shift * mix(i_shift, o_shift, m.outer_mix)
-        let mark = mm * p.margin * (border + m.channel * channel + m.tibial * shin + m.fibular * 0.32 + strap * m.strap)
-        mark += mm * (p.margin * (3.66 * m.longus * longus + 3.08 * m.brevis * brevis + m.rock * roll) + m.ankle * ankle)
-        mark += contour * p.size * (m.inner_rim * medial + m.outer_rim * lateral)
-        let lift = p.size * (m.planes + m.front * drive.anterior + m.side * drive.lateral + m.cord * cord)
-        if loaded {
-            lift += p.size * (m.inner * medial_value + m.outer * lateral_value + m.deep * drive.soleus)
-            lift += p.belly * (p.a * drive.out + p.b * drive.front)
-        }
-        points[i].mark = mark
-        points[i].lift = lift
-        i += 1
+    let mm = length / 400.0 * free
+    FibreCues { loaded, medial_value, lateral_value, cord, inner, outer, medial, lateral, i_shift, o_shift,
+        strap, contour, channel, shin, longus, brevis, ankle, roll, mm }
+}
+
+priv fn fibre_field(c: FibreCues, drive: CalfDrive, m: ActiveModes, size: f64, margin: f64,
+        belly: f64, a: f64, b: f64) -> (f64, f64) {
+    let border = m.lip * mix(c.inner, c.outer, m.outer_mix) + m.shift * mix(c.i_shift, c.o_shift, m.outer_mix)
+    let mark = c.mm * margin * (border + m.channel * c.channel + m.tibial * c.shin + m.fibular * 0.32 + c.strap * m.strap)
+    mark += c.mm * (margin * (3.66 * m.longus * c.longus + 3.08 * m.brevis * c.brevis + m.rock * c.roll) + m.ankle * c.ankle)
+    mark += c.contour * size * (m.inner_rim * c.medial + m.outer_rim * c.lateral)
+    let lift = size * (m.planes + m.front * drive.anterior + m.side * drive.lateral + m.cord * c.cord)
+    if c.loaded {
+        lift += size * (m.inner * c.medial_value + m.outer * c.lateral_value + m.deep * drive.soleus)
+        lift += belly * (a * drive.out + b * drive.front)
     }
-    let li: u64 = 0
-    while li < fibres.links.len() {
-        let link = fibres.links[li]
-        let p = points[link.point].clone()
-        let layer = fibres.layers[link.layer].clone()
-        let a = layer.rows[link.a]
-        let b = layer.rows[link.b]
-        points[link.point].lift += (if loaded { p.fade } else { 1.0 }) * link.weight * mix(a.lift, b.lift, link.u)
-        li += 1
+    (mark, lift)
+}
+
+priv fn linked_lift(layer: FibreLayer, i: u64, u: f64, weight: f64, fade: f64) -> f64 {
+    fade * weight * mix(layer.rows[i].lift, layer.rows[i + 1].lift, u)
+}
+
+priv fn conserve_fibre(mark: f64, lift: f64, balance: f64, skin: f64, flux: f64, area: f64) -> (f64, f64) {
+    let residual = mark - balance * skin / area
+    (residual, lift + (residual - balance * flux / area))
+}
+
+pub fn calf_fibres_push(mut fibres: CalfFibres, mut points: [SurfacePoint], drive: CalfDrive, glide: f64) {
+    calf_fibres_update(mut fibres, drive, glide)
+    let c = fibre_cues(drive, fibres.length)
+    for p in mut points {
+        let change = fibre_field(c, drive, p.active_modes, p.size, p.margin, p.belly, p.a, p.b)
+        p.mark = change.0
+        p.lift = change.1
+    }
+    for link in fibres.links {
+        let fade = if c.loaded { points[link.point].fade } else { 1.0 }
+        points[link.point].lift += linked_lift(fibres.layers[link.layer], link.a, link.u, link.weight, fade)
     }
     let flux = 0.0
     let skin = 0.0
-    i = 0
-    while i < points.len() {
-        flux += points[i].flux * points[i].lift
-        skin += points[i].flux * points[i].mark
-        i += 1
+    for p in points {
+        flux += p.flux * p.lift
+        skin += p.flux * p.mark
     }
-    i = 0
-    while i < points.len() {
-        let p = points[i].clone()
-        points[i].mark = p.mark - p.balance * skin / fibres.area
-        points[i].lift = p.lift + points[i].mark - p.balance * flux / fibres.area
-        i += 1
+    for p in mut points {
+        let result = conserve_fibre(p.mark, p.lift, p.balance, skin, flux, fibres.area)
+        p.mark = result.0
+        p.lift = result.1
     }
 }
 
 pub fn fibre_sample_scale(layer: FibreLayer, t: f64) -> f64 {
-    let k = clamp(t, 0.0, 1.0) * FIBRE_SLICES.to_f64()
+    let k = fibre_coordinate(t)
     let ifloor = k.floor()
     let i = if ifloor >= FIBRE_SLICES.to_f64() { FIBRE_SLICES - 1 } else { ifloor.to_u64() }
     mix(layer.rows[i].scale, layer.rows[i + 1].scale, k - i.to_f64())

@@ -1,0 +1,163 @@
+// Keep the section sampler and live row identities with the rig. A bind
+// records material stations and sparse interpolation links; every frame
+// reads the current settings, edited rows and superficial modes.
+namespace humanoit.calf
+
+const fibre_row_count: u64 = 65
+const fibre_column: u64 = 8
+const fibre_bank: u64 = 3 * (1 + fibre_row_count * fibre_column)
+const fibre_outputs: u64 = 3 * 3 * fibre_row_count
+const fibre_site: u64 = 28
+
+pub fn fibre_stations(contours: [f64], mut out: [f64]) -> bool {
+    if out.len() != 3 * fibre_row_count { return false }
+    let layout = read_contours(contours) ?? return false
+    for i in 0..fibre_row_count {
+        out[i] = fibre_at(layout.medial, i)
+        out[fibre_row_count + i] = fibre_at(layout.lateral, i)
+        out[2 * fibre_row_count + i] = fibre_at(layout.soleus, i)
+    }
+    true
+}
+
+/// First the three banks of rest rows, then five scalars per link:
+/// surface index, layer, lower row, fraction and radial influence.
+pub fn bind_fibres(sections: [f64], sampled: bool, contours: [f64], points: [f64], mut out: [f64]) -> i32 {
+    if points.len() % 3 != 0 || points.len() > 1_500_000 || !finite_vec(points) { return 0 }
+    let rows = read_sections(sections) ?? return 0
+    if sampled && rows.len() != 3 * fibre_row_count { return 0 }
+    let layout = read_contours(contours) ?? return 0
+    let layers = new_layers(rows, layout, sampled)
+    let links = Vec.new<FibreLink>()
+    for i in 0..points.len() / 3 {
+        let k = 3 * i
+        if points[k] < 0.0 || points[k] > 1.0 { return 0 }
+        link_fibre(mut links, layers, i, points[k], points[k + 1], points[k + 2])
+    }
+    let n = fibre_bank + 5 * links.len()
+    if out.len() >= n {
+        let k = 0u64
+        for layer in layers {
+            out[k] = layer.peak
+            k += 1
+            for r in layer.rows {
+                let row: [f64; 8] = [r.t, r.x, r.z, r.w, r.d, r.radius, r.weight, r.tendon]
+                k = copy_values(mut out, k, row)
+            }
+        }
+        for link in links {
+            out[k] = link.point.to_f64()
+            out[k + 1] = link.layer.to_f64()
+            out[k + 2] = link.a.to_f64()
+            out[k + 3] = link.u
+            out[k + 4] = link.weight
+            k += 5
+        }
+        if !finite_vec(out[0..n]) { return 0 }
+    }
+    (n * 8).to_i32()
+}
+
+priv fn read_layer(bank: [f64], id: u64) -> Option<FibreLayer> {
+    let start = id * (1 + fibre_row_count * fibre_column)
+    let rows = Vec.with_capacity<FibreRow>(fibre_row_count)
+    for i in 0..fibre_row_count {
+        let k = start + 1 + fibre_column * i
+        if i > 0 && bank[k] <= bank[k - fibre_column] { return .None }
+        rows.push(FibreRow {
+            t: bank[k], x: bank[k + 1], z: bank[k + 2], w: bank[k + 3], d: bank[k + 4]
+            radius: bank[k + 5], weight: bank[k + 6], tendon: bank[k + 7]
+            shift: 0.0, scale: 1.0, lift: 0.0
+        })
+    }
+    .Some(FibreLayer { id, peak: bank[start], deep: id == 2, rows })
+}
+
+priv fn fibre_drive(d: [f64]) -> CalfDrive {
+    CalfDrive {
+        gastro: d[0], soleus: d[1], achilles: d[2], anterior: d[3], lateral: d[4], slide: d[5]
+        medial: if d[6] == 1.0 { .Some(d[7]) } else { .None }, lateral_head: .Some(d[8])
+        longus: .Some(d[9]), brevis: .Some(d[10]), medial_travel: d[11], lateral_travel: d[12]
+        soleus_travel: d[13], free: d[14], taut: .Some(d[15]), reach: d[16], out: d[17], front: d[18]
+    }
+}
+
+priv fn read_modes_at(data: [f64], k: u64) -> ActiveModes {
+    ActiveModes {
+        inner_rim: data[k], outer_rim: data[k + 1], lip: data[k + 2], shift: data[k + 3], outer_mix: data[k + 4]
+        channel: data[k + 5], tibial: data[k + 6], strap: data[k + 7], fibular: data[k + 8]
+        longus: data[k + 9], brevis: data[k + 10], rock: data[k + 11], ankle: data[k + 12]
+        inner: data[k + 13], outer: data[k + 14], deep: data[k + 15], cord: data[k + 16]
+        front: data[k + 17], side: data[k + 18], planes: data[k + 19]
+    }
+}
+
+priv fn push_fibres(layers: [FibreLayer], links: [f64], sites: [f64], d: CalfDrive,
+        length: f64, area: f64, mut out: [f64]) -> bool {
+    let count = sites.len() / fibre_site
+    if links.len() % 5 != 0 || links.len() > count * 15 || !finite_vec(links) || area.abs() < 1e-10 { return false }
+    let c = fibre_cues(d, length)
+    for i in 0..count {
+        let k = i * fibre_site
+        let field = fibre_field(c, d, read_modes_at(sites, k + 8), sites[k], sites[k + 1], sites[k + 2],
+            sites[k + 3], sites[k + 4])
+        out[2 * i] = field.0
+        out[2 * i + 1] = field.1
+    }
+    for i in 0..links.len() / 5 {
+        let k = 5 * i
+        let p = field_index(links[k], count) ?? return false
+        let id = field_index(links[k + 1], 3) ?? return false
+        let lower = field_index(links[k + 2], FIBRE_SLICES) ?? return false
+        let fade = if c.loaded { sites[fibre_site * p + 5] } else { 1.0 }
+        out[2 * p + 1] += linked_lift(layers[id], lower, links[k + 3], links[k + 4], fade)
+    }
+    let skin = 0.0
+    let flux = 0.0
+    for i in 0..count {
+        let normal = sites[fibre_site * i + 6]
+        skin += normal * out[2 * i]
+        flux += normal * out[2 * i + 1]
+    }
+    for i in 0..count {
+        let balanced = conserve_fibre(out[2 * i], out[2 * i + 1], sites[fibre_site * i + 7], skin, flux, area)
+        out[2 * i] = balanced.0
+        out[2 * i + 1] = balanced.1
+    }
+    true
+}
+
+/// A single-layer call takes glide in shin fractions. Calls for all
+/// layers (3) and for the live surface (4) take metres.
+pub fn fitted_fibres(bank: [f64], links: [f64], sites: [f64], controls: [f64], mode: u32, mut out: [f64]) -> bool {
+    if mode > 4 || bank.len() != fibre_bank || controls.len() != 22 || controls[19] <= 0.0 ||
+        (controls[6] != 0.0 && controls[6] != 1.0) || sites.len() % fibre_site != 0 ||
+        sites.len() > 500_000 * fibre_site || (mode < 4 && (!sites.is_empty() || !links.is_empty())) ||
+        out.len() != fibre_outputs + 2 * (sites.len() / fibre_site) ||
+        !finite_vec(bank) || !finite_vec(sites) || !finite_vec(controls) { return false }
+    let d = fibre_drive(controls)
+    let glide = if mode < 3 { controls[21] } else { controls[21] / controls[19] }
+    let layers = Vec.with_capacity<FibreLayer>(3)
+    for j in 0..3 {
+        if mode < 3 && j != mode.to_u64() { continue }
+        let layer = read_layer(bank, j) ?? return false
+        fibre_update(mut layer, d, glide)
+        let k = 3 * fibre_row_count * j
+        for r in layer.rows {
+            out[k] = r.shift
+            out[k + 1] = r.scale
+            out[k + 2] = r.lift
+            k += 3
+        }
+        if !finite_vec(out[3 * fibre_row_count * j..k]) { return false }
+        layers.push(layer)
+    }
+    if mode != 4 { return true }
+    let end = out.len()
+    if !push_fibres(layers, links, sites, d, controls[19], controls[20], mut out[fibre_outputs..end]) { return false }
+    finite_vec(out[fibre_outputs..end])
+}
+
+pub fn fibre_coordinate(t: f64) -> f64 {
+    clamp(t, 0.0, 1.0) * FIBRE_SLICES.to_f64()
+}

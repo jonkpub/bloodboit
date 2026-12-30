@@ -1,0 +1,148 @@
+// Material contours use a shared ankle-to-knee coordinate. Profile
+// heights are percentages, while the sampled surface uses fractions.
+namespace humanoit.calf
+
+/// Export the same editable landmarks used by the native inspector.
+pub fn contour_paths(mut out: [f64]) -> i32 {
+    let bones = bone_paths()
+    let paths = [path_soleus(), path_medial(), path_lateral(), path_anterior(), path_outer(),
+        path_achilles(), bones.0, bones.1]
+    let peaks = calf_peaks()
+    let n = 5u64
+    for path in paths { n += 1 + 5 * path.len() }
+    if out.len() >= n {
+        let values: [f64; 5] = [peaks.0, peaks.1, peaks.2, peaks.3, peaks.4]
+        let k = copy_values(mut out, 0, values)
+        for path in paths {
+            out[k] = path.len().to_f64()
+            k += 1
+            for r in path {
+                out[k] = r.t
+                out[k + 1] = r.x
+                out[k + 2] = r.z
+                out[k + 3] = r.w
+                out[k + 4] = r.d
+                k += 5
+            }
+        }
+    }
+    (n * 8).to_i32()
+}
+
+pub fn fitted_profile(rows: [f64], t: f64, mut out: [f64]) -> bool {
+    if !t.is_finite() || !finite_vec(rows) || out.len() != 4 { return false }
+    let path = fitted_path(rows) ?? return false
+    if t > path[path.len() - 1].t { return false }
+    let p = contour_profile(path, t)
+    out[0] = p.0
+    out[1] = p.1
+    out[2] = p.2
+    out[3] = p.3
+    finite_vec(out)
+}
+
+priv fn read_contours(data: [f64]) -> Option<CalfLayout> {
+    if data.len() < 4 || !finite_vec(data[0..4]) { return .None }
+    let layout = cage_layout(data[4..data.len()]) ?? return .None
+    layout.peak_medial = data[0]
+    layout.peak_lateral = data[1]
+    layout.peak_soleus = data[2]
+    layout.peak_anterior = data[3]
+    .Some(layout)
+}
+
+priv fn write_modes(mut out: [f64], k: u64, m: ActiveModes) {
+    let values: [f64; 20] = [m.inner_rim, m.outer_rim, m.lip, m.shift, m.outer_mix, m.channel,
+        m.tibial, m.strap, m.fibular, m.longus, m.brevis, m.rock, m.ankle, m.inner, m.outer, m.deep,
+        m.cord, m.front, m.side, m.planes]
+    let _ = copy_values(mut out, k, values)
+}
+
+pub fn fitted_contour(data: [f64], t: f64, a: f64, b: f64, mut out: [f64]) -> bool {
+    if out.len() != 23 || !t.is_finite() || !a.is_finite() || !b.is_finite() { return false }
+    let layout = read_contours(data) ?? return false
+    let m = surface_modes(t, a, b, layout)
+    let k = copy_values(mut out, 0, m.static_modes)
+    write_modes(mut out, k, m.active)
+    finite_vec(out)
+}
+
+// Fit each lobe to the distal or proximal half of its own path. A
+// length edit redistributes the existing volume even at zero bulk.
+priv fn lobe(t: f64, peak: f64, path: [Ctrl], base: f64, rows: [Ctrl], low: f64, high: f64) -> f64 {
+    let edge = if t < peak { path[0].t } else { path[path.len() - 1].t }
+    let fixed = if t < peak { rows[0].t } else { rows[rows.len() - 1].t }
+    let scale = (peak - edge * 0.01) / (base - fixed * 0.01)
+    bell((t - peak) / ((if t < peak { low } else { high }) * scale))
+}
+
+priv fn shape_lobes(t: f64, a: f64, b: f64, end: f64, fit: CalfLayout, base: CalfLayout) -> f64 {
+    let back = smooth(0.32, -0.69, b)
+    let flank = bell((b + 0.38) / 0.62) * smooth(0.28, 0.91, a.abs())
+    let inner = lobe(t, fit.peak_medial, fit.medial, base.peak_medial, base.medial, 0.205, 0.175)
+    let outer = lobe(t, fit.peak_lateral, fit.lateral, base.peak_lateral, base.lateral, 0.178, 0.175)
+    let deep = lobe(t, fit.peak_soleus, fit.soleus, base.peak_soleus, base.soleus, 0.216, 0.216)
+    let heads = 0.046 * inner * bell((a + 0.46) / 0.55) + 0.038 * outer * bell((a - 0.49) / 0.55)
+    end * (back * heads + 0.026 * flank * deep)
+}
+
+pub fn calf_shape(t: f64, a: f64, b: f64, layout: CalfLayout, base: CalfLayout, shifted: bool) -> (f64, f64, f64) {
+    let end = smooth(0.085, 0.32, t) * smooth(0.94, 0.81, t)
+    let shaped = shape_lobes(t, a, b, end, layout, base)
+    let shift = if shifted { shaped - shape_lobes(t, a, b, end, base, base) } else { 0.0 }
+    let bulk = shaped + end * 0.006 * bell((t - 0.64) / 0.24) * smooth(0.85, -0.25, b)
+    (bulk, calf_cover(t, b), shift)
+}
+
+pub fn fitted_shape(data: [f64], t: f64, a: f64, b: f64, shifted: bool, mut out: [f64]) -> bool {
+    if out.len() != 3 || !t.is_finite() || !a.is_finite() || !b.is_finite() { return false }
+    let layout = read_contours(data) ?? return false
+    let f = calf_shape(t, a, b, layout, default_layout(), shifted)
+    out[0] = f.0
+    out[1] = f.1
+    out[2] = f.2
+    finite_vec(out)
+}
+
+/// Mass alters the muscle envelope; the skin cover is added on top.
+/// A change in insertions or mass retains the original rigid sections.
+pub fn calf_edits(controls: [f64], mut out: [f64]) -> bool {
+    if controls.len() % 5 != 0 || controls.len() > 10 || out.len() != controls.len() || !finite_vec(controls) { return false }
+    for i in 0..controls.len() / 5 {
+        let k = 5 * i
+        out[k] = -0.0008 * controls[k]
+        out[k + 1] = -0.0008 * controls[k + 1]
+        out[k + 2] = 0.00052 * controls[k + 2]
+        out[k + 3] = controls[k + 3] * 0.01
+        let shift = controls[k] != 0.0 || controls[k + 1] != 0.0 || controls[k + 2] != 0.0
+        out[k + 4] = (if shift { 1.0 } else { 0.0 }) + (if shift || controls[k + 4] != 0.0 { 2.0 } else { 0.0 })
+    }
+    true
+}
+
+/// Each site carries its XYZ offset, station and unit radial direction.
+/// The optional inner and outer buffers retain their own rounding at the
+/// host boundary. No displacement is written through a shared bind pose.
+pub fn shape_leg(sites: [f64], axes: [f64], data: [f64], shifted: bool,
+        mut positions: [f64], mut core: [f64]) -> bool {
+    if sites.len() % 4 != 0 || axes.len() != 9 || positions.len() % 3 != 0 ||
+        (!core.is_empty() && core.len() != positions.len()) || !finite_vec(axes) || !finite_vec(sites) ||
+        axes[6] <= 0.0 || !finite_vec(positions) || !finite_vec(core) { return false }
+    let layout = read_contours(data) ?? return false
+    let base = default_layout()
+    for i in 0..sites.len() / 4 {
+        let q = 4 * i
+        let k = xyz_index(sites[q], positions.len()) ?? return false
+        let a = sites[q + 2]
+        let b = sites[q + 3]
+        let f = calf_shape(sites[q + 1], a, b, layout, base, shifted)
+        let muscle = axes[6] * (f.0 * 0.01 * axes[7] + f.2)
+        let cover = axes[6] * f.1 * axes[8]
+        for j in 0..3 {
+            let axis = axes[j] * a + axes[3 + j] * b
+            if !core.is_empty() { core[k + j] += muscle * axis }
+            positions[k + j] += (muscle + cover) * axis
+        }
+    }
+    finite_vec(positions) && finite_vec(core)
+}

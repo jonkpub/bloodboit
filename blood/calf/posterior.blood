@@ -1,0 +1,153 @@
+// The heads and soleus meet on the same curved sheet. It continues
+// below the muscle bellies into the free Achilles tendon.
+namespace humanoit.calf
+
+@derive(Copy)
+priv struct InspectorRing {
+    pub active: bool = false
+    pub posterior: bool = false
+    pub bone: bool = false
+    pub u: f64 = 0.0
+    pub v: f64 = 0.0
+    pub w: f64 = 0.0
+    pub d: f64 = 0.0
+}
+
+@derive(Copy)
+priv struct PosteriorSheet {
+    pub mid: f64
+    pub half: f64
+    pub curve: f64
+}
+
+priv fn inspector_ring(id: u64, name: InspectorName, band: InspectorBand, plane: u64, t: f64,
+        plan: [f64], section: Sec4, cortex: Sec4, length: f64, activity: f64) -> InspectorRing {
+    if plane < band.low || plane > band.high { return InspectorRing {} }
+    let at = band.base + 4 * (plane - band.low)
+    let r = InspectorRing {
+        active: true, posterior: !name.layer.is_empty(), bone: name.kind == "bone",
+        u: plan[at], v: plan[at + 1], w: plan[at + 2], d: plan[at + 3]
+    }
+    if r.posterior { return r }
+    if r.bone {
+        // Keep the shafts on the unedited shin, independent of bulk.
+        let shift = if id == inspector_fibula { (-cortex.cz - 0.022 * length).max(0.0) } else { 0.0 }
+        r.u = (cortex.cx - section.cx + r.u * cortex.rx) / section.rx
+        r.v = (cortex.cz - section.cz + r.v * cortex.rz + shift) / section.rz
+        r.w = r.w * cortex.rx / section.rx
+        r.d = r.d * cortex.rz / section.rz
+        return r
+    }
+    let bulge = if name.kind == "muscle" { activity * (0.12 - 0.24 * (t - band.peak).abs()) } else { 0.0 }
+    r.w *= 1.0 + bulge
+    r.d *= 1.0 + bulge - (if name.kind == "pad" { 0.13 * activity } else { 0.0 })
+    if name.key == "soleus" && name.kind == "muscle" { r.v -= 0.035 * activity }
+    if name.key == "anterior" { r.v += 0.032 * activity }
+    r
+}
+
+priv fn posterior_scale(scales: [f64], bank: u64, t: f64) -> f64 {
+    let k = fibre_coordinate(t)
+    let i = std.num.min(FIBRE_SLICES - 1, k.floor().to_u64())
+    let j = bank * fibre_row_count + i
+    mix(scales[j], scales[j + 1], k - i.to_f64())
+}
+
+priv fn posterior_section(mut rings: [InspectorRing], bands: [InspectorBand], t: f64, cover: f64,
+        rz: f64, scales: [f64], drive: CalfDrive, fullness: f64) -> PosteriorSheet {
+    let cord = rings[inspector_achilles]
+    let proximal = smooth(0.8, 0.94, t)
+    let rear = if cord.active { -cord.v } else { 0.318 - 0.046 * (std.f64.PI * proximal).sin() }
+    let mid = rear + 0.032 * drive.soleus * smooth(0.2, 0.45, t) * smooth(0.86, 0.63, t)
+    if cord.active && cover.is_finite() { mid += smooth(0.23, 0.035, t) * ((cover - 0.008) / rz - mid) }
+    let medial = rings[inspector_medial]
+    let lateral = rings[inspector_lateral]
+    let soleus = rings[inspector_soleus]
+    if rings[inspector_pad].active && (cord.active || medial.active || lateral.active || soleus.active) {
+        let pad = rings[inspector_pad]
+        let back = (-pad.v + pad.d).min(mid - cord.d - 0.019)
+        let front = (-pad.v - pad.d).min(back - 0.018)
+        rings[inspector_pad].d = (back - front) / 2.0
+        rings[inspector_pad].v = -(front + back) / 2.0
+    }
+    if soleus.active {
+        rings[inspector_soleus].d *= posterior_scale(scales, 2, t) + 0.025 * fullness
+    }
+    let seam = if medial.active && lateral.active {
+        (medial.u + medial.w + lateral.u - lateral.w) / 2.0
+    } else { 0.0 }
+    for i in 0..2 {
+        let id = inspector_medial + i
+        let head = rings[id]
+        if !head.active { continue }
+        let sign: f64 = if i == 0 { -1.0 } else { 1.0 }
+        let force = if i == 0 { drive.medial ?? drive.gastro } else { drive.lateral_head ?? drive.gastro }
+        let phase = (t - bands[id].peak) / 0.14
+        let full = force * (1.0 - 0.28 * phase * phase)
+        let edge = sign * head.u + head.w + 0.022 * full.max(0.0)
+        let inner = (sign * head.u - head.w).max(sign * seam + 0.006)
+        rings[id].u = sign * (edge + inner) / 2.0
+        rings[id].w = (edge - inner) / 2.0
+        rings[id].d *= posterior_scale(scales, i, t) + 0.04 * fullness
+    }
+    PosteriorSheet { mid, half: cord.d, curve: 0.32 * smooth(0.13, 0.39, t) * smooth(0.93, 0.6, t) }
+}
+
+// The deep face curves around the flexors. The heads taper obliquely
+// onto the sheet so the central and distal fascia remain visible.
+priv fn posterior_depth(id: u64, rings: [InspectorRing], p: PosteriorSheet, x: f64, c: f64, s: f64) -> f64 {
+    let z = p.mid - p.curve * x * x
+    if id == inspector_achilles { return z - p.half * s }
+    let d = rings[id].d
+    if id == inspector_soleus {
+        let depth = z - p.half - 0.009 - 2.0 * d * ((1.0 + s) * 0.5).pow(1.55) * (1.0 - 0.39 * c * c)
+        for i in inspector_fibula + 1..inspector_soleus {
+            let q = rings[i]
+            if !q.active { continue }
+            let u = (x - q.u) / q.w
+            let bound = -q.v + q.d * (1.0 - 0.5 * u * u) + 0.012
+            if depth < bound + 0.035 { depth = bound + 0.035 * ((depth - bound) / 0.035 - 1.0).exp() }
+        }
+        return depth
+    }
+    let tilt: f64 = if id == inspector_medial { -0.13 } else { 0.11 }
+    z + p.half + 0.009 + 2.0 * d * ((1.0 - s) * 0.5).pow(1.75) * (1.0 - 0.32 * c * c + tilt * c)
+}
+
+// Share a tangent plane between adjacent rings. Each plane clips its
+// side of the soft surface, fading out before the far side is affected.
+priv fn inspector_separate(a: InspectorRing, b: InspectorRing, i: u64, j: u64,
+        mut limits: [Vec3], mut count: [u64]) {
+    let dx = b.u - a.u
+    let dz = b.v - a.v
+    if dx.abs() >= a.w + b.w || dz.abs() >= a.d + b.d { return }
+    let ax = dx / (a.w * a.w + b.w * b.w)
+    let az = dz / (a.d * a.d + b.d * b.d)
+    let len = leg_radius(ax, az)
+    if len == 0.0 { return }
+    let x = ax / len
+    let z = az / len
+    let ra = leg_radius(a.w * x, a.d * z)
+    let rb = leg_radius(b.w * x, b.d * z)
+    let overlap = ra + rb + 0.008 - (dx * x + dz * z)
+    if overlap <= 0.0 { return }
+    let share = if a.bone { 0.0 } else { ra / (ra + rb) }
+    if share != 0.0 {
+        limits[i * inspector_parts + count[i]] = v3(x, z, (ra - share * overlap).max(0.006))
+        count[i] += 1
+    }
+    limits[j * inspector_parts + count[j]] = v3(-x, -z, (rb - (1.0 - share) * overlap).max(0.006))
+    count[j] += 1
+}
+
+priv fn inspector_clip(limits: [Vec3], x: f64, y: f64) -> f64 {
+    let f: f64 = 1.0
+    for p in limits {
+        let side = x * p.x + y * p.y
+        if side > p.z * 0.79 {
+            let q = (side / p.z - 0.79) / 0.21
+            f = f.min(p.z * (1.0 - 0.21 * (-q).exp()) / side)
+        }
+    }
+    f
+}

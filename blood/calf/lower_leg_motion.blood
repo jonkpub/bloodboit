@@ -1,0 +1,206 @@
+// Visual motion of the superficial calf. Coordinates are in metres,
+// rotations in radians, time in seconds. Recruitment is a unitless cue.
+namespace humanoit.calf
+
+priv fn settle(start: f64, end: f64, dt: f64, rise: f64, fall: f64) -> f64 {
+    let period = if end > start { rise } else { fall }
+    end + (start - end) * (-dt / period).exp()
+}
+
+@derive(Copy)
+priv struct TissueRates {
+    pub damping: f64
+    pub omega: f64
+    pub decay: f64
+    pub c: f64
+    pub s: f64
+}
+
+priv fn tissue_rates(damping: f64, omega: f64, dt: f64) -> TissueRates {
+    TissueRates { damping, omega, decay: (-damping * dt).exp(), c: (omega * dt).cos(), s: (omega * dt).sin() }
+}
+
+// Exact constant-target step about equilibrium. The longitudinal mode
+// additionally receives an impulse at contact, after the free response.
+priv fn tissue_step(r: TissueRates, x: f64, v: f64) -> (f64, f64) {
+    let y = (v + r.damping * x) / r.omega
+    (r.decay * (x * r.c + y * r.s), r.decay * (v * r.c - (r.omega * x + r.damping * y) * r.s))
+}
+
+@derive(Copy)
+priv struct PoseResponse {
+    pub gain: f64
+    pub damping: f64
+    pub elasticity: f64
+    pub stiffness: f64
+}
+
+priv fn pose_response(settings: [f64]) -> Option<PoseResponse> {
+    if settings.len() != 6 || !finite_vec(settings) || settings[5] <= 0.0 { return .None }
+    let gain = clamp(settings[0], 0.0, 200.0) / 65.0 * clamp(settings[1], 0.0, 200.0)
+        * clamp(settings[2], 0.0, 200.0) * 0.0001
+    .Some(PoseResponse {
+        gain: std.num.min(1.6, gain), damping: clamp(settings[3], 0.0, 200.0)
+        elasticity: clamp(settings[4], 0.0, 200.0), stiffness: settings[5]
+    })
+}
+
+/// Frame: time, pitch, knee angle, hip and ankle Y, support, external impact.
+/// Prior: previous frame, four filtered pose cues, fall, brake, glide,
+/// velocity and fullness. Returning a reset marker preserves an absent
+/// slide property when a static pose has no excursion measurement.
+pub fn calf_step(frame: [f64], drive: [f64], prior: [f64], settings: [f64], mut out: [f64]) -> bool {
+    let control = pose_response(settings) ?? return false
+    if frame.len() != 7 || drive.len() != 8 || out.len() != 13 ||
+        (!prior.is_empty() && prior.len() != 16) || !finite_vec(frame) || !finite_vec(drive) || !finite_vec(prior) {
+        return false
+    }
+    let dt = if prior.is_empty() { 0.0 } else { frame[0] - prior[0] }
+    if dt <= 0.0 || dt > 0.12 {
+        for k in 0..13 { out[k] = 0.0 }
+        return true
+    }
+    let support = unit01(frame[5])
+    let rise = clamp((frame[3] - prior[3]) / dt, -4.0, 4.0)
+    let shift = clamp((frame[4] - prior[4]) / dt, -5.0, 5.0)
+    let bend = clamp((frame[2] - prior[2]) / dt, -8.0, 8.0)
+    let roll = clamp((frame[1] - prior[1]) / dt, -8.0, 8.0)
+    let landing = unit01(frame[5] - prior[5]) * unit01(prior[11] / 2.4)
+    let impact = frame[6]
+    let strike = unit01(impact - prior[6])
+    let fall = std.num.max(std.num.max(0.0, -rise), std.num.max(-shift, prior[11] * (-dt / 0.045).exp())) * (1.0 - support)
+    let brake = std.num.max(std.num.max(landing, prior[12] * (-dt / 0.083).exp()),
+        support * unit01(-0.38 * rise + 0.12 * bend - 0.085 * roll))
+    let propel = support * unit01(0.52 * rise - 0.075 * bend + 0.12 * roll)
+    let work = 0.5 * brake + 0.44 * propel
+    // A kick can brace in flight. Only a landing or explicit strike
+    // excites the longitudinal mode. Flexion shifts work towards soleus.
+    let brace = (1.0 - support) * unit01((-bend - 3.0) / 5.0) * (0.25 + 0.75 * drive[6])
+    let target: [f64; 4] = [
+        drive[0] + work * (0.8 - 0.55 * drive[5]) + 0.28 * brace + 0.39 * impact,
+        drive[1] + work * (0.87 + 0.36 * drive[5]) + 0.19 * brace + 0.32 * impact,
+        drive[2] + 0.17 * brace + 0.18 * impact,
+        drive[3] + 0.22 * work + 0.21 * impact,
+    ]
+    for i in 0..4 { out[i] = settle(prior[7 + i], unit01(target[i]), dt, 0.031, 0.105) }
+    let achilles = 0.49 * out[0] + 0.51 * out[1]
+    let glide = 0.0
+    let speed = 0.0
+    if control.gain != 0.0 {
+        let rate = control.stiffness.sqrt()
+        let r = tissue_rates((7.0 + 0.1 * control.damping + 10.0 * achilles) * rate,
+            (36.0 + 0.16 * control.elasticity) * rate, dt)
+        let free = tissue_step(r, prior[13], prior[14])
+        // Low-rate clips can first report contact near the end of a step.
+        let age = std.num.min(0.022, dt)
+        let impulse = -0.34 * control.gain * std.num.max(landing, strike) * (-r.damping * age).exp()
+        let dx = impulse * (r.omega * age).sin() / r.omega
+        glide = clamp(free.0 + dx, -0.005, 0.005)
+        speed = free.1 + impulse * (r.omega * age).cos() - r.damping * dx
+    }
+    let activity = unit01((roll.abs() + bend.abs()) * 0.25 + rise.abs()) * unit01(1.6 * achilles + work) * support
+    out[4] = achilles
+    out[5] = clamp(drive[7] + glide / 0.012, -1.0, 1.0)
+    out[6] = fall
+    out[7] = brake
+    out[8] = propel
+    out[9] = glide
+    out[10] = speed
+    out[11] = settle(prior[15], activity, dt, 85.0, 155.0)
+    out[12] = 1.0
+    finite_vec(out)
+}
+
+// A series element can go slack without contracting the active belly.
+priv fn belly_effort(row: [f64], pose: f64, range: f64) -> f64 {
+    let tension = unit01(row[0] / 0.02)
+    let slack = if row[2] != 0.0 { row[2] / (row[2] + row[3]) } else { 0.0 }
+    let contraction = unit01((1.0 - row[1]) / (range + 0.48 * slack))
+    0.25 * pose + 0.75 * unit01(contraction * (0.35 + 0.65 * tension) + 0.18 * tension)
+}
+
+priv fn recruit_evertor(impact: f64, support: f64, cue: f64) -> f64 {
+    let x = 0.21 * impact + support * cue
+    if x <= 0.8 { x } else { 1.0 - 0.04 / (x - 0.6) }
+}
+
+/// Three posterior rows (strain, belly ratio, slack, fibre, extension)
+/// plus anterior activation. History is the displayed drive, independent
+/// of the pose history filtered by calf_step.
+pub fn loaded_calf(load: [f64], fibres: [f64], axes: [f64], prior: [f64], settings: [f64], mut out: [f64]) -> bool {
+    let control = pose_response(settings) ?? return false
+    if load.len() != 11 || fibres.len() != 16 || axes.len() != 11 || out.len() != 17 ||
+        (!prior.is_empty() && prior.len() != 7) || !finite_vec(load) || !finite_vec(fibres) ||
+        !finite_vec(axes) || !finite_vec(prior) { return false }
+    let length = load[4]
+    let dt = load[9]
+    let sample_dt = load[10]
+    if length <= 0.0 || dt < 0.0 || sample_dt < 0.0 ||
+        (prior.is_empty() && (dt != 0.0 || sample_dt != 0.0)) { return false }
+    let medial = belly_effort(fibres[0..5], load[0], 0.36)
+    let lateral = belly_effort(fibres[5..10], load[0], 0.36)
+    let soleus = belly_effort(fibres[10..15], load[1], 0.32)
+    let anterior = 0.55 * load[2] + 0.45 * unit01(fibres[15] / 0.48)
+    let support = load[5] / (70.0 * 9.81)
+    let push = unit01(load[6] / (0.29 * length))
+    let edge = clamp(load[7] / (0.074 * length), -1.0, 1.0)
+    let longus = recruit_evertor(load[3], support, 0.46 + 0.64 * push + 0.43 * edge)
+    let brevis = recruit_evertor(load[3], support, 0.86 - 0.34 * push + 0.31 * edge)
+    if dt != 0.0 {
+        longus = settle(prior[0], longus, dt, 0.036, 0.081)
+        brevis = settle(prior[1], brevis, dt, 0.025, 0.064)
+    }
+    let strain = fibres[0] + fibres[5] + fibres[10]
+    let achilles = unit01(strain / 0.06)
+    let rate = (control.stiffness * (1.0 + 0.65 * achilles)).sqrt()
+    let r = tissue_rates((11.0 + 0.14 * control.damping) * rate, (38.0 + 0.14 * control.elasticity) * rate, sample_dt)
+    let continuous = sample_dt != 0.0 && control.gain != 0.0
+    if continuous {
+        let tau = control.gain / r.damping
+        anterior = settle(prior[2], anterior, sample_dt, tau, tau)
+    }
+    // Outward and forward acceleration in rotating material coordinates.
+    // The bind already includes the gravity of quiet standing.
+    for i in 0..2 {
+        let axis = row3(axes, 3 * i)
+        let a = v3_dot(axis, row3(axes, 8)) + load[8] * (axis.y - axes[6 + i])
+        let target = clamp(-control.gain * a / (r.omega * r.omega + r.damping * r.damping), -0.004, 0.004)
+        let x = if continuous { prior[3 + i] - target } else { 0.0 }
+        let v = if continuous { prior[5 + i] } else { 0.0 }
+        let step = tissue_step(r, x, v)
+        out[13 + i] = clamp(target + step.0, -0.005, 0.005)
+        out[15 + i] = step.1
+    }
+    out[0] = medial
+    out[1] = lateral
+    out[2] = 0.5 * (medial + lateral)
+    out[3] = soleus
+    out[4] = anterior
+    out[5] = longus
+    out[6] = brevis
+    out[7] = 0.61 * longus + 0.39 * brevis
+    for i in 0..3 { out[8 + i] = std.num.min(0.04, fibres[5 * i + 4] / length) }
+    out[11] = achilles
+    out[12] = 1.0 - (-std.num.max(0.0, strain) / 0.075).exp()
+    finite_vec(out)
+}
+
+pub fn leg_gain(value: f64) -> f64 {
+    if value.is_finite() { clamp(value, 0.0, 100.0) } else { 0.0 }
+}
+
+pub fn fitted_leg_drive(values: [f64], mut out: [f64]) -> bool {
+    if (values.len() != 5 && values.len() != 7) || out.len() != 9 || !finite_vec(values) { return false }
+    let support: Option<(f64, f64)> = if values.len() == 7 { .Some((values[5], values[6])) } else { .None }
+    let d = pose_drive(values[2] - values[0], values[3] - values[1], values[4], support)
+    out[0] = d.gastro
+    out[1] = d.soleus
+    out[2] = d.anterior
+    out[3] = d.lateral
+    out[4] = d.achilles
+    out[5] = d.flex
+    out[6] = d.lift
+    out[7] = d.reach
+    out[8] = d.free
+    true
+}

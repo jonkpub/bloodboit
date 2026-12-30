@@ -376,6 +376,36 @@ After `npm run build:web`, `npm run test:calf:browser` compares the packaged
 worker with the main thread and exercises pressure, scrubbing, the muscle
 view and driven playback in Chromium with synthetic legs.
 
+### Lower-leg surface and anatomical view
+
+`bind_leg` fits shin sections and surface samples to the muscle core. The
+cache watches the corresponding skin vertices and the four joint transforms
+on that side. `shape_leg` edits bulk and padding while keeping a separate
+rest profile for the tibia and fibula. `leg_envelope` removes the rotating
+cover when the inspector needs the inner surface.
+
+`bind_fibres` prepares 65 stations each for the medial head, lateral head
+and soleus. `fitted_fibres` updates their material rows and projects the
+result onto the skin. `calf_step` filters authored motion before
+`loaded_calf` applies the measured ankle response. Playback and IK undo
+use the recorded coefficients, even after the volume setting changes.
+The host gathers just the fitted positions and sole samples. Blood computes
+the radial and longitudinal displacements, lift in millimetres, shader
+uniforms and reverse-order knee corrections.
+
+`calf.inspector` lists the 19 schematic parts in selection order.
+`bind_inspector` samples their paths and `inspector_mesh` emits capped,
+side-specific triangles and UVs. `leg_cover` finds the first skin crossing
+on 48 rays per station. `inspector_frame` uses those depths to seat the
+soft surfaces around the rigid shafts and the common Achilles sheet. The
+optional talus and calcaneus use the fitted neutral heel. The posterior pole
+anchors both the tendon and the measured excursion of each head.
+
+Run `node --test tests/platform/blood-lower-leg.test.mjs` for control
+inheritance, binding invalidation, insertion, replay and malformed buffers.
+The browser check also cancels and replaces cold fits, delivers late events
+and verifies that only the active worker triggers a repaint.
+
 ### Pressure and garment contact
 
 `createPressure` binds the fitted mesh and stores the returned Blood history

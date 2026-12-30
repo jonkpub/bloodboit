@@ -1,0 +1,202 @@
+// Checked adapter for lower-leg bindings. Point offsets address XYZ
+// scalars. The skin map and cache watches address whole vertices.
+namespace humanoit.calf
+
+pub fn fitted_leg_axes(frame: [f64], right: bool, mut out: [f64]) -> bool {
+    if (frame.len() != 12 && frame.len() != 16 && frame.len() != 23) ||
+        !finite_vec(frame) || out.len() != 21 { return false }
+    let rotation: Option<Quat> = if frame.len() >= 16 { .Some(leg_quat(frame, 12)) } else { .None }
+    let reference: Option<(Quat, Vec3)> = if frame.len() == 23 {
+        .Some((leg_quat(frame, 16), row3(frame, 20)))
+    } else { .None }
+    let basis = shin_frame(row3(frame, 0), row3(frame, 3), row3(frame, 6), row3(frame, 9),
+        rotation, if right { -1.0 } else { 1.0 }, reference)
+    write3(mut out, 0, basis.hip)
+    write3(mut out, 3, basis.ankle)
+    write3(mut out, 6, basis.knee)
+    write3(mut out, 9, basis.up)
+    write3(mut out, 12, basis.front)
+    write3(mut out, 15, basis.out)
+    out[18] = basis.length
+    out[19] = basis.pitch
+    out[20] = basis.flexion
+    finite_vec(out)
+}
+
+priv fn read_leg_basis(data: [f64]) -> Option<LegBasis> {
+    if data.len() != 21 || !finite_vec(data) { return .None }
+    .Some(LegBasis {
+        hip: row3(data, 0), ankle: row3(data, 3), knee: row3(data, 6), up: row3(data, 9)
+        front: row3(data, 12), out: row3(data, 15), length: data[18], pitch: data[19], flexion: data[20], q: .None
+    })
+}
+
+priv fn read_sections(data: [f64]) -> Option<Vec<Sec4>> {
+    if data.len() < 8 || data.len() % 4 != 0 || data.len() > 16_384 || !finite_vec(data) { return .None }
+    let rows = Vec.with_capacity<Sec4>(data.len() / 4)
+    for i in 0..data.len() / 4 {
+        let k = 4 * i
+        rows.push(Sec4 { cx: data[k], cz: data[k + 1], rx: data[k + 2], rz: data[k + 3] })
+    }
+    .Some(rows)
+}
+
+pub fn fitted_leg_section(data: [f64], t: f64, mut out: [f64]) -> bool {
+    if out.len() != 4 || !t.is_finite() { return false }
+    let rows = read_sections(data) ?? return false
+    let s = section_at(rows, t)
+    out[0] = s.cx
+    out[1] = s.cz
+    out[2] = s.rx
+    out[3] = s.rz
+    finite_vec(out)
+}
+
+const leg_site: u64 = 40
+
+priv fn write_leg_point(mut out: [f64], k: u64, p: SurfacePoint, pad: Vec3, basis: LegBasis) {
+    let row: [f64; 20] = [p.k.to_f64(), p.t, p.a, p.b, p.weights[0], p.weights[1], p.weights[2],
+        p.size, p.fade, p.margin, p.belly, p.nx, p.ny, p.nz, p.flux, p.fill, p.balance,
+        v3_dot(pad, basis.out), v3_dot(pad, basis.front), p.lift]
+    let at = copy_values(mut out, k, row)
+    write_modes(mut out, at, p.active_modes)
+}
+
+priv struct PlantarSites {
+    pub floor: Vec<u64>
+    pub heel: Vec<u64>
+    pub forefoot: Vec<u64>
+}
+
+priv fn plantar_sites(anchor: [f64], map: [u64]) -> PlantarSites {
+    let plan = PlantarSites { floor: [], heel: [], forefoot: [] }
+    for idx in map {
+        let y = anchor[3 * idx + 1]
+        if y < 0.145 { plan.floor.push(idx) }
+        if y > 0.05 { continue }
+        if anchor[3 * idx + 2] < 0.019 { plan.heel.push(idx) }
+        if anchor[3 * idx + 2] >= 0.074 { plan.forefoot.push(idx) }
+    }
+    plan
+}
+
+/// Return a single negative marker for a valid rig with insufficient
+/// samples. Invalid packets are errors, distinct from an absent binding.
+pub fn bind_leg(anchor: [f64], triangles: [u32], core: [f64], outer: [f64], frame: [f64],
+        contours: [f64], right: bool, mut out: [f64]) -> i32 {
+    if anchor.len() % 3 != 0 || anchor.len() > 12_000_000 || core.len() != anchor.len() ||
+        (!outer.is_empty() && outer.len() != anchor.len()) || triangles.len() % 3 != 0 || triangles.len() > 24_000_000 ||
+        !finite_vec(anchor) || !finite_vec(core) || !finite_vec(outer) { return 0 }
+    let layout = read_contours(contours) ?? return 0
+    let basis = read_leg_basis(frame) ?? return 0
+    let faces = Vec.with_capacity<u64>(triangles.len())
+    for i in triangles {
+        if i.to_u64() >= anchor.len() / 3 { return 0 }
+        faces.push(i.to_u64())
+    }
+    let sign = if right { -1.0 } else { 1.0 }
+    let .Some(fit) = fit_leg(anchor, faces, core, outer, basis, sign, layout) else {
+        if !out.is_empty() { out[0] = -1.0 }
+        return 8
+    }
+    let sites = plantar_sites(anchor, fit.map)
+    let n = 8 + fit.sections.len() * 4 + fit.map.len() + fit.watched.len() +
+        sites.floor.len() + sites.heel.len() + sites.forefoot.len() + leg_site * fit.points.len()
+    if out.len() >= n {
+        out[0] = fit.sections.len().to_f64()
+        out[1] = fit.map.len().to_f64()
+        out[2] = fit.watched.len().to_f64()
+        out[3] = fit.points.len().to_f64()
+        out[4] = fit.area
+        out[5] = sites.floor.len().to_f64()
+        out[6] = sites.heel.len().to_f64()
+        out[7] = sites.forefoot.len().to_f64()
+        let k = 8u64
+        for s in fit.sections {
+            out[k] = s.cx
+            out[k + 1] = s.cz
+            out[k + 2] = s.rx
+            out[k + 3] = s.rz
+            k += 4
+        }
+        for idx in fit.map {
+            out[k] = idx.to_f64()
+            k += 1
+        }
+        for idx in fit.watched {
+            out[k] = idx.to_f64()
+            k += 1
+        }
+        for idx in sites.floor {
+            out[k] = idx.to_f64()
+            k += 1
+        }
+        for idx in sites.heel {
+            out[k] = idx.to_f64()
+            k += 1
+        }
+        for idx in sites.forefoot {
+            out[k] = idx.to_f64()
+            k += 1
+        }
+        for p in fit.points {
+            let pad = if outer.is_empty() { v3_zero() } else { v3_sub(row3(outer, p.k), row3(core, p.k)) }
+            write_leg_point(mut out, k, p, pad, basis)
+            k += leg_site
+        }
+        if !finite_vec(out[0..n]) { return 0 }
+    }
+    (8 * n).to_i32()
+}
+
+priv fn foot_reaction(height: f64, pressure: f64) -> f64 {
+    if height < 0.025 { pressure } else { 0.0 }
+}
+
+priv fn contact_peak(indices: [u64], pressure: [f64], positions: [f64]) -> f64 {
+    let high: f64 = 0.0
+    for idx in indices {
+        if idx < pressure.len() { high = high.max(foot_reaction(positions[3 * idx + 1], pressure[idx])) }
+    }
+    high.min(1.0)
+}
+
+priv fn visible_load(floor: f64, seated: bool) -> f64 {
+    smooth(0.027, 0.003, floor) * (if seated { 0.18 } else { 1.0 })
+}
+
+priv fn support_values(plan: PlantarSites, positions: [f64], pressure: [f64], measured: bool,
+        load: Option<f64>, seated: bool) -> (f64, Option<(f64, f64)>) {
+    let weight = 0.0
+    if load is .Some(value) && value.is_finite() {
+        weight = value
+    } else {
+        let floor = std.f64.INFINITY
+        for idx in plan.floor { floor = floor.min(positions[3 * idx + 1]) }
+        weight = visible_load(floor, seated)
+    }
+    if !measured || plan.heel.is_empty() || plan.forefoot.is_empty() { return (weight, .None) }
+    (weight, .Some((contact_peak(plan.heel, pressure, positions), contact_peak(plan.forefoot, pressure, positions))))
+}
+
+priv fn sampled_pressure(samples: [f64]) -> f64 {
+    let peak: f64 = 0.0
+    for i in 0..samples.len() / 2 { peak = peak.max(foot_reaction(samples[2 * i], samples[2 * i + 1])) }
+    peak.min(1.0)
+}
+
+/// Only the bound plantar heights and (height, pressure) pairs need to
+/// cross the host boundary. Explicit loads suppress floor estimation.
+pub fn leg_support(heights: [f64], heel: [f64], forefoot: [f64], flags: u32, value: f64, mut out: [f64]) -> bool {
+    if out.len() != 4 || flags > 7 || heel.len() % 2 != 0 || forefoot.len() % 2 != 0 ||
+        heights.len() > 4_000_000 || heel.len() > 8_000_000 || forefoot.len() > 8_000_000 ||
+        !value.is_finite() || !finite_vec(heights) || !finite_vec(heel) || !finite_vec(forefoot) { return false }
+    let floor = std.f64.INFINITY
+    for y in heights { floor = floor.min(y) }
+    let measured = flags & 4 != 0 && !heel.is_empty() && !forefoot.is_empty()
+    out[0] = if flags & 2 != 0 { value } else { visible_load(floor, flags & 1 != 0) }
+    out[1] = if measured { 1.0 } else { 0.0 }
+    out[2] = if measured { sampled_pressure(heel) } else { 0.0 }
+    out[3] = if measured { sampled_pressure(forefoot) } else { 0.0 }
+    true
+}

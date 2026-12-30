@@ -1,3 +1,5 @@
+import {engine} from '../blood.js'
+
 // Percentages are stored per side alongside toe gestures. Unlike a pose,
 // these describe how the foot responds and survive a change of keyframe.
 const pads='Plantar response',spring='Toe springs',individual='Individual springs'
@@ -33,14 +35,14 @@ export const lowerLegControls=responseControls.filter(c=>c.group==='Lower leg'&&
 // the attenuation between the muscle envelope and the outer skin.
 export function legValue(digits,side,id){
   const gain=digits?.[side]?.[id]??digits?.[id]
-  return Number.isFinite(gain)?Math.max(0,Math.min(100,gain)):0
+  return engine.humanoit_leg_gain(Number.isFinite(gain)?gain:0)
 }
 export function calfTransmission(rest,index){
-  return 1-.66*(rest?.calfPadding?.[index]??0)
+  return engine.humanoit_calf_transmission(rest?.calfPadding?.[index]??0)
 }
 
 // A material multiplier, not an extra source of muscle activation.
 export function calfStiffness(digits,side){
   const k=digits?.[side]?.calfStiffness??digits?.calfStiffness
-  return Number.isFinite(k)?(100+Math.max(material.min,Math.min(material.max,k)))*.01:1
+  return engine.humanoit_calf_stiffness(Number.isFinite(k)?k:0)
 }

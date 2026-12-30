@@ -21,6 +21,7 @@ const script=await build({
     export {lowerLeg} from './src/extremities/lower-leg.js'
     export {mountCalfLab} from './src/app/calf-lab.js'
     export {calfReplay} from './src/dynamics/calf-solid.js'
+    export {replayFit} from './src/app/calf-replay.js'
     export {buildCage} from './src/dynamics/calf-cage.js'
     export {projectCalf} from './src/dynamics/calf-projection.js'
     export {Quaternion,Vector3} from 'three'
@@ -56,7 +57,7 @@ try{
   })
   await page.goto(origin)
   const result=await page.evaluate(async url=>{
-    const {calfFixture,lowerLeg,mountCalfLab,calfReplay,buildCage,projectCalf,Quaternion,Vector3}=await import('/lab.js')
+    const {calfFixture,lowerLeg,mountCalfLab,calfReplay,replayFit,buildCage,projectCalf,Quaternion,Vector3}=await import('/lab.js')
     const {body,rest,frame}=calfFixture()
     const leg=lowerLeg(body,rest,1)
     const {shape,finish}=calfReplay(leg)
@@ -89,6 +90,47 @@ try{
         modes+=fit.n
       }
     }finally{worker.terminate()}
+    // Use the hashed worker from the web build. Record the original job
+    // handlers so a late event can be delivered deterministically.
+    const ActualWorker=window.Worker,jobs=[]
+    let paints=0,accepted=0
+    const fit=replayFit(()=>paints++)
+    try{
+      window.Worker=class extends ActualWorker{
+        constructor(source,options){
+          if(!source.pathname.endsWith('/calf-replay-worker.js'))throw Error('Unexpected worker')
+          super(url,options)
+          this.addEventListener('message',()=>{this.answered=true})
+          jobs.push(this)
+        }
+        terminate(){this.closed=true;super.terminate()}
+      }
+      const stale=()=>{throw Error('Stale replay accepted')}
+      if(!fit.start(leg,stale))throw Error('Replay failed to start')
+      const late=jobs[0].onmessage
+      fit.cancel()
+      fit.cancel()
+      const other=lowerLeg(body,rest,0)
+      if(!fit.start(other,stale))throw Error('Replacement failed to start')
+      const replaced=jobs[1].onerror
+      await new Promise((resolve,reject)=>{
+        const timer=setTimeout(()=>reject(Error('Replacement worker did not answer')),30000)
+        const accept=field=>{
+          clearTimeout(timer)
+          if(!field||field.keys.length!==modes/2)reject(Error('Missing replacement modes'))
+          else{accepted++;resolve()}
+        }
+        if(!fit.start(leg,accept)||!fit.start({...leg},accept)||jobs.length!==3)throw Error('Wrong replay job count')
+        late({data:null})
+        replaced(new Event('error',{cancelable:true}))
+        if(accepted||paints||jobs[2].closed)throw Error('A stale job disturbed the current one')
+      })
+      jobs[2].onmessage({data:null})
+      if(!jobs[2].answered||paints!==1||accepted!==1||jobs.some(job=>!job.closed))throw Error('Replay cleanup failed')
+    }finally{
+      fit.cancel()
+      window.Worker=ActualWorker
+    }
     const x=new Vector3(1,0,0)
     function sample(t){
       const lift=(1-Math.cos(.5*Math.PI*t))*.5
@@ -101,9 +143,11 @@ try{
     dialog.showModal()
     const lab=mountCalfLab(dialog,{body,rest,side:'right',digits:{},sample})
     dialog.addEventListener('close',()=>lab.dispose(),{once:true})
-    return {modes,values,timings:timings.map(Math.round)}
+    return {modes,values,paints,jobs:jobs.length,timings:timings.map(Math.round)}
   },'/assets/'+workers[0])
   assert.ok(result.modes>0&&result.values>0)
+  assert.equal(result.paints,1)
+  assert.equal(result.jobs,3)
   assert.ok(requests.includes('/assets/'+engines[0]))
   const numbers=page.locator('.cl-numbers')
   const reaction=()=>numbers.locator('b').nth(1).textContent()

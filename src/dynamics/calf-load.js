@@ -13,9 +13,17 @@ export function bindStance({anchor,jointNames}){
   const plan=collect(engine.humanoit_bind_support,Uint32Array,6+Math.ceil(anchor.length/3),
     values(anchor),input(Int32Array,slots))
   if(plan.length===1)return ()=>undefined
+  // Retain the engine's vertex selection and joint slots. Only the sole
+  // heights are sampled on a frame, including when the rest mesh is large.
+  const offsets=plan.slice(6),local=new Float64Array(3*offsets.length)
+  const size=plan[0]
+  plan[0]=local.length
+  for(let i=0;i<offsets.length;i++)plan[i+6]=3*i+1
   return ({positions,joints,seated})=>{
+    if(positions?.length!==size)throw RangeError('Invalid stance positions')
+    for(let i=0;i<offsets.length;i++)local[3*i+1]=positions[offsets[i]]
     const out=new Array(2)
-    invoke(engine.humanoit_fitted_stance,indices(plan),values(positions),values(joints),+!!seated,
+    invoke(engine.humanoit_fitted_stance,indices(plan),values(local),values(joints),+!!seated,
       output(Float64Array,out))
     return out
   }
@@ -38,14 +46,37 @@ function bindArea({anchor,triangles},rest,leg){
   const ends=[...triple(rest.joints,leg.ids.foot*3),...triple(rest.joints,foot)]
   const plan=collect(engine.humanoit_bind_load_area,Uint32Array,1+leg.map.length*6,
     values(anchor),indices(triangles),indices(leg.map))
-  return {...fit(leg,ends),foot,plan}
+  // Gather each selected vertex once. Remapping the existing packet in
+  // place keeps the source winding and summation order on both soles.
+  const size=3*plan[0],lookup=new Map()
+  for(let k=1;k<plan.length;k++){
+    const id=plan[k]
+    if(!lookup.has(id))lookup.set(id,lookup.size)
+    plan[k]=lookup.get(id)
+  }
+  plan[0]=lookup.size
+  const ids=Uint32Array.from(lookup.keys())
+  const local=new Float64Array(3*ids.length),weights=new Float64Array(ids.length)
+  function samples(positions,pressure){
+    if((positions?.length??0)!==size)throw RangeError('Invalid sole positions')
+    const measured=!!pressure?.length
+    for(let i=0;i<ids.length;i++){
+      const k=3*ids[i]
+      local[3*i]=positions[k]
+      local[3*i+1]=positions[k+1]
+      local[3*i+2]=positions[k+2]
+      if(measured)weights[i]=pressure[ids[i]]??0
+    }
+    return [indices(plan),values(local),values(measured?weights:[])]
+  }
+  return {...fit(leg,ends),foot,samples}
 }
 
 export function ankleSystem(body,rest,leg){
-  const {units,length,foot,plan}=bindArea(body,rest,leg)
+  const {units,length,foot,samples}=bindArea(body,rest,leg)
   const data=new Float64Array(4)
   function sole(p,pressure,estimate=false){
-    invoke(engine.humanoit_load_center,indices(plan),values(p),values(pressure??[]),+!!estimate,
+    invoke(engine.humanoit_load_center,...samples(p,pressure),+!!estimate,
       output(Float64Array,data))
     if(data[0])return triple(data,1)
   }
@@ -59,7 +90,7 @@ const setting=n=>Number.isFinite(n)?n:100
 // ordinary arrays so a retained frame survives the next solve and seek.
 export function bindCalfLoad(body,rest,leg,index){
   const transverse=footAxis(rest,leg,index)
-  const {units,foot,length,plan}=bindArea(body,rest,leg)
+  const {units,foot,length,samples}=bindArea(body,rest,leg)
   const {basis}=leg
   const data=new Float64Array(70)
   function link(k){
@@ -74,7 +105,7 @@ export function bindCalfLoad(body,rest,leg,index){
     const geometry=[...space.ankle,...space.knee,...space.out,...triple(frame.joints,foot),...transverse(frame)]
     const control=[length,basis.length,basis.pitch,basis.flexion,space.pitch,space.flexion,load,time??0,
       setting(settings?.weight),setting(settings?.gravity)]
-    invoke(engine.humanoit_fitted_calf_load,indices(plan),values(frame.positions??[]),values(pressure??[]),
+    invoke(engine.humanoit_fitted_calf_load,...samples(frame.positions,pressure),
       values(geometry),values(control),(index?1:0)+(solvedLoads?2:0),values(history),output(Float64Array,data))
     const balance={time,dt:data[1],distal:link(2),proximal:link(24),ankle:triple(data,46),knee:triple(data,49),
       ankleAxis:triple(data,52),shinAxis:triple(data,55),ankleLoad:reaction(58),kneeLoad:reaction(61)}

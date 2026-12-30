@@ -1,0 +1,157 @@
+// Live contours, cached drives and reverse passes share the same
+// signed displacement. The host supplies only the visible skin samples.
+namespace humanoit.calf
+
+pub fn leg_controls(values: [f64], kneeling: bool, mut out: [f64]) -> bool {
+    if values.len() != 6 || out.len() != 9 || !finite_vec(values) { return false }
+    let active = false
+    for i in 0..5 {
+        out[i] = leg_gain(values[i])
+        if i < 4 && out[i] != 0.0 { active = true }
+    }
+    let k = calf_stiffness_value(.Some(values[5]))
+    out[5] = k
+    out[6] = 0.0
+    if (out[3] > 0.0 || out[4] > 0.0) && k != 1.0 {
+        let scaled = 100.0 * k
+        let lo = scaled.floor()
+        out[6] = lo + (if scaled - lo >= 0.5 { 1.0 } else { 0.0 }) - 100.0
+    }
+    out[7] = if kneeling { 1.0 } else { (0.01 * out[3]).max(0.01 * out[4]) }
+    out[8] = if active { 1.0 } else { 0.0 }
+    true
+}
+
+/// Undo always restores the authored frame. Cached replay uses that
+/// drive's modal data, even when the current UI has changed modes.
+pub fn leg_policy(flags: u32, response: f64) -> u32 {
+    if flags & 1 != 0 { return 1 }
+    if flags & 2 == 0 || response == 0.0 { return 0 }
+    if flags & 4 != 0 && flags & 8 != 0 { return 3 }
+    2
+}
+
+pub fn leg_mask(sites: [f64], gain: f64, transmission: f64, mut mask: [f32]) -> bool {
+    if sites.len() % 2 != 0 || !finite_vec(sites) || !gain.is_finite() || !transmission.is_finite() { return false }
+    for i in 0..sites.len() / 2 {
+        let k = xyz_index(sites[2 * i], 3 * mask.len()) ?? return false
+        let v = (gain * transmission * sites[2 * i + 1]).to_f32()
+        if !v.is_finite() { return false }
+        mask[k / 3] = v
+    }
+    true
+}
+
+/// Transport the padding in the turning shin frame. A folded thigh
+/// compresses it mostly on the posterior side.
+pub fn leg_envelope(sites: [f64], frame: [f64], mut positions: [f32]) -> bool {
+    if sites.len() % 4 != 0 || frame.len() != 7 || positions.len() % 3 != 0 ||
+        !finite_vec(sites) || !finite_vec(frame) { return false }
+    let flex = smooth(1.7, 2.65, frame[6])
+    for i in 0..sites.len() / 4 {
+        let j = 4 * i
+        let k = xyz_index(sites[j], positions.len()) ?? return false
+        let r = 1.0 - 0.5 * flex * sites[j + 3]
+        let x = -r * sites[j + 1]
+        let z = -r * sites[j + 2]
+        for axis in 0..3 {
+            let v = (positions[k + axis].to_f64() + x * frame[axis] + z * frame[3 + axis]).to_f32()
+            if !v.is_finite() { return false }
+            positions[k + axis] = v
+        }
+    }
+    true
+}
+
+/// Static contour weights have zero projected volume. Add the moving
+/// muscles, longitudinal travel and slow fullness on top of them.
+pub fn leg_displace(sites: [f64], frame: [f64], extent: u32, mut positions: [f64]) -> bool {
+    if sites.len() % 9 != 0 || positions.len() != sites.len() / 3 || extent % 3 != 0 || frame.len() != 16 ||
+        !finite_vec(frame) || !finite_vec(sites) { return false }
+    let gain = frame[9]
+    let travel = gain * frame[10]
+    let volume = gain * frame[11]
+    for i in 0..sites.len() / 9 {
+        let j = 9 * i
+        let _ = xyz_index(sites[j], extent.to_u64()) ?? return false
+        let k = 3 * i
+        let a = sites[j + 1]
+        let b = sites[j + 2]
+        let r = volume * sites[j + 4] + gain * sites[j + 5]
+        for m in 0..3 { r += sites[j + 6 + m] * (frame[12 + m] * frame[15]) }
+        for axis in 0..3 {
+            let radial = r * (frame[axis] * a + frame[3 + axis] * b)
+            positions[k + axis] += radial + travel * sites[j + 3] * frame[6 + axis]
+            if !positions[k + axis].is_finite() { return false }
+        }
+    }
+    true
+}
+
+/// Pressure inspectors display signed radial travel as an absolute
+/// millimetre scale. Axial glide is reported separately.
+pub fn leg_lift(sites: [f64], gain: f64, fullness: f64, solid: bool, extent: u32, mut values: [f64], mut peak: [f64]) -> bool {
+    if sites.len() % 7 != 0 || values.len() != sites.len() / 7 || peak.len() != 1 || !finite_vec(sites) ||
+        !gain.is_finite() || !fullness.is_finite() { return false }
+    let high: f64 = 0.0
+    for i in 0..sites.len() / 7 {
+        let k = 7 * i
+        if sites[k] < 0.0 {
+            values[i] = 0.0
+            continue
+        }
+        let _ = field_index(sites[k], extent.to_u64()) ?? return false
+        let radial = if solid { sites[k + 3] * sites[k + 5] + sites[k + 4] * sites[k + 6] } else { 0.0 }
+        let mm = 1000.0 * gain * (sites[k + 1] + fullness * sites[k + 2] + radial).abs()
+        if !mm.is_finite() { return false }
+        values[i] = mm / 4.0
+        high = high.max(mm)
+    }
+    peak[0] = high
+    true
+}
+
+/// Restore corrections in reverse application order. Repeated vertices
+/// must see each preceding Float32 store before another delta is added.
+pub fn undo_leg(positions: [f64], delta: [f64], single: bool, mut scratch: [f64]) -> bool {
+    if positions.len() % 3 != 0 || scratch.len() != positions.len() || delta.len() % 4 != 0 ||
+        !finite_vec(positions) || !finite_vec(delta) { return false }
+    for i in 0..positions.len() {
+        scratch[i] = if single { positions[i].to_f32().to_f64() } else { positions[i] }
+    }
+    for i in 0..delta.len() / 4 {
+        let j = 4 * i
+        let k = xyz_index(delta[j], positions.len()) ?? return false
+        for axis in 0..3 {
+            let v = scratch[k + axis] + delta[j + 1 + axis]
+            scratch[k + axis] = if single { v.to_f32().to_f64() } else { v }
+        }
+    }
+    finite_vec(scratch)
+}
+
+/// Two sides of force, travel, attachment, surface and contour uniforms.
+/// A recorded response already includes cover attenuation.
+pub fn calf_relief(samples: [f64], mut out: [f64]) -> bool {
+    if samples.len() != 42 || out.len() != 36 || !finite_vec(samples) { return false }
+    for side in 0..2 {
+        let k = 21 * side
+        let base = 18 * side
+        let scale = 0.01 * calf_transmission(samples[k])
+        let gain = if samples[k + 5] != 0.0 { samples[k + 6] } else { scale * leg_gain(samples[k + 4]) }
+        let detailed = gain != 0.0
+        for j in 0..3 {
+            let v = scale * leg_gain(samples[k + 1 + j])
+            out[base + 15 + j] = v
+            if v != 0.0 { detailed = true }
+        }
+        for j in 0..7 { out[base + j] = samples[k + 7 + j] * gain }
+        for j in 0..3 { out[base + 7 + j] = if detailed { samples[k + 14 + j] } else { 0.0 } }
+        out[base + 10] = gain * samples[k + 17]
+        out[base + 11] = gain
+        out[base + 12] = gain * samples[k + 18]
+        out[base + 13] = if gain != 0.0 { samples[k + 19] } else { 0.0 }
+        out[base + 14] = gain * samples[k + 20]
+    }
+    finite_vec(out)
+}
