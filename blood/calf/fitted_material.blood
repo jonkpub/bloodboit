@@ -1,0 +1,107 @@
+// A fitted material retains the measured volume and bulk of every cell.
+// Only the displacement modes and free-node map are needed to expand.
+namespace humanoit.calf
+
+priv fn read_material(plan: [f64], fit: CalfFit) -> Option<CalfMaterial> {
+    if plan.len() < 4 || !finite_vec(plan) || fit.rest.len() != 3 * fit.free.len() { return .None }
+    let sides = field_index(plan[0], 65) ?? return .None
+    let rows = field_index(plan[1], 65) ?? return .None
+    let rings = field_index(plan[2], 9) ?? return .None
+    let count = field_index(plan[3], 200_001) ?? return .None
+    if sides < 3 || rows == 0 || rings < 4 || fit.free.len() != (rows + 1) * sides * rings ||
+        count == 0 || count % 6 != 0 || plan.len() != 4 + 7 * count { return .None }
+    let grid = cage_grid(sides, rows, rings)
+    let start = 4 + 5 * count
+    let cells = read_cells(plan[4..start], fit.free.len()) ?? return .None
+    let props = plan[start..plan.len()]
+    let planes = 0u64
+    for i in 0..count {
+        if cells[i].glide != cells[i - i % 6].glide { return .None }
+        if cells[i].glide && i % 6 == 0 { planes += 1 }
+        if props[2 * i] <= 0.0 || props[2 * i + 1] < 0.0 { return .None }
+    }
+    if planes > rows * sides { return .None }
+    let model = material_grid(grid, cells, fit, props)
+    for face in model.planes {
+        if !face.uv0.is_finite() || !face.uv1.is_finite() { return .None }
+    }
+    for step in model.steps {
+        if !step.inv.is_finite() || step.inv == 0.0 { return .None }
+    }
+    .Some(model)
+}
+
+priv fn report_skin(peak: f64, mean: f64, slip: f64, min_j: f64, max_j: f64,
+        ratio: (f64, f64, f64), magnitude: f64, mut out: [f64]) {
+    out[0] = peak
+    out[1] = mean
+    out[2] = slip
+    out[3] = min_j
+    out[4] = max_j
+    out[5] = ratio.0
+    out[6] = ratio.1
+    out[7] = ratio.2
+    out[8] = magnitude
+}
+
+/// A scalar result requests expansion only. Detailed inspection adds
+/// one pressure and sliding distance per fascial plane.
+pub fn fitted_material(plan: [f64], modes: [f64], q: [f64], mut positions: [f64], mut out: [f64]) -> bool {
+    let fit = read_modes(modes) ?? return false
+    let m = read_material(plan, fit) ?? return false
+    if positions.len() != m.rest.len() || !finite_vec(positions) || !finite_vec(q) || q.len() > fit.n { return false }
+    m.positions = positions.to_vec()
+    if out.len() == 1 {
+        out[0] = material_expand(mut m, q)
+    } else {
+        let details = out.len() != 9
+        if details && out.len() != 9 + 2 * m.planes.len() { return false }
+        let r = material_inspect(mut m, q, details)
+        report_skin(r.peak, r.mean, r.slip, r.min_j, r.max_j, r.volume_ratio, r.magnitude, mut out)
+        if details {
+            let k = copy_values(mut out, 9, r.sliding)
+            if copy_values(mut out, k, r.pressures) != out.len() { return false }
+        }
+    }
+    finite_vec(m.positions) && finite_vec(out) && copy_values(mut positions, 0, m.positions) == m.positions.len()
+}
+
+priv fn read_corrector_tool(values: [f64], n: u64) -> Option<CorrectorTool> {
+    if values.is_empty() { return .Some(empty_corrector_tool(n)) }
+    if values.len() != 3 + 2 * n || !finite_vec(values) || values[1] <= 0.0 ||
+        values[1] + values[2] <= 0.0 { return .None }
+    .Some(CorrectorTool {
+        has: true, target: values[0], series: values[1], compliance: values[2]
+        load: values[3..3 + n].to_vec(), response: values[3 + n..values.len()].to_vec()
+    })
+}
+
+/// Apply the nonlinear line search to a caller-owned reduced state.
+/// Keep the previous gradient for an already inverted predictor.
+pub fn fitted_correct(plan: [f64], modes: [f64], mass: [f64], topology: [f64], state: [f64],
+        l: [f64], external: [f64], probe: [f64], inertia: f64, iterations: u32,
+        mut q: [f64], mut positions: [f64], mut gradient: [f64], mut out: [f64]) -> bool {
+    let fit = read_modes(modes) ?? return false
+    let n = fit.n
+    if mass.len() != n * n || l.len() != n * n || gradient.len() != n || q.len() != n ||
+        external.len() != n || out.len() != 4 || !inertia.is_finite() || iterations > 4096 ||
+        !finite_vec(mass) || !finite_vec(l) || !finite_vec(external) || !finite_vec(q) ||
+        !finite_vec(gradient) || !finite_vec(positions) { return false }
+    for i in 0..n { if l[n * i + i] == 0.0 { return false } }
+    let tool = read_corrector_tool(probe, n) ?? return false
+    let m = read_material(plan, fit) ?? return false
+    let mesh = read_tissue(topology, state) ?? return false
+    if positions.len() != m.rest.len() || positions.len() != mesh.rest.len() { return false }
+    m.positions = positions.to_vec()
+    fit.m = mass.to_vec()
+    let c = corrector_mesh(move mesh, move fit, [])
+    c.gradient = gradient.to_vec()
+    let result = corrector_correct(mut c, mut m, mut q, l, inertia, external, iterations.to_u64(), tool)
+    if result.energy.is_nan() || !finite_vec(m.positions) || !finite_vec(q) || !finite_vec(c.gradient) { return false }
+    out[0] = result.steps.to_f64()
+    out[1] = result.energy
+    out[2] = result.decrease
+    out[3] = result.residual
+    copy_values(mut positions, 0, m.positions) == m.positions.len() &&
+        copy_values(mut gradient, 0, c.gradient) == n
+}

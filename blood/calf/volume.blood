@@ -35,6 +35,7 @@ pub struct VolumeInput {
     pub obstacles: Vec<Obstacle> = []
     pub acceleration: Vec3 = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
     pub iterations: u64 = 45
+    pub refine: bool = false
 }
 
 pub fn empty_volume_previous() -> VolumePrevious {
@@ -108,6 +109,42 @@ priv fn volume_fixed(nodes: [CageNode]) -> Vec<bool> {
     out
 }
 
+priv fn volume_local(point: Vec3, space: VolumeSpace) -> Vec3 {
+    let d = v3_sub(point, space.ankle)
+    v3(v3_dot(d, space.out), v3_dot(d, space.up), v3_dot(d, space.front))
+}
+
+priv fn volume_probe(cx: f64, cz: f64, length: f64, p: VolumeProbe) -> ProbeInput {
+    ProbeInput {
+        origin: v3(cx, p.t * length, cz), axis: v3(p.angle.sin(), 0.0, -p.angle.cos())
+        radius: p.radius, force: p.force, depth: p.depth
+    }
+}
+
+// Project the displayed skin out of the compliant interface only after
+// solving. The pressure report retains the uncapped displacement.
+priv fn volume_skin(ids: [u64], w: [f64], p: Vec3, disp: [f64], model: ContactModel, depth: f64) -> Vec3 {
+    let a = 0.0
+    let b = 0.0
+    let c = 0.0
+    for i in 0..4 {
+        let l = ids[i]
+        a += w[i] * disp[l]
+        b += w[i] * disp[l + 1]
+        c += w[i] * disp[l + 2]
+    }
+    if model.contacts.is_empty() { return v3(a, b, c) }
+    let d = contact_surface(model, p, a, b, c, depth)
+    v3(d.0, d.1, d.2)
+}
+
+priv fn volume_shift(k: u64, d: Vec3, space: VolumeSpace, mut positions: [f64]) -> f64 {
+    positions[k] += space.out.x * d.x + space.up.x * d.y + space.front.x * d.z
+    positions[k + 1] += space.out.y * d.x + space.up.y * d.y + space.front.y * d.z
+    positions[k + 2] += space.out.z * d.x + space.up.z * d.y + space.front.z * d.z
+    v3_dot(d, d).sqrt()
+}
+
 pub fn volume_simulate(
     mut volume: CalfVolume,
     mut positions: [f64],
@@ -118,14 +155,7 @@ pub fn volume_simulate(
     let pi: u64 = 0
     while pi < volume.points.len() {
         let k = volume.points[pi].k
-        let x = positions[k] - space.ankle.x
-        let y = positions[k + 1] - space.ankle.y
-        let z = positions[k + 2] - space.ankle.z
-        volume.points[pi].p = Vec3 {
-            x: x * space.out.x + y * space.out.y + z * space.out.z,
-            y: x * space.up.x + y * space.up.y + z * space.up.z,
-            z: x * space.front.x + y * space.front.y + z * space.front.z,
-        }
+        volume.points[pi].p = volume_local(row3(positions, k), space)
         pi += 1
     }
     let activity = tissue_activity(fibres)
@@ -138,11 +168,7 @@ pub fn volume_simulate(
     if input.has_probe {
         let p = input.probe
         let sec = section_at(volume.core, p.t)
-        probe_input = .Some(ProbeInput {
-            origin: Vec3 { x: sec.cx, y: p.t * space.length, z: sec.cz },
-            axis: Vec3 { x: p.angle.sin(), y: 0.0, z: -p.angle.cos() },
-            radius: p.radius, force: p.force, depth: p.depth,
-        })
+        probe_input = .Some(volume_probe(sec.cx, sec.cz, space.length, p))
     }
     let contact_points: Vec<ContactPoint> = []
     for point in volume.points {
@@ -174,40 +200,14 @@ pub fn volume_simulate(
             displacement: input.previous.displacement.clone(),
             velocity: input.previous.velocity.clone(),
         },
-        dt: input.dt, iterations: input.iterations,
+        dt: input.dt, iterations: input.iterations, refine: input.refine,
         acceleration: (input.acceleration.x, input.acceleration.y, input.acceleration.z),
     })
-    let disp = solution.displacement.clone()
-    let depth = solution.contact.depth
     let peak = 0.0
-    let idx: u64 = 0
-    while idx < volume.points.len() {
-        let point = volume.points[idx].clone()
-        let a = 0.0
-        let b = 0.0
-        let c = 0.0
-        let i: u64 = 0
-        while i < 4 {
-            let l = point.ids[i]
-            let w = point.w[i]
-            a += w * disp[l]
-            b += w * disp[l + 1]
-            c += w * disp[l + 2]
-            i += 1
-        }
-        if has_contact {
-            let q = contact_surface(contact_model.clone(), point.p, a, b, c, depth)
-            a = q.0
-            b = q.1
-            c = q.2
-        }
-        let magnitude = (a * a + b * b + c * c).sqrt()
+    for point in volume.points {
+        let d = volume_skin(point.ids, point.w, point.p, solution.displacement, contact_model, solution.contact.depth)
+        let magnitude = volume_shift(point.k, d, space, mut positions)
         if magnitude > peak { peak = magnitude }
-        let k = point.k
-        positions[k] += space.out.x * a + space.up.x * b + space.front.x * c
-        positions[k + 1] += space.out.y * a + space.up.y * b + space.front.y * c
-        positions[k + 2] += space.out.z * a + space.up.z * b + space.front.z * c
-        idx += 1
     }
     VolumeSolution { tissue: solution, peak }
 }

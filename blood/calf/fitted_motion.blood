@@ -1,0 +1,74 @@
+// Playback, undo and a fresh solve all seat the same surface field.
+namespace humanoit.calf
+
+/// The displacement is sampled afresh only for a live frame or when
+/// the recording has no matching leg. Undo reuses the recorded drive.
+pub fn motion_live(flags: u32) -> bool {
+    flags & 1 == 0 && flags & 2 != 0 && (flags & 4 == 0 || flags & 8 == 0)
+}
+
+priv fn frame_axes(data: [f64]) -> CalfSpace {
+    CalfSpace {
+        out: row3(data, 0), up: row3(data, 3), front: row3(data, 6)
+        knee: row3(data, 9), ankle: row3(data, 12)
+        basis_out: v3(0.0, data[15], 0.0), basis_up: v3(0.0, data[16], 0.0), basis_front: v3(0.0, data[17], 0.0)
+    }
+}
+
+pub fn fitted_motion(frame: [f64], controls: [f64], prior: [f64], drive: [f64], muscle: [f64], mut out: [f64]) -> bool {
+    if frame.len() != 18 || controls.len() != 8 || drive.len() != 5 || out.len() != 28 ||
+        (!prior.is_empty() && prior.len() != 5 && prior.len() != 8) || (!muscle.is_empty() && muscle.len() != 16) ||
+        !finite_vec(frame) || !finite_vec(controls) || !finite_vec(prior) || !finite_vec(drive) || !finite_vec(muscle) {
+        return false
+    }
+    let history: Option<MotionHistory> = .None
+    if !prior.is_empty() {
+        if prior[1] < 0.0 || prior[1] > 0.12 { return false }
+        let velocity_com: Option<Vec3> = if prior.len() == 8 { .Some(row3(prior, 5)) } else { .None }
+        history = .Some(MotionHistory { time: prior[0], dt: prior[1], center: row3(prior, 2), velocity_com })
+    }
+    let settings = CalfMotionSettings {
+        gravity: .Some(controls[2]), inertia: .Some(controls[3]), legs: .Some(controls[4])
+        softness: .Some(controls[5]), elasticity: .Some(controls[6]), damping: .Some(controls[7])
+    }
+    let f = motion_forces(frame_axes(frame), controls[0], settings, history, controls[1])
+    out[0] = f.dt
+    write3(mut out, 1, f.center)
+    write3(mut out, 4, f.velocity_com ?? v3_zero())
+    write3(mut out, 7, f.acceleration)
+    out[10] = f.elastic
+    out[11] = f.drag
+    let cues = CalfDrive {
+        medial: .Some(drive[0]), lateral_head: .Some(drive[1]), soleus: drive[2], anterior: drive[3], lateral: drive[4]
+    }
+    let activity = if muscle.is_empty() {
+        calf_contraction(cues, false, [])
+    } else {
+        muscle_cues(cues.lateral, muscle[0..8].to_vec(), muscle[8..16].to_vec())
+    }
+    let k = copy_values(mut out, 12, activity.activation)
+    copy_values(mut out, k, activity.strain) == 28 && finite_vec(out)
+}
+
+pub fn fitted_moving_skin(plan: [f64], data: [f64], belly: [f64], q: [f64],
+        controls: [f64], mut positions: [f64], mut out: [f64]) -> bool {
+    if controls.len() != 12 || positions.len() % 3 != 0 || !finite_vec(controls) || !finite_vec(q) ||
+        !finite_vec(belly) || out.len() != 1 + 3 * belly.len() { return false }
+    let skin = read_surface(plan, data) ?? return false
+    if q.len() != skin.n || skin.points.len() != belly.len() { return false }
+    for i in 0..belly.len() {
+        if skin.points[i].k + 3 > positions.len() { return false }
+        skin.points[i].belly = belly[i]
+    }
+    begin_skin(mut skin.points)
+    blend_frame(mut skin, plan, q, 1.0)
+    finish_skin(mut skin.points, controls[10], row3(controls, 0), row3(controls, 3), row3(controls, 6),
+        controls[9], mut positions)
+    out[0] = controls[9] * controls[11]
+    for i in 0..belly.len() {
+        let p = skin.points[i]
+        if !finite_vec(positions[p.k..p.k + 3]) { return false }
+        write3(mut out, 1 + 3 * i, v3(p.dx, p.dy, p.dz))
+    }
+    finite_vec(out)
+}

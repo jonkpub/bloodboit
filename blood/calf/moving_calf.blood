@@ -83,15 +83,17 @@ pub struct CalfActivity {
     pub strain: Vec<f64>
 }
 
+priv fn muscle_cues(lateral: f64, move activation: Vec<f64>, move strain: Vec<f64>) -> CalfActivity {
+    activation[5] = lateral
+    strain[5] = 0.24 * lateral
+    CalfActivity { activation, strain }
+}
+
 /// Recruitment cues from a pose or a solved fibre state.
 pub fn calf_contraction(drive: CalfDrive, has_muscle: bool, muscle: [FibreActivity]) -> CalfActivity {
     if has_muscle {
         let state = tissue_activity(muscle)
-        let activation = state.1
-        let strain = state.0
-        activation[5] = drive.lateral
-        strain[5] = 0.24 * drive.lateral
-        return CalfActivity { activation, strain }
+        return muscle_cues(drive.lateral, move state.1, move state.0)
     }
     let activation = Vec.filled<f64>(8, 0.0)
     activation[0] = drive.medial ?? drive.gastro
@@ -113,16 +115,24 @@ priv fn setting_or(value: Option<f64>, fallback: f64) -> f64 {
     value ?? fallback
 }
 
-/// Acceleration at the shank mass centre, resolved in its current frame.
-pub fn advance_calf_volume(
-    mut field: CalfSolid,
-    mut state: CalfState,
-    space: CalfSpace,
-    time: f64,
-    settings: CalfMotionSettings,
-    last: Option<CalfFrameVolume>,
-    stiffness: f64
-) -> () fails { SystemError } {
+priv struct MotionHistory {
+    pub time: f64
+    pub dt: f64
+    pub center: Vec3
+    pub velocity_com: Option<Vec3>
+}
+
+priv struct MotionForces {
+    pub dt: f64
+    pub center: Vec3
+    pub velocity_com: Option<Vec3>
+    pub acceleration: Vec3
+    pub elastic: f64
+    pub drag: f64
+}
+
+priv fn motion_forces(space: CalfSpace, time: f64, settings: CalfMotionSettings,
+        last: Option<MotionHistory>, stiffness: f64) -> MotionForces {
     let dt = 0.0
     if last is .Some(prev) {
         let elapsed = time - prev.time
@@ -136,11 +146,7 @@ pub fn advance_calf_volume(
     let velocity_com: Option<Vec3> = .None
     if dt > 0.0 {
         if last is .Some(prev) {
-            velocity_com = .Some(Vec3 {
-                x: (center.x - prev.center.x) / dt,
-                y: (center.y - prev.center.y) / dt,
-                z: (center.z - prev.center.z) / dt,
-            })
+            velocity_com = .Some(v3_scale(v3_sub(center, prev.center), 1.0 / dt))
         }
     }
     let accel_com: Option<Vec3> = .None
@@ -169,6 +175,32 @@ pub fn advance_calf_volume(
     }
     let elastic = stiffness * (0.5 + 0.005 * setting_or(settings.elasticity, 100.0))
     let drag = 8.0 + 0.2 * setting_or(settings.damping, 70.0)
+    MotionForces { dt, center, velocity_com, acceleration, elastic, drag }
+}
+
+/// Acceleration at the shank mass centre, resolved in its current frame.
+pub fn advance_calf_volume(
+    mut field: CalfSolid,
+    mut state: CalfState,
+    space: CalfSpace,
+    time: f64,
+    settings: CalfMotionSettings,
+    last: Option<CalfFrameVolume>,
+    stiffness: f64
+) -> () fails { SystemError } {
+    let prior: Option<MotionHistory> = .None
+    if last is .Some(prev) {
+        prior = .Some(MotionHistory {
+            time: prev.time, dt: prev.dt, center: prev.center, velocity_com: prev.velocity_com
+        })
+    }
+    let force = motion_forces(space, time, settings, prior, stiffness)
+    let dt = force.dt
+    let center = force.center
+    let velocity_com = force.velocity_com
+    let acceleration = force.acceleration
+    let elastic = force.elastic
+    let drag = force.drag
     let activity = calf_contraction(state.drive, false, [])
     let input = SolidAdvanceInput {
         activation: activity.activation,
@@ -220,8 +252,10 @@ pub fn apply_calf_volume(
     gain: f64,
     stiffness: f64
 ) -> () fails { SystemError } {
-    if !motion.undo && motion.settings.has_calf_volume && motion.settings.calf_volume
-        && (!motion.replay || !motion.has_previous_index) {
+    let flags = (if motion.undo { 1u32 } else { 0 }) +
+        (if motion.settings.has_calf_volume && motion.settings.calf_volume { 2u32 } else { 0 }) +
+        (if motion.replay { 4u32 } else { 0 }) + (if motion.has_previous_index { 8u32 } else { 0 })
+    if motion_live(flags) {
         advance_calf_volume(
             mut field, mut state, space, motion.time, motion.settings,
             motion.previous_volume, stiffness,
@@ -242,23 +276,37 @@ pub fn apply_calf_volume(
             .None => { state.volume = .None },
         }
     }
-    for q in mut field.skin.points {
+    apply_skin(mut field.skin, state.drive.solid, state.glide, space.out, space.up, space.front, gain, mut positions)
+}
+
+priv fn apply_skin(mut skin: CalfSurface, drive: [f64], glide: f64, out: Vec3, up: Vec3, front: Vec3,
+        gain: f64, mut positions: [f64]) {
+    begin_skin(mut skin.points)
+    surface_displace(mut skin, drive, 1.0)
+    finish_skin(mut skin.points, glide, out, up, front, gain, mut positions)
+}
+
+priv fn begin_skin(mut points: [SurfacePoint]) {
+    for q in mut points {
         q.base_lift = q.lift
         q.dx = 0.0
         q.dy = 0.0
         q.dz = 0.0
     }
-    surface_displace(mut field.skin, state.drive.solid, 1.0)
-    for q in mut field.skin.points {
+}
+
+priv fn finish_skin(mut points: [SurfacePoint], glide: f64, out: Vec3, up: Vec3, front: Vec3,
+        gain: f64, mut positions: [f64]) {
+    for q in mut points {
         let r = q.lift - q.base_lift
         let x = q.dx + r * q.a
-        let y = q.dy - state.glide * q.belly
+        let y = q.dy - glide * q.belly
         let z = q.dz + r * q.b
         q.lift = q.base_lift
         let k = q.k
-        positions[k] += gain * (space.out.x * x + space.up.x * y + space.front.x * z)
-        positions[k + 1] += gain * (space.out.y * x + space.up.y * y + space.front.y * z)
-        positions[k + 2] += gain * (space.out.z * x + space.up.z * y + space.front.z * z)
+        positions[k] += gain * (out.x * x + up.x * y + front.x * z)
+        positions[k + 1] += gain * (out.y * x + up.y * y + front.y * z)
+        positions[k + 2] += gain * (out.z * x + up.z * y + front.z * z)
     }
 }
 

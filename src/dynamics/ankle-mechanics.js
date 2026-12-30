@@ -39,14 +39,22 @@ export function anklePath(unit,angle,knee){
 
 // The solver accepts authored muscles, including disabled and rescaled
 // heads. Only the quantities needed on the next tick cross back as history.
-function motor(units,last,controls){
-  if(!units.length||units.length>64||last&&last.fibres?.length!==units.length)throw RangeError('Invalid ankle history or unit count')
+function motorUnits(units){
+  if(!units.length||units.length>64)throw RangeError('Invalid ankle unit count')
   const values=new Float64Array(7*units.length)
-  const history=new Float64Array(last?3+3*units.length:0)
-  if(last)history.set([last.time,last.angle,last.omega??0])
   for(let i=0;i<units.length;i++){
     const u=units[i]
     values.set([u.l0,u.width,u.tendon,u.scale,u.max,+(u.posterior??false),+(u.biarticular??false)],7*i)
+  }
+  return values
+}
+
+function motor(units,last,controls){
+  if(last&&last.fibres?.length!==units.length)throw RangeError('Invalid ankle history or unit count')
+  const values=motorUnits(units)
+  const history=new Float64Array(last?3+3*units.length:0)
+  if(last)history.set([last.time,last.angle,last.omega??0])
+  for(let i=0;i<units.length;i++){
     if(last){
       const f=last.fibres[i]
       if(!f)throw RangeError('Missing fibre history')
@@ -56,6 +64,10 @@ function motor(units,last,controls){
   const data=new Float64Array(13+20*units.length)
   invoke(engine.humanoit_fitted_ankle,input(Float64Array,values),input(Float64Array,history),
     input(Float64Array,controls),output(Float64Array,data))
+  return readMotor(units,data,controls.length===8)
+}
+
+function readMotor(units,data,pedal){
   const [time,angle,knee,drive,torque,moment,residual,achilles,kneeMoment,energy,omega,net,stop]=data
   const fibres=units.map(({name},i)=>{
     const k=13+i*20
@@ -67,7 +79,7 @@ function motor(units,last,controls){
     return f
   })
   const result={time,angle,knee,input:drive,torque,moment,residual,achilles,kneeMoment,energy,fibres}
-  if(controls.length===8)Object.assign(result,{omega,net,stop})
+  if(pedal)Object.assign(result,{omega,net,stop})
   return result
 }
 
@@ -86,4 +98,14 @@ export function pedalStep(units,last,{dt,command,load,inertia=.22,damping=3,limi
   }catch(cause){
     throw RangeError('Invalid pedal step',{cause})
   }
+}
+
+// Integrate 480 motor steps inside one call. Every fourth state is a
+// public frame of the four-second, 30 Hz study.
+export function pedalTrack(units,minimum,knee,limit,load){
+  const stride=13+20*units.length
+  const data=new Float64Array(121*stride)
+  invoke(engine.humanoit_study_pedal,input(Float64Array,motorUnits(units)),
+    input(Float64Array,[minimum,knee,limit,load]),output(Float64Array,data))
+  return Array.from({length:121},(_,i)=>readMotor(units,data.subarray(i*stride,(i+1)*stride),true))
 }

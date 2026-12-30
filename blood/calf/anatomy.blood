@@ -98,7 +98,8 @@ pub fn anatomy_embed_new(
     basis: LegBasis
 ) -> AnatomyEmbed fails { MeshError } {
     let grid = cage_grid(cage.sides, cage.rows, cage.rings)
-    if cage.rows == 0 || grid.sides < 4 || rest.len() < 3 * cage.nodes.len() {
+    if cage.rows == 0 || cage.rows > 64 || grid.sides < 4 || grid.sides > 64 ||
+        grid.rings < 4 || grid.rings > 8 || rest.len() != 3 * (cage.rows + 1) * grid.sides * grid.rings {
         fail MeshError.DegenerateReferenceCell
     }
     let bindings: Vec<AnatomyBinding> = []
@@ -106,67 +107,92 @@ pub fn anatomy_embed_new(
     let top_node = cage_node(grid, cage.rows, 0, 0)
     let step = (rest[3 * top_node + 1] - bottom) / cage.rows.to_f64()
     if !(step.abs() > 1e-18) { fail MeshError.DegenerateReferenceCell }
-    let part_index: u64 = 0
-    while part_index < parts.len() {
-        let part = parts[part_index].clone()
-        if part.kind != "bone" {
-            let k: u64 = 0
-            while k + 2 < part.positions.len() {
-                let px = part.positions[k] - basis.ankle.x
-                let py = part.positions[k + 1] - basis.ankle.y
-                let pz = part.positions[k + 2] - basis.ankle.z
-                let x = px * basis.out.x + py * basis.out.y + pz * basis.out.z
-                let height = px * basis.up.x + py * basis.up.y + pz * basis.up.z
-                let z = px * basis.front.x + py * basis.front.y + pz * basis.front.z
-                let y = (height - bottom) / step
-                if y > 0.0 && y < cage.rows.to_f64() {
-                    let row = y.floor().to_u64()
-                    let h = y - row.to_f64()
-                    let ring0 = embed_ring(rest, grid, row, 0, h)
-                    let ring1 = embed_ring(rest, grid, row, 1, h)
-                    let ring2 = embed_ring(rest, grid, row, 2, h)
-                    let ring3 = embed_ring(rest, grid, row, 3, h)
-                    if ring_radius(x, z, ring0) > 1.0 {
-                        let rings = [ring0, ring1, ring2, ring3]
-                        let r: u64 = if ring_radius(x, z, ring1) <= 1.0 { 0 } else if ring_radius(x, z, ring2) <= 1.0 { 1 } else { 2 }
-                        let a = rings[r]
-                        let b = rings[r + 1]
-                        let lo = 0.0
-                        let hi = 1.0
-                        let angle = 0.0
-                        let j: u64 = 0
-                        while j < 12 {
-                            let f = (lo + hi) * 0.5
-                            let u = (x - a.0 - f * (b.0 - a.0)) / (a.2 + f * (b.2 - a.2))
-                            let w = (z - a.1 - f * (b.1 - a.1)) / (a.3 + f * (b.3 - a.3))
-                            angle = w.atan2(u) * grid.sides.to_f64() / (2.0 * std.f64.PI)
-                            if u * u + w * w > 1.0 { lo = f } else { hi = f }
-                            j += 1
-                        }
-                        let ifloor = angle.floor()
-                        let i = ifloor.to_i64()
-                        let ids: Vec<u64> = []
-                        let weights: Vec<f64> = []
-                        for m in 0..2 {
-                            for n in 0..2 {
-                                for o in 0..2 {
-                                    let mw: f64 = if m != 0 { h } else { 1.0 - h }
-                                    let nw: f64 = if n != 0 { angle - ifloor } else { 1.0 - angle + ifloor }
-                                    let ow: f64 = if o != 0 { hi } else { 1.0 - hi }
-                                    weights.push(mw * nw * ow)
-                                    ids.push(3 * node_i64(grid, row + m, i + n.to_i64(), r + o))
-                                }
-                            }
-                        }
-                        bindings.push(AnatomyBinding { part: part_index, k, ids, weights })
-                    }
-                }
-                k += 3
-            }
+    let space = AnatomySpace { out: basis.out, up: basis.up, front: basis.front }
+    for i in 0..parts.len() {
+        if parts[i].kind != "bone" &&
+            !anatomy_landmarks(grid, rest, parts[i].positions, space, basis.ankle, step, i, mut bindings) {
+            fail MeshError.DegenerateReferenceCell
         }
-        part_index += 1
     }
     AnatomyEmbed { bindings }
+}
+
+priv fn anatomy_landmarks(grid: CageGrid, rest: [f64], positions: [f64], space: AnatomySpace, ankle: Vec3,
+        step: f64, part_index: u64, mut bindings: Vec<AnatomyBinding>) -> bool {
+    let bottom = rest[1]
+    let k: u64 = 0
+    while k + 2 < positions.len() {
+        let px = positions[k] - ankle.x
+        let py = positions[k + 1] - ankle.y
+        let pz = positions[k + 2] - ankle.z
+        let x = px * space.out.x + py * space.out.y + pz * space.out.z
+        let height = px * space.up.x + py * space.up.y + pz * space.up.z
+        let z = px * space.front.x + py * space.front.y + pz * space.front.z
+        let y = (height - bottom) / step
+        if y > 0.0 && y < grid.rows.to_f64() {
+            let row = y.floor().to_u64()
+            let h = y - row.to_f64()
+            let ring0 = embed_ring(rest, grid, row, 0, h)
+            let ring1 = embed_ring(rest, grid, row, 1, h)
+            let ring2 = embed_ring(rest, grid, row, 2, h)
+            let ring3 = embed_ring(rest, grid, row, 3, h)
+            if ring_radius(x, z, ring0) > 1.0 {
+                let rings = [ring0, ring1, ring2, ring3]
+                let r: u64 = if ring_radius(x, z, ring1) <= 1.0 { 0 } else if ring_radius(x, z, ring2) <= 1.0 { 1 } else { 2 }
+                let a = rings[r]
+                let b = rings[r + 1]
+                let lo = 0.0
+                let hi = 1.0
+                let angle = 0.0
+                let j: u64 = 0
+                while j < 12 {
+                    let f = (lo + hi) * 0.5
+                    let u = (x - a.0 - f * (b.0 - a.0)) / (a.2 + f * (b.2 - a.2))
+                    let w = (z - a.1 - f * (b.1 - a.1)) / (a.3 + f * (b.3 - a.3))
+                    angle = w.atan2(u) * grid.sides.to_f64() / (2.0 * std.f64.PI)
+                    if u * u + w * w > 1.0 { lo = f } else { hi = f }
+                    j += 1
+                }
+                if !angle.is_finite() { return false }
+                let ifloor = angle.floor()
+                let i = ifloor.to_i64()
+                let ids: Vec<u64> = []
+                let weights: Vec<f64> = []
+                for m in 0..2 {
+                    for n in 0..2 {
+                        for o in 0..2 {
+                            let mw: f64 = if m != 0 { h } else { 1.0 - h }
+                            let nw: f64 = if n != 0 { angle - ifloor } else { 1.0 - angle + ifloor }
+                            let ow: f64 = if o != 0 { hi } else { 1.0 - hi }
+                            weights.push(mw * nw * ow)
+                            ids.push(3 * node_i64(grid, row + m, i + n.to_i64(), r + o))
+                        }
+                    }
+                }
+                bindings.push(AnatomyBinding { part: part_index, k, ids, weights })
+            }
+        }
+        k += 3
+    }
+    true
+}
+
+priv fn anatomy_shift(ids: [u64], weights: [f64], k: u64, x: [f64], space: AnatomySpace, mut p: [f64]) {
+    let a = 0.0
+    let b = 0.0
+    let c = 0.0
+    let j: u64 = 0
+    while j < 8 {
+        let i = ids[j]
+        let w = weights[j]
+        a += w * x[i]
+        b += w * x[i + 1]
+        c += w * x[i + 2]
+        j += 1
+    }
+    p[k] += space.out.x * a + space.up.x * b + space.front.x * c
+    p[k + 1] += space.out.y * a + space.up.y * b + space.front.y * c
+    p[k + 2] += space.out.z * a + space.up.z * b + space.front.z * c
 }
 
 pub fn anatomy_transfer(
@@ -176,23 +202,7 @@ pub fn anatomy_transfer(
     x: [f64]
 ) {
     for bind in embed.bindings {
-        let a = 0.0
-        let b = 0.0
-        let c = 0.0
-        let j: u64 = 0
-        while j < 8 {
-            let i = bind.ids[j]
-            let w = bind.weights[j]
-            a += w * x[i]
-            b += w * x[i + 1]
-            c += w * x[i + 2]
-            j += 1
-        }
-        let k = bind.k
-        let part = bind.part
-        parts[part].positions[k] += space.out.x * a + space.up.x * b + space.front.x * c
-        parts[part].positions[k + 1] += space.out.y * a + space.up.y * b + space.front.y * c
-        parts[part].positions[k + 2] += space.out.z * a + space.up.z * b + space.front.z * c
+        anatomy_shift(bind.ids, bind.weights, bind.k, x, space, mut parts[bind.part].positions)
     }
 }
 

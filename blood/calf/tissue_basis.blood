@@ -5,7 +5,7 @@ pub fn row_start(i: u64, width: u64) -> u64 {
     (i + 1) * (width - 1)
 }
 
-priv fn factor_row(mut a: [f64], i: u64, width: u64, row: u64, lo: u64) -> bool {
+priv fn factor_row(mut a: [f64], i: u64, width: u64, row: u64, lo: u64, narrow: bool) -> bool {
     let j = lo
     while j + 2 < i {
         let ra = row_start(j, width)
@@ -22,9 +22,9 @@ priv fn factor_row(mut a: [f64], i: u64, width: u64, row: u64, lo: u64) -> bool 
             r -= x * a[rc + k]
             k += 1
         }
-        a[row + j] = p * a[ra + j]
-        a[row + j + 1] = (q - a[row + j] * a[rb + j]) * a[rb + j + 1]
-        a[row + j + 2] = (r - a[row + j] * a[rc + j] - a[row + j + 1] * a[rc + j + 1]) * a[rc + j + 2]
+        a[row + j] = humanoit.math.stored(p * a[ra + j], narrow)
+        a[row + j + 1] = humanoit.math.stored((q - a[row + j] * a[rb + j]) * a[rb + j + 1], narrow)
+        a[row + j + 2] = humanoit.math.stored((r - a[row + j] * a[rc + j] - a[row + j + 1] * a[rc + j + 1]) * a[rc + j + 2], narrow)
         j += 3
     }
     while j <= i {
@@ -37,13 +37,74 @@ priv fn factor_row(mut a: [f64], i: u64, width: u64, row: u64, lo: u64) -> bool 
         }
         if i == j {
             if !(v > 0.0) { return false }
-            a[row + i] = 1.0 / v.sqrt()
+            a[row + i] = humanoit.math.stored(1.0 / v.sqrt(), narrow)
         } else {
-            a[row + j] = v * a[other + j]
+            a[row + j] = humanoit.math.stored(v * a[other + j], narrow)
         }
         j += 1
     }
     true
+}
+
+priv fn forward_column(a: [f64], row: u64, lo: u64, i: u64, mut rhs: [f64], narrow: bool) {
+    let v = rhs[i]
+    for j in lo..i { v -= a[row + j] * rhs[j] }
+    rhs[i] = humanoit.math.stored(v * a[row + i], narrow)
+}
+
+priv fn back_column(a: [f64], row: u64, lo: u64, i: u64, mut rhs: [f64], narrow: bool) {
+    let v = rhs[i] * a[row + i]
+    rhs[i] = humanoit.math.stored(v, narrow)
+    for j in lo..i { rhs[j] = humanoit.math.stored(rhs[j] - a[row + j] * v, narrow) }
+}
+
+/// Columns can share storage. Apply each one in caller order, including
+/// repeated columns and overlapping views of one right-hand side. Return
+/// 2 for a nonpositive pivot: earlier rows remain factored and solved.
+pub fn fitted_band(count: u32, span: u32, mode: u32, columns: [u32], mut a: [f64], mut rhs: [f64]) -> i32 {
+    let n = count.to_u64()
+    let width = span.to_u64()
+    if mode > 3 || width == 0 || a.len() != n * width || a.len() > 64_000_000 ||
+        columns.len() > 65_536 || rhs.len() > 64_000_000 || !finite_vec(a) || !finite_vec(rhs) { return 0 }
+    for slot in columns {
+        if (slot >> 1).to_u64() + n > rhs.len() { return 0 }
+    }
+    for i in 0..n {
+        let row = row_start(i, width)
+        let lo = if i + 1 > width { i + 1 - width } else { 0 }
+        if mode & 1 == 0 && !factor_row(mut a, i, width, row, lo, mode & 2 != 0) { return 2 }
+        for slot in columns {
+            let k = (slot >> 1).to_u64()
+            forward_column(a, row, lo, i, mut rhs[k..k + n], slot & 1 != 0)
+        }
+    }
+    for step in 0..n {
+        let i = n - 1 - step
+        let row = row_start(i, width)
+        let lo = if i + 1 > width { i + 1 - width } else { 0 }
+        for slot in columns {
+            let k = (slot >> 1).to_u64()
+            back_column(a, row, lo, i, mut rhs[k..k + n], slot & 1 != 0)
+        }
+    }
+    1
+}
+
+/// Evaluate a standalone small-strain sample at a fitted tetrahedron.
+pub fn fitted_strain(ids: [u32], grad: [f64], free: [i32], mode: [f64], mut out: [f64]) -> bool {
+    if ids.len() != 4 || grad.len() != 12 || out.len() != 6 || !finite_vec(grad) { return false }
+    let offsets = Vec.with_capacity<i64>(4)
+    for raw in ids {
+        let i = raw.to_u64()
+        if i >= free.len() || free[i] < -1 { return false }
+        if free[i] >= 0 {
+            let k = free[i].to_u64()
+            if k + 3 > mode.len() || !finite_vec(mode[k..k + 3]) { return false }
+        }
+        offsets.push(free[i].to_i64())
+    }
+    tissue_strain(mut out, (0, 1, 2, 3), grad, offsets, mode)
+    finite_vec(out)
 }
 
 /// Cholesky on the lower band. Columns are several right-hand sides.
@@ -58,19 +119,8 @@ pub fn band_solve(
     while i < n {
         let row = row_start(i, width)
         let lo = if i + 1 > width { i + 1 - width } else { 0 }
-        if !factored && !factor_row(mut a, i, width, row, lo) { return false }
-        let inv = a[row + i]
-        let c: u64 = 0
-        while c < columns.len() {
-            let v = columns[c][i]
-            let j = lo
-            while j < i {
-                v -= a[row + j] * columns[c][j]
-                j += 1
-            }
-            columns[c][i] = v * inv
-            c += 1
-        }
+        if !factored && !factor_row(mut a, i, width, row, lo, false) { return false }
+        for col in mut columns { forward_column(a, row, lo, i, mut col, false) }
         i += 1
     }
     let r = n
@@ -78,17 +128,7 @@ pub fn band_solve(
         let i = r - 1
         let row = row_start(i, width)
         let lo = if i + 1 > width { i + 1 - width } else { 0 }
-        let c: u64 = 0
-        while c < columns.len() {
-            let v = columns[c][i] * a[row + i]
-            columns[c][i] = v
-            let j = lo
-            while j < i {
-                columns[c][j] -= a[row + j] * v
-                j += 1
-            }
-            c += 1
-        }
+        for col in mut columns { back_column(a, row, lo, i, mut col, false) }
         r -= 1
     }
     true
@@ -101,7 +141,7 @@ struct BrickPressure {
     volume: f64
 }
 
-priv fn brick_add(mut b: BrickPressure, cell: FitCell, free: [i64], finish: bool, mut k: [f64], width: u64) {
+priv fn brick_add(mut b: BrickPressure, cell: FitCell, free: [i64], finish: bool, mut k: [f64], width: u64) -> bool {
     b.volume += cell.bulk
     let ids = [cell.ids.0, cell.ids.1, cell.ids.2, cell.ids.3]
     let i: u64 = 0
@@ -113,6 +153,7 @@ priv fn brick_add(mut b: BrickPressure, cell: FitCell, free: [i64], finish: bool
                 slot += 3
             }
             if slot == b.count {
+                if b.count + 3 > b.dof.len() { return false }
                 let d: u64 = 0
                 while d < 3 {
                     b.dof[b.count] = j + d.to_i64()
@@ -128,7 +169,7 @@ priv fn brick_add(mut b: BrickPressure, cell: FitCell, free: [i64], finish: bool
         }
         i += 1
     }
-    if !finish { return }
+    if !finish { return true }
     let ii: u64 = 0
     while ii < b.count {
         let a = b.dof[ii]
@@ -146,6 +187,7 @@ priv fn brick_add(mut b: BrickPressure, cell: FitCell, free: [i64], finish: bool
     for v in mut b.gradient { v = 0.0 }
     b.count = 0
     b.volume = 0.0
+    true
 }
 
 /// Number free degrees of freedom in the alternating ring order and
@@ -223,7 +265,7 @@ pub fn rest_tangent(
         }
         c += 6
     }
-    if n == 0 || width > 64_000_000 / n { return .None }
+    if n > 0 && width > 64_000_000 / n { return .None }
     let k = Vec.filled<f64>(n * width, 0.0)
     let mass = Vec.filled<f64>(n / 3, 0.0)
     let pressure = BrickPressure {
@@ -241,11 +283,11 @@ pub fn rest_tangent(
         let maybe = tissue_element(rest, cell.ids, cell.cover, cell.glide, cell.braced, mut no_diag)
         if maybe is .Some(data) {
             let size = data.rest_det.abs() / 6.0
-            brick_add(mut pressure, FitCell {
+            if !brick_add(mut pressure, FitCell {
                 ids: cell.ids, cover: cell.cover, glide: cell.glide, braced: cell.braced,
                 grad: data.grad.clone(), volume: size, bulk: data.bulk, shear: data.shear,
                 active: Vec.filled<f64>(PROJECT_GROUPS, 0.0),
-            }, free, ci % 6 == 5, mut k, width)
+            }, free, ci % 6 == 5, mut k, width) { return .None }
             let active = Vec.filled<f64>(PROJECT_GROUPS, 0.0)
             if !cell.cover {
                 for id in ids {

@@ -1,0 +1,90 @@
+// Only triangles whose three vertices belong to this leg take part in
+// the final contact pass. The first output word is the number of offsets.
+namespace humanoit.calf
+
+pub fn bind_calf_faces(count: u32, triangles: [u32], offsets: [u32], mut out: [u32]) -> i32 {
+    if count > 12_000_000 || count % 3 != 0 || triangles.len() % 3 != 0 || triangles.len() > 24_000_000 ||
+        offsets.len() > 500_000 { return 0 }
+    let skin = Map.new<u64, bool>()
+    for k in offsets {
+        if k >= count || k % 3 != 0 { return 0 }
+        skin.insert(k.to_u64() / 3, true)
+    }
+    let ids = Vec.with_capacity<u64>(triangles.len())
+    for v in triangles {
+        if v >= count / 3 { return 0 }
+        ids.push(v.to_u64())
+    }
+    let faces = skin_faces(skin, ids)
+    if out.len() > faces.len() {
+        out[0] = faces.len().to_u32()
+        for i in 0..faces.len() { out[1 + i] = faces[i].to_u32() }
+    }
+    (4 * (1 + faces.len())).to_i32()
+}
+
+priv fn mechanics_axes(data: [f64]) -> Option<CalfSpace> {
+    if data.len() != 27 || !finite_vec(data) ||
+        (data[0] == 0.0 && data[2] == 0.0) { return .None }
+    .Some(CalfSpace {
+        basis_front: row3(data, 0), basis_out: v3(0.0, data[3], 0.0), basis_up: v3(0.0, data[4], 0.0)
+        out: row3(data, 5), up: row3(data, 8), front: row3(data, 11)
+        ankle: row3(data, 14), knee: row3(data, 17)
+    })
+}
+
+/// Sagittal landmarks, joint angles, support lever, load and history step.
+/// Explicit zero loads and a measured centre at the origin remain valid.
+pub fn mechanics_frame(data: [f64], controls: [f64], flags: u32, mut out: [f64]) -> bool {
+    let axes = mechanics_axes(data) ?? return false
+    if controls.len() != 10 || !finite_vec(controls) || flags > 15 || out.len() != 12 { return false }
+    let front = axes.basis_front
+    let ankle = mech_point(front, axes.ankle)
+    let knee = mech_point(front, axes.knee)
+    let ball = mech_point(front, row3(data, 20))
+    let angle = data[25] - data[23]
+    let cop: Option<f64> = if flags & 1 != 0 { .Some(controls[3]) } else { .None }
+    let vertical: Option<f64> = if flags & 2 != 0 { .Some(controls[4]) } else { .None }
+    let previous: Option<f64> = if flags & 4 != 0 { .Some(controls[6]) } else { .None }
+    let support: Option<(f64, f64, f64)> = if flags & 8 != 0 {
+        .Some((controls[7], controls[8], controls[9]))
+    } else { .None }
+    let arm = mech_arm(front, angle, ankle.0, ball.0, cop, support)
+    out[0] = ankle.0
+    out[1] = ankle.1
+    out[2] = knee.0
+    out[3] = knee.1
+    out[4] = ball.0
+    out[5] = ball.1
+    out[6] = angle
+    out[7] = data[26] - data[24]
+    out[8] = arm
+    out[9] = mech_force(vertical, controls[2], controls[0], controls[1])
+    out[10] = mech_time(controls[5], previous)
+    out[11] = ankle.0 + arm
+    finite_vec(out)
+}
+
+pub fn mechanics_acceleration(data: [f64], load: [f64], mut out: [f64]) -> bool {
+    let axes = mechanics_axes(data) ?? return false
+    if load.len() != 4 || !finite_vec(load) || load[2] <= 0.0 || out.len() != 3 { return false }
+    write3(mut out, 0, mech_acceleration(axes, load[0], load[1], load[2], load[3]))
+    finite_vec(out)
+}
+
+pub fn mechanics_reactions(data: [f64], rows: [f64], tool: [f64], mut out: [f64]) -> bool {
+    let axes = mechanics_axes(data) ?? return false
+    if rows.len() % 6 != 0 || rows.len() > 65 * 6 || (!tool.is_empty() && tool.len() != 3) ||
+        out.len() != 4 * (rows.len() / 6) + tool.len() || !finite_vec(rows) || !finite_vec(tool) { return false }
+    for i in 0..rows.len() / 6 {
+        let c = mech_reaction(axes, row3(rows, 6 * i), row3(rows, 6 * i + 3))
+        out[4 * i] = c.p.0
+        out[4 * i + 1] = c.p.1
+        out[4 * i + 2] = c.x
+        out[4 * i + 3] = c.y
+    }
+    if !tool.is_empty() {
+        write3(mut out, 4 * (rows.len() / 6), v3_add(mech_world(axes, row3(tool, 0)), axes.ankle))
+    }
+    finite_vec(out)
+}

@@ -1,0 +1,138 @@
+// Fitted section callbacks stay with the rig. Both workers and native
+// studies use the same ring positions, tissue fields and tetrahedra.
+namespace humanoit.calf
+
+priv fn cage_levels(sliding: bool) -> Vec<f64> {
+    if sliding { [0.0, 0.45, 0.873, 0.915, 1.0] } else { [0.0, 0.45, 0.873, 1.0] }
+}
+
+priv fn cage_height(j: u64, rows: u64) -> f64 {
+    CAGE_LO + (CAGE_HI - CAGE_LO) * j.to_f64() / rows.to_f64()
+}
+
+/// A variable-size sequence of ring fractions followed by section heights.
+pub fn cage_stations(sides: u32, rows: u32, sliding: bool, mut out: [f64]) -> i32 {
+    if sides < 3 || sides > 64 || rows == 0 || rows > 64 { return 0 }
+    let levels = cage_levels(sliding)
+    let n = levels.len() + rows.to_u64() + 1
+    if out.len() >= n {
+        for i in 0..levels.len() { out[i] = levels[i] }
+        for i in 0..=rows.to_u64() { out[levels.len() + i] = cage_height(i, rows.to_u64()) }
+    }
+    (8 * n).to_i32()
+}
+
+priv fn field_index(v: f64, end: u64) -> Option<u64> {
+    if !v.is_finite() || v < 0.0 || v >= end.to_f64() || v.floor() != v { return .None }
+    .Some(v.to_u64())
+}
+
+priv fn fitted_path(values: [f64]) -> Option<Vec<Ctrl>> {
+    if values.len() < 10 || values.len() % 5 != 0 || values.len() > 20_480 { return .None }
+    let path = Vec.with_capacity<Ctrl>(values.len() / 5)
+    for i in 0..values.len() / 5 {
+        let k = 5 * i
+        if (k > 0 && values[k] <= values[k - 5]) || values[k + 3] < 0.0 || values[k + 4] < 0.0 { return .None }
+        path.push(ctrl(values[k], values[k + 1], values[k + 2], values[k + 3], values[k + 4]))
+    }
+    .Some(path)
+}
+
+priv fn cage_layout(data: [f64]) -> Option<CalfLayout> {
+    if data.len() < 4 || data.len() > 81_924 || !finite_vec(data) { return .None }
+    let paths = Vec.new<Vec<Ctrl>>()
+    let at = 4u64
+    for i in 0..4 {
+        let n = field_index(data[i], 4097) ?? return .None
+        if at + 5 * n > data.len() { return .None }
+        let row = fitted_path(data[at..at + 5 * n]) ?? return .None
+        paths.push(row)
+        at += 5 * n
+    }
+    if at != data.len() { return .None }
+    let anterior = paths.pop() ?? return .None
+    let soleus = paths.pop() ?? return .None
+    let lateral = paths.pop() ?? return .None
+    let medial = paths.pop() ?? return .None
+    let peaks = calf_peaks()
+    .Some(CalfLayout {
+        medial, lateral, soleus, anterior
+        peak_medial: peaks.0, peak_lateral: peaks.1, peak_soleus: peaks.2, peak_anterior: peaks.3
+    })
+}
+
+// Five fields per cell: four node indices and cover/glide/brace flags.
+// Each node holds XYZ, ring, surface flags and four or eight region weights.
+pub fn fitted_cage(shape: [f64], levels: [f64], sections: [f64], paths: [f64], mut out: [f64]) -> i32 {
+    if shape.len() != 5 || !finite_vec(shape) || !finite_vec(levels) || !finite_vec(sections) { return 0 }
+    let sides = field_index(shape[0], 65) ?? return 0
+    let rows = field_index(shape[1], 65) ?? return 0
+    let sliding = (field_index(shape[2], 2) ?? return 0) == 1
+    let rings = levels.len()
+    if sides < 3 || rows == 0 || shape[3] <= 0.0 || shape[3] > 4.0 || shape[4].abs() > 4.0 ||
+        rings != (if sliding { 5 } else { 4 }) || sections.len() != (rows + 1) * 9 ||
+        levels[0] != 0.0 || levels[rings - 1] != 1.0 { return 0 }
+    for i in 1..rings { if levels[i] <= levels[i - 1] { return 0 } }
+    let layout = cage_layout(paths) ?? return 0
+    let samples = Vec.with_capacity<Sec8>(rows + 1)
+    for j in 0..=rows {
+        let k = 9 * j
+        if sections[k + 3] <= 0.0 || sections[k + 4] <= 0.0 || sections[k + 7] <= 0.0 ||
+            sections[k + 8] <= 0.0 || (k > 0 && sections[k] <= sections[k - 9]) { return 0 }
+        samples.push(Sec8 {
+            t: sections[k], cx: sections[k + 1], cz: sections[k + 2], rx: sections[k + 3], rz: sections[k + 4]
+            bx: sections[k + 5], bz: sections[k + 6], bw: sections[k + 7], bd: sections[k + 8]
+        })
+    }
+    let stride = if sliding { 13u64 } else { 9u64 }
+    let size = (rows + 1) * sides * rings * stride + rows * sides * (rings - 1) * 30
+    let bytes = (size * 8).to_i32()
+    if out.len() < size { return bytes }
+    let cage = build_cage(CageShape {
+        sides, rows, sliding, length: shape[3], padding: shape[4], levels: levels.to_vec(), sections: samples, layout
+    })
+    let at = 0u64
+    for node in cage.nodes {
+        out[at] = node.x
+        out[at + 1] = node.y
+        out[at + 2] = node.z
+        out[at + 3] = node.ring.to_f64()
+        out[at + 4] = (if node.skin { 1.0 } else { 0.0 }) + (if node.fascia { 2.0 } else { 0.0 }) +
+            (if node.fixed { 4.0 } else { 0.0 })
+        for j in 0..node.weights.len() { out[at + 5 + j] = node.weights[j] }
+        at += stride
+    }
+    for cell in cage.cells {
+        out[at] = cell.ids.0.to_f64()
+        out[at + 1] = cell.ids.1.to_f64()
+        out[at + 2] = cell.ids.2.to_f64()
+        out[at + 3] = cell.ids.3.to_f64()
+        out[at + 4] = (if cell.cover { 1.0 } else { 0.0 }) + (if cell.glide { 2.0 } else { 0.0 }) +
+            (if cell.braced { 4.0 } else { 0.0 })
+        at += 5
+    }
+    if at != size || !finite_vec(out[0..size]) { return 0 }
+    bytes
+}
+
+pub fn grid_node(sides: u32, rings: u32, row: u32, side: i32, ring: u32) -> i32 {
+    if sides < 3 || sides > 64 || rings < 2 || rings > 8 || row > 64 || ring >= rings { return -1 }
+    let wrapped = (side % sides.to_i32() + sides.to_i32()).to_u64()
+    cage_node(cage_grid(sides.to_u64(), 1, rings.to_u64()), row.to_u64(), wrapped, ring.to_u64()).to_i32()
+}
+
+/// Batch outer-ring lookups. The four returned indices are XYZ offsets.
+pub fn grid_embed(sides: u32, rows: u32, rings: u32, sites: [f64], mut out: [f64]) -> bool {
+    if sides < 3 || sides > 64 || rings < 2 || rings > 8 || rows == 0 || rows > 64 ||
+        sites.len() % 3 != 0 || sites.len() > 12_000_000 || out.len() != sites.len() / 3 * 8 ||
+        !finite_vec(sites) { return false }
+    let grid = cage_grid(sides.to_u64(), rows.to_u64(), rings.to_u64())
+    for i in 0..sites.len() / 3 {
+        let sample = cage_embed(grid, sites[3 * i], sites[3 * i + 1], sites[3 * i + 2])
+        for j in 0..4 {
+            out[8 * i + j] = sample.0[j].to_f64()
+            out[8 * i + 4 + j] = sample.1[j]
+        }
+    }
+    true
+}

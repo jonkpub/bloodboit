@@ -1,67 +1,57 @@
-import {clamp} from '../math/mesh.js'
-import {pedalStep,solveAnkle} from './ankle-mechanics.js'
+import {engine,input,invoke,output} from '../blood.js'
+import {pedalTrack} from './ankle-mechanics.js'
 import {calfMechanics} from './calf-mechanics.js'
 
-// Compare on the same fitted shin and the same sampled pose. A trajectory
-// provider may return a reused buffer; only retain one owned result.
+const values=a=>input(Float64Array,a)
+const result=a=>output(Float64Array,a)
+
+// Only keep the current fitted study, its last frame, and one reference
+// solve. The trajectory provider may reuse its pose buffers.
 export function calfStudy({body,rest,side,digits,sample},fine=false){
-  const fit=calfMechanics(body,rest,side,fine?{sides:32,rows:30}:{sides:24,rows:22})
+  function setup(...angles){
+    const data=new Float64Array(2)
+    invoke(engine.humanoit_study_setup,+!!fine,values(angles),result(data))
+    return data
+  }
+  const [sides,rows]=setup()
+  const fit=calfMechanics(body,rest,side,{sides,rows})
   if(!fit)throw Error('This character needs an articulated lower leg.')
-  const {leg,units}=fit
-  let history,previousFrame,free,freeKey,track,trackLoad
+  const {leg,units}=fit,ids=Uint32Array.from(leg.points,p=>p.k)
+  let history,previousFrame,free,track,trackLoad
   function angles(t){
     const f=sample(t)
     const {space}=leg.sample(f,f.footLoads)
-    return [space.pitch-leg.basis.pitch,space.flexion-leg.basis.flexion]
+    return setup(leg.basis.pitch,leg.basis.flexion,space.pitch,space.flexion)
   }
   const [minimum,knee]=angles(0),[limit]=angles(2)
   function pedal(load){
     if(track&&trackLoad===load)return track
-    // A rotary test bench with a specified inertia and resistance. A
-    // single joint coordinate drives the existing heel-raise rig, not the
-    // other way round. No trunk or balance controller is implied.
-    let state={...solveAnkle(units,{time:0,angle:minimum,knee,command:0}),omega:0,stop:0}
-    state.net=state.torque-load
-    state.stop=-state.net
+    track=pedalTrack(units,minimum,knee,limit,load)
     trackLoad=load
-    track=[state]
-    for(let i=1;i<=480;i++){
-      const command=.17*(1-Math.cos(i*Math.PI/240))
-      state=pedalStep(units,state,{dt:1/120,command,inertia:.9,damping:9,knee,minimum,limit,load})
-      if(i%4===0)track.push(state)
-    }
     return track
   }
   function at(settings,k,play=false){
-    const {mode,force,height,brace,mass,resistance}=settings
+    const {mode,force=0,height=63,brace=0,mass=70,resistance}=settings
     const press=mode==='press',actuator=mode==='drive'?pedal(resistance)[k]:null
-    const amp=actuator?clamp((actuator.angle-minimum)/(limit-minimum),0,1):0
-    const t=press?0:actuator?2*Math.acos(1-2*amp)/Math.PI:k/30
+    const flags=(press?1:0)+(actuator?2:0)+(play&&previousFrame!=null?4:0)+(fine?8:0)+(free?16:0)
+    const plan=new Float64Array(10)
+    invoke(engine.humanoit_fitted_study,values([k,minimum,limit,actuator?.angle??0,force,height,brace,mass,
+      previousFrame??0,free?.mass??0,free?.brace??0]),flags,result(plan))
+    const [t,load,radius,tension,iterations,budget,continuous,reset,time,section]=plan
     const frame=sample(t)
-    const probe=press&&force>0?{force,t:height*.01,radius:.027}:undefined
-    const args={mass,actuator,digits,brace:press?brace*.01:0}
-    const prior=play&&k===previousFrame+1?history:null
-    const iterations=prior?(fine?85:58):(fine?320:225)
-    if(press){
-      const key=[mass,brace].join()
-      if(!free||freeKey!==key){
-        free=fit.solve(frame,{...args,iterations:fine?275:180})
-        freeKey=key
-      }
+    const probe=load?{force:load,t:section,radius}:undefined
+    const args={mass,actuator,digits,brace:tension}
+    if(reset){
+      const {positions}=fit.solve(frame,{...args,iterations:budget})
+      free={mass,brace:tension,positions}
     }
-    const result=fit.solve(frame,{...args,probe,iterations,time:k/30},prior)
+    const solved=fit.solve(frame,{...args,probe,iterations,time,refine:!!(probe&&continuous)},continuous?history:null)
+    const before=frame.positions,measures=new Float64Array(2)
+    invoke(engine.humanoit_study_measure,input(Uint32Array,ids),values(before),values(solved.positions),
+      values(press?free.positions:[]),values([...solved.space.front]),result(measures))
     previousFrame=k
-    history=result
-    let peak=0,indent=0
-    const a=frame.positions,b=result.positions,axis=result.space.front
-    for(const {k:i} of leg.points){
-      peak=Math.max(peak,Math.hypot(a[i]-b[i],a[i+1]-b[i+1],a[i+2]-b[i+2]))
-      if(press){
-        const q=free.positions
-        indent=Math.max(indent,(b[i]-q[i])*axis.x+(b[i+1]-q[i+1])*axis.y+(b[i+2]-q[i+2])*axis.z)
-      }
-    }
-    return {...result,peak,indent,before:a,source:frame,probe,section:press?height*.01:.63}
+    history=solved
+    return {...solved,peak:measures[0],indent:measures[1],before,source:frame,probe,section}
   }
   return {fit,at,pedal}
 }

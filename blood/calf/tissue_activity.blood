@@ -9,61 +9,90 @@ pub struct FibreActivity {
     pub fibre: f64 = 0.0
 }
 
+// Passive shortening still contributes strain when neural drive is zero.
+// The caller omits an absent fibre entirely.
+priv fn fibre_strain(f: FibreActivity) -> f64 {
+    let slack = if f.slack != 0.0 { f.slack / (f.slack + f.fibre) } else { 0.0 }
+    clamp(0.57 * (1.0 - 0.45 * slack) * (1.075 - f.ratio) + 0.22 * f.activation, -0.16, 0.32)
+}
+
 /// Three Achilles units, tibialis anterior, then four accessory fields.
 pub fn tissue_activity(fibres: [FibreActivity]) -> (Vec<f64>, Vec<f64>) {
     let activation = Vec.filled<f64>(8, 0.0)
     let strain = Vec.filled<f64>(8, 0.0)
-    let i: u64 = 0
-    while i < 4 && i < fibres.len() {
-        let f = fibres[i]
-        if f.activation != 0.0 {
-            let slack = if f.slack != 0.0 {
-                f.slack / (f.slack + f.fibre)
-            } else {
-                0.0
-            }
-            strain[i] = clamp(
-                0.57 * (1.0 - 0.45 * slack) * (1.075 - f.ratio) + 0.22 * f.activation,
-                -0.16, 0.32,
-            )
-            activation[i] = f.activation
-        }
-        i += 1
+    for i in 0..std.num.min(4u64, fibres.len()) {
+        strain[i] = fibre_strain(fibres[i])
+        activation[i] = fibres[i].activation
     }
     (strain, activation)
 }
 
+priv fn node_drive(w: [f64], strain: [f64], activation: [f64]) -> (f64, f64) {
+    let s = 0.0
+    let a = 0.0
+    for j in 0..w.len() {
+        s += w[j] * strain[j]
+        a += w[j] * activation[j]
+    }
+    (s, a)
+}
+
 /// Interpolate region fibre strain and activation onto every cage node.
-pub fn regional_drive(
-    weights: [Vec<f64>],
-    state_strain: [f64],
-    state_activation: [f64]
-) -> (Vec<f64>, Vec<f64>) {
-    let n = weights.len()
-    let strain = Vec.filled<f64>(n, 0.0)
-    let activation = Vec.filled<f64>(n, 0.0)
-    let i: u64 = 0
-    while i < n {
-        let w = weights[i]
-        let s = 0.0
-        let a = 0.0
-        let j: u64 = 0
-        while j < w.len() {
-            s += w[j] * state_strain[j]
-            a += w[j] * state_activation[j]
-            j += 1
-        }
-        strain[i] = s
-        activation[i] = a
-        i += 1
+pub fn regional_drive(weights: [Vec<f64>], state_strain: [f64], state_activation: [f64]) -> (Vec<f64>, Vec<f64>) {
+    let strain = Vec.with_capacity<f64>(weights.len())
+    let activation = Vec.with_capacity<f64>(weights.len())
+    for w in weights {
+        let pair = node_drive(w, state_strain, state_activation)
+        strain.push(pair.0)
+        activation.push(pair.1)
     }
     (strain, activation)
 }
 
 pub fn regional_drive_nodes(nodes: [CageNode], strain: [f64], activation: [f64]) -> (Vec<f64>, Vec<f64>) {
-    let weights: Vec<Vec<f64>> = []
+    let s = Vec.with_capacity<f64>(nodes.len())
+    let a = Vec.with_capacity<f64>(nodes.len())
     for node in nodes {
-        weights.push(node.weights.clone())
+        let pair = node_drive(node.weights, strain, activation)
+        s.push(pair.0)
+        a.push(pair.1)
     }
-    regional_drive(weights, strain, activation)
+    (s, a)
+}
+
+/// Four rows of ratio, activation, slack, fibre. A bit per present row
+/// preserves sparse heads without confusing rest with missing data.
+pub fn fitted_activity(samples: [f64], mask: u32, mut strain: [f64], mut activation: [f64]) -> bool {
+    if samples.len() != 16 || mask > 15 || strain.len() != 8 || activation.len() != 8 ||
+        !finite_vec(samples) { return false }
+    for i in 0..4 {
+        let k = 4 * i
+        if samples[k + 2] != 0.0 && samples[k + 2] + samples[k + 3] == 0.0 { return false }
+    }
+    for i in 0..8 {
+        let k = i * 4
+        if (mask & (1u32 << i.to_u32())) != 0 {
+            let f = FibreActivity { ratio: samples[k], activation: samples[k + 1], slack: samples[k + 2], fibre: samples[k + 3] }
+            strain[i] = fibre_strain(f)
+            activation[i] = f.activation
+        } else {
+            strain[i] = 0.0
+            activation[i] = 0.0
+        }
+    }
+    true
+}
+
+pub fn fitted_drive(weights: [f64], strain: [f64], activation: [f64],
+        mut s: [f64], mut a: [f64]) -> bool {
+    if strain.len() != activation.len() || strain.len() > 64 || s.len() != a.len() || s.len() > 4_000_000 ||
+        weights.len() != s.len() * strain.len() || !finite_vec(weights) || !finite_vec(strain) ||
+        !finite_vec(activation) { return false }
+    for i in 0..s.len() {
+        let start = i * strain.len()
+        let pair = node_drive(weights[start..start + strain.len()], strain, activation)
+        s[i] = pair.0
+        a[i] = pair.1
+    }
+    finite_vec(s) && finite_vec(a)
 }

@@ -1,0 +1,128 @@
+// Fitted cage transfer. A common record holds dimensions, editable
+// nodes, then tetrahedra in brick order. No WebAssembly pointers escape.
+namespace humanoit.calf
+
+priv fn read_cells(data: [f64], count: u64) -> Option<Vec<CageCell>> {
+    if data.len() % 5 != 0 || data.len() > 5 * 200_000 { return .None }
+    let cells = Vec.with_capacity<CageCell>(data.len() / 5)
+    for i in 0..data.len() / 5 {
+        let k = i * 5
+        let a = field_index(data[k], count) ?? return .None
+        let b = field_index(data[k + 1], count) ?? return .None
+        let c = field_index(data[k + 2], count) ?? return .None
+        let d = field_index(data[k + 3], count) ?? return .None
+        let flags = field_index(data[k + 4], 8) ?? return .None
+        cells.push(CageCell {
+            ids: (a, b, c, d), cover: flags & 1 != 0, glide: flags & 2 != 0, braced: flags & 4 != 0
+        })
+    }
+    .Some(cells)
+}
+
+priv fn read_cage(data: [f64]) -> Option<Cage> {
+    if data.len() < 6 || !finite_vec(data) { return .None }
+    let sides = field_index(data[0], 65) ?? return .None
+    let rows = field_index(data[1], 65) ?? return .None
+    let rings = field_index(data[2], 9) ?? return .None
+    let count = field_index(data[3], 40_001) ?? return .None
+    let size = field_index(data[4], 200_001) ?? return .None
+    let groups = field_index(data[5], 9) ?? return .None
+    let stride = 5 + groups
+    let start = 6 + count * stride
+    if start + size * 5 != data.len() { return .None }
+    if sides != 0 || rows != 0 || rings != 0 {
+        if sides < 3 || rows == 0 || rings < 2 || count != (rows + 1) * sides * rings { return .None }
+    }
+    let nodes = Vec.with_capacity<CageNode>(count)
+    for i in 0..count {
+        let k = 6 + i * stride
+        let ring = field_index(data[k + 3], if rings > 0 { rings } else { 256 }) ?? return .None
+        let flags = field_index(data[k + 4], 8) ?? return .None
+        let weights = data[k + 5..k + stride].to_vec()
+        nodes.push(CageNode {
+            x: data[k], y: data[k + 1], z: data[k + 2], ring, weights
+            skin: flags & 1 != 0, fascia: flags & 2 != 0, fixed: flags & 4 != 0
+        })
+    }
+    let cells = read_cells(data[start..data.len()], count) ?? return .None
+    .Some(Cage { nodes, cells, sides, rows, rings })
+}
+
+priv fn copy_values(mut out: [f64], at: u64, values: [f64]) -> u64 {
+    for i in 0..values.len() { out[at + i] = values[i] }
+    at + values.len()
+}
+
+priv fn unavailable(mut out: [f64]) -> i32 {
+    if !out.is_empty() { out[0] = -1.0 }
+    8
+}
+
+priv fn emit_basis(fit: CalfFit, cells: [FitCell], groups: u64, kind: u32, mut out: [f64]) -> i32 {
+    let dofs = if kind == 0 { fit.n } else { fit.modes[0].len() }
+    let size = 3 + fit.free.len() + fit.rest.len() + fit.mass.len() + fit.k.len() +
+        fit.modes.len() * dofs + fit.m.len() + fit.b.len() + fit.passive.len() +
+        fit.activation.len() * fit.n * fit.n + fit.loads.len() * fit.n * (1 + PROJECT_GROUPS) +
+        cells.len() * (15 + groups)
+    if size > 100_000_000 { return 0 }
+    let bytes = (8 * size).to_i32()
+    if out.len() < size { return bytes }
+    out[0] = fit.n.to_f64()
+    out[1] = fit.width.to_f64()
+    out[2] = dofs.to_f64()
+    for i in 0..fit.free.len() { out[3 + i] = fit.free[i].to_f64() }
+    let at = copy_values(mut out, 3 + fit.free.len(), fit.rest)
+    at = copy_values(mut out, at, fit.k)
+    at = copy_values(mut out, at, fit.mass)
+    for v in fit.modes { at = copy_values(mut out, at, v) }
+    at = copy_values(mut out, at, fit.m)
+    at = copy_values(mut out, at, fit.b)
+    at = copy_values(mut out, at, fit.passive)
+    for row in fit.activation { at = copy_values(mut out, at, row) }
+    for row in fit.loads { at = copy_values(mut out, at, row) }
+    for cell in cells {
+        at = copy_values(mut out, at, cell.grad)
+        out[at] = cell.volume
+        out[at + 1] = cell.bulk
+        out[at + 2] = cell.shear
+        at = copy_values(mut out, at + 3, cell.active[0..groups])
+    }
+    if at != size || !finite_vec(out[0..at]) { return 0 }
+    bytes
+}
+
+/// Kind 0: rest tangent. Kind 1: full dynamics. Kind 2: replay modes.
+/// A singular cage has no basis. Malformed dimensions reject the packet.
+pub fn fitted_basis(data: [f64], kind: u32, mut out: [f64]) -> i32 {
+    let cage = read_cage(data) ?? return 0
+    if kind > 2 || cage.sides == 0 || cage.cells.len() % 6 != 0 || cage.nodes.is_empty() { return 0 }
+    let groups = cage.nodes[0].weights.len()
+    let tangent = rest_tangent(cage.nodes, cage.cells, cage.sides, cage.rows, cage.rings) ??
+        return unavailable(mut out)
+    if kind == 0 { return emit_basis(tangent.fit, tangent.cells, groups, kind, mut out) }
+    let fit = project_tangent(cage, tangent, kind == 2) ?? return unavailable(mut out)
+    emit_basis(fit, tangent.cells, groups, kind, mut out)
+}
+
+// Both worker transfers and local projections use contiguous mode rows.
+// Offsets address XYZ triples; -1 denotes a locked node.
+priv fn read_modes(data: [f64]) -> Option<CalfFit> {
+    if data.len() < 4 || !finite_vec(data) { return .None }
+    let n = field_index(data[0], 65) ?? return .None
+    let dofs = field_index(data[1], 120_001) ?? return .None
+    let nodes = field_index(data[2], 40_001) ?? return .None
+    let bind = field_index(data[3], 2) ?? return .None
+    let start = 4 + nodes + 3 * nodes * bind
+    if n == 0 || nodes == 0 || dofs > 3 * nodes || dofs % 3 != 0 || data.len() != start + n * dofs { return .None }
+    let free = Vec.with_capacity<i64>(nodes)
+    for i in 0..nodes {
+        if data[4 + i] == -1.0 { free.push(-1) }
+        else {
+            let k = xyz_index(data[4 + i], dofs) ?? return .None
+            free.push(k.to_i64())
+        }
+    }
+    let modes = Vec.with_capacity<Vec<f64>>(n)
+    for i in 0..n { modes.push(data[start + i * dofs..start + (i + 1) * dofs].to_vec()) }
+    .Some(CalfFit { n, free, modes, rest: data[4 + nodes..start].to_vec() })
+}

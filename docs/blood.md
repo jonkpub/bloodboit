@@ -340,6 +340,42 @@ These bounded translations move only the inspector's rigid atlas parts.
 After rebuilding WASM, run `node --test tests/platform/blood-kneeling.test.mjs`
 for paired contact, reverse seeks, load changes and rollback.
 
+### Calf mechanics and replay
+
+The calf inspector samples the fitted rig and owns the displayed buffers.
+`humanoit.calf` computes support, muscle strain, cage geometry, material
+response and contact. The inspector reports model estimates. A pose alone
+cannot supply measured ground reaction forces or muscle activation.
+
+- `bind_support` and `bind_load_area` select the soles and pressure faces.
+  `fitted_calf_load` uses measured pressure when available, then falls back
+  to support geometry. A solved load already includes weight and gravity.
+- `cage_stations` supplies the heights for the rig's section sampler.
+  `fitted_cage` builds the rings and tetrahedra. `grid_embed` returns
+  four XYZ offsets and four interpolation weights per skin vertex.
+  `fitted_basis` can produce the rest tangent, a full reduced model or
+  just the mode buffers and free-node map for a replay worker.
+- `bind_tissue` separates rest topology from changing material values.
+  `fitted_tissue` solves the full volume. Contact retains material vertex
+  keys, friction history and probe depth. The displayed surface is seated
+  separately, so its final clearance does not change the reported pressure.
+- `fitted_solid` advances the reduced model, including a separate unpressed
+  reference under a probe. `fitted_motion` resets acceleration across seeks
+  and gaps over 120 ms. `fitted_moving_skin` applies the recorded modes
+  during replay and undo. The inspector keeps rigid anatomy outside the
+  soft-tissue interpolation and rebinds when the mesh resolution changes.
+
+The pressure study measures indentation against a reference at the same
+mass and brace setting. On consecutive force-controlled frames, a residual
+above 0.008 N can extend the solve up to twice the usual playback budget.
+The inspector displays the achieved reaction and residual. The drive study
+integrates 480 pedal steps at 120 Hz and samples 121 states at 30 Hz.
+
+Run `node --test tests/platform/blood-calf.test.mjs` after rebuilding WASM.
+After `npm run build:web`, `npm run test:calf:browser` compares the packaged
+worker with the main thread and exercises pressure, scrubbing, the muscle
+view and driven playback in Chromium with synthetic legs.
+
 ### Pressure and garment contact
 
 `createPressure` binds the fitted mesh and stores the returned Blood history

@@ -76,6 +76,7 @@ pub struct MechanicsSolveInput {
     pub probe: VolumeProbe = VolumeProbe {}
     pub obstacles: Vec<Obstacle> = []
     pub iterations: u64 = 0
+    pub refine: bool = false
     pub has_acceleration: bool = false
     pub acceleration: Vec3 = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
     pub has_prior: bool = false
@@ -149,19 +150,7 @@ pub fn calf_mechanics_lab(
     for p in leg.points {
         skin.insert(p.k / 3, true)
     }
-    let skin_triangles: Vec<u64> = []
-    let i: u64 = 0
-    while i + 2 < body_triangles.len() {
-        let a = body_triangles[i]
-        let b = body_triangles[i + 1]
-        let c = body_triangles[i + 2]
-        if skin.contains(a) && skin.contains(b) && skin.contains(c) {
-            skin_triangles.push(3 * a)
-            skin_triangles.push(3 * b)
-            skin_triangles.push(3 * c)
-        }
-        i += 3
-    }
+    let skin_triangles = skin_faces(skin, body_triangles)
     let units = system.units.clone()
     .Some(CalfMechanicsLab {
         index: side, leg, units, system, volume, skin_triangles,
@@ -175,13 +164,64 @@ pub fn mechanics_prior_from(result: MechanicsResult) -> MechanicsPrior {
     }
 }
 
-priv fn mech_forward(basis: LegBasis, x: f64, z: f64) -> f64 {
-    let scale = (basis.front.x * basis.front.x + basis.front.z * basis.front.z).sqrt()
-    (basis.front.x * x + basis.front.z * z) / scale
+priv fn skin_faces(skin: Map<u64, bool>, body_triangles: [u64]) -> Vec<u64> {
+    let triangles = Vec.new<u64>()
+    for i in 0..body_triangles.len() / 3 {
+        let a = body_triangles[3 * i]
+        let b = body_triangles[3 * i + 1]
+        let c = body_triangles[3 * i + 2]
+        if skin.contains(a) && skin.contains(b) && skin.contains(c) {
+            triangles.push(3 * a)
+            triangles.push(3 * b)
+            triangles.push(3 * c)
+        }
+    }
+    triangles
 }
 
-priv fn mech_point(basis: LegBasis, v: Vec3) -> (f64, f64) {
-    (mech_forward(basis, v.x, v.z), v.y)
+priv fn mech_forward(front: Vec3, x: f64, z: f64) -> f64 {
+    (front.x * x + front.z * z) / load_length(v3(front.x, 0.0, front.z))
+}
+
+priv fn mech_point(front: Vec3, v: Vec3) -> (f64, f64) {
+    (mech_forward(front, v.x, v.z), v.y)
+}
+
+priv fn mech_arm(front: Vec3, angle: f64, ankle: f64, ball: f64, cop: Option<f64>,
+        support: Option<(f64, f64, f64)>) -> f64 {
+    if cop is .Some(value) { return value }
+    if support is .Some(s) { return mech_forward(front, s.0, s.2) - ankle }
+    (if angle > 0.05 { 1.0 } else { 0.34 }) * (ball - ankle)
+}
+
+priv fn mech_force(vertical: Option<f64>, load: f64, mass: f64, gravity: f64) -> f64 {
+    vertical ?? (load * mass * gravity * 0.5)
+}
+
+priv fn mech_time(time: f64, previous: Option<f64>) -> f64 {
+    let dt = time - (previous ?? time)
+    if dt > 0.0 && dt <= 0.12 { dt } else { 0.0 }
+}
+
+priv fn mech_acceleration(axes: CalfSpace, x: f64, y: f64, mass: f64, gravity: f64) -> Vec3 {
+    let vx = -x / mass
+    let vy = -y / mass
+    let f = axes.basis_front
+    v3(
+        vx * mech_forward(f, axes.out.x, axes.out.z) + vy * axes.out.y - gravity * axes.basis_out.y,
+        vx * mech_forward(f, axes.up.x, axes.up.z) + vy * axes.up.y - gravity * axes.basis_up.y,
+        vx * mech_forward(f, axes.front.x, axes.front.z) + vy * axes.front.y - gravity * f.y,
+    )
+}
+
+priv fn mech_world(axes: CalfSpace, v: Vec3) -> Vec3 {
+    v3_add(v3_add(v3_scale(axes.out, v.x), v3_scale(axes.up, v.y)), v3_scale(axes.front, v.z))
+}
+
+priv fn mech_reaction(axes: CalfSpace, force: Vec3, center: Vec3) -> PlanarContact {
+    let f = mech_point(axes.basis_front, mech_world(axes, force))
+    let p = mech_point(axes.basis_front, v3_add(mech_world(axes, center), axes.ankle))
+    PlanarContact { p, x: f.0, y: f.1, shank: true }
 }
 
 /// Solve the full fitted volume once. Input controls are transient; prior
@@ -189,7 +229,7 @@ priv fn mech_point(basis: LegBasis, v: Vec3) -> (f64, f64) {
 pub fn mechanics_solve(
     mut lab: CalfMechanicsLab,
     input: MechanicsSolveInput
-) -> MechanicsResult fails { ContactError, AnkleError, SystemError } {
+) -> MechanicsResult fails { ContactError, AnkleError } {
     let basis = lab.leg.basis
     let sample = lower_leg_sample(
         lab.leg, input.frame_positions, input.frame_joints,
@@ -199,11 +239,11 @@ pub fn mechanics_solve(
     )
     let space = sample.space
     let load = sample.load
-    let ankle2 = mech_point(basis, space.ankle)
-    let knee2 = mech_point(basis, space.knee)
+    let ankle2 = mech_point(basis.front, space.ankle)
+    let knee2 = mech_point(basis.front, space.knee)
     let foot = 3 * lab.leg.ids.3
     let foot_joint = Vec3 { x: input.frame_joints[foot], y: input.frame_joints[foot + 1], z: input.frame_joints[foot + 2] }
-    let ball_point = mech_point(basis, foot_joint)
+    let ball_point = mech_point(basis.front, foot_joint)
     let ball2 = (ball_point.0, foot_joint.y)
     let angle = space.pitch - basis.pitch
     let flexion = space.flexion - basis.flexion
@@ -211,22 +251,19 @@ pub fn mechanics_solve(
     let support: Option<(f64, f64, f64)> = if input.has_pressure {
         sole_sample(lab.system.sole, input.frame_positions, true, input.pressure, false)
     } else { Option.None }
-    let arm = if input.has_cop {
-        input.cop
-    } else if support is .Some(s) {
-        mech_forward(basis, s.0, s.2) - ankle2.0
-    } else {
-        (if angle > 0.05 { 1.0 } else { 0.34 }) * (ball2.0 - ankle2.0)
-    }
-    let force = if input.has_vertical { input.vertical } else { load * input.mass * input.gravity * 0.5 }
+    let cop: Option<f64> = if input.has_cop { .Some(input.cop) } else { .None }
+    let vertical: Option<f64> = if input.has_vertical { .Some(input.vertical) } else { .None }
+    let arm = mech_arm(basis.front, angle, ankle2.0, ball2.0, cop, support)
+    let force = mech_force(vertical, load, input.mass, input.gravity)
     let contacts: Vec<PlanarContact> = if input.has_contacts {
         input.contacts.clone()
     } else {
         [PlanarContact { p: (ankle2.0 + arm, 0.0), x: input.horizontal, y: force, shank: false }]
     }
     let has_last = input.has_prior && input.prior.has
-    let dt = if has_last { input.time - input.prior.ankle.time } else { 0.0 }
-    let continuous = dt > 0.0 && dt <= 0.12
+    let prior: Option<f64> = if has_last { .Some(input.prior.ankle.time) } else { .None }
+    let dt = mech_time(input.time, prior)
+    let continuous = dt > 0.0
     let bal_input = LegBalanceInput {
         ankle: ankle2, knee: knee2, ball: ball2,
         contacts: contacts.clone(), gravity: input.gravity, time: input.time,
@@ -246,16 +283,14 @@ pub fn mechanics_solve(
     }
     let reference = input.frame_positions.clone()
     let positions = input.frame_positions.clone()
+    let axes = CalfSpace {
+        basis_front: basis.front, basis_out: basis.out, basis_up: basis.up
+        knee: space.knee, ankle: space.ankle, out: space.out, up: space.up, front: space.front
+    }
     let acceleration = if input.has_acceleration {
         input.acceleration
     } else {
-        let vx = -balance.proximal.x / links.shank.mass
-        let vy = -balance.proximal.y / links.shank.mass
-        Vec3 {
-            x: vx * mech_forward(basis, space.out.x, space.out.z) + vy * space.out.y - input.gravity * basis.out.y,
-            y: vx * mech_forward(basis, space.up.x, space.up.z) + vy * space.up.y - input.gravity * basis.up.y,
-            z: vx * mech_forward(basis, space.front.x, space.front.z) + vy * space.front.y - input.gravity * basis.front.y,
-        }
+        mech_acceleration(axes, balance.proximal.x, balance.proximal.y, links.shank.mass, input.gravity)
     }
     let stiffness = calf_stiffness_value(leg_value_stiffness(input.digits, lab.index))
     let fibres = muscle_activities(muscle)
@@ -278,6 +313,7 @@ pub fn mechanics_solve(
         obstacles: input.obstacles.clone(),
         acceleration,
         iterations: if input.iterations == 0 { 45 } else { input.iterations },
+        refine: input.refine,
     }
     let vol_space = VolumeSpace {
         up: space.up, front: space.front, out: space.out,
@@ -289,19 +325,7 @@ pub fn mechanics_solve(
     if tissue.contact.reactions.len() > 0 {
         let all_contacts = contacts.clone()
         for c in tissue.contact.reactions {
-            let fw = Vec3 {
-                x: space.out.x * c.force.x + space.up.x * c.force.y + space.front.x * c.force.z,
-                y: space.out.y * c.force.x + space.up.y * c.force.y + space.front.y * c.force.z,
-                z: space.out.z * c.force.x + space.up.z * c.force.y + space.front.z * c.force.z,
-            }
-            let fx = mech_forward(basis, fw.x, fw.z)
-            let fy = fw.y
-            let cx = space.out.x * c.center.x + space.up.x * c.center.y + space.front.x * c.center.z
-            let cy = space.out.y * c.center.x + space.up.y * c.center.y + space.front.y * c.center.z
-            let cz = space.out.z * c.center.x + space.up.z * c.center.y + space.front.z * c.center.z
-            let cw = Vec3 { x: cx + space.ankle.x, y: cy + space.ankle.y, z: cz + space.ankle.z }
-            let cp = mech_point(basis, cw)
-            all_contacts.push(PlanarContact { p: cp, x: fx, y: fy, shank: true })
+            all_contacts.push(mech_reaction(axes, c.force, c.center))
         }
         balance = leg_balance(links, LegBalanceInput {
             ankle: ankle2, knee: knee2, ball: ball2,
@@ -312,11 +336,7 @@ pub fn mechanics_solve(
     let tool = v3_zero()
     if tissue.contact.center is .Some(center) {
         has_tool = true
-        tool = Vec3 {
-            x: space.out.x * center.x + space.up.x * center.y + space.front.x * center.z + space.ankle.x,
-            y: space.out.y * center.x + space.up.y * center.y + space.front.y * center.z + space.ankle.y,
-            z: space.out.z * center.x + space.up.z * center.y + space.front.z * center.z + space.ankle.z,
-        }
+        tool = v3_add(mech_world(axes, center), axes.ankle)
         let radius = if input.has_probe { input.probe.radius } else { 0.027 }
         if lab.skin_triangles.len() > 0 {
             let probe_result = seat_probe(

@@ -67,6 +67,30 @@ pub fn study_angles(bind: LegBasis, space: LegBasis) -> (f64, f64) {
     (space.pitch - bind.pitch, space.flexion - bind.flexion)
 }
 
+priv fn pedal_command(i: u64) -> f64 {
+    0.17 * (1.0 - (i.to_f64() * std.f64.PI / 240.0).cos())
+}
+
+pub fn study_commands() -> Vec<f64> {
+    let commands = Vec.with_capacity<f64>(480)
+    for i in 1..=480 { commands.push(pedal_command(i)) }
+    commands
+}
+
+@derive(Copy)
+priv struct StudyHistory {
+    previous: Option<u64>
+    free: Option<(f64, f64)>
+    fine: bool
+}
+
+priv fn study_displacement(k: u64, before: [f64], after: [f64], free: [f64], axis: Vec3) -> (f64, f64) {
+    let p = row3(after, k)
+    let distance = load_length(v3_sub(row3(before, k), p))
+    let depth = if free.is_empty() { 0.0 } else { v3_dot(v3_sub(p, row3(free, k)), axis) }
+    (distance, depth)
+}
+
 /// Build the rotary test-bench trajectory once per resistance.
 pub fn study_pedal_track(
     units: [FibreUnit],
@@ -83,7 +107,7 @@ pub fn study_pedal_track(
     let track: Vec<AnkleState> = [state.clone()]
     let i: u64 = 1
     while i <= 480 {
-        let command = 0.17 * (1.0 - (i.to_f64() * std.f64.PI / 240.0).cos())
+        let command = pedal_command(i)
         state = pedal_step(units, state, 1.0 / 120.0, command, load, 0.9, 9.0, limit, minimum, knee)?
         if i % 4 == 0 {
             track.push(state.clone())
@@ -130,10 +154,7 @@ pub fn study_plan(
     k: u64,
     play: bool
 ) -> StudyPlan fails { AnkleError } {
-    let press = settings.mode == "press"
-    let has_actuator = false
-    let actuator_index: u64 = 0
-    let amp = 0.0
+    let angle: Option<f64> = .None
     if settings.mode == "drive" {
         if !(study.has_track && study.track_load == settings.resistance) {
             let built = study_pedal_track(study.fit.units, study.minimum, study.knee, study.limit, settings.resistance)?
@@ -141,13 +162,25 @@ pub fn study_plan(
             study.track_load = settings.resistance
             study.has_track = true
         }
-        if k < study.track.len() {
-            has_actuator = true
-            actuator_index = k
-            let angle = study.track[k].angle
-            let span = study.limit - study.minimum
-            amp = if span != 0.0 { clamp((angle - study.minimum) / span, 0.0, 1.0) } else { 0.0 }
-        }
+        if k < study.track.len() { angle = .Some(study.track[k].angle) }
+    }
+    let history = StudyHistory {
+        previous: if play && study.has_previous_frame { .Some(study.previous_frame) } else { .None }
+        free: if study.has_free { .Some((study.free_mass, study.free_brace)) } else { .None }
+        fine: study.fine
+    }
+    study_schedule(settings, k, study.minimum, study.limit, angle, history)
+}
+
+priv fn study_schedule(settings: StudySettings, k: u64, minimum: f64, limit: f64,
+        angle: Option<f64>, history: StudyHistory) -> StudyPlan {
+    let press = settings.mode == "press"
+    let has_actuator = angle.is_some()
+    let actuator_index = if has_actuator { k } else { 0 }
+    let amp = 0.0
+    if angle is .Some(value) {
+        let span = limit - minimum
+        if span != 0.0 { amp = clamp((value - minimum) / span, 0.0, 1.0) }
     }
     let t = if press {
         0.0
@@ -162,15 +195,17 @@ pub fn study_plan(
         angle: 0.0, t: settings.height * 0.01, radius: 0.027,
         force: if has_probe { .Some(settings.force) } else { .None }, depth: .None,
     }
-    let use_prior = play && study.has_previous_frame && k == study.previous_frame + 1
+    let use_prior = false
+    if history.previous is .Some(previous) { use_prior = k > 0 && k - 1 == previous }
     let iterations = if use_prior {
-        if study.fine { 85 } else { 58 }
+        if history.fine { 85 } else { 58 }
     } else {
-        if study.fine { 320 } else { 225 }
+        if history.fine { 320 } else { 225 }
     }
-    let free_iterations = if study.fine { 275 } else { 180 }
+    let free_iterations = if history.fine { 275 } else { 180 }
     let brace = if press { settings.brace * 0.01 } else { 0.0 }
-    let reused_free = press && study.has_free && study.free_mass == settings.mass && study.free_brace == settings.brace
+    let reused_free = false
+    if history.free is .Some(free) { reused_free = press && free.0 == settings.mass && free.1 == brace }
     StudyPlan {
         press, has_actuator, actuator_index, amp, t, has_probe, probe,
         brace, mass: settings.mass, iterations, free_iterations, use_prior,
@@ -198,7 +233,7 @@ pub fn study_resolve(
     has_rotations: bool,
     digits: Digits,
     k: u64
-) -> StudyStepResult fails { ContactError, AnkleError, SystemError } {
+) -> StudyStepResult fails { ContactError, AnkleError } {
     let actuator = empty_ankle_state()
     if plan.has_actuator && study.has_track && plan.actuator_index < study.track.len() {
         actuator = study.track[plan.actuator_index].clone()
@@ -235,29 +270,21 @@ pub fn study_resolve(
         solve_input.has_prior = true
         solve_input.prior = mechanics_prior_from(study.history.clone())
     }
+    solve_input.refine = plan.has_probe && plan.use_prior
     let lab_copy = clone_lab(study.fit)
     let result = mechanics_solve(mut lab_copy, solve_input)?
     study.history = result.clone()
     study.has_history = true
     study.previous_frame = k
     study.has_previous_frame = true
-    let peak = 0.0
-    let indent = 0.0
+    let peak: f64 = 0.0
+    let indent: f64 = 0.0
     let axis = result.space.front
+    let reference = if plan.press { free_result.positions } else { [] }
     for p in study.fit.leg.points {
-        let i = p.k
-        let dx = frame_positions[i] - result.positions[i]
-        let dy = frame_positions[i + 1] - result.positions[i + 1]
-        let dz = frame_positions[i + 2] - result.positions[i + 2]
-        let dist = (dx * dx + dy * dy + dz * dz).sqrt()
-        if dist > peak { peak = dist }
-        if plan.press {
-            let q = free_result.positions.clone()
-            let v = (result.positions[i] - q[i]) * axis.x
-                + (result.positions[i + 1] - q[i + 1]) * axis.y
-                + (result.positions[i + 2] - q[i + 2]) * axis.z
-            if v > indent { indent = v }
-        }
+        let value = study_displacement(p.k, frame_positions, result.positions, reference, axis)
+        peak = peak.max(value.0)
+        indent = indent.max(value.1)
     }
     StudyStepResult {
         result, peak, indent, section: plan.section,

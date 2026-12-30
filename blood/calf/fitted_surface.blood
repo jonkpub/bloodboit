@@ -1,0 +1,133 @@
+// Modal displacement on a fitted skin. Material sites and flux are fixed
+// at binding; lift, relief marks and the current pose come from the host.
+namespace humanoit.calf
+
+const skin_row: u64 = 14
+
+priv fn read_skin(data: [f64]) -> Option<Vec<SurfacePoint>> {
+    if data.len() % skin_row != 0 || data.len() > 500_000 * skin_row || !finite_vec(data) { return .None }
+    let points = Vec.with_capacity<SurfacePoint>(data.len() / skin_row)
+    for i in 0..data.len() / skin_row {
+        let k = i * skin_row
+        let offset = xyz_index(data[k], 4_294_967_296) ?? return .None
+        points.push(SurfacePoint {
+            k: offset, t: data[k + 1], a: data[k + 2], b: data[k + 3]
+            nx: data[k + 4], ny: data[k + 5], nz: data[k + 6], fade: data[k + 7], balance: data[k + 8]
+            lift: data[k + 9], mark: data[k + 10], dx: data[k + 11], dy: data[k + 12], dz: data[k + 13]
+            flux: 0.0, active_modes: empty_active_modes()
+        })
+    }
+    .Some(points)
+}
+
+pub fn bind_calf_surface(frame: [f64], modes: [f64], points: [f64], mut out: [f64]) -> i32 {
+    if frame.len() != 4 || !finite_vec(frame) || frame[3] <= 0.0 { return 0 }
+    let sides = field_index(frame[0], 65) ?? return 0
+    let rows = field_index(frame[1], 65) ?? return 0
+    let rings = field_index(frame[2], 9) ?? return 0
+    let fit = read_modes(modes) ?? return 0
+    if sides < 3 || rows == 0 || rings < 2 || fit.free.len() != (rows + 1) * sides * rings { return 0 }
+    let n = fit.n
+    let count = points.len() / skin_row
+    let size = 4 + n + 3 * fit.free.len() + count * (9 + 3 * n)
+    if size > 32_000_000 { return 0 }
+    let samples = read_skin(points) ?? return 0
+    let bytes = (size * 8).to_i32()
+    if out.len() < size { return bytes }
+    let grid = cage_grid(sides, rows, rings)
+    let s = surface_grid(samples, frame[3], grid, fit) ?? return unavailable(mut out)
+    out[0] = n.to_f64()
+    out[1] = count.to_f64()
+    out[2] = s.den.len().to_f64()
+    out[3] = s.slope
+    let at = copy_values(mut out, 4, s.residual)
+    at = copy_values(mut out, at, s.den)
+    for i in 0..count {
+        out[at] = s.area[i]
+        for j in 0..4 { out[at + 1 + j] = s.sites[i].ids[j].to_f64() }
+        at = copy_values(mut out, at + 5, s.sites[i].w)
+    }
+    if copy_values(mut out, at, s.field) != size || !finite_vec(out[0..size]) { return 0 }
+    bytes
+}
+
+// Store the four taps inline. The mode field is by far the largest part
+// of the packet; borrow it directly from the caller for this frame.
+priv struct SkinFrame {
+    points: Vec<SurfacePoint>
+    sites: Vec<SurfaceSite>
+    area: Vec<f64>
+    width: u64
+    n: u64
+    field: u64
+}
+
+priv fn read_surface(plan: [f64], data: [f64]) -> Option<SkinFrame> {
+    if plan.len() < 4 || !finite_vec(plan) { return .None }
+    let n = field_index(plan[0], 65) ?? return .None
+    let count = field_index(plan[1], 500_001) ?? return .None
+    let width = field_index(plan[2], 120_001) ?? return .None
+    let start = 4 + n + width
+    if n == 0 || count == 0 || width % 3 != 0 || plan[3].abs() < 1e-10 ||
+        plan.len() != start + count * (9 + 3 * n) || data.len() != count * skin_row { return .None }
+    let points = read_skin(data) ?? return .None
+    let sites = Vec.with_capacity<SurfaceSite>(count)
+    let area = Vec.with_capacity<f64>(count)
+    for i in 0..count {
+        let at = start + 9 * i
+        let ids: [u64; 4] = [0, 0, 0, 0]
+        for j in 0..4 { ids[j] = xyz_index(plan[at + 1 + j], width) ?? return .None }
+        area.push(plan[at])
+        sites.push(SurfaceSite { ids, w: [plan[at + 5], plan[at + 6], plan[at + 7], plan[at + 8]] })
+    }
+    .Some(SkinFrame { n, width, points, sites, area, field: start + 9 * count })
+}
+
+priv fn blend_frame(mut skin: SkinFrame, plan: [f64], q: [f64], gain: f64) {
+    let sum = Vec.filled<f64>(skin.width, 0.0)
+    let at = 4 + skin.n
+    blend_skin(mut skin.points, skin.sites, skin.area, plan[at..at + skin.width], mut sum,
+        plan[skin.field..plan.len()], plan[3], q, gain)
+}
+
+pub fn calf_skin_displace(plan: [f64], points: [f64], q: [f64], gain: f64, mut out: [f64]) -> bool {
+    let s = read_surface(plan, points) ?? return false
+    if q.len() != s.n || !finite_vec(q) || !gain.is_finite() || out.len() != 4 * s.points.len() { return false }
+    blend_frame(mut s, plan, q, gain)
+    for i in 0..s.points.len() {
+        let p = s.points[i]
+        out[4 * i] = p.lift
+        write3(mut out, 4 * i + 1, v3(p.dx, p.dy, p.dz))
+    }
+    finite_vec(out)
+}
+
+pub fn calf_skin_patch(plan: [f64], points: [f64], tool: [f64], mut out: [f64]) -> bool {
+    if tool.len() != 5 || !finite_vec(tool) || tool[0] <= 0.0 { return false }
+    let s = read_surface(plan, points) ?? return false
+    if out.len() != 1 + 2 * s.n { return false }
+    let index: Option<u64> = .None
+    if tool[1] != -1.0 {
+        let vertex = field_index(tool[1], 4_294_967_296) ?? return false
+        for i in 0..s.points.len() {
+            if s.points[i].k / 3 == vertex { index = .Some(i) }
+        }
+        if index.is_none() { out[0] = 0.0; return true }
+    }
+    let result = measure_patch(s.points, s.area, plan[s.field..plan.len()], s.n, tool[0], index,
+        tool[2], tool[3], tool[4])
+    let .Some(patch) = result else { out[0] = 0.0; return true }
+    let k = copy_values(mut out, 1, patch.load)
+    out[0] = 1.0
+    if patch.center is .Some(center) {
+        if copy_values(mut out, k, center) != out.len() { return false }
+        out[0] = 2.0
+    }
+    if out[0] == 2.0 { finite_vec(out) } else { finite_vec(out[0..k]) }
+}
+
+pub fn calf_skin_volume(residual: [f64], q: [f64], mut out: [f64]) -> bool {
+    if q.len() != residual.len() || !finite_vec(residual) || !finite_vec(q) || out.len() != 1 { return false }
+    out[0] = dot_slice(residual, q)
+    out[0].is_finite()
+}

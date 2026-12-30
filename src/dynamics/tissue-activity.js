@@ -1,28 +1,33 @@
-import {clamp} from '../math/mesh.js'
+import {engine,input,invoke,output} from '../blood.js'
 
-// Three Achilles units, tibialis anterior, then the four accessory fields.
-// Muscle fibres shorten more than the whole region between its constraints.
-export function tissueActivity(muscle){
-  const activation=new Float64Array(8),strain=new Float64Array(8)
-  function add(i,f){
-    if(!f)return
-    f=f.belly??f
-    const slack=f.slack?f.slack/(f.slack+f.fibre):0
-    strain[i]=clamp(.57*(1-.45*slack)*(1.075-f.ratio)+.22*f.activation,-.16,.32)
-    activation[i]=f.activation
+const values=a=>input(Float64Array,a)
+const result=a=>output(Float64Array,a)
+
+export function tissueActivity({fibres}){
+  const samples=new Float64Array(16)
+  let mask=0
+  for(let i=0;i<4;i++){
+    const f=fibres[i]?.belly??fibres[i]
+    if(!f)continue
+    mask|=1<<i
+    samples.set([f.ratio,f.activation,f.slack??0,f.fibre??0],4*i)
   }
-  for(let i=0;i<4;i++)add(i,muscle.fibres[i])
+  const strain=new Float64Array(8),activation=new Float64Array(8)
+  invoke(engine.humanoit_fitted_activity,values(samples),mask,result(strain),result(activation))
   return {strain,activation}
 }
 
 export function regionalDrive(nodes,state){
-  const strain=new Float64Array(nodes.length),activation=new Float64Array(nodes.length)
+  const size=state.strain.length
+  if(size>64||size!==state.activation.length)throw RangeError('Invalid regional field dimensions')
+  const weights=new Float64Array(size*nodes.length)
   for(let i=0;i<nodes.length;i++){
-    const {weights}=nodes[i]
-    for(let j=0;j<weights.length;j++){
-      strain[i]+=weights[j]*state.strain[j]
-      activation[i]+=weights[j]*state.activation[j]
-    }
+    const row=nodes[i].weights
+    if(row.length>size)throw RangeError('Too many node weights')
+    weights.set(row,i*size)
   }
+  const strain=new Float64Array(nodes.length),activation=new Float64Array(nodes.length)
+  invoke(engine.humanoit_fitted_drive,values(weights),values(state.strain),values(state.activation),
+    result(strain),result(activation))
   return {strain,activation}
 }

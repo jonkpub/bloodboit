@@ -1,0 +1,172 @@
+// Contact samples in the fitted shin frame. Preserve the material vertex
+// key across frames even when the set of candidate triangles changes.
+namespace humanoit.calf
+
+const contact_row: u64 = 13
+const collider_row: u64 = 20
+const support_row: u64 = 15
+
+priv fn read_contacts(points: [f64], controls: [f64], count: u64) -> Option<ContactModel> {
+    if points.len() % contact_row != 0 || points.len() / contact_row > 500_000 ||
+        controls.len() < 4 || controls.len() > 8_100_000 || count % 3 != 0 || count > 120_000 ||
+        !finite_vec(points) || !finite_vec(controls) || controls[0] != count.to_f64() { return .None }
+    let n = field_index(controls[1], 65) ?? return .None
+    let tool = field_index(controls[2], 2) ?? return .None
+    if n + tool == 0 || (n + tool) * (points.len() / contact_row) > 1_000_000 { return .None }
+    let samples = Vec.with_capacity<ContactPoint>(points.len() / contact_row)
+    for i in 0..points.len() / contact_row {
+        let k = i * contact_row
+        let key = field_index(points[k], 4_294_967_296) ?? return .None
+        if points[k + 1] < 0.0 { return .None }
+        let ids = Vec.with_capacity<u64>(4)
+        for j in 0..4 {
+            let id = field_index(points[k + 5 + j], count) ?? return .None
+            if id % 3 != 0 { return .None }
+            ids.push(id)
+        }
+        samples.push(ContactPoint {
+            p: row3(points, k + 2), k: key, ids, w: points[k + 9..k + 13].to_vec(), area: points[k + 1]
+        })
+    }
+    let previous = ContactPrevious { has: true, depth: controls[3], patches: [] }
+    let obstacles = Vec.with_capacity<Obstacle>(n)
+    let at = 4u64
+    for i in 0..n {
+        if at + collider_row > controls.len() { return .None }
+        let flags = field_index(controls[at], 8) ?? return .None
+        if controls[at + 16] < 0.0 { return .None }
+        let b: Option<Vec3> = if flags & 1 != 0 { .Some(row3(controls, at + 4)) } else { .None }
+        let normal: Option<Vec3> = if flags & 2 != 0 { .Some(row3(controls, at + 10)) } else { .None }
+        let modulus: Option<f64> = if flags & 4 != 0 { .Some(controls[at + 18]) } else { .None }
+        obstacles.push(Obstacle {
+            a: row3(controls, at + 1), b, axis: .Some(row3(controls, at + 7)), normal
+            delta: .Some(row3(controls, at + 13)), radius: controls[at + 16], friction: controls[at + 17], modulus
+        })
+        let m = field_index(controls[at + 19], 500_001) ?? return .None
+        at += collider_row
+        if at + m * 8 > controls.len() { return .None }
+        let patch = Map.new<u64, ShearState>()
+        for _ in 0..m {
+            let key = field_index(controls[at], 4_294_967_296) ?? return .None
+            patch.insert(key, ShearState {
+                u: controls[at + 1], v: controls[at + 2], z: controls[at + 3], r: controls[at + 4]
+                s: controls[at + 5], t: controls[at + 6], load: controls[at + 7]
+            })
+            at += 8
+        }
+        previous.patches.push(patch)
+    }
+    if at + 10 * tool != controls.len() { return .None }
+    let probe: Option<ProbeInput> = .None
+    if tool != 0 {
+        let locked = field_index(controls[at + 8], 2) ?? return .None
+        let depth: Option<f64> = if locked == 1 { .Some(controls[at + 9]) } else { .None }
+        if controls[at + 6] <= 0.0 { return .None }
+        probe = .Some(ProbeInput {
+            origin: row3(controls, at), axis: row3(controls, at + 3), radius: controls[at + 6]
+            force: .Some(controls[at + 7]), depth
+        })
+    }
+    (try bind_contact(samples, count, probe, obstacles, previous)).ok()
+}
+
+priv fn report_capacity(model: ContactModel) -> u64 {
+    let size = 9 + 7 * model.contacts.len()
+    for c in model.contacts {
+        if c.friction > 0.0 { size += 8 * c.candidates.len() }
+    }
+    size
+}
+
+priv fn store_report(report: ContactReport, mut out: [f64]) -> bool {
+    if report.patches.len() != report.reactions.len() || out.len() < 9 { return false }
+    out[0] = report.depth
+    out[1] = report.force
+    out[2] = report.peak
+    out[3] = report.overlap
+    out[4] = if report.center.is_some() { 1.0 } else { 0.0 }
+    write3(mut out, 5, report.center ?? v3_zero())
+    out[8] = report.reactions.len().to_f64()
+    let at = 9u64
+    for i in 0..report.reactions.len() {
+        let patch = report.patches[i]
+        if at + 7 + 8 * patch.len() > out.len() { return false }
+        write3(mut out, at, report.reactions[i].force)
+        write3(mut out, at + 3, report.reactions[i].center)
+        out[at + 6] = patch.len().to_f64()
+        at += 7
+        for key in patch.keys_view() {
+            let q = patch.lookup(key) ?? return false
+            out[at] = key.to_f64()
+            out[at + 1] = q.u
+            out[at + 2] = q.v
+            out[at + 3] = q.z
+            out[at + 4] = q.r
+            out[at + 5] = q.s
+            out[at + 6] = q.t
+            out[at + 7] = q.load
+            at += 8
+        }
+    }
+    finite_vec(out[0..at])
+}
+
+/// Return the load-controlled starting depth, compliance, report size
+/// and compact obstacle geometry used to seat the visible skin.
+pub fn bind_calf_contact(points: [f64], controls: [f64], mut out: [f64]) -> bool {
+    if controls.is_empty() { return false }
+    let count = field_index(controls[0], 120_001) ?? return false
+    let model = read_contacts(points, controls, count) ?? return false
+    if out.len() != 3 + support_row * model.contacts.len() { return false }
+    out[0] = model.initial
+    out[1] = model.compliance
+    out[2] = report_capacity(model).to_f64()
+    for i in 0..model.contacts.len() {
+        let k = 3 + support_row * i
+        let c = model.contacts[i]
+        write3(mut out, k, c.a)
+        write3(mut out, k + 3, c.axis)
+        out[k + 6] = if c.normal.is_some() { 1.0 } else { 0.0 }
+        write3(mut out, k + 7, c.normal ?? v3_zero())
+        write3(mut out, k + 10, v3(c.dx, c.dy, c.dz))
+        out[k + 13] = c.inv
+        out[k + 14] = c.radius
+    }
+    finite_vec(out)
+}
+
+priv fn skin_support(data: [f64]) -> Option<ContactModel> {
+    if data.len() % support_row != 0 || data.len() / support_row > 65 || !finite_vec(data) { return .None }
+    let model = empty_contact_model()
+    for i in 0..data.len() / support_row {
+        let k = i * support_row
+        let flag = field_index(data[k + 6], 2) ?? return .None
+        let normal: Option<Vec3> = if flag == 1 { .Some(row3(data, k + 7)) } else { .None }
+        if data[k + 13] <= 0.0 || data[k + 14] < 0.0 { return .None }
+        model.contacts.push(ActiveContact {
+            a: row3(data, k), b: .None, axis: row3(data, k + 3), normal
+            radius: data[k + 14], dx: data[k + 10], dy: data[k + 11], dz: data[k + 12], inv: data[k + 13]
+            friction: 0.0, modulus: .None, delta: v3_zero(), probe: false, candidates: [], shear: []
+        })
+    }
+    .Some(model)
+}
+
+pub fn calf_contact_surface(data: [f64], sample: [f64], mut out: [f64]) -> bool {
+    if sample.len() != 7 || out.len() != 3 || !finite_vec(sample) { return false }
+    let model = skin_support(data) ?? return false
+    let d = contact_surface(model, row3(sample, 0), sample[3], sample[4], sample[5], sample[6])
+    write3(mut out, 0, v3(d.0, d.1, d.2))
+    finite_vec(out)
+}
+
+pub fn calf_contact_energy(points: [f64], controls: [f64], x: [f64], mut g: [f64], mut out: [f64]) -> bool {
+    if x.is_empty() || x.len() != g.len() || !finite_vec(x) || !finite_vec(g) || out.is_empty() { return false }
+    let model = read_contacts(points, controls, x.len() - 1) ?? return false
+    let size = out.len()
+    let finish = size > 1
+    if finish && out.len() != 1 + report_capacity(model) { return false }
+    let result = contact_energy(model, x, mut g, finish)
+    out[0] = result.0
+    !result.0.is_nan() && finite_vec(g) && (!finish || store_report(result.1, mut out[1..size]))
+}

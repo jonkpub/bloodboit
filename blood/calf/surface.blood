@@ -26,9 +26,10 @@ pub struct SurfacePoint {
     pub active_modes: ActiveModes
 }
 
+@derive(Copy)
 pub struct SurfaceSite {
-    pub ids: Vec<u64>
-    pub w: Vec<f64>
+    pub ids: [u64; 4]
+    pub w: [f64; 4]
 }
 
 pub struct SurfacePatch {
@@ -57,7 +58,10 @@ pub fn calf_surface_new(
     cage: Cage,
     fit: CalfFit
 ) -> Option<CalfSurface> {
-    let grid = cage_grid(cage.sides, cage.rows, cage.rings)
+    surface_grid(points, basis_length, cage_grid(cage.sides, cage.rows, cage.rings), fit)
+}
+
+priv fn surface_grid(points: [SurfacePoint], basis_length: f64, grid: CageGrid, fit: CalfFit) -> Option<CalfSurface> {
     let n = fit.n
     let free_len = fit.free.len()
     let field = Vec.filled<f64>(3 * n * points.len(), 0.0)
@@ -76,7 +80,7 @@ pub fn calf_surface_new(
         let w = embedded.1
         let k = 3 * n * i
         map.insert(p.k / 3, i)
-        area[i] = (p.nx * p.nx + p.ny * p.ny + p.nz * p.nz).sqrt() / 6.0
+        area[i] = load_length(v3(p.nx, p.ny, p.nz)) / 6.0
         slope += (p.nx * p.a + p.nz * p.b) * p.balance
         let a: u64 = 0
         while a < 4 {
@@ -103,7 +107,7 @@ pub fn calf_surface_new(
             flux[j] += field[r] * p.nx + field[r + 1] * p.ny + field[r + 2] * p.nz
             j += 1
         }
-        sites.push(SurfaceSite { ids, w })
+        sites.push(SurfaceSite { ids: [ids[0], ids[1], ids[2], ids[3]], w: [w[0], w[1], w[2], w[3]] })
         i += 1
     }
     if slope.abs() < 1e-10 { return .None }
@@ -123,75 +127,73 @@ pub fn calf_surface_new(
         i += 1
     }
     return .Some(CalfSurface {
-        basis_length, n, points: points.clone(), sites, field, flux, residual, den, sum, area, slope, map,
+        basis_length, n, points: points.to_vec(), sites, field, flux, residual, den, sum, area, slope, map,
     })
 }
 
 pub fn surface_displace(mut s: CalfSurface, q: [f64], gain: f64) {
-    for v in mut s.sum { v = 0.0 }
+    blend_skin(mut s.points, s.sites, s.area, s.den, mut s.sum, s.field, s.slope, q, gain)
+}
+
+priv fn blend_skin(mut points: [SurfacePoint], sites: [SurfaceSite], area: [f64], den: [f64],
+        mut sum: [f64], field: [f64], slope: f64, q: [f64], gain: f64) {
+    for v in mut sum { v = 0.0 }
     let i: u64 = 0
-    while i < s.points.len() {
-        let point = s.points[i].clone()
-        let v = s.area[i] * (point.lift - point.mark)
+    while i < points.len() {
+        let point = points[i]
+        let v = area[i] * (point.lift - point.mark)
         let j: u64 = 0
         while j < 4 {
-            let id = s.sites[i].ids[j]
-            s.sum[id] += v * s.sites[i].w[j]
+            let id = sites[i].ids[j]
+            sum[id] += v * sites[i].w[j]
             j += 1
         }
         i += 1
     }
     let j: u64 = 0
-    while j < s.den.len() {
-        if s.den[j] != 0.0 {
-            s.sum[j] /= s.den[j]
+    while j < den.len() {
+        if den[j] != 0.0 {
+            sum[j] /= den[j]
         }
         j += 1
     }
     let change = 0.0
     let k: u64 = 0
     i = 0
-    while i < s.points.len() {
+    while i < points.len() {
         let low = 0.0
         let a: u64 = 0
         while a < 4 {
-            low += s.sites[i].w[a] * s.sum[s.sites[i].ids[a]]
+            low += sites[i].w[a] * sum[sites[i].ids[a]]
             a += 1
         }
-        let p = s.points[i].clone()
-        p.lift -= gain * p.fade * low
-        change += p.lift * (p.a * p.nx + p.b * p.nz)
-        let x = p.dx
-        let y = p.dy
-        let z = p.dz
+        let lift = points[i].lift - gain * points[i].fade * low
+        points[i].lift = lift
+        change += lift * (points[i].a * points[i].nx + points[i].b * points[i].nz)
+        let x = points[i].dx
+        let y = points[i].dy
+        let z = points[i].dz
         let jj: u64 = 0
-        while jj < s.n {
+        while jj < q.len() {
             let v = q[jj]
-            x += v * s.field[k]
-            y += v * s.field[k + 1]
-            z += v * s.field[k + 2]
+            x += v * field[k]
+            y += v * field[k + 1]
+            z += v * field[k + 2]
             k += 3
             jj += 1
         }
-        p.dx = x
-        p.dy = y
-        p.dz = z
-        s.points[i] = p
+        points[i].dx = x
+        points[i].dy = y
+        points[i].dz = z
         i += 1
     }
-    for p in mut s.points {
-        p.lift -= change * p.balance / s.slope
+    for p in mut points {
+        p.lift -= change * p.balance / slope
     }
 }
 
 pub fn surface_volume(s: CalfSurface, q: [f64]) -> f64 {
-    let result = 0.0
-    let j: u64 = 0
-    while j < s.n {
-        result += q[j] * s.residual[j]
-        j += 1
-    }
-    result
+    dot_slice(s.residual, q)
 }
 
 pub fn surface_has(s: CalfSurface, vertex: u64) -> bool {
@@ -205,21 +207,23 @@ pub fn surface_patch(
     angle: f64,
     radius: f64
 ) -> Option<SurfacePatch> {
-    let index: u64 = 0
-    let has_pt = false
+    let index: Option<u64> = .None
     if vertex is .Some(v) {
-        let found = s.map.lookup(v)
-        if found is .Some(i) {
-            index = i
-            has_pt = true
-        } else {
-            return .None
-        }
+        let i = s.map.lookup(v) ?? return .None
+        index = .Some(i)
     }
+    measure_patch(s.points, s.area, s.field, s.n, s.basis_length, index, t, angle, radius)
+}
+
+priv fn measure_patch(points: [SurfacePoint], area: [f64], field: [f64], n: u64, length: f64,
+        selected: Option<u64>, t: f64, angle: f64, radius: f64) -> Option<SurfacePatch> {
+    let index = selected ?? 0
+    let has_pt = selected.is_some()
+    if index >= points.len() { return .None }
     let a = angle.sin()
     let b = -angle.cos()
     let at = t
-    let pt = if has_pt { s.points[index].clone() } else { s.points[0].clone() }
+    let pt = points[index]
     if has_pt {
         a = pt.a
         b = pt.b
@@ -227,22 +231,22 @@ pub fn surface_patch(
     }
     let span0 = 0.55 * radius
     let span = if span0 > 0.004 { span0 } else { 0.004 }
-    let load = Vec.filled<f64>(s.n, 0.0)
+    let load = Vec.filled<f64>(n, 0.0)
     let weight = 0.0
     let h: u64 = 0
-    while h < s.points.len() {
-        let p = s.points[h]
-        let dy = (p.t - at) * s.basis_length
+    while h < points.len() {
+        let p = points[h]
+        let dy = (p.t - at) * length
         let cross = 2.0 - 2.0 * (a * p.a + b * p.b)
-        let wscale = 0.115 * s.basis_length
-        let r2 = dy * dy + cross * wscale * wscale
+        let wscale = 0.115 * length
+        let r2 = dy * dy + cross * (wscale * wscale)
         if r2 <= 9.0 * span * span {
-            let d = s.area[h] * (-0.5 * r2 / (span * span)).exp()
+            let d = area[h] * (-0.5 * r2 / (span * span)).exp()
             weight += d
             let j: u64 = 0
-            let k = 3 * h * s.n
-            while j < s.n {
-                load[j] -= d * (s.field[k] * a + s.field[k + 2] * b)
+            let k = 3 * h * n
+            while j < n {
+                load[j] -= d * (field[k] * a + field[k + 2] * b)
                 j += 1
                 k += 3
             }
@@ -251,23 +255,23 @@ pub fn surface_patch(
     }
     if weight < 1e-10 { return .None }
     let j: u64 = 0
-    while j < s.n {
+    while j < n {
         load[j] /= weight
         j += 1
     }
     let center: Option<Vec<f64>> = .None
     if has_pt {
-        let length = (pt.nx * pt.nx + pt.ny * pt.ny + pt.nz * pt.nz).sqrt()
+        let magnitude = load_length(v3(pt.nx, pt.ny, pt.nz))
         let sign = sign_of(pt.nx * a + pt.nz * b)
-        let normal = if length != 0.0 { sign / length } else { 0.0 }
-        let c = Vec.filled<f64>(s.n, 0.0)
+        let normal = if magnitude != 0.0 { sign / magnitude } else { 0.0 }
+        let c = Vec.filled<f64>(n, 0.0)
         let jj: u64 = 0
-        while jj < s.n {
-            let k = 3 * (index * s.n + jj)
+        while jj < n {
+            let k = 3 * (index * n + jj)
             if normal != 0.0 {
-                c[jj] = -normal * (pt.nx * s.field[k] + pt.ny * s.field[k + 1] + pt.nz * s.field[k + 2])
+                c[jj] = -normal * (pt.nx * field[k] + pt.ny * field[k + 1] + pt.nz * field[k + 2])
             } else {
-                c[jj] = -(a * s.field[k] + b * s.field[k + 2])
+                c[jj] = -(a * field[k] + b * field[k + 2])
             }
             jj += 1
         }

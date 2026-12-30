@@ -64,6 +64,7 @@ pub struct TissueSolveInput {
     pub previous: TissuePrevious
     pub dt: f64
     pub iterations: u64
+    pub refine: bool = false
     pub acceleration: (f64, f64, f64)
 }
 
@@ -178,8 +179,12 @@ pub fn tissue_element(
 }
 
 pub fn membrane(a: CageNode, b: CageNode) -> f64 {
-    if a.ring != b.ring { return 0.0 }
-    if a.skin { 53000.0 } else if a.fascia { 31000.0 } else { 0.0 }
+    sheet_stiffness(a.ring == b.ring, a.skin, a.fascia)
+}
+
+pub fn sheet_stiffness(matched: bool, skin: bool, fascia: bool) -> f64 {
+    if !matched { return 0.0 }
+    if skin { 53000.0 } else if fascia { 31000.0 } else { 0.0 }
 }
 
 pub fn build_tissue_mesh(nodes: [CageNode], cells: [CageCell]) -> TissueMesh fails { MeshError } {
@@ -329,7 +334,7 @@ pub fn mesh_add_diagonal(mesh: TissueMesh, mut diagonal: [f64]) {
         let s: u64 = 0
         while s < 3 {
             let da = mesh.rest[a + s] - mesh.rest[b + s]
-            let w = mesh.sums[i] + mesh.sheet_k[i] * da * da / mesh.rest_sq[i]
+            let w = mesh.sums[i] + mesh.sheet_k[i] * (da * da) / mesh.rest_sq[i]
             diagonal[a + s] += w
             diagonal[b + s] += w
             s += 1
@@ -467,6 +472,7 @@ priv fn solve_evaluate(
 
 @derive(Copy)
 struct BfgsPair {
+    pub slot: u64
     pub alpha: f64
     pub sy: f64
 }
@@ -491,11 +497,12 @@ pub fn tissue_solve(
             i += 1
         }
     }
+    let decay = (-22.0 * input.dt).exp()
     let i: u64 = 0
     while i < n {
         dynamic[i] = mesh.mass[i] * rate * rate
         goal[i] = start[i] + (if input.has_previous {
-            input.previous.velocity[i] * input.dt * (-22.0 * input.dt).exp()
+            input.previous.velocity[i] * input.dt * decay
         } else {
             0.0
         })
@@ -532,7 +539,7 @@ pub fn tissue_solve(
     while q < 5 {
         s_vectors.push(Vec.filled<f64>(n + 1, 0.0))
         y_vectors.push(Vec.filled<f64>(n + 1, 0.0))
-        pairs.push(BfgsPair { alpha: 0.0, sy: 0.0 })
+        pairs.push(BfgsPair { slot: q, alpha: 0.0, sy: 0.0 })
         q += 1
     }
     let count: u64 = 0
@@ -540,7 +547,23 @@ pub fn tissue_solve(
     let energy = eval0.0
     let step: u64 = 0
     let change = std.f64.INFINITY
-    while step < input.iterations {
+    // A change of probe load can leave the contact reaction several
+    // tenths of a newton away from its target after a playback step.
+    // Keep the same BFGS history for up to one extra budget when needed.
+    let refine = input.refine && input.has_previous && input.has_contact &&
+        inverse[n] > 0.0 && input.iterations <= 2048
+    let limit = if refine { 2 * input.iterations } else { input.iterations }
+    while step < limit {
+        if step >= input.iterations && (step - input.iterations) % 4 == 0 {
+            let settled = true
+            for j in 0..=n {
+                if inverse[j] != 0.0 && g[j].abs() > 0.008 {
+                    settled = false
+                    break
+                }
+            }
+            if settled { break }
+        }
         let k: u64 = 0
         while k <= n {
             d[k] = g[k]
@@ -548,11 +571,11 @@ pub fn tissue_solve(
         }
         let hi: u64 = 0
         while hi < count {
-            let alpha = dot_slice(d, s_vectors[hi]) / pairs[hi].sy
+            let alpha = dot_slice(d, s_vectors[pairs[hi].slot]) / pairs[hi].sy
             pairs[hi].alpha = alpha
             let t: u64 = 0
             while t <= n {
-                d[t] -= alpha * y_vectors[hi][t]
+                d[t] -= alpha * y_vectors[pairs[hi].slot][t]
                 t += 1
             }
             hi += 1
@@ -565,11 +588,11 @@ pub fn tissue_solve(
         let back = count
         while back > 0 {
             back -= 1
-            let beta = dot_slice(d, y_vectors[back]) / pairs[back].sy
+            let beta = dot_slice(d, y_vectors[pairs[back].slot]) / pairs[back].sy
             let scale = -pairs[back].alpha - beta
             let t: u64 = 0
             while t <= n {
-                d[t] += scale * s_vectors[back][t]
+                d[t] += scale * s_vectors[pairs[back].slot][t]
                 t += 1
             }
         }
@@ -590,32 +613,24 @@ pub fn tissue_solve(
             if length < 1e-8 { break }
         }
         if length < 1e-8 { break }
-        let new_s = Vec.filled<f64>(n + 1, 0.0)
-        let new_y = Vec.filled<f64>(n + 1, 0.0)
-        k = 0
-        while k <= n {
-            new_s[k] = trial[k] - x[k]
-            new_y[k] = next[k] - g[k]
-            k += 1
+        // Reuse the oldest BFGS vectors. Shift the five small descriptors
+        // while the displacement and gradient buffers stay in place.
+        let slot = pairs[4].slot
+        for i in 0..=n {
+            s_vectors[slot][i] = trial[i] - x[i]
+            y_vectors[slot][i] = next[i] - g[i]
         }
-        let sy = dot_slice(new_s, new_y)
+        let sy = dot_slice(s_vectors[slot], y_vectors[slot])
         if sy > 1e-15 {
-            let idx: u64 = 4
+            let idx = 4u64
             while idx > 0 {
-                s_vectors[idx] = s_vectors[idx - 1].clone()
-                y_vectors[idx] = y_vectors[idx - 1].clone()
                 pairs[idx] = pairs[idx - 1]
                 idx -= 1
             }
-            s_vectors[0] = new_s
-            y_vectors[0] = new_y
-            pairs[0] = BfgsPair { alpha: 0.0, sy }
+            pairs[0] = BfgsPair { slot, alpha: 0.0, sy }
             if count < 5 { count += 1 }
-        } else {
-            s_vectors[4] = new_s
-            y_vectors[4] = new_y
-            pairs[4] = BfgsPair { alpha: 0.0, sy }
-            if count > 4 { count = 4 }
+        } else if count > 4 {
+            count = 4
         }
         change = energy - target
         energy = target

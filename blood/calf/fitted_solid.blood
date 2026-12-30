@@ -1,0 +1,122 @@
+// Calf dynamics in the reduced basis. Every request carries its history;
+// the same workspace can service a seek or an unpressed reference solve.
+namespace humanoit.calf
+
+priv fn solid_operators(modes: [f64], operators: [f64]) -> Option<CalfFit> {
+    let fit = read_modes(modes) ?? return .None
+    let n = fit.n
+    let square = n * n
+    if operators.len() != 10 * square + 75 * n || !finite_vec(operators) { return .None }
+    fit.m = operators[0..square].to_vec()
+    fit.b = operators[square..square + 3 * n].to_vec()
+    fit.passive = operators[square + 3 * n..2 * square + 3 * n].to_vec()
+    let k = 2 * square + 3 * n
+    for _ in 0..PROJECT_GROUPS {
+        fit.activation.push(operators[k..k + square].to_vec())
+        k += square
+    }
+    for _ in 0..PROJECT_GROUPS {
+        fit.loads.push(operators[k..k + 9 * n].to_vec())
+        k += 9 * n
+    }
+    .Some(fit)
+}
+
+priv fn solid_history(data: [f64], n: u64, k: u64) -> SolidPrevious {
+    SolidPrevious {
+        drive: data[k..k + n].to_vec(), velocity: data[k + n..k + 2 * n].to_vec()
+    }
+}
+
+priv fn store_solid(solution: SolidSolution, mut out: [f64]) -> bool {
+    let n = solution.drive.len()
+    if out.len() != 22 + 4 * n { return false }
+    let r = solution.cover
+    for v in mut out { v = 0.0 }
+    report_skin(r.peak, r.mean, r.slip, r.min_j, r.max_j, r.volume_ratio, r.magnitude, mut out)
+    out[9] = r.steps.to_f64()
+    out[10] = r.energy
+    out[11] = r.decrease
+    out[12] = r.residual
+    out[13] = r.scale
+    out[14] = r.volume
+    if r.contact is .Some(c) {
+        out[15] = 1.0
+        out[16] = c.force
+        out[17] = c.compliance
+        out[18] = c.series
+        out[19] = c.travel
+        out[20] = c.center
+    }
+    let k = copy_values(mut out, 22, solution.drive)
+    k = copy_values(mut out, k, solution.velocity)
+    if solution.unpressed is .Some(base) {
+        out[21] = 1.0
+        k = copy_values(mut out, k, base.drive)
+        k = copy_values(mut out, k, base.velocity)
+    }
+    finite_vec(out[0..k])
+}
+
+/// Flags: previous sample, unpressed reference, probe, fixed force and
+/// playback integration. Four contiguous history rows hold the two
+/// drive/velocity pairs. A manual solve uses only the reference drive.
+pub fn fitted_solid(plan: [f64], modes: [f64], operators: [f64], weights: [f64], topology: [f64],
+        state: [f64], residual: [f64], strain: [f64], activation: [f64], controls: [f64],
+        history: [f64], load: [f64], mut out: [f64]) -> bool {
+    let fit = solid_operators(modes, operators) ?? return false
+    let n = fit.n
+    if controls.len() != 11 || history.len() != 4 * n || residual.len() != n || out.len() != 22 + 4 * n ||
+        strain.len() != PROJECT_GROUPS || activation.len() != PROJECT_GROUPS || weights.len() != 8 * fit.free.len() ||
+        !finite_vec(strain) || !finite_vec(activation) || !finite_vec(controls) || !finite_vec(history) ||
+        !finite_vec(residual) || !finite_vec(load) || controls[0] < 0.0 ||
+        controls[1] < 0.0 || controls[8] < 0.0 { return false }
+    let count = field_index(controls[3], 4097) ?? return false
+    let flags = field_index(controls[7], 32) ?? return false
+    let has_previous = flags & 1 != 0
+    let has_reference = flags & 2 != 0
+    let has_probe = flags & 4 != 0
+    let force: Option<f64> = if flags & 8 != 0 { .Some(controls[9]) } else { .None }
+    let probe = SolidProbe { radius: controls[8], force, depth: .Some(controls[10]) }
+    let patch: Option<SurfacePatch> = .None
+    if !load.is_empty() {
+        if !has_probe || (load.len() != n && load.len() != 2 * n) { return false }
+        let center: Option<Vec<f64>> = if load.len() == n { .None } else { .Some(load[n..2 * n].to_vec()) }
+        patch = .Some(SurfacePatch { load: load[0..n].to_vec(), center })
+    }
+    let m = read_material(plan, fit) ?? return false
+    let mesh = read_tissue(topology, state) ?? return false
+    if mesh.rest.len() != m.rest.len() { return false }
+    // Both the loaded and unpressed integrations use this material
+    // state. Project the current regional weights once, without building
+    // a second array of independently allocated node records.
+    let s = Vec.filled<f64>(fit.free.len(), 0.0)
+    let a = Vec.filled<f64>(fit.free.len(), 0.0)
+    if !fitted_drive(weights, strain, activation, mut s, mut a) { return false }
+    mesh_prepare(mut mesh, s, a, controls[1])
+    // Only the reduced operators are used by the predictor from here.
+    let basis = CalfFit {
+        n, m: fit.m.clone(), modes: std.mem.take(mut fit.modes), free: std.mem.take(mut fit.free)
+    }
+    let c = corrector_mesh(move mesh, move basis, [])
+    let previous = solid_history(history, n, 0)
+    let reference = solid_history(history, n, 2 * n)
+    let acceleration = row3(controls, 4)
+    if flags & 16 != 0 {
+        let input = SolidAdvanceInput {
+            activation: activation.to_vec(), strain: strain.to_vec(), acceleration, dt: controls[0]
+            has_previous, previous_drive: previous.drive, previous_velocity: previous.velocity
+            has_unpressed: has_reference, unpressed_drive: reference.drive, unpressed_velocity: reference.velocity
+            stiffness: controls[1], damping: controls[2], has_probe, probe
+        }
+        let solution = (try advance_material(mut m, mut c, fit, residual, input, has_probe, patch)).ok() ?? return false
+        return store_solid(solution, mut out)
+    }
+    let input = SolidSolveInput {
+        activation: activation.to_vec(), strain: strain.to_vec(), acceleration, dt: controls[0]
+        has_previous, previous, stiffness: controls[1], damping: controls[2], has_probe, probe
+        iterations: count, has_reference, reference: reference.drive
+    }
+    let solution = (try solve_material(mut m, mut c, fit, residual, input, patch)).ok() ?? return false
+    store_solid(solution, mut out)
+}

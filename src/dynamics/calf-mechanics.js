@@ -1,3 +1,4 @@
+import {collect,engine,input,invoke,output} from '../blood.js'
 import {applyLowerLeg,lowerLeg} from '../extremities/lower-leg.js'
 import {calfStiffness} from '../extremities/foot-response.js'
 import {ankleSystem} from './calf-load.js'
@@ -5,69 +6,66 @@ import {segments,legBalance,solveAnkle} from './ankle-mechanics.js'
 import {seatProbe} from './calf-surface-contact.js'
 import {calfVolume} from './calf-volume.js'
 
-// A solve owns its history. Never modify the actor, its pose cache, or
-// previously returned samples. All test controls are transient. Input can
-// be a native clip or a captured pose with explicit measured loads.
+const values=a=>input(Float64Array,a)
+const indices=a=>input(Uint32Array,a)
+const result=a=>output(Float64Array,a)
+const xyz=v=>[v.x,v.y,v.z]
+
+// A solve owns its history. Keep the actor, pose cache and earlier samples
+// untouched, even when applying contact to a captured pose.
 export function calfMechanics(body,rest,side,quality){
   const index=side==='right'?1:0
   const leg=lowerLeg(body,rest,index)
   if(!leg)return
   const {basis}=leg
-  const scale=Math.hypot(basis.front.x,basis.front.z)
-  const forward=(x,z)=>(basis.front.x*x+basis.front.z*z)/scale
-  const point=v=>[forward(v.x,v.z),v.y]
   const {sole,units,foot,length}=ankleSystem(body,rest,leg)
-  const skin=new Set(leg.points.map(p=>p.k/3)),triangles=[]
-  for(let i=0;i<body.triangles.length;i+=3){
-    const a=body.triangles[i],b=body.triangles[i+1],c=body.triangles[i+2]
-    if(skin.has(a)&&skin.has(b)&&skin.has(c))triangles.push(3*a,3*b,3*c)
-  }
+  const faces=collect(engine.humanoit_bind_calf_faces,Uint32Array,1+6*leg.points.length,
+    rest.positions.length,indices(body.triangles),indices(leg.points.map(p=>p.k)))
+  const triangles=faces.subarray(1)
   const volume=calfVolume(leg,rest.calfPadding?.[index],quality)
   function solve(frame,{digits=frame.digits,mass=70,gravity=9.81,time,vertical,horizontal=0,
-    cop,contacts,brace,command,probe,obstacles,iterations,acceleration,planar,actuator}={},prior){
-    const p=frame.positions
+    cop,contacts,brace,command,probe,obstacles,iterations,refine,acceleration,planar,actuator}={},prior){
+    const p=frame.positions,j=frame.joints
     const {space,load}=leg.sample(frame,frame.dynamics?.loads??frame.footLoads)
-    const ankle=point(space.ankle),knee=point(space.knee)
-    const ball=[forward(frame.joints[foot],frame.joints[foot+2]),frame.joints[foot+1]]
-    const angle=space.pitch-basis.pitch,flexion=space.flexion-basis.flexion
     const links=segments(mass,length,basis.length)
     const support=sole(p,frame.dynamics?.pressure??frame.footPressure)
-    const arm=cop??(support?forward(support[0],support[2])-ankle[0]:(angle>.05?1:.34)*(ball[0]-ankle[0]))
-    const force=vertical??load*mass*gravity*.5
-    const input={ankle,knee,ball,gravity,time,contacts:contacts??[{p:[ankle[0]+arm,0],x:horizontal,y:force}],...planar}
     const last=prior?.owner===volume?prior:null
-    const dt=time-last?.ankle.time
-    const continuous=dt>0&&dt<=.12
+    const axes=[...xyz(basis.front),basis.out.y,basis.up.y,...xyz(space.out),...xyz(space.up),
+      ...xyz(space.front),...xyz(space.ankle),...xyz(space.knee),j[foot],j[foot+1],j[foot+2],
+      basis.pitch,basis.flexion,space.pitch,space.flexion]
+    const flags=(cop!=null?1:0)+(vertical!=null?2:0)+(time!=null&&last?.ankle.time!=null?4:0)+(support?8:0)
+    const data=new Float64Array(12)
+    invoke(engine.humanoit_mechanics_frame,values(axes),values([mass,gravity,load,cop??0,vertical??0,
+      time??0,last?.ankle.time??0,...(support??[0,0,0])]),flags,result(data))
+    const [ax,ay,kx,ky,bx,by,angle,flexion,arm,force,dt,contactX]=data
+    const input={ankle:[ax,ay],knee:[kx,ky],ball:[bx,by],gravity,time,
+      contacts:contacts??[{p:[contactX,0],x:horizontal,y:force}],...planar}
     let balance=legBalance(links,input,last?.balance)
     const muscle=actuator??solveAnkle(units,{angle,knee:flexion,time,moment:balance.ankleLoad.moment,brace,command},last?.ankle)
     const positions=p.slice()
-    // Subtract only the previous dynamic displacement. Keep artist edits,
-    // fitted fat, folds, static definition, ankle and toes exactly as posed.
+    // Undo only the previous dynamic response. Static contours, authored
+    // padding and the rest of the pose remain in the reference surface.
     const response=digits?.[side]?.calfResponse??digits?.calfResponse
     if(response&&p!==rest.positions)applyLowerLeg(body,rest,{...frame,positions},
       {[side]:{calfResponse:response}},frame.dynamics?.loads??frame.footLoads,undefined,{undo:true})
-    // Rest shape already contains gravity in quiet stance. Apply only
-    // the change in apparent weight, including shank COM acceleration.
     if(!acceleration){
-      const vx=-balance.proximal.x/links.shank.mass
-      const vy=-balance.proximal.y/links.shank.mass
-      acceleration=['out','up','front'].map(key=>{
-        const axis=space[key]
-        return vx*forward(axis.x,axis.z)+vy*axis.y-gravity*basis[key].y
-      })
+      acceleration=new Float64Array(3)
+      invoke(engine.humanoit_mechanics_acceleration,values(axes),
+        values([balance.proximal.x,balance.proximal.y,links.shank.mass,gravity]),result(acceleration))
     }
     const reference=positions.slice()
     const tissue=volume.simulate(positions,space,muscle,{stiffness:calfStiffness(digits,side),
-      probe,obstacles,iterations,acceleration,previous:continuous?last.tissue:null,dt:continuous?dt:0})
-    const toWorld=([x,y,z])=>space.out.clone().multiplyScalar(x).addScaledVector(space.up,y).addScaledVector(space.front,z)
-    if(tissue.contact.reactions){
-      const loads=tissue.contact.reactions.map(c=>{
-        const [x,y]=point(toWorld(c.force))
-        return {segment:'shank',p:point(toWorld(c.center).add(space.ankle)),x,y}
-      })
+      probe,obstacles,iterations,refine,acceleration,previous:dt?last.tissue:null,dt})
+    const {reactions,center}=tissue.contact
+    let tool
+    if(reactions){
+      const rows=reactions.flatMap(c=>[...c.force,...c.center])
+      const out=new Float64Array(4*reactions.length+(center?3:0))
+      invoke(engine.humanoit_mechanics_reactions,values(axes),values(rows),values(center??[]),result(out))
+      const loads=reactions.map((_,i)=>({segment:'shank',p:[out[4*i],out[4*i+1]],x:out[4*i+2],y:out[4*i+3]}))
       balance=legBalance(links,{...input,contacts:input.contacts.concat(loads)},last?.balance)
+      if(center)tool=space.out.clone().fromArray(out,4*reactions.length)
     }
-    const tool=tissue.contact.center&&toWorld(tissue.contact.center).add(space.ankle)
     if(tool)tissue.interface=seatProbe(positions,triangles,tool,probe.radius??.027)
     return {owner:volume,reference,positions,ankle:muscle,balance,tissue,space,tool,arm,force}
   }

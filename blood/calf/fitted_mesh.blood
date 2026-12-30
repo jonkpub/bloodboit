@@ -1,0 +1,200 @@
+// Reference topology and material parameters are fitted once. The
+// changing bulk, shear and edge sums are a separate per-pose buffer.
+namespace humanoit.calf
+
+/// Reference packet: XYZ length, cell and edge counts, initial volume;
+/// rest positions, diagonal and masses; cells and their edge stencils;
+/// edges; finally the mutable material fields.
+pub fn bind_tissue(cage: [f64], mut out: [f64]) -> i32 {
+    let data = read_cage(cage) ?? return 0
+    if data.nodes.is_empty() || data.cells.is_empty() { return 0 }
+    let mesh = (try build_tissue_mesh(data.nodes, data.cells)).ok() ?? return 0
+    let n = mesh.rest.len()
+    let c = mesh.cell_count
+    let e = mesh.edges.len()
+    let size = 4 + 3 * n + 28 * c + 6 * e
+    let bytes = (size * 8).to_i32()
+    if out.len() < size { return bytes }
+    out[0] = n.to_f64()
+    out[1] = c.to_f64()
+    out[2] = e.to_f64()
+    out[3] = mesh.initial
+    let at = copy_values(mut out, 4, mesh.rest)
+    at = copy_values(mut out, at, mesh.weights)
+    at = copy_values(mut out, at, mesh.mass)
+    for id in mesh.corners { out[at] = id.to_f64(); at += 1 }
+    at = copy_values(mut out, at, mesh.dets)
+    at = copy_values(mut out, at, mesh.shears)
+    at = copy_values(mut out, at, mesh.braces)
+    for flag in mesh.cover_flags { out[at] = flag.to_f64(); at += 1 }
+    for id in mesh.targets { out[at] = id.to_f64(); at += 1 }
+    at = copy_values(mut out, at, mesh.terms)
+    for i in 0..e {
+        out[at] = mesh.edges[i].a.to_f64()
+        out[at + 1] = mesh.edges[i].b.to_f64()
+        out[at + 2] = mesh.rest_sq[i]
+        out[at + 3] = mesh.rest_len[i]
+        out[at + 4] = mesh.sheet_k[i]
+        at += 5
+    }
+    if at + 2 * c + e != size || !finite_vec(out[0..at]) || !write_material(mesh, mut out[at..size]) { return 0 }
+    bytes
+}
+
+priv fn write_material(mesh: TissueMesh, mut out: [f64]) -> bool {
+    if out.len() != 2 * mesh.cell_count + mesh.edges.len() || !finite_vec(mesh.bulk) ||
+        !finite_vec(mesh.modulus) || !finite_vec(mesh.sums) { return false }
+    let k = copy_values(mut out, 0, mesh.bulk)
+    k = copy_values(mut out, k, mesh.modulus)
+    copy_values(mut out, k, mesh.sums) == out.len()
+}
+
+priv fn xyz_index(value: f64, limit: u64) -> Option<u64> {
+    let k = field_index(value, limit) ?? return .None
+    if k % 3 != 0 { return .None }
+    .Some(k)
+}
+
+priv fn read_tissue(data: [f64], state: [f64]) -> Option<TissueMesh> {
+    if data.len() < 4 || !finite_vec(data) || !finite_vec(state) { return .None }
+    let n = field_index(data[0], 120_001) ?? return .None
+    let c = field_index(data[1], 200_001) ?? return .None
+    let e = field_index(data[2], 1_200_001) ?? return .None
+    if n % 3 != 0 || c == 0 || e == 0 || e > 6 * c || data[3] <= 0.0 ||
+        data.len() != 4 + 3 * n + 26 * c + 5 * e || state.len() != 2 * c + e { return .None }
+    let corners = Vec.with_capacity<u64>(4 * c)
+    let at = 4 + 3 * n
+    for i in 0..4 * c { corners.push(xyz_index(data[at + i], n) ?? return .None) }
+    at += 4 * c
+    let dets = data[at..at + c].to_vec()
+    for det in dets { if det == 0.0 { return .None } }
+    let shears = data[at + c..at + 2 * c].to_vec()
+    let braces = data[at + 2 * c..at + 3 * c].to_vec()
+    at += 3 * c
+    let cover_flags = Vec.with_capacity<u8>(c)
+    for i in 0..c {
+        let flag = field_index(data[at + i], 2) ?? return .None
+        cover_flags.push(flag.to_u8())
+    }
+    at += c
+    let targets = Vec.with_capacity<u64>(6 * c)
+    for i in 0..6 * c { targets.push(field_index(data[at + i], e) ?? return .None) }
+    at += 6 * c
+    let terms = data[at..at + 12 * c].to_vec()
+    at += 12 * c
+    let edges = Vec.with_capacity<MeshEdge>(e)
+    let rest_sq = Vec.with_capacity<f64>(e)
+    let rest_len = Vec.with_capacity<f64>(e)
+    let sheet_k = Vec.with_capacity<f64>(e)
+    for _ in 0..e {
+        let a = xyz_index(data[at], n) ?? return .None
+        let b = xyz_index(data[at + 1], n) ?? return .None
+        let l2 = data[at + 2]
+        let sheet = data[at + 4]
+        if a >= b || l2 <= 0.0 || data[at + 3] <= 0.0 { return .None }
+        edges.push(MeshEdge { a, b, l2, sheet })
+        rest_sq.push(l2)
+        rest_len.push(data[at + 3])
+        sheet_k.push(sheet)
+        at += 5
+    }
+    .Some(TissueMesh {
+        rest: data[4..4 + n].to_vec(), weights: data[4 + n..4 + 2 * n].to_vec()
+        mass: data[4 + 2 * n..4 + 3 * n].to_vec(), edges, rest_sq, rest_len, sheet_k, corners, dets, shears
+        braces, cover_flags, targets, terms, cell_count: c, initial: data[3], bulk: state[0..c].to_vec()
+        modulus: state[c..2 * c].to_vec(), sums: state[2 * c..2 * c + e].to_vec()
+    })
+}
+
+priv fn valid_drive(mesh: TissueMesh, strain: [f64], activation: [f64], stiffness: f64) -> bool {
+    strain.len() * 3 == mesh.rest.len() && strain.len() == activation.len() && finite_vec(strain) &&
+        finite_vec(activation) && stiffness.is_finite() && stiffness >= 0.0
+}
+
+pub fn prepare_tissue(plan: [f64], strain: [f64], activation: [f64], stiffness: f64,
+        mut state: [f64], mut diagonal: [f64]) -> bool {
+    let mesh = read_tissue(plan, state) ?? return false
+    if !valid_drive(mesh, strain, activation, stiffness) ||
+        (!diagonal.is_empty() && diagonal.len() != mesh.rest.len()) || !finite_vec(diagonal) { return false }
+    mesh_prepare(mut mesh, strain, activation, stiffness)
+    if !diagonal.is_empty() { mesh_add_diagonal(mesh, mut diagonal) }
+    finite_vec(diagonal) && write_material(mesh, mut state)
+}
+
+pub fn internal_tissue(plan: [f64], state: [f64], p: [f64], mut g: [f64], mut out: [f64]) -> bool {
+    let mesh = read_tissue(plan, state) ?? return false
+    if p.len() != mesh.rest.len() || g.len() < p.len() || out.len() != 1 ||
+        !finite_vec(p) || !finite_vec(g) { return false }
+    let energy = tissue_internal(mesh, p, mut g)
+    if energy.is_nan() || !finite_vec(g) { return false }
+    out[0] = energy
+    true
+}
+
+/// Stiffness, elapsed seconds, iteration limit and acceleration in the
+/// material frame. The last displacement and velocity are independent
+/// of the current frame's contact history.
+pub fn fitted_tissue(plan: [f64], fixed: [u8], controls: [f64], strain: [f64], activation: [f64],
+        prior: [f64], points: [f64], obstacles: [f64], mut state: [f64], mut out: [f64]) -> bool {
+    let mesh = read_tissue(plan, state) ?? return false
+    let n = mesh.rest.len()
+    if (controls.len() != 6 && controls.len() != 7) || !finite_vec(controls) || fixed.len() * 3 != n ||
+        !valid_drive(mesh, strain, activation, controls[0]) || (!prior.is_empty() && prior.len() != 2 * n) ||
+        !finite_vec(prior) || controls[1] < 0.0 { return false }
+    let iterations = field_index(controls[2], 4097) ?? return false
+    let refine = controls.len() == 7
+    if refine && controls[6] != 1.0 { return false }
+    let pins = Vec.with_capacity<bool>(fixed.len())
+    for flag in fixed {
+        if flag > 1 { return false }
+        pins.push(flag == 1)
+    }
+    let has_contact = !obstacles.is_empty()
+    if !has_contact && !points.is_empty() { return false }
+    let contact = if has_contact { read_contacts(points, obstacles, n) ?? return false } else { empty_contact_model() }
+    let end = 6 + 3 * n
+    let size = end + (if has_contact { report_capacity(contact) } else { 0u64 })
+    if out.len() != size { return false }
+    let previous = if prior.is_empty() { empty_tissue_previous() } else {
+        TissuePrevious { displacement: prior[0..n].to_vec(), velocity: prior[n..2 * n].to_vec() }
+    }
+    let result = tissue_solve(mut mesh, pins, TissueSolveInput {
+        strain: strain.to_vec(), activation: activation.to_vec(), stiffness: controls[0], has_contact, contact
+        has_previous: !prior.is_empty(), previous, dt: controls[1], iterations, refine
+        acceleration: (controls[3], controls[4], controls[5])
+    })
+    if result.energy.is_nan() || !finite_vec(result.positions) || !finite_vec(result.displacement) ||
+        !finite_vec(result.velocity) { return false }
+    if has_contact && !store_report(result.contact, mut out[end..size]) { return false }
+    out[0] = result.steps.to_f64()
+    out[1] = result.residual
+    out[2] = result.min_j
+    out[3] = result.max_j
+    out[4] = result.volume
+    out[5] = result.energy
+    let k = copy_values(mut out, 6, result.displacement)
+    k = copy_values(mut out, k, result.velocity)
+    copy_values(mut out, k, result.positions) == end && write_material(mesh, mut state)
+}
+
+/// Matter at a single tetrahedron. A flat cell returns a zero presence
+/// marker; no bulk contribution is added to its diagonal.
+pub fn fitted_element(p: [f64], ids: [u32], flags: u32, mut g: [f64], mut out: [f64]) -> bool {
+    if ids.len() != 4 || flags > 7 || p.len() % 3 != 0 || out.len() != 19 ||
+        (!g.is_empty() && g.len() != p.len()) || !finite_vec(g) { return false }
+    for id in ids {
+        let k = id.to_u64() * 3
+        if k >= p.len() || !finite_vec(p[k..k + 3]) { return false }
+    }
+    let corners = (ids[0].to_u64(), ids[1].to_u64(), ids[2].to_u64(), ids[3].to_u64())
+    let element = tissue_element(p, corners, flags & 1 != 0, flags & 2 != 0, flags & 4 != 0, mut g)
+    let .Some(t) = element else { out[0] = 0.0; return true }
+    out[0] = 1.0
+    out[1] = t.rest_det
+    out[2] = t.bulk
+    out[3] = t.rest_bulk
+    out[4] = t.rest_det.abs() / 6.0
+    out[5] = t.mass
+    out[6] = t.shear
+    copy_values(mut out, 7, t.grad) == 19 && finite_vec(out) && finite_vec(g)
+}

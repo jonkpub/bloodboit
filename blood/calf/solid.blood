@@ -127,10 +127,10 @@ pub fn calf_solid_new(input: CalfSolidInput) -> Option<CalfSolid> {
     }
     let shape = (try sample_cage(cage_input)).ok() ?? return .None
     let cage = build_cage(shape)
-    let fit = project_calf(cage.clone(), false)?
-    let material = calf_material(cage.clone(), fit.clone())
-    let corrector = (try corrector_new(cage.nodes, cage.cells, fit.clone())).ok() ?? return .None
-    let skin = calf_surface_new(input.points, input.length, cage.clone(), fit.clone())?
+    let fit = project_calf(cage, false)?
+    let material = calf_material(cage, fit)
+    let corrector = (try corrector_new(cage.nodes, cage.cells, fit)).ok() ?? return .None
+    let skin = calf_surface_new(input.points, input.length, cage, fit)?
     let n = fit.n
     .Some(CalfSolid { cage, fit, material, corrector, skin, n })
 }
@@ -202,7 +202,15 @@ pub fn solid_solve(
     mut solid: CalfSolid,
     input: SolidSolveInput
 ) -> SolidSolution fails { SystemError } {
-    let n = solid.n
+    let p = input.probe
+    let patch: Option<SurfacePatch> = if input.has_probe { surface_patch(solid.skin, p.vertex, p.t, p.angle, p.radius) } else { Option.None }
+    corrector_prepare(mut solid.corrector, input.strain, input.activation, input.stiffness)
+    solve_material(mut solid.material, mut solid.corrector, solid.fit, solid.skin.residual, input, patch)?
+}
+
+priv fn solve_material(mut material: CalfMaterial, mut c: Corrector, fit: CalfFit,
+        residual: [f64], input: SolidSolveInput, patch_opt: Option<SurfacePatch>) -> SolidSolution fails { SystemError } {
+    let n = fit.n
     let rate = if input.dt != 0.0 { 1.0 / input.dt } else { 0.0 }
     let decay = (-input.damping * input.dt).exp()
     let old = if input.has_previous { input.previous.drive.clone() } else { Vec.filled<f64>(n, 0.0) }
@@ -221,7 +229,7 @@ pub fn solid_solve(
         let f = 0.0
         let h: u64 = 0
         while h < input.activation.len() {
-            let law = solid.fit.loads[h]
+            let law = fit.loads[h]
             let source = law[i]
             let j: u64 = 0
             while j < input.activation.len() {
@@ -232,23 +240,23 @@ pub fn solid_solve(
             h += 1
         }
         let contraction = f * input.stiffness
-        f = -(solid.fit.b[3 * i] * input.acceleration.x
-            + solid.fit.b[3 * i + 1] * input.acceleration.y
-            + solid.fit.b[3 * i + 2] * input.acceleration.z)
+        f = -(fit.b[3 * i] * input.acceleration.x
+            + fit.b[3 * i + 1] * input.acceleration.y
+            + fit.b[3 * i + 2] * input.acceleration.z)
         let j: u64 = 0
         while j < n {
             let k = n * i + j
-            f += solid.fit.m[k] * target[j]
+            f += fit.m[k] * target[j]
             if i >= j {
-                let elastic = solid.fit.passive[k]
+                let elastic = fit.passive[k]
                 let hh: u64 = 0
                 while hh < input.activation.len() {
-                    elastic += input.activation[hh] * solid.fit.activation[hh][k]
+                    elastic += input.activation[hh] * fit.activation[hh][k]
                     hh += 1
                 }
-                matrix[k] = solid.fit.m[k] * rate * rate
+                matrix[k] = fit.m[k] * rate * rate
                     + (if i == j { 1.0 } else { 0.0 })
-                    - solid.fit.passive[k] + input.stiffness * elastic
+                    - fit.passive[k] + input.stiffness * elastic
             }
             j += 1
         }
@@ -256,25 +264,19 @@ pub fn solid_solve(
         rhs[i] = f + contraction
         i += 1
     }
-    let l = matrix.clone()
+    let l = matrix
     if !system_factor(mut l, n) { fail SystemError.NonPositivePivot }
-    let q = rhs.clone()
+    let q = rhs
     system_substitute(l, mut q)
     let scale = 1.0
-    corrector_prepare(mut solid.corrector, input.strain, input.activation, input.stiffness)
     let zeros = Vec.filled<f64>(n, 0.0)
-    let g0 = solid_guard(mut solid.material, mut q, zeros, scale)
+    let g0 = solid_guard(mut material, mut q, zeros, scale)
     scale = g0.1
     let empty_tool = empty_corrector_tool(n)
     let step = corrector_correct(
-        mut solid.corrector, mut solid.material, mut q, l,
+        mut c, mut material, mut q, l,
         rate * rate, external, input.iterations, empty_tool,
     )
-    let patch_opt: Option<SurfacePatch> = .None
-    if input.has_probe {
-        let p = input.probe
-        patch_opt = surface_patch(solid.skin, p.vertex, p.t, p.angle, p.radius)
-    }
     let start = if patch_opt.is_some() {
         if input.has_reference { input.reference.clone() } else { q.clone() }
     } else {
@@ -289,8 +291,7 @@ pub fn solid_solve(
             .Some(centered) => centered,
             .None => patch.load.clone(),
         }
-        let response0 = patch.load.clone()
-        let response = response0
+        let response = patch.load.clone()
         system_substitute(l, mut response)
         let compliance = dot_slice(patch.load, response)
         let probe = input.probe
@@ -316,17 +317,17 @@ pub fn solid_solve(
             if !use_tool { external[i] += force * patch.load[i] }
             i += 1
         }
-        let g1 = solid_guard(mut solid.material, mut q, start, scale)
+        let g1 = solid_guard(mut material, mut q, start, scale)
         scale = g1.1
         step = corrector_correct(
-            mut solid.corrector, mut solid.material, mut q, l,
+            mut c, mut material, mut q, l,
             rate * rate, external, input.iterations, tool,
         )
         contact = .Some(SolidContact {
             force, compliance, series, vertex: probe.vertex, travel: 0.0, center: 0.0, seated: 0.0,
         })
     }
-    let guarded = solid_guard(mut solid.material, mut q, start, scale)
+    let guarded = solid_guard(mut material, mut q, start, scale)
     let report = guarded.0
     scale = guarded.1
     if contact is .Some(found) {
@@ -359,7 +360,7 @@ pub fn solid_solve(
         volume_ratio: report.volume_ratio, magnitude: report.magnitude,
         steps: step.steps, energy: step.energy, decrease: step.decrease,
         residual: step.residual, scale,
-        contact, volume: surface_volume(solid.skin, q),
+        contact, volume: dot_slice(residual, q),
     }
     SolidSolution { drive: q, velocity, cover, unpressed: .None }
 }
@@ -377,12 +378,20 @@ pub fn solid_advance(
             valid_probe = false
         }
     }
+    let patch: Option<SurfacePatch> = if valid_probe { surface_patch(solid.skin, probe.vertex, probe.t, probe.angle, probe.radius) } else { Option.None }
+    corrector_prepare(mut solid.corrector, input.strain, input.activation, input.stiffness)
+    advance_material(mut solid.material, mut solid.corrector, solid.fit, solid.skin.residual, input, valid_probe, patch)?
+}
+
+priv fn advance_material(mut material: CalfMaterial, mut c: Corrector, fit: CalfFit, residual: [f64],
+        input: SolidAdvanceInput, valid_probe: bool, patch: Option<SurfacePatch>) -> SolidSolution fails { SystemError } {
+    let probe = input.probe
     let base_prev_drive = if input.has_previous {
         if input.has_unpressed { input.unpressed_drive.clone() } else { input.previous_drive.clone() }
-    } else { Vec.filled<f64>(solid.n, 0.0) }
+    } else { Vec.filled<f64>(fit.n, 0.0) }
     let base_prev_velocity = if input.has_previous {
         if input.has_unpressed { input.unpressed_velocity.clone() } else { input.previous_velocity.clone() }
-    } else { Vec.filled<f64>(solid.n, 0.0) }
+    } else { Vec.filled<f64>(fit.n, 0.0) }
     let reference: Option<SolidSolution> = .None
     if valid_probe {
         let ref_input = SolidSolveInput {
@@ -394,7 +403,7 @@ pub fn solid_advance(
             has_probe: false, probe: empty_solid_probe(), iterations: 1,
             has_reference: false, reference: [],
         }
-        reference = .Some(solid_solve(mut solid, ref_input)?)
+        reference = .Some(solve_material(mut material, mut c, fit, residual, ref_input, .None)?)
     }
     let main_input = SolidSolveInput {
         activation: input.activation.clone(), strain: input.strain.clone(),
@@ -403,7 +412,7 @@ pub fn solid_advance(
         previous: if input.has_previous {
             SolidPrevious { drive: input.previous_drive.clone(), velocity: input.previous_velocity.clone() }
         } else {
-            empty_solid_previous(solid.n)
+            empty_solid_previous(fit.n)
         },
         stiffness: input.stiffness, damping: input.damping,
         has_probe: valid_probe, probe,
@@ -414,7 +423,7 @@ pub fn solid_advance(
         main_input.has_reference = true
         main_input.reference = refsol.drive.clone()
     }
-    let solution = solid_solve(mut solid, main_input)?
+    let solution = solve_material(mut material, mut c, fit, residual, main_input, patch)?
     if reference is .Some(refsol) {
         solution.unpressed = .Some(SolidPrevious {
             drive: refsol.drive, velocity: refsol.velocity,

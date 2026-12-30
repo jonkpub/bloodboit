@@ -1,0 +1,205 @@
+// Fitted stance and calf playback. Plans only contain rest-space choices;
+// motion and pressure are sampled from the caller's current frame.
+namespace humanoit.calf
+
+/// Slots are the left/right foot and thigh joints. An incomplete chain or
+/// an empty sole returns a one-word inactive plan for imported motion.
+pub fn bind_support(anchor: [f64], slots: [i32], mut out: [u32]) -> i32 {
+    if anchor.len() % 3 != 0 || anchor.len() > 12_000_000 || !finite_vec(anchor) || slots.len() != 4 { return 0 }
+    for id in slots { if id < -1 || id >= 4_000_000 { return 0 } }
+    let plan = stance_slots(anchor, slots[0].to_i64(), slots[1].to_i64(), slots[2].to_i64(), slots[3].to_i64())
+    if !plan.active {
+        if !out.is_empty() { out[0] = 0 }
+        return 4
+    }
+    let size = 6 + plan.left.len() + plan.right.len()
+    if out.len() < size { return (4 * size).to_i32() }
+    out[0] = anchor.len().to_u32()
+    out[1] = plan.a.to_u32()
+    out[2] = plan.b.to_u32()
+    out[3] = plan.l.to_u32()
+    out[4] = plan.r.to_u32()
+    out[5] = plan.left.len().to_u32()
+    let at = 6u64
+    for id in plan.left { out[at] = id.to_u32(); at += 1 }
+    for id in plan.right { out[at] = id.to_u32(); at += 1 }
+    (4 * size).to_i32()
+}
+
+priv fn support_floor(ids: [u32], p: [f64]) -> Option<f64> {
+    let floor = std.f64.INFINITY
+    let previous = 0u64
+    for id in ids {
+        let k = id.to_u64()
+        if k <= previous || k >= p.len() || k % 3 != 1 || !p[k].is_finite() { return .None }
+        floor = floor.min(p[k])
+        previous = k
+    }
+    .Some(floor)
+}
+
+pub fn fitted_stance(plan: [u32], p: [f64], j: [f64], seated: bool, mut out: [f64]) -> bool {
+    if out.len() != 2 || plan.len() < 8 || p.len() > 12_000_000 || p.len() != plan[0].to_u64() ||
+        p.len() % 3 != 0 || j.len() % 3 != 0 || plan.len() > 6 + p.len() / 3 { return false }
+    let mid = 6 + plan[5].to_u64()
+    if mid == 6 || mid >= plan.len() { return false }
+    for id in plan[1..5] {
+        let k = id.to_u64()
+        if k % 3 != 0 || k + 2 >= j.len() || !j[k].is_finite() || !j[k + 2].is_finite() { return false }
+    }
+    let left = support_floor(plan[6..mid], p) ?? return false
+    let right = support_floor(plan[mid..plan.len()], p) ?? return false
+    let pair = support_weight(left, right, j, plan[1].to_u64(), plan[2].to_u64(),
+        plan[3].to_u64(), plan[4].to_u64(), seated)
+    if !pair.0.is_finite() || !pair.1.is_finite() { return false }
+    out[0] = pair.0
+    out[1] = pair.1
+    true
+}
+
+/// Fitted muscle section and optional ball-to-ankle rest distance.
+pub fn calf_fit(section: [f64], ends: [f64], mut out: [f64]) -> bool {
+    if section.len() != 2 || (!ends.is_empty() && ends.len() != 6) || out.len() != 2 ||
+        !finite_vec(section) || !finite_vec(ends) { return false }
+    let area = calf_area_scale(section[0], section[1])
+    let length = if ends.is_empty() { 0.0 } else { load_length(v3_sub(row3(ends, 3), row3(ends, 0))) }
+    if !area.is_finite() || !length.is_finite() { return false }
+    out[0] = area
+    out[1] = length
+    true
+}
+
+/// Only whole triangles below the rest sole cutoff contribute. Keep
+/// source face order for deterministic integration of projected areas.
+pub fn bind_load_area(anchor: [f64], triangles: [u32], map: [u32], mut out: [u32]) -> i32 {
+    if anchor.len() % 3 != 0 || anchor.len() > 12_000_000 || triangles.len() % 3 != 0 ||
+        triangles.len() > 24_000_000 || map.len() > 4_000_000 || !finite_vec(anchor) { return 0 }
+    let n = anchor.len() / 3
+    let indices = Vec.with_capacity<u64>(triangles.len())
+    let leg = Vec.with_capacity<u64>(map.len())
+    for id in triangles {
+        if id.to_u64() >= n { return 0 }
+        indices.push(id.to_u64())
+    }
+    for id in map {
+        if id.to_u64() >= n { return 0 }
+        leg.push(id.to_u64())
+    }
+    let area = sole_area(anchor, indices, leg)
+    let size = 1 + area.faces.len()
+    if out.len() >= size {
+        out[0] = n.to_u32()
+        for i in 0..area.faces.len() { out[i + 1] = area.faces[i].to_u32() }
+    }
+    (4 * size).to_i32()
+}
+
+priv fn read_area(plan: [u32], p: [f64], pressure: [f64]) -> Option<SoleArea> {
+    if plan.is_empty() || plan.len() > 24_000_001 || plan.len() % 3 != 1 ||
+        plan[0] > 4_000_000 || p.len() != 3 * plan[0].to_u64() { return .None }
+    let faces = Vec.with_capacity<u64>(plan.len() - 1)
+    for id in plan[1..plan.len()] {
+        let k = id.to_u64()
+        if id >= plan[0] || !finite_vec(p[3 * k..3 * k + 3]) ||
+            (k < pressure.len() && !pressure[k].is_finite()) { return .None }
+        faces.push(k)
+    }
+    .Some(SoleArea { faces })
+}
+
+/// Output is present, X, Y, Z. A partial pressure map implies zero
+/// pressure at omitted vertices. Estimate only if no measured load exists.
+pub fn load_center(plan: [u32], p: [f64], pressure: [f64], estimate: bool, mut out: [f64]) -> bool {
+    if out.len() != 4 { return false }
+    let area = read_area(plan, p, pressure) ?? return false
+    if sole_sample(area, p, !pressure.is_empty(), pressure, estimate) is .Some(cop) {
+        if !cop.0.is_finite() || !cop.2.is_finite() { return false }
+        out[0] = 1.0
+        out[1] = cop.0
+        out[2] = cop.1
+        out[3] = cop.2
+    } else {
+        for i in 0..4 { out[i] = 0.0 }
+    }
+    true
+}
+
+priv fn row3(values: [f64], k: u64) -> Vec3 { v3(values[k], values[k + 1], values[k + 2]) }
+
+priv fn write3(mut out: [f64], at: u64, v: Vec3) {
+    out[at] = v.x
+    out[at + 1] = v.y
+    out[at + 2] = v.z
+}
+
+priv fn prior_segment(values: [f64], k: u64) -> LinkMomentum {
+    let before = empty_link_momentum()
+    before.p = row3(values, k)
+    before.axis = row3(values, k + 3)
+    before.v = row3(values, k + 6)
+    before.angular = row3(values, k + 9)
+    before
+}
+
+priv fn write_segment(mut out: [f64], k: u64, link: LinkMomentum) {
+    write3(mut out, k, link.p)
+    write3(mut out, k + 3, link.axis)
+    write3(mut out, k + 6, link.v)
+    write3(mut out, k + 9, link.accel)
+    write3(mut out, k + 12, link.force)
+    write3(mut out, k + 15, link.angular)
+    write3(mut out, k + 18, link.spin)
+    out[k + 21] = link.mass
+}
+
+/// Geometry: ankle, knee, shin axis, ball, foot axis. Controls: foot and
+/// shin lengths, bind and current pitches/flexions, load, time, weight,
+/// gravity. Flags: right, pre-scaled load. History is a value snapshot.
+pub fn fitted_calf_load(plan: [u32], p: [f64], pressure: [f64], geometry: [f64], control: [f64],
+        flags: u32, history: [f64], mut out: [f64]) -> bool {
+    if geometry.len() != 15 || control.len() != 10 || flags > 3 || out.len() != 70 ||
+        (!history.is_empty() && history.len() != 38) || !finite_vec(geometry) ||
+        !finite_vec(control) || !finite_vec(history) || control[0] < 0.0 || control[1] <= 0.0 { return false }
+    let last = empty_load_balance()
+    if !history.is_empty() {
+        last.time = history[0]
+        last.dt = history[1]
+        if last.dt < 0.0 || last.dt > 0.12 { return false }
+        last.distal = prior_segment(history, 2)
+        last.proximal = prior_segment(history, 14)
+        last.ankle = row3(history, 26)
+        last.knee = row3(history, 29)
+        last.ankle_axis = row3(history, 32)
+        last.shin_axis = row3(history, 35)
+    }
+    let space = LoadSpace {
+        ankle: row3(geometry, 0), knee: row3(geometry, 3), out: row3(geometry, 6)
+        pitch: control[4], flexion: control[5]
+    }
+    let settings = LoadSettings { weight: .Some(control[8]), gravity: .Some(control[9]) }
+    let area = read_area(plan, p, pressure) ?? return false
+    let r = load_reaction(area, control[0], control[1], control[2], control[3], (flags & 1) != 0,
+        space, row3(geometry, 9), row3(geometry, 12), control[6], p, !pressure.is_empty(), pressure,
+        control[7], settings, (flags & 2) != 0, !history.is_empty(), last)
+    let b = r.balance
+    let data = Vec.filled<f64>(70, 0.0)
+    data[0] = b.time
+    data[1] = b.dt
+    write_segment(mut data, 2, b.distal)
+    write_segment(mut data, 24, b.proximal)
+    write3(mut data, 46, b.ankle)
+    write3(mut data, 49, b.knee)
+    write3(mut data, 52, b.ankle_axis)
+    write3(mut data, 55, b.shin_axis)
+    write3(mut data, 58, v3(b.ankle_load.x, b.ankle_load.y, b.ankle_load.moment))
+    write3(mut data, 61, v3(b.knee_load.x, b.knee_load.y, b.knee_load.moment))
+    data[64] = r.force
+    data[65] = r.arm
+    data[66] = r.medial_arm
+    data[67] = r.gravity
+    data[68] = r.angle
+    data[69] = r.flexion
+    if !finite_vec(data) { return false }
+    for i in 0..70 { out[i] = data[i] }
+    true
+}
