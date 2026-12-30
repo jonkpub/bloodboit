@@ -2,6 +2,8 @@
 // values come from the Humanoit 1.4.0 editor using the same rig.
 import {test} from 'node:test'
 import assert from 'node:assert/strict'
+import {request} from '../../src/blood.js'
+import {digitControls,digitPresets} from '../../src/extremities/controls.js'
 import {digitAngles} from '../../src/extremities/angles.js'
 import {createDigitSculpt} from '../../src/extremities/sculpt.js'
 
@@ -10,6 +12,24 @@ function near(actual,expected,epsilon=2e-7){
   for(let i=0;i<expected.length;i++)
     assert.ok(Math.abs(actual[i]-expected[i])<epsilon,`component ${i}: ${actual[i]} vs ${expected[i]}`)
 }
+
+test('the fitted editor shares the editable OK controls with Hand Studio',()=>{
+  const ok=digitPresets.ok
+  assert.equal(ok.label,'OK')
+  assert.equal(ok.area,'Hands')
+  assert.deepEqual(ok.values,request('hands.preset_values').ok)
+  for(const [id,value] of Object.entries(ok.values)){
+    const control=digitControls.find(c=>c.id===id&&c.area==='Hands')
+    assert.ok(control&&control.kind==='pose'&&value>=control.min&&value<=control.max,id)
+  }
+  const pose=digitAngles(ok.values)
+  for(const side of ['l','r']){
+    near(pose['thumb_01_'+side],[-21,9,9])
+    near(pose['index_01_'+side],[-9,8.82,28])
+    near(pose['index_02_'+side],[0,0,47])
+    near(pose['middle_02_'+side],[0,0,-13])
+  }
+})
 
 test('gesture deltas preserve base joint rotations and an explicit zero on one hand',()=>{
   const base={hand_l:[-8,12,40],index_01_r:[5,-2,1]}

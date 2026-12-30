@@ -1,0 +1,89 @@
+// Let the skin slide across a moving saddle and the outside of a bent
+// knuckle. A quad neighbourhood follows the connected surface, even when
+// another digit is touching. The diffusion distance is in millimetres.
+namespace humanoit.hands
+
+@derive(Copy)
+priv struct SlipRing {
+    id: u32
+    gain: f64
+    start: u64
+    end: u64
+}
+
+priv fn sliding_region(row: Weights, p: Point, s: Saddle, gains: [f64], bind: [BoneFrame]) -> f64 {
+    let strength = 0.0f64
+    if s.squeeze > 0.0 {
+        let x = p.dot(s.wrist.x) / (s.width * s.unit)
+        let y = p.dot(s.wrist.y) / (s.length * s.unit)
+        let root = hand_smooth(-11.0, -27.0, x) * hand_smooth(2.0, 22.0, y) * hand_smooth(78.0, 48.0, y)
+        strength = s.squeeze * root
+    }
+    if s.wrap > 0.0 || s.gather > 0.0 {
+        let x = p.dot(s.wrist.x) / (s.width * s.unit)
+        let y = p.dot(s.wrist.y) / (s.length * s.unit)
+        let outer = hand_smooth(-9.0, -32.0, x) * hand_smooth(-66.0, -49.0, x)
+        let band = hand_smooth(16.0, 47.0, y) * hand_smooth(103.0, 75.0, y)
+        let bend = 0.28 * s.gather * hand_smooth(-40.0, -50.0, x)
+        strength = strength.maximum((0.93 * s.wrap + bend).minimum(1.0) * outer * band)
+    }
+    for k in 0..4 {
+        let i = row.ids[k].to_u64()
+        if gains[i] <= 0.001 { continue }
+        let local = p.minus(bind[i].p).times(1.0 / s.unit)
+        let reach = if i == 2 { 24.0 } else { 18.0 }
+        let joint = hand_smooth(reach, reach * 0.46, local.length()) *
+            hand_smooth(0.0, 0.18, row.values[k].to_f64())
+        // Let the outer skin roll over a rounded knuckle. The paired
+        // palmar folds remain fixed to the material on the inside.
+        let depth = local.dot(bind[i].z) * s.sign
+        let back = hand_smooth(-4.0, 4.0, depth)
+        let intensity = mix(0.115, if i % 4 == 2 { 0.38 } else { 0.27 }, back)
+        strength = strength.maximum(intensity * joint * hand_smooth(0.0, 0.155, gains[i]))
+    }
+    strength
+}
+
+priv fn slide_web(mut skin: Mesh, mesh: Mesh, rows: [Weights], s: Saddle,
+                  gains: [f64], bind: [BoneFrame], pitch: f64) {
+    let count = rows.len()
+    let slots = Vec.filled<u64>(count + 1, 0)
+    let edges = Vec.filled<u32>(mesh.indices.len() / 6 * 4, 0)
+    for k in 0..mesh.indices.len() / 6 {
+        for i in [0u64, 1, 2, 5] { slots[mesh.indices[k * 6 + i].to_u64()] += 1 }
+    }
+    for i in 1..=count { slots[i] += slots[i - 1] }
+    for k in 0..mesh.indices.len() / 6 {
+        let base = k * 6
+        let q = [mesh.indices[base], mesh.indices[base + 1], mesh.indices[base + 2], mesh.indices[base + 5]]
+        for i in 0..4 {
+            let id = q[i].to_u64()
+            slots[id] -= 1
+            edges[slots[id]] = q[(i + 1) % 4]
+        }
+    }
+    let rings = Vec.new<SlipRing>()
+    for i in 0..count {
+        let p = coordinates(mesh.positions, i)
+        let gain = sliding_region(rows[i], p, s, gains, bind)
+        if gain > 0.001 && slots[i] < slots[i + 1] {
+            rings.push(SlipRing { id: i.to_u32(), gain, start: slots[i], end: slots[i + 1] })
+        }
+    }
+    if rings.is_empty() { return }
+    let steps = (142.0 / (pitch * pitch)).ceil().to_u64()
+    let next = Vec.filled<Point>(rings.len(), origin())
+    for _ in 0..steps {
+        for i in 0..rings.len() {
+            let ring = rings[i]
+            let v = origin()
+            for k in ring.start..ring.end {
+                v = v.plus(coordinates(skin.positions, edges[k].to_u64()))
+            }
+            let center = v.times(1.0 / (ring.end - ring.start).to_f64())
+            let p = coordinates(skin.positions, ring.id.to_u64())
+            next[i] = lerp_point(p, center, 0.72 * ring.gain)
+        }
+        for i in 0..rings.len() { write_point(mut skin.positions, rings[i].id.to_u64(), next[i]) }
+    }
+}

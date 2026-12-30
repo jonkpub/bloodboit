@@ -8,7 +8,7 @@ import {sliders,poseGlyph} from './controls.js'
 
 const $=query=>document.querySelector(query)
 const all=query=>document.querySelectorAll(query)
-const title=s=>s.charAt(0).toUpperCase()+s.slice(1)
+const title=s=>s==='ok'?'OK':s.charAt(0).toUpperCase()+s.slice(1)
 const icons={ArrowLeft,Undo2,Redo2,FolderOpen,Save,Download,RotateCcw,Scan,Plus,Minus,Bone,Box,Search,X,Play,Pause}
 for(const el of all('[data-icon]')){
   const size=el.closest('.tools')||el.id==='reset-all'?15:17
@@ -178,7 +178,7 @@ $('#reset-all').onclick=()=>apply({field:'reset_controls'})
 $('#undo').onclick=()=>{if(doc.undo())refresh()}
 $('#redo').onclick=()=>{if(doc.redo())refresh()}
 
-for(const b of all('[data-view]'))b.onclick=()=>view?.orient(b.dataset.view)
+for(const b of all('[data-view]'))b.onclick=()=>view?.orient(b.dataset.view,doc.design.side)
 $('#plus').onclick=()=>view?.zoom(1.25)
 $('#minus').onclick=()=>view?.zoom(.8)
 for(const [key,mode] of [['landmarks','joints'],['wire','wire']]){

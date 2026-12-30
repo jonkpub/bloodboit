@@ -1,0 +1,191 @@
+// Correct the actual skinned surface. The exported displacements live in
+// bind coordinates, so the GLB works with an ordinary four-weight player.
+namespace humanoit.hands
+
+priv fn pose_matrices(bind: [BoneFrame], pose: [BoneFrame]) -> Vec<BoneFrame> {
+    let result = Vec.with_capacity<BoneFrame>(bind.len())
+    for i in 0..bind.len() {
+        let from = bind[i]
+        let to = pose[i]
+        let x = point(from.x.x, from.y.x, from.z.x)
+        let y = point(from.x.y, from.y.y, from.z.y)
+        let z = point(from.x.z, from.y.z, from.z.z)
+        result.push(BoneFrame {
+            p: to.p.minus(bone_vector(to, bone_local(from, from.p)))
+            x: bone_vector(to, x), y: bone_vector(to, y), z: bone_vector(to, z)
+        })
+    }
+    result
+}
+
+priv fn blended_pose(row: Weights, matrices: [BoneFrame]) -> BoneFrame {
+    let m = BoneFrame { p: origin(), x: origin(), y: origin(), z: origin() }
+    for i in 0..4 {
+        let w = row.values[i].to_f64()
+        if w <= 0.0 { continue }
+        let t = matrices[row.ids[i].to_u64()]
+        m.p = m.p.along(t.p, w)
+        m.x = m.x.along(t.x, w)
+        m.y = m.y.along(t.y, w)
+        m.z = m.z.along(t.z, w)
+    }
+    m
+}
+
+priv fn unpose_vector(m: BoneFrame, v: Point) -> Point {
+    let x = m.y.cross(m.z)
+    let det = m.x.dot(x)
+    // Avoid amplifying roundoff at a fully folded, singular hinge.
+    if det.abs() < 0.025 { return bone_local(m, v) }
+    point(x.dot(v), m.z.cross(m.x).dot(v), m.x.cross(m.y).dot(v)).times(1.0 / det)
+}
+
+priv struct Saddle {
+    wrist: Wrist
+    root: Point
+    axis: Point
+    sine2: f64
+    squeeze: f64
+    wrap: f64
+    gather: f64
+    unit: f64
+    sign: f64
+    width: f64
+    length: f64
+}
+
+priv fn saddle(d: Design, bind: [BoneFrame], pose: [BoneFrame]) -> Saddle {
+    let c = resolved_controls(d)
+    let unit = d.scale * 0.001
+    let sign = if d.side == "left" { -1.0 } else { 1.0 }
+    let wrist = wrist_frame(c, sign, 1000.0)
+    let turn = relative_spin(bind[1], pose[1])
+    let drop = bind[2].p.minus(pose[2].p).dot(wrist.z) / unit
+    let radial = pose[1].p.minus(pose[4].p).dot(wrist.x) / unit
+    // A fist carries the tissue across the palm. A precision grip
+    // gathers it against the radial heel.
+    let squeeze = hand_smooth(1.0, 22.0, drop) * (0.23 + 0.77 * hand_smooth(-12.0, 14.0, radial))
+    // Adduction can also bunch up the web while the palm stays flat.
+    let inward = pose[3].p.minus(bind[3].p).dot(wrist.x) / unit
+    let folded = pose[5].p.minus(pose[8].p).dot(wrist.y) / (unit * palm_length(c))
+    Saddle {
+        wrist, unit, sign, root: bind[1].p
+        wrap: hand_smooth(6.0, 22.0, -radial) * hand_smooth(-2.0, 24.0, folded)
+        gather: hand_smooth(0.0, 4.5, inward) * hand_smooth(22.0, 6.0, drop)
+        axis: bone_vector(bind[1], turn.v).unit()
+        sine2: turn.v.dot(turn.v)
+        squeeze
+        width: palm_span(c), length: palm_length(c)
+    }
+}
+
+// In the plane normal to the screw axis, a blend between two rotations
+// shrinks the radius by sqrt(1 - 4 w (1-w) sin²(angle/2)). Restore the
+// radius across the first web. Fade into the independently flexing MCP.
+priv fn saddle_offset(s: Saddle, p: Point, row: Weights) -> Point {
+    let thumb = 0.0f64
+    let palm = 0.0f64
+    for i in 0..4 {
+        if row.ids[i] == 0 { palm += row.values[i].to_f64() }
+        if row.ids[i] == 1 { thumb += row.values[i].to_f64() }
+    }
+    let v = p.minus(s.root)
+    let r = v.along(s.axis, -v.dot(s.axis))
+    let half = (1.0 - 4.0 * s.sine2 * palm * thumb).maximum(0.48).sqrt()
+    r.times(0.60 * (1.0 / half - 1.0))
+}
+
+// Follow the palmar surface from the wrist through the muscle belly to
+// the radial edge of the thumb. Apply in the wrist basis so the tissue
+// gathers towards the palm independently of axial rotation of the nail.
+priv fn opposition_offset(s: Saddle, p: Point) -> Point {
+    if s.squeeze < 1e-6 { return origin() }
+    let x = p.dot(s.wrist.x) / (s.width * s.unit)
+    let y = p.dot(s.wrist.y) / (s.length * s.unit)
+    let z = p.dot(s.wrist.z) / s.unit
+    let belly = relief_band(x + 19.0 + 0.20 * (y - 24.0), 17.4) *
+        relief_band(y - 26.0, 21.5) * hand_smooth(-3.0, -15.0, z)
+    let heel = relief_band(x + 35.5, 14.5) * relief_band(y - 33.5, 19.5) *
+        hand_smooth(5.0, -12.0, z)
+    let ridge = hand_smooth(-33.0, -53.0, x) * relief_band(y - 42.0, 16.5)
+    let force = s.squeeze * s.unit * hand_smooth(-4.0, 13.0, y)
+    s.wrist.z.times(-force * (5.4 * belly + 10.8 * heel - 1.1 * ridge))
+        .along(s.wrist.x, -force * (5.1 * heel + 0.8 * belly - 1.1 * ridge))
+        .along(s.wrist.y, force * (6.6 * ridge - 2.4 * heel))
+}
+
+// When the thumb wraps across a fist the first web folds toward the
+// radial wrist. Leave a channel for the outside of the curled index,
+// including its rigid nail. Drive this from the actual joint positions.
+priv fn folded_web(s: Saddle, rest: Point, p: Point) -> Point {
+    if s.wrap < 1e-6 { return p }
+    let t = rest.dot(s.wrist.y) / (s.length * s.unit)
+    let u = rest.dot(s.wrist.x) / (s.width * s.unit)
+    let mask = hand_smooth(18.0, 41.0, t) * hand_smooth(97.0, 70.0, t) *
+        hand_smooth(0.0, -27.0, u) * hand_smooth(-67.0, -42.0, u)
+    if mask <= 0.0 { return p }
+    let x = p.dot(s.wrist.x) / (s.unit * s.width)
+    let y = p.dot(s.wrist.y) / (s.unit * s.length)
+    let z = p.dot(s.wrist.z) / s.unit
+    let w = s.wrap * s.unit * mask * relief_band(y - 56.0, 24.0) *
+        hand_smooth(2.0, -22.0, z) * hand_smooth(-55.0, -34.0, z)
+    let fold = hand_smooth(-8.0, -28.0, z)
+    p.along(s.wrist.x, -w * 15.1 * fold * relief_band(x + 25.5, 18.0))
+        .along(s.wrist.z, w * 7.4 * (1.0 - fold))
+        .along(s.wrist.y, -w * 6.6)
+}
+
+// Leave tissue at the index root when the thumb sweeps inwards. The
+// mobile part of the web moves toward the palmar face as it folds.
+priv fn narrow_web(s: Saddle, rest: Point, p: Point) -> Point {
+    if s.gather < 1e-6 { return p }
+    let x = rest.dot(s.wrist.x) / (s.width * s.unit)
+    let y = rest.dot(s.wrist.y) / (s.length * s.unit)
+    let root = hand_smooth(-15.0, -32.0, x) * hand_smooth(-66.0, -42.0, x)
+    let mask = root * hand_smooth(31.0, 62.0, y) * hand_smooth(97.0, 74.0, y)
+    let w = s.gather * mask
+    lerp_point(p, rest, 0.85 * w).along(s.wrist.z, -2.4 * s.unit * w)
+}
+
+priv fn posed_skin(mesh: Mesh, weights: [Weights], bind: [BoneFrame], pose: [BoneFrame],
+                    matrices: [BoneFrame], d: Design) -> Mesh {
+    let gains = capsule_gains(bind, pose)
+    let mount = saddle(d, bind, pose)
+    let skin = mesh.clone()
+    for i in 0..weights.len() {
+        let p = coordinates(mesh.positions, i)
+        let change = capsule_offset(p, weights[i], bind, gains, mount.unit, mount.sign)
+            .plus(saddle_offset(mount, p, weights[i]))
+        write_point(mut skin.positions, i, p.plus(change))
+    }
+    pinch_contact(mut skin, weights, bind, pose, mount.unit)
+    for i in 0..weights.len() {
+        let m = blended_pose(weights[i], matrices)
+        let p = coordinates(skin.positions, i)
+        let rest = coordinates(mesh.positions, i)
+        let posed = m.p.plus(bone_vector(m, p)).plus(opposition_offset(mount, rest))
+        let gathered = narrow_web(mount, rest, posed)
+        write_point(mut skin.positions, i, folded_web(mount, rest, gathered))
+    }
+    slide_web(mut skin, mesh, weights, mount, gains, bind, d.resolution)
+    balance_palm(mut skin, mesh, mount)
+    ease_folds(mut skin)
+    surface_normals(mut skin)
+    skin
+}
+
+// A morph is applied before the bone palette. Pull position differences
+// back by the inverse, and measured surface normals by the transpose.
+priv fn pose_target(mesh: Mesh, weights: [Weights], bind: [BoneFrame], pose: [BoneFrame], d: Design) -> Mesh {
+    let matrices = pose_matrices(bind, pose)
+    let target = posed_skin(mesh, weights, bind, pose, matrices, d)
+    for i in 0..weights.len() {
+        let m = blended_pose(weights[i], matrices)
+        let linear = m.p.plus(bone_vector(m, coordinates(mesh.positions, i)))
+        let delta = coordinates(target.positions, i).minus(linear)
+        let n = bone_local(m, coordinates(target.normals, i)).unit()
+        write_point(mut target.positions, i, unpose_vector(m, delta))
+        write_point(mut target.normals, i, n.minus(coordinates(mesh.normals, i)))
+    }
+    target
+}

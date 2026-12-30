@@ -8,6 +8,8 @@ import {request} from '../../src/blood.js'
 export const times=[0,.017,.425,1.2,1.891,2.4,.425]
 export const gestures=[
   {design:{...request('hands.new'),preset:'open',resolution:2},target:'pinch'},
+  {design:{...request('hands.new'),preset:'open',side:'left',scale:.8,resolution:1.8,
+    controls:{wristTurn:28,indexLength:24}},target:'ok'},
   {design:{...request('hands.new'),preset:'relaxed',side:'left',scale:1.35,resolution:2.6,
     nails:false,controls:{wristTurn:43,indexLength:6}},target:'fist'}
 ]

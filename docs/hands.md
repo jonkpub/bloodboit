@@ -4,7 +4,7 @@
 
 Create a left or right hand without downloading a character pack. The native
 CLI and browser use the same Blood model, with 21 landmarks, 122 controls,
-eight starting poses and separate skin and nail materials.
+nine starting poses and separate skin and nail materials.
 
 | Goal | File to use |
 | --- | --- |
@@ -35,6 +35,21 @@ accept recipes and GLBs that contain Bloodboit hand settings. Reopening a
 GLB rebuilds the hand from those settings. Edits to its triangles in another
 application do not transfer. **Export** also offers an editable `.blood`
 file, a `.glb`, a transparent PNG or the complete ZIP.
+
+### Shape a thumb and index circle
+
+Choose **OK** for a circle with the other three fingers extended. Choose
+**Pinch** for a precision grip with the other fingers curled. **Thumb**
+shows the first web and both pads from an oblique palm view. The camera
+angle mirrors when you choose it on the other hand. Use **Palm** to
+inspect the base of the thumb and **Side** to check the nail edges.
+
+To watch the hand close, start with **Open**, choose **OK** as the target
+and drag the time slider to **1.20 s**. Turn on **Joints** to see the
+thumb base pivot near the wrist. **Return to pose** restores the starting
+hand. To edit the circle itself, select **OK** in the pose grid. Lower
+**Precision pinch** to open the pads. Search for `thumbWebDepth`, `thenar`,
+`indexRoll` or `thumbPad` to adjust the web, muscle, rotation or pad.
 
 ### Play a gesture
 
@@ -74,8 +89,8 @@ GLB or PNG. For generated source, choose a lowercase identifier such as
 `hand_study`. Avoid `tests` and names ending in `_tests` or `_spec`:
 Blood reserves these for test modules.
 
-The preset names are `neutral`, `relaxed`, `open`, `fan`, `pinch`, `point`,
-`hold` and `fist`. Make a copy of a recipe before changing it in a text
+The preset names are `neutral`, `relaxed`, `open`, `fan`, `pinch`, `ok`,
+`point`, `hold` and `fist`. Make a copy of a recipe before changing it in a text
 editor. This minimal example produces a left hand:
 
 ```json
@@ -104,6 +119,7 @@ moves to the preset, holds briefly and returns over 2.4 seconds.
 
 ```sh
 output/humanoit hand new ready.hand.json --preset open --resolution 1.4
+output/humanoit hand animate ready.hand.json ok circle.zip
 output/humanoit hand animate ready.hand.json pinch contact.glb
 output/humanoit hand animate ready.hand.json pinch pinch_loop.zip
 output/humanoit hand animate ready.hand.json fist fist_loop.blood
@@ -175,11 +191,22 @@ the landmarks are reference points and there are no animation tracks.
 `humanoit.hands.animated_glb(d, "pinch")` creates a single skinned mesh
 with an open bind pose, 21 joints, inverse binds, up to four weights per
 vertex, position and rotation tracks, and three corrective shapes for
-bent joints and pinch contact. The clip has 49 keys at 20 Hz. The nail
+bent joints and pad contact. The clip has 49 keys at 20 Hz. The nail
 plates follow the last phalanx of each finger. Vertex colors tint the
-palm, folds, fingertips and nail beds. The static surface is extracted
-in its posed shape; it can differ slightly from the animated surface at
-the same pose.
+palm, folds, fingertips and nail beds.
+
+The static mesh and the matching animation key share an open bind
+surface. Opposing pads can separate again without a seam or a change in
+vertex count. Blood calculates the thumb's reach, gathers the thenar
+muscle and slides the first web along connected edges. At contact it
+flattens the two pads against a common plane. The corrective positions
+and normals are stored as standard glTF morph targets. No custom viewer
+extension is needed.
+
+The controls also allow exaggerated anatomy. Check the result from both
+sides when combining several limits, changing individual joint angles
+or extending the nails. The preset solver does not guarantee clearance
+for every custom combination.
 
 `humanoit.hands.read_saved_hand(bytes)` returns the design with an
 optional gesture target, stored as `extras.motionTarget`. In the animated
@@ -199,6 +226,10 @@ with Bloodshot in a sibling directory, generate the pair directly:
 ```sh
 output/humanoit hand shot right.hand.json ../bloodshot/src/examples/studies/hand_study.blood
 ```
+
+For an OK pose, both `hand shot` and `hand bundle` frame the circle
+from the thumb side. The camera mirrors for a left hand. Use `--set orbit=0`
+to hold this view, or `--set yaw=180` to look directly at the palm.
 
 Use a lowercase asset name beginning with a letter and containing only
 letters, digits and underscores. Keep the `.blood` and `.glb` names together.
@@ -234,6 +265,11 @@ posed fingers, deforms the surrounding skin and supplies the vein and skin
 shader code. You can transfer a hand or foot identity to another character
 without copying the body, materials library or global pose.
 
+The fitted editor also offers **OK** in the hand pose controls. It uses
+the same finger settings on the character’s own joints and skin weights.
+Check pad contact on each fitted character, especially after changing
+finger lengths.
+
 The hand library frames each preview from the wrist and knuckles, then
 fits the crop to the posed skin and the transformed edges of raised nails.
 The [preview code](../blood/digitpanel/) mirrors the camera and lighting
@@ -258,6 +294,9 @@ do not.
 [Native tests](../blood/hands/) use synthetic meshes and procedural hands.
 [Interoperability tests](../tests/platform/blood-hands.test.mjs) exercise
 the CLI, browser engine, GLB topology, ZIP members, PNG data and history.
+The [contact checks](../tests/platform/blood-hand-contact.test.mjs) compare
+static and animated vertices and normals, replay the gesture backwards,
+and check the nail plates against the thumb on each closing frame.
 The browser check needs a built `output/web` and a Playwright Chromium
 installation. Use a separate `HUMANOIT_HOME` when testing local Companion
 staging. For the native animation and render checks, see the

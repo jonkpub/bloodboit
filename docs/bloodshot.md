@@ -17,6 +17,13 @@ output/humanoit hand new open.hand.json --preset open --resolution 1.4
 output/humanoit hand animate open.hand.json pinch pinch_loop.zip
 ```
 
+For a thumb study, use `hand animate open.hand.json ok circle.zip` with
+the same CLI. The `circle` film starts at an oblique palm angle that shows
+the opening between the fingers. Use `--set orbit=0` to lock the view.
+At frame 72 try `--set yaw=180` for the palm, or `--set yaw=-108` for a
+right-hand profile (`108` for a left hand). These camera settings leave
+the rig and the editable recipe unchanged.
+
 You can also choose **Export → Bloodshot gesture** in Hand Studio. The ZIP
 contains an editable `native/` Blood project, the starting recipe and these
 files:
@@ -129,7 +136,7 @@ closes by frame 66, holds through frame 78 and releases. Frame 72 is at
 | `--set voice=false` | Mute a recorded take. Use `true` to enable the adjacent WAV. |
 | `--set gain=-3` | Lower the recording by 3 dB. The range is −60 to +24 dB. |
 | `--set orbit=0` | Lock the camera. The default travel is 24 degrees. |
-| `--set yaw=180` | Turn the subject around. Pinches and grasps start at a side angle. |
+| `--set yaw=180` | Turn the subject around. The OK angle is −144° for a right hand and +144° for a left hand. |
 
 The study frames the selected performance using sampled bounds. It retains
 the original GLB scale in the file. A short, fast excursion between samples

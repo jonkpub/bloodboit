@@ -40,7 +40,7 @@ try{
   }
   await ready()
   assert.equal(new URL(page.url()).pathname,'/hands.html')
-  assert.equal(await el('#poses button').count(),8)
+  assert.equal(await el('#poses button').count(),9)
   assert.equal(await el('#controls input[type=range]').count(),122)
   assert.equal(await el('#hand').isVisible(),true)
   assert.match(await el('#metrics').innerText(),/mm.*triangles/)
@@ -51,11 +51,18 @@ try{
     return {name:file.suggestedFilename(),buffer:await readFile(await file.path())}
   }
   await el('[data-side=left]').click()
-  for(const preset of ['neutral','relaxed','open','fan','point','hold','fist','pinch']){
+  for(const preset of ['neutral','relaxed','open','fan','point','hold','fist','ok','pinch']){
     await el(`[data-preset=${preset}]`).click()
     await ready()
     assert.equal(await el(`[data-preset=${preset}]`).getAttribute('aria-pressed'),'true')
     assert.match(await el('#caption').innerText(),new RegExp(preset,'i'))
+    if(preset==='ok'){
+      assert.equal(await el('#caption').innerText(),'Left hand · OK')
+      await el('[data-view=palm]').click()
+      const palm=await el('#hand').screenshot()
+      await el('[data-view=thumb]').click()
+      assert.ok(!palm.equals(await el('#hand').screenshot()),'the thumb camera turns into the circle')
+    }
   }
   await el('#search').fill('indexLength')
   await el('label[for=indexLength]+input').fill('7.5')
@@ -81,7 +88,16 @@ try{
     },String(frame))
     await ready()
   }
+  await el('#destination').selectOption('ok')
   await scrub(72)
+  assert.equal(await el('#caption').innerText(),'Left hand · Pinch → OK')
+  const circle=await el('#hand').screenshot()
+  await scrub(118)
+  assert.ok(!circle.equals(await el('#hand').screenshot()))
+  await scrub(72)
+  assert.ok(circle.equals(await el('#hand').screenshot()))
+  await el('#destination').selectOption('open')
+  await ready()
   assert.equal(await el('#caption').innerText(),'Left hand · Pinch → Open')
   assert.equal(await el('#time').innerText(),'1.20 s')
   const pixels=()=>el('#hand').screenshot()
@@ -160,10 +176,15 @@ try{
   await el('#file').setInputFiles({name:'bad.json',mimeType:'application/json',buffer:Buffer.from('{}')})
   await el('#error').waitFor({state:'visible'})
   assert.deepEqual(readHand((await download('#save')).buffer),design)
-  for(const width of [1024,840,390,320]){
+  for(const width of [1024,941,840,721,390,320]){
     await page.setViewportSize({width,height:800})
     assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth))
     assert.ok(await el('#export').isVisible())
+    assert.ok(await page.evaluate(()=>{
+      const camera=document.querySelector('.camera').getBoundingClientRect()
+      const overlays=document.querySelector('.overlays').getBoundingClientRect()
+      return camera.right<=overlays.left&&overlays.right<=innerWidth
+    }),`camera and overlay controls overlap at ${width}px`)
   }
   await el('#export').click()
   assert.ok(await el('#target').isVisible())

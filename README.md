@@ -62,10 +62,15 @@ The ZIP contains a runnable Blood workspace, a Bloodshot film with a posed GLB,
 and a Bloodshot timeline with a transparent still. From the extracted `native/`
 folder, run `blood pkg fetch` once, then `blood --frozen run write_hand.main -- rebuilt.glb`.
 Open **Hand Studio** from the project launcher or visit `/hands.html`.
-Play a gesture, scrub to contact and choose **Export → Bloodshot gesture**.
+Choose **Open**, set the target to **OK**, then select **Thumb** to see the
+pads meet at 1.20 seconds. Choose **Export → Bloodshot gesture** for the
+editable animation.
+
 You can also animate the pose or make a film from an existing GLB in the CLI:
 
 ```sh
+output/humanoit hand new open.hand.json --preset open
+output/humanoit hand animate open.hand.json ok circle.zip
 output/humanoit hand animate pinch.hand.json open release_loop.zip
 output/humanoit hand animate pinch.hand.json open release.glb
 output/humanoit shot release.glb release_study.zip

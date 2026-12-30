@@ -156,13 +156,29 @@ test('native hand files round trip through the browser with landmarks, materials
 
 test('every preset has a single closed skin and five independent nail plates',()=>{
   const presets=request('hands.presets')
-  assert.deepEqual(presets,['neutral','relaxed','open','fan','pinch','point','hold','fist'])
+  assert.deepEqual(presets,['neutral','relaxed','open','fan','pinch','ok','point','hold','fist'])
   for(const preset of presets){
     const d={...request('hands.new'),preset}
     const {parts,doc}=glb(handFile(d,'glb'))
     assert.equal(doc.extras.bloodboit.preset,preset)
     closedSurface(parts[0],1)
     closedSurface(parts[1],5)
+  }
+})
+
+test('the CLI, browser ZIP and source request all frame the OK circle from its palm side',t=>{
+  const path=temp(t)
+  for(const side of ['left','right']){
+    const name='circle_'+side,recipe=path(name+'.json')
+    cli('new',recipe,'--preset','ok','--side',side,'--resolution','2.6')
+    const design=readHand(readFileSync(recipe))
+    cli('shot',recipe,path(name+'.blood'))
+    const source=readFileSync(path(name+'.blood'),'utf8')
+    const bundle=unzipSync(handFile(design,'bundle',name))
+    assert.equal(source,request('hands.shot',{name,design}))
+    assert.equal(source,text(bundle['bloodshot/src/examples/studies/'+name+'.blood']))
+    assert.ok(source.includes(`name: "yaw", domain: .Camera, initial: ${side==='left'?144:-144}.0,`))
+    assert.ok(!source.includes('__YAW__'))
   }
 })
 

@@ -121,7 +121,8 @@ export function viewer(canvas){
     if(w<1||h<1)return
     renderer.setPixelRatio(Math.min(window.devicePixelRatio,2))
     renderer.setSize(w,h,false)
-    const half=133/Math.min(w,h)
+    // Reserve the camera row and readout on short phone viewports.
+    const half=Math.max(133/Math.min(w,h),100/Math.max(1,h-110))
     Object.assign(camera,{left:-w*half,right:w*half,top:h*half,bottom:-h*half})
     camera.updateProjectionMatrix()
     draw()
@@ -135,9 +136,13 @@ export function viewer(canvas){
     if(showJoints)motion?.sample(time,marks)
     draw()
   }
-  function orient(name){
-    camera.position.set(...({back:[0,0,500],palm:[0,0,-500],side:[-500,0,0],
-      reset:[-62,18,480]})[name])
+  function orient(name,side){
+    const hand=side==='left'?-1:1
+    // The viewport faces the asset; Bloodshot rotates it under the camera.
+    // Match its mirrored OK view (144°), keeping the circle open.
+    const turn=36*Math.PI/180
+    camera.position.set(...({back:[0,0,500],palm:[0,0,-500],side:[-500*hand,0,0],
+      thumb:[500*hand*Math.sin(turn),14,-500*Math.cos(turn)],reset:[-62,18,480]})[name])
     camera.zoom=1
     camera.updateProjectionMatrix()
     orbit.update()

@@ -33,13 +33,62 @@ priv fn capsule_offset(p: Point, row: Weights, bind: [BoneFrame], gains: [f64], 
         let v = bone_local(frame, p.minus(frame.p)).times(1.0 / unit)
         let depth = (v.z * sign).maximum(0.0)
         // Keep skin away from neighbouring rays and rigid nail beds.
-        let band = if parent == 0 { 21.0 } else { 15.0 }
+        let band = if parent == 0 { 21.0 } else { 18.0 }
         let gain = 4.0 * gains[i] * prev * row.values[k].to_f64() *
             hand_smooth(band, 0.0, v.y.abs()) * hand_smooth(19.0, 10.0, v.x.abs())
-        offset = offset.along(frame.z, gain * depth * sign * unit)
+        offset = offset.along(frame.z, 1.19 * gain * depth * sign * unit)
             .along(frame.x, 0.20 * gain * v.x * unit)
     }
     offset
+}
+
+// A closed skin has a signed volume. The first web gathers during
+// opposition, while blending and smoothing cost volume in a tight fist.
+// Let a broad area on the back of the moving hand accommodate that change.
+// All compensating vectors are parallel, so volume varies linearly with
+// their amplitude. A single evaluation of the area derivative is enough.
+priv fn six_volume(mesh: Mesh) -> f64 {
+    let value = 0.0f64
+    for i in 0..mesh.indices.len() / 3 {
+        let a = coordinates(mesh.positions, mesh.indices[i * 3].to_u64())
+        let b = coordinates(mesh.positions, mesh.indices[i * 3 + 1].to_u64())
+        let c = coordinates(mesh.positions, mesh.indices[i * 3 + 2].to_u64())
+        value += a.dot(b.cross(c))
+    }
+    value
+}
+
+priv fn balance_palm(mut skin: Mesh, rest: Mesh, s: Saddle) {
+    let original = six_volume(rest)
+    let delta = original - six_volume(skin)
+    if delta.abs() < 0.001 * original { return }
+    let mask = Vec.with_capacity<f64>(rest.positions.len() / 3)
+    for i in 0..rest.positions.len() / 3 {
+        let p = coordinates(rest.positions, i).times(1.0 / s.unit)
+        let y = p.dot(s.wrist.y) / s.length
+        let back = hand_smooth(-1.0, 9.5, p.dot(s.wrist.z))
+        let palm = hand_smooth(-3.0, 28.0, y) * hand_smooth(99.0, 74.0, y)
+        mask.push(back * palm * hand_smooth(45.0, 33.0, p.dot(s.wrist.x).abs() / s.width))
+    }
+    let slope = 0.0f64
+    for i in 0..skin.indices.len() / 3 {
+        let a = skin.indices[i * 3].to_u64()
+        let b = skin.indices[i * 3 + 1].to_u64()
+        let c = skin.indices[i * 3 + 2].to_u64()
+        let w = mask[a] + mask[b] + mask[c]
+        if w == 0.0 { continue }
+        let p = coordinates(skin.positions, a)
+        let u = coordinates(skin.positions, b).minus(p)
+        let v = coordinates(skin.positions, c).minus(p)
+        slope += w * u.cross(v).dot(s.wrist.z)
+    }
+    if slope <= 0.0 { return }
+    let correction = hand_clamp(delta / slope, -1.25 * s.unit, 3.7 * s.unit)
+    for i in 0..mask.len() {
+        if mask[i] == 0.0 { continue }
+        let p = coordinates(skin.positions, i)
+        write_point(mut skin.positions, i, p.along(s.wrist.z, mask[i] * correction))
+    }
 }
 
 priv fn corrective_targets(mut data: GlbData, mesh: Mesh, weights: [Weights], bind: [BoneFrame],
@@ -52,22 +101,8 @@ priv fn corrective_targets(mut data: GlbData, mesh: Mesh, weights: [Weights], bi
         float_stream(mut data, Vec.filled<f32>(mesh.positions.len(), 0.0), true)
         for _ in 0..3 { targets.push(GlbAttributes { POSITION: id, NORMAL: id }) }
     } else {
-        let sign = if d.side == "left" { -1.0 } else { 1.0 }
-        let unit = d.scale * 0.001
-        let posed = mesh.clone()
         for frame in [0u64, 11, 22] {
-            let gains = capsule_gains(bind, keys[frame])
-            for i in 0..weights.len() {
-                let p = coordinates(mesh.positions, i)
-                let change = capsule_offset(p, weights[i], bind, gains, unit, sign)
-                write_point(mut posed.positions, i, p.plus(change))
-            }
-            pinch_contact(mut posed, weights, bind, keys[frame], unit)
-            surface_normals(mut posed)
-            for i in 0..mesh.positions.len() {
-                posed.positions[i] -= mesh.positions[i]
-                posed.normals[i] -= mesh.normals[i]
-            }
+            let posed = pose_target(mesh, weights, bind, keys[frame], d)
             let id = data.accessors.len()
             float_stream(mut data, posed.positions, true)
             float_stream(mut data, posed.normals, false)
