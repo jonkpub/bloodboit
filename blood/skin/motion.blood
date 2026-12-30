@@ -1,0 +1,159 @@
+// Each paired action prefers an explicit left/right channel. A shared
+// channel is a fallback only when its corresponding side is absent.
+namespace humanoit.skin
+
+const INPUTS: [str; 17] = [
+    "browRaiseIn", "browRaiseOuter", "browDown", "eyeSquintInner", "eyeCheekRaise",
+    "eyeBlink", "eyeLowerLidUp", "mouthCornerPull", "mouthDimple", "noseWrinkle",
+    "mouthUpperLipRaise", "mouthLipsPurseU", "mouthLipsPurseD", "mouthFunnelU",
+    "mouthFunnelD", "jawOpen", "mouthCornerDepress"
+]
+
+pub const MOTION_MESSAGES: [str; 10] = [
+    "", "Enable Face fidelity.", "Expression detail is off.", "Choose Realistic shading.",
+    "Choose “Inherit UI parameters and source textures” in Materials.",
+    "Expression detail needs face LOD 0, 1 or 2.", "No facial rig is available.",
+    "Both expression strengths are zero.", "At rest. Try a smile, squint or brow raise.",
+    "No active posed map matches this expression."
+]
+
+pub fn bind_actions(names: [str]) -> Vec<i32> {
+    let index = Map.new<str, i32>()
+    for i in 0..names.len() { index.insert(names[i].clone(), i.to_i32()) }
+    let slots = Vec.with_capacity<i32>(2 * INPUTS.len())
+    for side in ["L", "R"] {
+        for id in INPUTS {
+            let channel = index.lookup(std.text.concat(id, side)) ?? (index.lookup(id) ?? -1)
+            slots.push(channel)
+        }
+    }
+    slots
+}
+
+priv fn weight(v: f64) -> f64 { if v.is_finite() { std.num.clamp(v, 0.0, 1.0) } else { 0.0 } }
+
+/// Two groups in posed_actions() order followed by corner depression.
+/// Missing samples mean rest, even when the previous frame was expressive.
+pub fn skin_actions(bindings: [i32], raw: [f64], mut out: [f64]) -> bool {
+    if bindings.len() != 2 * INPUTS.len() || out.len() != 18 { return false }
+    let v = Vec.filled<f64>(INPUTS.len(), 0.0)
+    for side in 0..2 {
+        for i in 0..INPUTS.len() {
+            let k = bindings[side * INPUTS.len() + i]
+            v[i] = if k >= 0 && k.to_u64() < raw.len() { weight(raw[k.to_u64()]) } else { 0.0 }
+        }
+        let at = side * 9
+        out[at] = std.num.max(v[0], v[1])
+        out[at + 1] = v[2]
+        out[at + 2] = std.num.max(std.num.max(v[3], v[4]), std.num.max(0.36 * v[5], 0.62 * v[6]))
+        out[at + 3] = std.num.max(v[7], 0.58 * v[8])
+        out[at + 4] = std.num.max(v[9], 0.62 * v[10])
+        out[at + 5] = std.num.max(std.num.max(v[11], v[12]), std.num.max(0.7 * v[13], 0.7 * v[14]))
+        out[at + 6] = v[15]
+        // Cheek lift from an ordinary smile is independent of eye compression.
+        out[at + 7] = out[at + 3] * v[3]
+        out[at + 8] = v[16]
+    }
+    true
+}
+
+@derive(Copy)
+pub struct MotionView {
+    pub fidelity: bool
+    pub enabled: bool
+    pub realistic: bool
+    pub inherited: bool
+    pub detail: bool
+    pub rig: bool
+    pub color: f64
+    pub relief: f64
+}
+
+pub fn MotionView.unavailable(s: MotionView) -> u32 {
+    if !s.fidelity { return 1 }
+    if !s.enabled { return 2 }
+    if !s.realistic { return 3 }
+    if !s.inherited { return 4 }
+    if !s.detail { return 5 }
+    if !s.rig { return 6 }
+    if s.color == 0.0 && s.relief == 0.0 { return 7 }
+    0
+}
+
+@derive(Copy)
+pub struct MotionFrame {
+    pub procedural: bool
+    pub moving: bool
+    pub painted: bool
+}
+
+/// The procedural switch stays enabled at rest when painting is available.
+/// A capture can inspect it without changing or caching the actor's pose.
+pub fn motion_gain(status: u32, frame: MotionFrame, color: f64,
+        relief: f64, mut out: [f64]) -> u32 {
+    if out.len() != 4 || status > 7 { return 10 }
+    let reason = if status != 0 { status } else if !frame.moving { 8 }
+        else if !frame.procedural && !frame.painted { 9 } else { 0 }
+    out[0] = if reason == 0 { color * 0.01 } else { 0.0 }
+    out[1] = if reason == 0 { relief * 0.01 } else { 0.0 }
+    out[2] = if status == 0 && frame.procedural { 1.0 } else { 0.0 }
+    out[3] = if reason == 0 { 1.0 } else { 0.0 }
+    reason
+}
+
+@derive(Copy)
+pub struct PoseLayers {
+    pub procedural: bool
+    pub color: bool
+    pub relief: bool
+}
+
+/// Eight records: color, normal, mask, enabled, strength, mask polarity,
+/// color delta, DirectX normal, normal delta, left and right weights.
+/// Output starts with availability and the number of visible rows, then
+/// a layer vec4 and a blend vec4 for each visible row.
+pub fn posed_layers(view: PoseLayers, rows: [f64], mut out: [f64]) -> bool {
+    if rows.len() != 88 || out.len() != 66 { return false }
+    for i in 0..out.len() { out[i] = 0.0 }
+    let count: u64 = 0
+    for i in 0..8 {
+        let at = 11 * i
+        if rows[at + 3] == 0.0 { continue }
+        let color = rows[at]
+        let normal = rows[at + 1]
+        let mask = rows[at + 2]
+        let gate = color < 0.0 && normal < 0.0
+        if gate {
+            if mask < 0.0 || !view.procedural { continue }
+        } else {
+            if !view.color { color = -1.0 }
+            if !view.relief { normal = -1.0 }
+            if color < 0.0 && normal < 0.0 { continue }
+        }
+        let strength = weight(rows[at + 4] / 100.0)
+        if strength == 0.0 { continue }
+        out[0] = 1.0
+        let left = weight(rows[at + 9]) * strength
+        let right = weight(rows[at + 10]) * strength
+        if left == 0.0 && right == 0.0 { continue }
+        let j = 2 + 8 * count
+        out[j] = color
+        out[j + 1] = normal
+        out[j + 2] = mask
+        out[j + 3] = if mask >= 0.0 && rows[at + 5] == 1.0 { 1.0 } else { 0.0 }
+        out[j + 4] = left
+        out[j + 5] = right
+        if gate {
+            // Mask-only charts gate one procedural action, at its own opacity.
+            out[j + 6] = i.to_f64()
+            out[j + 7] = strength
+        } else {
+            out[j + 6] = rows[at + 6]
+            let sign = if rows[at + 7] == 1.0 { -1.0 } else { 1.0 }
+            out[j + 7] = if rows[at + 8] == 1.0 { 2.0 * sign } else { sign }
+        }
+        count += 1
+    }
+    out[1] = count.to_f64()
+    true
+}

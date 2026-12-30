@@ -95,19 +95,19 @@ test('opt-in pore, broad and fine uniforms are independent and local to each fig
 // No server, package data, model or saved project. Exercise the actual sample
 // function on a frontal patch with a synthetic pore texture under WebGL 2.
 if(process.env.SKIN_BROWSER==='1')test('live shader separates rest pigment, pores, accents and nested freckles',async t=>{
-  const {build}=await import('esbuild'),{chromium}=await import('playwright-core')
-  const script=await build({stdin:{resolveDir:process.cwd(),contents:`
+  const {chromium}=await import('playwright-core')
+  const {browserEngine}=await import('./fixtures/browser-engine.mjs')
+  const browser=await chromium.launch({headless:true,args:['--enable-unsafe-swiftshader']})
+  t.after(()=>browser.close())
+  const page=await browser.newPage(),errors=[]
+  page.on('console',m=>{if(m.type()==='error'||/GL_INVALID/.test(m.text()))errors.push(m.text())})
+  await browserEngine(page,`
     import * as T from 'three'
     import {skinGLSL,skinMaterial} from './src/skin/material.js'
     import {complexionUniforms,dermisGLSL} from './src/portrait/complexion.js'
     import {mapSize,packFaceMap} from './src/skin/face-map.js'
     window.fixture={T,skinGLSL,skinMaterial,complexionUniforms,dermisGLSL,mapSize,packFaceMap}
-  `},bundle:true,write:false,define:{'import.meta':'{}'}})
-  const browser=await chromium.launch({channel:'chrome',headless:true})
-  t.after(()=>browser.close())
-  const page=await browser.newPage(),errors=[]
-  page.on('console',m=>{if(m.type()==='error'||/GL_INVALID/.test(m.text()))errors.push(m.text())})
-  await page.addScriptTag({content:script.outputFiles[0].text})
+  `)
   const result=await page.evaluate(()=>{
     const {T,skinGLSL,skinMaterial,complexionUniforms,dermisGLSL,mapSize,packFaceMap}=window.fixture
     const renderer=new T.WebGLRenderer(),scene=new T.Scene(),camera=new T.Camera()
@@ -192,4 +192,104 @@ if(process.env.SKIN_BROWSER==='1')test('live shader separates rest pigment, pore
   assert.ok(result.nested&&result.low<result.high)
   assert.ok(result.mark>15&&result.painted>15&&result.markRestored===0)
   assert.ok(result.neck===0&&result.transition>0)
+})
+
+// Exercise the real canvas and DOM handlers. A raw palette comparison won't
+// catch a wiring failure while the inspector is being constructed.
+if(process.env.SKIN_BROWSER==='1')test('tone picker draws, drags, commits, matches and refreshes in the browser',async t=>{
+  const {chromium}=await import('playwright-core')
+  const {browserEngine}=await import('./fixtures/browser-engine.mjs')
+  const browser=await chromium.launch({headless:true})
+  t.after(()=>browser.close())
+  const page=await browser.newPage(),errors=[]
+  page.on('pageerror',e=>errors.push(e.message))
+  await browserEngine(page,`
+    import {tonePicker} from './src/skin/tone.js'
+    import {skinDefaults} from './src/skin/parameters.js'
+    const look={...skinDefaults,skin:'#c88e6c'}
+    window.edits=[]
+    const picker=tonePicker((change,phase='commit')=>{
+      change(look)
+      picker.refresh(look.skin,look)
+      window.edits.push([phase,look.skin])
+    })
+    document.body.append(picker.root)
+    picker.refresh(look.skin,look)
+  `)
+  const canvas=page.locator('canvas'),box=await canvas.boundingBox()
+  assert.ok(box)
+  const pixel=await canvas.evaluate(c=>Array.from(c.getContext('2d').getImageData(0,0,1,1).data))
+  assert.equal('#'+Buffer.from(pixel.slice(0,3)).toString('hex'),toneSwatch(0,0))
+  assert.equal(pixel[3],255)
+  await page.mouse.move(box.x+10,box.y+12)
+  await page.mouse.down()
+  await page.mouse.move(box.x+box.width/2,box.y+box.height/2,{steps:3})
+  await page.mouse.up()
+  await page.waitForFunction(()=>window.edits.at(-1)?.[0]==='end')
+  const edits=await page.evaluate(()=>window.edits)
+  assert.equal(edits[0][0],'drag')
+  assert.deepEqual(edits.at(-1),['end',toneSwatch(.5,.5)])
+  const {warmth,depth}=estimateTone(edits.at(-1)[1])
+  await canvas.press('Shift+ArrowRight')
+  assert.deepEqual(await page.evaluate(()=>window.edits.at(-1)),['commit',toneSwatch(warmth+.1,depth)])
+  const target=page.locator('input[type=color]')
+  await target.evaluate(el=>{
+    el.value='#c7b189'
+    el.dispatchEvent(new Event('change'))
+  })
+  const fitted=matchTone('#c7b189',skinDefaults)
+  assert.equal(await target.inputValue(),'#c7b189')
+  assert.deepEqual(await page.evaluate(()=>window.edits.at(-1)),['commit',fitted.base])
+  assert.equal(await page.locator('output').textContent(),'≈ '+fitted.swatch.toUpperCase())
+  assert.deepEqual(errors,[])
+})
+
+if(process.env.SKIN_BROWSER==='1')test('regional maps and expression masks share real canvas slices on field swaps',async t=>{
+  const {chromium}=await import('playwright-core')
+  const {browserEngine}=await import('./fixtures/browser-engine.mjs')
+  const browser=await chromium.launch({headless:true})
+  t.after(()=>browser.close())
+  const page=await browser.newPage()
+  await browserEngine(page,`
+    import {buildLayers,createLayers} from './src/skin/texture-layers.js'
+    window.layers={buildLayers,createLayers}
+  `)
+  const result=await page.evaluate(()=>{
+    const {buildLayers,createLayers}=window.layers
+    function tile(n,color){
+      const c=document.createElement('canvas')
+      c.width=c.height=n
+      const g=c.getContext('2d')
+      g.fillStyle=color
+      g.fillRect(0,0,n,n)
+      return c
+    }
+    const current=buildLayers({
+      mapChestBaseColor:tile(128,'#ff000080'),mapChestNormal:tile(128,'#8080ff'),
+      posedSmileColor:tile(32,'#ff0000'),posedSmileNormal:tile(32,'#00ff00'),
+      posedCombinedMask:tile(32,'#0000ff')
+    },128,{mapChestBaseColor:{collar:true}})
+    const stack=createLayers(),u=stack.uniforms
+    stack.use(current)
+    const field=new Uint8Array(16*16*4)
+    for(let i=0;i<field.length;i+=4)field.set([77,26,243,0],i)
+    stack.update(.8,field)
+    const {data,depth,width}=u.customLayers.value.image
+    const pixel=(layer,x)=>{
+      const at=4*(layer*width*width+16*width+x)
+      return [...data.subarray(at,at+4)]
+    }
+    const values={
+      mask:u.collarLayer.value,field:u.footLayer.value,grid:current.grid,depth,
+      colors:[pixel(0,1),pixel(1,1),...[16,48,80,112].map(x=>pixel(2,x)),pixel(3,1)]
+    }
+    stack.update(.8,null)
+    values.restored=u.customLayers.value===current.map&&u.footLayer.value===-1
+    stack.dispose()
+    values.disposed=u.customLayers.value===null
+    return values
+  })
+  assert.deepEqual(result,{mask:0,field:3,grid:4,depth:4,restored:true,disposed:true,colors:[
+    [255,0,0,128],[128,128,255,255],[255,0,0,255],[0,255,0,255],[0,0,255,255],[0,0,0,0],[77,26,243,0]
+  ]})
 })

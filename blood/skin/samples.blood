@@ -1,0 +1,81 @@
+// The skin library supplies color, gray and tangent-space normals. Blend
+// the overlapping borders before differentiating the gray channel so both
+// sets of slopes repeat across the seam.
+namespace humanoit.skin
+
+priv fn blend_channel(p: [u8], a: f64, b: f64, i: u64, j: u64, k: u64, l: u64) -> u8 {
+    let x = a * p[i].to_f64() + (1.0 - a) * p[j].to_f64()
+    let y = a * p[k].to_f64() + (1.0 - a) * p[l].to_f64()
+    clamped_byte(b * x + (1.0 - b) * y)
+}
+
+/// Output consists of two RGBA8 planes of (size - overlap)² pixels.
+/// Means are in normalized channel order R, G, B, roughness, Nx and Ny.
+pub fn pack_sample(color: [u8], gray: [u8], normal: [u8], size: u64,
+        overlap: u64, mut pixels: [u8], mut mean: [f64]) -> bool {
+    if size > 4096 || overlap < 2 || overlap >= size || 2 * overlap >= size ||
+       color.len() != size * size * 4 || gray.len() != color.len() || normal.len() != color.len() { return false }
+    let width = size - overlap
+    let plane = width * width * 4
+    if pixels.len() != plane * 2 || mean.len() != 6 { return false }
+    for i in 0..6 { mean[i] = 0.0 }
+    let blend = Vec.filled<f32>(width, 1.0)
+    for i in 0..overlap {
+        let phase = std.f64.PI * i.to_f64() / overlap.to_f64()
+        blend[i] = (0.5 - 0.5 * phase.cos()).to_f32()
+    }
+    for y in 0..width {
+        let b = blend[y].to_f64()
+        let dy = if y < overlap { width * size * 4 } else { 0 }
+        for x in 0..width {
+            let a = blend[x].to_f64()
+            let dx = if x < overlap { width * 4 } else { 0 }
+            let at = (x + y * width) * 4
+            let i = (x + y * size) * 4
+            let j = i + dx
+            let k = i + dy
+            let l = j + dy
+            for h in 0..3 {
+                pixels[at + h] = blend_channel(color, a, b, i + h, j + h, k + h, l + h)
+                mean[h] += pixels[at + h].to_f64()
+            }
+            pixels[at + 3] = blend_channel(gray, a, b, i + 1, j + 1, k + 1, l + 1)
+            mean[3] += pixels[at + 3].to_f64()
+            for h in 0..2 {
+                pixels[at + plane + h] = blend_channel(normal, a, b, i + h, j + h, k + h, l + h)
+                mean[4 + h] += pixels[at + plane + h].to_f64()
+            }
+        }
+    }
+    for i in 0..6 { mean[i] /= (width * width * 255).to_f64() }
+    let stride = width * 4
+    for y in 0..width {
+        for x in 0..width {
+            let i = (y * width + x) * 4 + 3
+            let left = if x == 0 { i + stride - 4 } else { i - 4 }
+            let right = if x + 1 == width { i + 4 - stride } else { i + 4 }
+            let up = if y == 0 { i + plane - stride } else { i - stride }
+            let down = if y + 1 == width { i + stride - plane } else { i + stride }
+            pixels[plane + i - 1] = clamped_byte(128.0 + 2.0 * (pixels[right].to_f64() - pixels[left].to_f64()))
+            pixels[plane + i] = clamped_byte(128.0 + 2.0 * (pixels[down].to_f64() - pixels[up].to_f64()))
+        }
+    }
+    true
+}
+
+// Three neutral-space channels: pigment absorption, red chroma centered
+// at 128 and local roughness. No painted highlights are stored in pigment.
+pub const FACE_BYTES: u64 = BODY_MAP_SIZE * BODY_MAP_SIZE * 3
+pub const FACE_ENCODED: u64 = BODY_MAP_SIZE * BODY_MAP_SIZE * 4
+
+pub fn pack_face_map(data: [u8]) -> Option<str> {
+    if data.len() != FACE_BYTES { return .None }
+    .Some(std.enc.base64_str(data, .Standard))
+}
+
+pub fn unpack_face_map(value: [u8]) -> Option<Vec<u8>> {
+    if value.len() != FACE_ENCODED { return .None }
+    let bytes = std.enc.base64_decode_vec(value, .Standard) ?? return .None
+    if bytes.len() != FACE_BYTES { return .None }
+    .Some(move bytes)
+}

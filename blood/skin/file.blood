@@ -1,0 +1,123 @@
+// Portable skin documents are a projection of an editor look. Explicitly
+// choose the transferable inputs so private references, inspector state,
+// unrelated rig settings and image attachments cannot be copied into them.
+namespace humanoit.skin
+
+const MOTION_FLAGS: [str; 2] = ["skinMotion", "skinMotionProcedural"]
+const STRENGTHS: [str; 2] = ["skinMotionColor", "skinMotionRelief"]
+
+pub fn file_keys() -> Vec<str> {
+    let keys: Vec<str> = ["skin", "skinLibrary", "faceMap"]
+    for c in skin_controls() { keys.push(c.id.clone()) }
+    for key in MOTION_FLAGS { keys.push(key.clone()) }
+    for key in STRENGTHS { keys.push(key.clone()) }
+    for key in humanoit.lips.finish_keys() { keys.push(key.clone()) }
+    keys
+}
+
+priv fn optional_control(id: str) -> bool {
+    id.starts_with("skinTile") || id.starts_with("skinPatch") || id.starts_with("skinBodyDefinition") ||
+        id.starts_with("skinBodyTexture") || id.starts_with("skinMap") || id.starts_with("skinClusters") ||
+        id.starts_with("skinCheekOil") || id.starts_with("skinOilBreak") || id.starts_with("skinGrain") ||
+        id.starts_with("skinPoreZone")
+}
+
+priv fn invalid_file() -> ParameterError { ParameterError { message: "Invalid skin file" } }
+
+priv fn validate_settings(look: Map<str, SkinValue>) fails { ParameterError } {
+    for group in skin_groups() {
+        if group.fidelity { continue }
+        for c in group.controls {
+            match look.lookup(c.id) {
+                .Some(.Number(v)) if v.is_finite() => {},
+                .None if optional_control(c.id) => {},
+                _ => fail invalid_file()
+            }
+        }
+    }
+    validate_skin_identity(look)?
+}
+
+priv fn strength_fields(data: std.json.Value, strict: bool, mut out: Map<str, std.json.Value>)
+        fails { ParameterError } {
+    for key in MOTION_FLAGS {
+        let .Some(v) = data.get_view(key) else { continue }
+        if strict && !v.is_bool() { fail ParameterError { message: "Invalid expression detail" } }
+        out.insert(key.clone(), .Bool(v.as_bool() ?? false))
+    }
+    for key in STRENGTHS {
+        let .Some(v) = data.get_view(key) else { continue }
+        let n = v.as_f64() ?? std.f64.NAN
+        if strict && (!n.is_finite() || n < 0.0 || n > 200.0) {
+            fail ParameterError { message: "Invalid expression strength" }
+        }
+        if n.is_finite() { out.insert(key.clone(), std.json.Value.from_f64(std.num.clamp(n, 0.0, 200.0))) }
+    }
+}
+
+/// Capture the skin portion of a look. The catalog comes from the host;
+/// it identifies samples available on this installation without storing paths.
+pub fn skin_values(doc: std.json.Cursor, library: Map<str, str>, strict: bool)
+        -> Map<str, std.json.Value> fails { ParameterError } {
+    let data = doc.decode<std.json.Value>() ?? fail invalid_file()
+    if !data.is_object() { fail invalid_file() }
+    let color = if data.get_view("skin") is .Some(v) { v.as_str() ?? "" } else { "" }
+    let has_color = humanoit.lips.is_hex_color(color)
+    let fields = skin_fields(data)
+    if strict {
+        if !has_color { fail invalid_file() }
+        validate_settings(fields)?
+    }
+    let out = Map.new<str, std.json.Value>()
+    let values = read_skin(fields)
+    for key in values.keys_view() {
+        out.insert(key.clone(), std.json.Value.from_f64(values.lookup(key) ?? 0.0))
+    }
+    strength_fields(data, strict, mut out)?
+    let id = if data.get_view("skinLibrary") is .Some(field) {
+        if field.as_str() is .Some(s) { LibraryIdInput.Text(s) } else { LibraryIdInput.Invalid }
+    } else { LibraryIdInput.Missing }
+    out.insert("skinLibrary", .Str(library_id(id, library)?))
+    if has_color { out.insert("skin", .Str(color.clone())) }
+    if data.get_view("faceMap") is .Some(image) && !image.is_null() {
+        let raw = image.as_str() ?? ""
+        if unpack_face_map(raw).is_none() { fail ParameterError { message: "Invalid face map" } }
+        out.insert("faceMap", .Str(move raw))
+    } else {
+        out.insert("faceMap", .Null)
+    }
+    let error = humanoit.lips.append_finish(doc, strict, mut out)
+    if !error.is_empty() { fail ParameterError { message: error } }
+    out
+}
+
+/// Read both the current and legacy skin envelope with the same checks.
+pub fn read_file(doc: std.json.Cursor, library: Map<str, str>)
+        -> Map<str, std.json.Value> fails { ParameterError } {
+    let format = doc.field("format") ?? fail invalid_file()
+    let version = format.as_str() ?? fail invalid_file()
+    if version != "humanoit-skin-1" && version != "forma-skin-1" { fail invalid_file() }
+    let look = doc.field("skin") ?? fail invalid_file()
+    skin_values(look, library, true)?
+}
+
+priv fn file_request(op: str, doc: std.json.Cursor) -> str fails { std.json.Bad } {
+    let ids = doc.field("library")?.decode<Vec<str>>()?
+    let library = Map.new<str, str>()
+    library.insert("procedural", "Procedural")
+    for id in ids { library.insert(id.clone(), id.clone()) }
+    let result = if op == "file" {
+        try read_file(doc, library)
+    } else {
+        let look = doc.field("skin")?
+        try skin_values(look, library, false)
+    }
+    match result {
+        .Ok(values) => std.json.encode(values),
+        .Err(e) => {
+            let error = Map.new<str, str>()
+            error.insert("error", e.message)
+            std.json.encode(error)
+        }
+    }
+}

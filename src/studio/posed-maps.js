@@ -1,14 +1,15 @@
 import * as T from 'three'
+import {engine,input,invoke,output} from '../blood.js'
 import {posedActions,poseKey} from '../skin/posed-settings.js'
 
 const keys=posedActions.map(poseKey)
-const weight=x=>Number.isFinite(x)?Math.max(0,Math.min(1,x)):0
 
 // Use a compact list of active groups. Rebuild it from the current pose
 // each frame so a dropped channel or neutral frame cannot retain a weight.
 export function posedMaps(){
   const rows=()=>keys.map(()=>new T.Vector4(0,0,0,0))
   const uniforms={poseGrid:{value:1},poseCount:{value:0},poseLayers:{value:rows()},poseBlend:{value:rows()}}
+  const rowsIn=new Float64Array(11*keys.length),rowsOut=new Float64Array(2+8*keys.length)
   let indices,active=false
   function use(next,grid=1){
     uniforms.poseGrid.value=grid
@@ -21,30 +22,27 @@ export function posedMaps(){
     active=false
     if(!indices||!weights||look?.faceFidelity!==true||look.posedMaps!==true||look.skinMotion===false)return
     for(let i=0;i<keys.length;i++){
-      const key=keys[i],action=posedActions[i]
-      if(look[key+'Enabled']===false)continue
-      const mask=indices[key+'Mask']
-      let color=indices[key+'Color'],normal=indices[key+'Normal']
-      const gate=color==null&&normal==null
-      if(gate){
-        if(mask==null||look.skinMotionProcedural===false)continue
-      }else{
-        if(look.skinMotionColor===0)color=null
-        if(look.skinMotionRelief===0)normal=null
-        if(color==null&&normal==null)continue
-      }
-      const strength=weight((look[key+'Strength']??100)/100)
-      if(!strength)continue
-      active=true
-      const left=weight(weights.left?.[action])*strength,right=weight(weights.right?.[action])*strength
-      if(!left&&!right)continue
-      const n=uniforms.poseCount.value++
-      uniforms.poseLayers.value[n].set(color??-1,normal??-1,mask??-1,mask!=null&&look[key+'MaskInverted']===true?1:0)
-      // A lone mask gates the corresponding procedural action instead.
-      // Reuse the unused color and normal modes for its index and opacity.
-      if(gate)uniforms.poseBlend.value[n].set(left,right,i,strength)
-      else uniforms.poseBlend.value[n].set(left,right,look[key+'ColorDelta']===true?1:0,
-        (look[key+'DirectX']===true?-1:1)*(look[key+'NormalDelta']===true?2:1))
+      const key=keys[i],action=posedActions[i],j=11*i
+      rowsIn[j]=indices[key+'Color']??-1
+      rowsIn[j+1]=indices[key+'Normal']??-1
+      rowsIn[j+2]=indices[key+'Mask']??-1
+      rowsIn[j+3]=+(look[key+'Enabled']!==false)
+      rowsIn[j+4]=look[key+'Strength']??100
+      rowsIn[j+5]=+(look[key+'MaskInverted']===true)
+      rowsIn[j+6]=+(look[key+'ColorDelta']===true)
+      rowsIn[j+7]=+(look[key+'DirectX']===true)
+      rowsIn[j+8]=+(look[key+'NormalDelta']===true)
+      const left=weights.left?.[action],right=weights.right?.[action]
+      rowsIn[j+9]=Number.isFinite(left)?left:0
+      rowsIn[j+10]=Number.isFinite(right)?right:0
+    }
+    const enabled=(look.skinMotionProcedural!==false?1:0)|(look.skinMotionColor!==0?2:0)|(look.skinMotionRelief!==0?4:0)
+    invoke(engine.humanoit_skin_layers,enabled,input(Float64Array,rowsIn),output(Float64Array,rowsOut))
+    active=!!rowsOut[0]
+    uniforms.poseCount.value=rowsOut[1]
+    for(let i=0;i<rowsOut[1];i++){
+      uniforms.poseLayers.value[i].fromArray(rowsOut,2+8*i)
+      uniforms.poseBlend.value[i].fromArray(rowsOut,6+8*i)
     }
   }
   // Export evaluates actions independently, leaving the live inspector intact.

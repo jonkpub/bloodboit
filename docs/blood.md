@@ -115,6 +115,36 @@ when the argument is omitted. The command router rejects unknown operations
 and inputs larger than 32,000,000 bytes. Performance-sensitive mesh operations
 use the typed WebAssembly exports directly.
 
+## Skin and expression maps
+
+`humanoit.skin` supplies the control schema, pigment response, tone matching,
+procedural maps and expression weights. The material adapter allocates
+Three.js textures and uniforms. Each figure binds its own facial channels;
+baking a posed atlas leaves the live inspector on the current frame.
+
+```sh
+output/humanoit invoke skin.swatch '{"warmth":0.51,"depth":0.4}'
+output/humanoit invoke skin.estimate '{"target":"#c88e6c"}'
+output/humanoit invoke skin.capture '{"skin":{"skin":"#c88e6c","skinMotionColor":75},"library":[]}'
+```
+
+`skin.capture` returns the portable settings. Store those under `skin` in
+a `humanoit-skin-1` document. To validate and reopen it, call `skin.file`
+with `format`, `skin` and `library` (the available sample IDs, or `[]`
+for procedural skin). The reader also accepts `forma-skin-1`. An invalid
+document returns an `error` field. Use standard input for large documents;
+skin requests are limited to 2,000,000 bytes, including any inline neutral
+face or lip map. Reference photos, project attachments and diagnostic
+switches stay outside the exported settings.
+
+[Public tests](../tests/platform/blood-skin.test.mjs) compare the native
+CLI and the editor engine. With Chromium available, test the color picker,
+texture layers and shaders offline after building WebAssembly:
+
+```sh
+SKIN_BROWSER=1 node --test tests/skin-identity.test.mjs tests/skin-motion.test.mjs
+```
+
 ## Native MCP server
 
 `npm run build:mcp` builds `output/humanoit-mcp`. Use the usual **AI
@@ -163,6 +193,7 @@ changing a shared library.
 | `handdetail/` | Skin, vein and cuticle color response, shader source and captured toe motion. |
 | `digitpanel/` | Hand and foot cameras, gallery lighting, nail status, lash pigments and eye playback transitions. |
 | `motion/`, `motioncapture/` | Shared gaze and eyelid motion, voice curves, facial CSV templates, parsing and interpolation. The host owns media attachments and playback clocks. |
+| `skin/` | Skin files, tone and identity controls, pigment optics, surface uniforms, face and body maps, texture layouts and expression detail. |
 | `seated/` | Seated motion, expression binding, support and arm corrections, pose caching and hair motion packet encoding. |
 | `webcompanion/` | Browser permission decisions, service compatibility, route checks, approval timing and project request metadata. The browser holds credentials, file bodies and network handles. |
 | `autofiles/` | Active-folder checks, project pagination, save and recovery plans, export prerequisites and receipts. The editor performs file and rendering operations. |
@@ -193,8 +224,8 @@ integrations are in progress:
 - `calf/` and `footloads/` model lower-leg and foot mechanics. `groomdesign/`
   handles hair authoring. `presets/` and `catalog/` cover preset data and
   catalog operations.
-- `hair/`, `head/`, `skin/` and `dynamics/` cover strand selection, head
-  surfaces, appearance and contact. `companion/`, `services/` and `deploy/`
+- `hair/`, `head/` and `dynamics/` cover strand selection, head surfaces
+  and contact. `companion/`, `services/` and `deploy/`
   contain host and release logic.
 
 The browser and Node hosts still run the application, WebGL renderer,

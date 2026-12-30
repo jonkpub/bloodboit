@@ -1,22 +1,23 @@
-// Use the template to pick a cheek once, then track the corresponding
-// posed vertex. Orbiting keeps the actual skin contact point centered.
+import {engine,input,output,invoke} from '../blood.js'
+
+// Cache the template vertex. Read posed attributes through Three.js to
+// support both normalized and interleaved buffers.
 const cheeks=new WeakMap()
 export function inspectCheek(stage,view){
   const {figure,camera,orbit}=stage
   const a=figure.body.anchor
   let vertex=cheeks.get(a)
   if(vertex===undefined){
-    let best=Infinity
-    for(let i=0;i<a.length;i+=3){
-      const d=(a[i]-.032)**2+(a[i+1]-1.582)**2+(a[i+2]-.107)**2
-      if(d<best){best=d;vertex=i/3}
-    }
+    const index=new Uint32Array(1)
+    invoke(engine.humanoit_skin_cheek,input(Float64Array,a),output(Uint32Array,index))
+    vertex=index[0]
     cheeks.set(a,vertex)
   }
-  const geometry=figure.geometry
-  const target=orbit.target.clone().fromBufferAttribute(geometry.attributes.position,vertex).add(figure.group.position)
-  const eye=camera.position.clone().fromBufferAttribute(geometry.attributes.normal,vertex)
-  eye.normalize().multiplyScalar(Math.max(.17,.14/camera.aspect)).add(target)
-  // Restore through the camera tools so a previous crop cannot clip the cheek.
-  view.restore({target:target.toArray(),position:eye.toArray()})
+  const {position,normal}=figure.geometry.attributes
+  const p=orbit.target.clone().fromBufferAttribute(position,vertex)
+  const n=camera.position.clone().fromBufferAttribute(normal,vertex)
+  const frame=new Array(6)
+  invoke(engine.humanoit_skin_focus,camera.aspect,input(Float64Array,p.toArray()),input(Float64Array,n.toArray()),
+    input(Float64Array,figure.group.position.toArray()),output(Float64Array,frame))
+  view.restore({target:frame.slice(0,3),position:frame.slice(3)})
 }

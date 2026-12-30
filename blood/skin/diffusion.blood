@@ -1,0 +1,92 @@
+// Skin diffusion on a cylinder. Each term in the six-Gaussian profile
+// (d'Eon et al., GPU Gems 3, ch. 14) projects to a 1D Gaussian with the
+// same sigma. Store the signed difference from Lambert, in linear light.
+namespace humanoit.skin
+
+pub const PROFILE_WIDTH: u64 = 129
+pub const PROFILE_HEIGHT: u64 = 65
+
+const LOBES: [[f64; 4]; 6] = [
+    [0.080, 0.233, 0.455, 0.649], [0.220, 0.100, 0.336, 0.344],
+    [0.432, 0.118, 0.198, 0.000], [0.753, 0.113, 0.007, 0.007],
+    [1.411, 0.358, 0.004, 0.000], [2.722, 0.078, 0.000, 0.000]
+]
+
+@derive(Copy)
+priv struct LightSample {
+    x: f64
+    y: f64
+    weight: f64
+    r: f64
+    g: f64
+    b: f64
+}
+
+// Match truncation of the renderer's half-float texture upload, including
+// subnormals. Ratios passed here are finite and bounded by one in magnitude.
+priv fn profile_half(value: f64) -> u16 {
+    let bits = value.to_f32().to_bits()
+    let sign = (bits >> 16) & 32768
+    let e = (bits >> 23) & 255
+    let mantissa = bits & 8388607
+    if e < 103 { return sign.to_u16() }
+    if e < 113 { return (sign | ((8388608 | mantissa) >> (126 - e))).to_u16() }
+    (sign | ((e - 112) << 10) | (mantissa >> 13)).to_u16()
+}
+
+pub fn diffusion_profile(mut out: [u16]) -> bool {
+    if out.len() != 4 * PROFILE_WIDTH * PROFILE_HEIGHT { return false }
+    let samples = Vec.with_capacity<LightSample>(390)
+    for j in 0..PROFILE_HEIGHT {
+        let v = j.to_f64() / (PROFILE_HEIGHT - 1).to_f64()
+        let curvature = 1.5 * (v * v)
+        samples.clear()
+        let rw = 0.0
+        let gw = 0.0
+        let bw = 0.0
+        for lobe in LOBES {
+            for k in 0..65 {
+                let t = (k.to_f64() - 32.0) / 8.0
+                let angle = curvature * lobe[0] * t
+                if angle.abs() > std.f64.PI { continue }
+                let weight = (-0.5 * t * t).exp()
+                rw += weight * lobe[1]
+                gw += weight * lobe[2]
+                bw += weight * lobe[3]
+                samples.push(LightSample {
+                    x: angle.cos(), y: angle.sin(), weight, r: lobe[1], g: lobe[2], b: lobe[3]
+                })
+            }
+        }
+        for i in 0..PROFILE_WIDTH {
+            let x = i.to_f64() * 2.0 / (PROFILE_WIDTH - 1).to_f64() - 1.0
+            let y = (1.0 - x * x).sqrt()
+            let lambert = std.num.max(0.0, x)
+            let r = 0.0
+            let g = 0.0
+            let b = 0.0
+            for s in samples {
+                let light = s.weight * (std.num.max(0.0, s.x * x + s.y * y) - lambert)
+                r += light * s.r
+                g += light * s.g
+                b += light * s.b
+            }
+            let at = (j * PROFILE_WIDTH + i) * 4
+            out[at] = profile_half(r / rw)
+            out[at + 1] = profile_half(g / gw)
+            out[at + 2] = profile_half(b / bw)
+            out[at + 3] = 0
+        }
+    }
+    true
+}
+
+/// Pairs of bytes per vertex encode normalized curvature and thickness in mm.
+pub fn unpack_optics(packed: [u8], mut values: [f32]) -> bool {
+    if packed.len() != values.len() || packed.len() % 2 != 0 { return false }
+    for k in 0..(packed.len() / 2) {
+        values[2 * k] = (packed[2 * k].to_f64() / 510.0).to_f32()
+        values[2 * k + 1] = (packed[2 * k + 1].to_f64() * 32.0 / 255.0).to_f32()
+    }
+    true
+}

@@ -1,5 +1,6 @@
 import {Color,Matrix3,Vector3,Vector4} from 'three'
-import {accents,broadPatterns,finePatterns,porePatterns} from './identity.js'
+import {engine,input,output,invoke} from '../blood.js'
+import {accents,identityIds} from './identity.js'
 
 // Skin is evaluated in neutral metres. The pore transform maps rest positions
 // to the sample frame. Its transpose takes gradients back to the rest frame.
@@ -11,29 +12,18 @@ export function identityUniforms(){
     skinSpeckCover:{value:new Vector4()},skinSpeckAbsorption:{value:new Color()}
   }
 }
-function field(out,pattern,strength){
-  const {seed,spacing,pigment,flush}=pattern
-  out.set(seed,1000/spacing,pigment*strength*.01,flush*strength*.01)
-}
 export function updateIdentity(u,s,active){
-  // A zero depth switches off all additional sampling, including in bakes.
   if(!active){u.skinPoreOffset.value.w=0;return}
-  field(u.skinBroadField.value,broadPatterns[s.skinBroadPattern],s.skinBroadStrength)
-  field(u.skinFineField.value,finePatterns[s.skinFinePattern],s.skinFineStrength)
-  const {offset,scale,depth}=porePatterns[s.skinPorePattern]
-  const angle=s.skinPoreAngle*Math.PI/180,c=Math.cos(angle),t=Math.sin(angle)
-  const stretch=Math.sqrt(1+s.skinPoreStretch*.015)
-  u.skinPoreFrame.value.set(c/stretch,t/stretch,0,-t*stretch,c*stretch,0,0,0,1).multiplyScalar(1/scale)
-  u.skinPoreOffset.value.set(...offset,depth*scale)
-  accents.forEach(([key],i)=>{
-    const id='skinLocal'+key
-    u.skinLocalAccent.value[i].set(s[id+'Tone'],s[id+'Flush'],s[id+'Sheen']).multiplyScalar(.01)
-  })
-  u.skinSpeckCover.value.set(s.skinSpeckNose*.01,s.skinSpeckCheek*.01,s.skinSpeckOuter*.01,s.skinSpeckSeed)
-  // Freckles absorb some light even at full saturation. The selected hue
-  // transmits more of its own band. Neutral settings darken all bands equally.
-  const tint=u.skinSpeckAbsorption.value.setHSL(s.skinSpeckHue/360,s.skinSpeckSaturation*.01,.5)
-  tint.multiplyScalar(-1.32).addScalar(1.83)
+  const fields=identityIds.map(id=>s[id])
+  const values=new Float64Array(52)
+  invoke(engine.humanoit_skin_identity,input(Float64Array,fields),output(Float64Array,values))
+  u.skinBroadField.value.fromArray(values)
+  u.skinFineField.value.fromArray(values,4)
+  u.skinPoreFrame.value.fromArray(values,8)
+  u.skinPoreOffset.value.fromArray(values,17)
+  u.skinLocalAccent.value.forEach((v,i)=>v.fromArray(values,21+i*3))
+  u.skinSpeckCover.value.fromArray(values,45)
+  u.skinSpeckAbsorption.value.fromArray(values,49)
 }
 
 export const identityGLSL=`

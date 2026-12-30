@@ -1,45 +1,36 @@
 import {Vector2,Vector4} from 'three'
+import {engine,input,invoke,output,request} from '../blood.js'
+import {posedActions} from './posed-settings.js'
 import {inheritSource} from '../studio/material-slots.js'
 import {fidelitySettings} from '../portrait/fidelity-settings.js'
 
-// Bind by channel name. A fitted head, a recorded performance and an eye-only
-// preview all provide evaluated channels, including the per-side overrides.
-const unit=x=>Number.isFinite(x)?Math.min(1,Math.max(0,x)):0
+// Bind the rig once. Side-specific channels override shared channels in Blood.
+const messages=request('skin.motion_messages')
+const keys=[...posedActions,'depress']
 export function bindSkinActions(names){
-  const index=new Map(names?.map((name,i)=>[name,i]))
+  const bindings=Int32Array.from(request('skin.bind',{names:names??[]}))
+  const values=new Float64Array(keys.length*2)
+  function side(start){
+    const result={}
+    for(let i=0;i<keys.length;i++)result[keys[i]]=values[start+i]
+    return result
+  }
   return raw=>{
-    const read=id=>unit(raw?.[index.get(id)])
-    function side(s){
-      const action=id=>read(index.has(id+s)?id+s:id)
-      const raise=Math.max(action('browRaiseIn'),action('browRaiseOuter'))
-      const frown=action('browDown')
-      const squint=Math.max(action('eyeSquintInner'),action('eyeCheekRaise'),
-        .36*action('eyeBlink'),.62*action('eyeLowerLidUp'))
-      const smile=Math.max(action('mouthCornerPull'),.58*action('mouthDimple'))
-      const sneer=Math.max(action('noseWrinkle'),.62*action('mouthUpperLipRaise'))
-      const purse=Math.max(action('mouthLipsPurseU'),action('mouthLipsPurseD'),
-        .7*action('mouthFunnelU'),.7*action('mouthFunnelD'))
-      const open=action('jawOpen')
-      // An ordinary smile already drives a little cheek lift. Only
-      // explicit eye compression should trigger the extra combined fold.
-      const combined=smile*action('eyeSquintInner')
-      const depress=action('mouthCornerDepress')
-      return {raise,frown,squint,smile,sneer,purse,open,combined,depress}
-    }
-    return {left:side('L'),right:side('R')}
+    const samples=Array.isArray(raw)?raw.map(v=>Number.isFinite(v)?v:0):raw??[]
+    invoke(engine.humanoit_skin_actions,input(Int32Array,bindings),input(Float64Array,samples),output(Float64Array,values))
+    return {left:side(0),right:side(keys.length)}
   }
 }
 
+function unavailable(look,s,names){
+  const creator=look.creatorMaterials
+  const features=(s.faceFidelity?1:0)|(s.skinMotion?2:0)|
+    (look.shade==='studio'&&look.renderStyle!=='anime'?4:0)|(inheritSource(look)?8:0)|
+    (!creator?.enabled||['LOD0','LOD1','LOD2'].includes(creator.lod)?16:0)|(names?.length?32:0)
+  return engine.humanoit_skin_unavailable(features,s.skinMotionColor??0,s.skinMotionRelief??0)
+}
 export function skinMotionUnavailable(look,settings,names){
-  if(!settings.faceFidelity)return 'Enable Face fidelity.'
-  if(!settings.skinMotion)return 'Expression detail is off.'
-  if(look.shade!=='studio'||look.renderStyle==='anime')return 'Choose Realistic shading.'
-  if(!inheritSource(look))return 'Choose “Inherit UI parameters and source textures” in Materials.'
-  if(look.creatorMaterials?.enabled&&!['LOD0','LOD1','LOD2'].includes(look.creatorMaterials.lod))
-    return 'Expression detail needs face LOD 0, 1 or 2.'
-  if(!names?.length)return 'No facial rig is available.'
-  if(!(settings.skinMotionColor||settings.skinMotionRelief))return 'Both expression strengths are zero.'
-  return ''
+  return messages[unavailable(look,settings,names)]
 }
 
 // Everything, including the diagnostic view and the artist layers, belongs
@@ -51,6 +42,7 @@ export function skinMotion(posed){
     motionUpperL:{value:new Vector4()},motionUpperR:{value:new Vector4()},
     motionLowerL:{value:new Vector4()},motionLowerR:{value:new Vector4()}
   }
+  const gain=new Float64Array(5)
   let look={},names,decode,weights,active=false,reason=''
   function write(upper,lower,{raise,frown,squint,smile,sneer,purse,open,combined}){
     upper.value.set(raise,frown,squint,smile)
@@ -68,19 +60,17 @@ export function skinMotion(posed){
     look=next
     if(!weights)weights=bindSkinActions()()
     const s=fidelitySettings(look)
-    reason=skinMotionUnavailable(look,s,names)
-    const procedural=!reason&&s.skinMotionProcedural
-    posed.update(look,reason?null:weights)
+    const status=unavailable(look,s,names)
+    posed.update(look,status?null:weights)
     const moving=Object.values(weights.left).some(Boolean)||Object.values(weights.right).some(Boolean)
-    if(!reason&&!moving)reason='At rest. Try a smile, squint or brow raise.'
-    if(!reason&&!procedural&&!posed.uniforms.poseCount.value)
-      reason='No active posed map matches this expression.'
+    const flags=(s.skinMotionProcedural?1:0)|(moving?2:0)|(posed.uniforms.poseCount.value?4:0)
+    invoke(engine.humanoit_skin_motion,status,flags,s.skinMotionColor,s.skinMotionRelief,output(Float64Array,gain))
+    reason=messages[gain[4]]
     active=!reason
     uniforms.motionDepress.value.set(weights.left.depress,weights.right.depress)
     write(uniforms.motionUpperL,uniforms.motionLowerL,weights.left)
     write(uniforms.motionUpperR,uniforms.motionLowerR,weights.right)
-    uniforms.skinMotionGain.value.set(active?s.skinMotionColor*.01:0,active?s.skinMotionRelief*.01:0,
-      procedural?1:0,active?1:0)
+    uniforms.skinMotionGain.value.fromArray(gain)
   }
   return {uniforms,frame,update,get enabled(){return look.faceFidelity===true},get active(){return active},get reason(){return reason},get weights(){return weights}}
 }

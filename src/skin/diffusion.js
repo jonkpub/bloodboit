@@ -1,41 +1,11 @@
 import * as T from 'three'
+import {engine,invoke,output} from '../blood.js'
 
-// d'Eon et al., GPU Gems 3 ch. 14, six radial Gaussians. After projection
-// onto a cylinder the marginal for each lobe is a 1D Gaussian with that σ.
-// Store the signed change from Lambert. Linear interpolation keeps flat
-// patches exact and lets each band have an independent spatial scale.
-const profile=[
-  [.080,.233,.455,.649],[.220,.100,.336,.344],[.432,.118,.198,0],
-  [.753,.113,.007,.007],[1.411,.358,.004,0],[2.722,.078,0,0]
-]
 const width=129,height=65
 let pixels
 export function integrateProfile(){
   const data=new Uint16Array(width*height*4)
-  for(let j=0;j<height;j++){
-    const curvature=1.5*(j/(height-1))**2
-    const samples=[]
-    for(const [sigma,r,g,b] of profile){
-      for(let i=-32;i<=32;i++){
-        const t=i/8,angle=curvature*sigma*t
-        if(Math.abs(angle)>Math.PI)continue
-        samples.push([Math.cos(angle),Math.sin(angle),Math.exp(-.5*t*t),r,g,b])
-      }
-    }
-    for(let i=0;i<width;i++){
-      const cosine=i*2/(width-1)-1,sine=Math.sqrt(1-cosine*cosine)
-      let r=0,g=0,b=0,rw=0,gw=0,bw=0
-      for(const [x,y,w,a,c,d] of samples){
-        const irradiance=w*(Math.max(0,x*cosine+y*sine)-Math.max(0,cosine))
-        r+=irradiance*a;g+=irradiance*c;b+=irradiance*d
-        rw+=w*a;gw+=w*c;bw+=w*d
-      }
-      const k=(j*width+i)*4
-      data[k]=T.DataUtils.toHalfFloat(r/rw)
-      data[k+1]=T.DataUtils.toHalfFloat(g/gw)
-      data[k+2]=T.DataUtils.toHalfFloat(b/bw)
-    }
-  }
+  invoke(engine.humanoit_skin_diffusion,output(Uint16Array,data))
   return data
 }
 export function diffusionMap(){

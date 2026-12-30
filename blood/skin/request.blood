@@ -1,0 +1,214 @@
+// Keep settings and measured colors portable between native projects and
+// the material editor. Textures and per-frame updates use typed buffers.
+namespace humanoit.skin
+
+@derive(std.Json)
+priv struct Schema {
+    groups: Vec<SkinGroup>
+    limits: Vec<f64>
+    surface: Vec<str>
+    vectors: Vec<str>
+    tones: Vec<str>
+    views: Vec<str>
+    finishes: Map<str, Map<str, f64>>
+}
+
+@derive(std.Json)
+priv struct Charts {
+    actions: Vec<str>
+    channels: Vec<str>
+    slots: Vec<str>
+    defaults: Map<str, std.json.Value>
+}
+
+@derive(std.Json)
+priv struct Library {
+    samples: Vec<SkinSample>
+    labels: Map<str, str>
+}
+
+@derive(std.Json)
+priv struct Accent {
+    id: str
+    label: str
+    x: i64
+    y: i64
+    rx: i64
+    ry: i64
+}
+
+@derive(std.Json)
+priv struct Identity {
+    broad: Vec<Pigment>
+    fine: Vec<Pigment>
+    pores: Vec<Pores>
+    accents: Vec<Accent>
+}
+
+priv fn identity_schema() -> Identity {
+    let accents = Vec.new<Accent>()
+    for area in ACCENTS {
+        let (id, label, x, y, rx, ry) = area
+        accents.push(Accent { id: id.clone(), label: label.clone(), x, y, rx, ry })
+    }
+    Identity { broad: BROAD.to_vec(), fine: FINE.to_vec(), pores: PORES.to_vec(), accents }
+}
+
+@derive(std.Json)
+priv struct Layers {
+    chest: Vec<str>
+    fabric: Vec<str>
+    slots: Vec<str>
+}
+
+@derive(std.Json)
+priv struct ImageSlot {
+    id: str
+    width: u64
+    height: u64
+    collar: bool
+}
+
+priv fn plan_layers(doc: std.json.Cursor) -> Option<str> fails { std.json.Bad } {
+    let max_size = doc.field("limit")?.as_u64()?
+    let images = doc.field("images")?.decode<Vec<ImageSlot>>()?
+    if max_size == 0 || images.len() > 32 { return .None }
+    let items = Map.new<str, LayerImage>()
+    let attachments = Map.new<str, LayerAttachment>()
+    for image in images {
+        if image.width == 0 || image.height == 0 || image.width > 65536 || image.height > 65536 ||
+           items.contains(image.id) { return .None }
+        items.insert(image.id.clone(), LayerImage { width: image.width, height: image.height })
+        if image.collar { attachments.insert(image.id.clone(), LayerAttachment { collar: true }) }
+    }
+    let plan = build_layers(items, max_size, attachments)
+    .Some(std.json.encode(plan))
+}
+
+priv fn skin_fields(input: std.json.Value) -> Map<str, SkinValue> {
+    let look = Map.new<str, SkinValue>()
+    for c in skin_controls() {
+        let .Some(field) = input.get_view(c.id) else { continue }
+        let v = if field.as_f64() is .Some(x) { SkinValue.Number(x) } else { SkinValue.Other }
+        look.insert(c.id.clone(), v)
+    }
+    look
+}
+
+priv fn pose_fields(input: std.json.Value) -> Map<str, PosedValue> {
+    let look = Map.new<str, PosedValue>()
+    let defaults = posed_defaults()
+    for key in defaults.keys_view() {
+        let .Some(field) = input.get_view(key) else { continue }
+        if field.as_bool() is .Some(b) {
+            look.insert(key.clone(), .Bool(b))
+        } else if field.as_f64() is .Some(n) {
+            look.insert(key.clone(), .Number(n))
+        }
+    }
+    look
+}
+
+priv fn poses(values: Map<str, PosedValue>) -> Map<str, std.json.Value> {
+    let out = Map.new<str, std.json.Value>()
+    for key in values.keys_view() {
+        match values.lookup(key) {
+            .Some(.Bool(b)) => out.insert(key.clone(), .Bool(b)),
+            .Some(.Number(n)) => out.insert(key.clone(), std.json.Value.from_f64(n)),
+            _ => {}
+        }
+    }
+    out
+}
+
+priv fn check_charts(data: std.json.Value) -> str {
+    let charts = Map.new<str, PoseChart>()
+    for slot in posed_slots() {
+        let .Some(image) = data.get_view(slot) else { continue }
+        if image.is_null() { continue }
+        let w = if image.get_view("width") is .Some(x) { x.as_f64() ?? 0.0 } else { 0.0 }
+        let h = if image.get_view("height") is .Some(x) { x.as_f64() ?? 0.0 } else { 0.0 }
+        charts.insert(slot.clone(), PoseChart { width: w, height: h })
+    }
+    validate_pose_charts(charts) catch { PoseError { message } => return message }
+    ""
+}
+
+priv fn request_inner(op: str, doc: std.json.Cursor) -> Option<str> fails { std.json.Bad } {
+    if doc.kind()? != .Object { return .None }
+    match op {
+        "layer_schema" => .Some(std.json.encode(Layers {
+            chest: chest_keys(), fabric: fabric_keys(), slots: layer_slots()
+        })),
+        "identity" => .Some(std.json.encode(identity_schema())),
+        "file_keys" => .Some(std.json.encode(file_keys())),
+        "file" | "capture" => .Some(file_request(op, doc)?),
+        "motion_messages" => .Some(std.json.encode(MOTION_MESSAGES.to_vec())),
+        "bind" => {
+            let names = doc.field("names")?.decode<Vec<str>>()?
+            if names.len() > 65536 { return .None }
+            .Some(std.json.encode(bind_actions(names)))
+        },
+        "layers" => plan_layers(doc)?,
+        "schema" => .Some(std.json.encode(Schema {
+            groups: skin_groups(), limits: skin_limits(), tones: tones(), views: views(), finishes: finishes()
+            surface: SURFACE_IDS.to_vec(), vectors: SURFACE_VECTORS.to_vec()
+        })),
+        "read" => .Some(std.json.encode(read_skin(skin_fields(doc.decode<std.json.Value>()?)))),
+        "validate" => {
+            let look = skin_fields(doc.decode<std.json.Value>()?)
+            validate_skin_identity(look) catch { ParameterError { message } => return .Some(std.json.encode(message)) }
+            .Some("\"\"")
+        },
+        "finish" => {
+            let look = Map.new<str, SkinValue>()
+            apply_finish(mut look, doc.field("name")?.decode<str>()?)
+            let values = Map.new<str, f64>()
+            for key in look.keys_view() {
+                if look.lookup(key) is .Some(.Number(v)) { values.insert(key.clone(), v) }
+            }
+            .Some(std.json.encode(values))
+        },
+        "library" => {
+            let items = doc.field("items")?.decode<Vec<SkinCatalogItem>>()?
+            if items.len() > 4096 { return .None }
+            .Some(std.json.encode(Library { samples: skin_samples(items), labels: skin_library(items) }))
+        },
+        "pose_schema" => .Some(std.json.encode(Charts {
+            actions: posed_actions(), channels: posed_channels(), slots: posed_slots(), defaults: poses(posed_defaults())
+        })),
+        "posed" => {
+            let fields = pose_fields(doc.decode<std.json.Value>()?)
+            .Some(std.json.encode(poses(normalize_posed(fields))))
+        },
+        "charts" => .Some(std.json.encode(check_charts(doc.decode<std.json.Value>()?))),
+        "swatch" => {
+            let color = tone_swatch(doc.field("warmth")?.as_f64()?, doc.field("depth")?.as_f64()?) ?? return .None
+            .Some(std.json.encode(color))
+        },
+        "estimate" => {
+            let fit = estimate_tone(doc.field("target")?.decode<str>()?) ?? return .None
+            .Some(std.json.encode(fit))
+        },
+        "rest" => {
+            let color = doc.field("base")?.decode<str>()?
+            let optics = doc.field("optics")?.decode<SkinOptical>()?
+            .Some(std.json.encode(rest_swatch(color, optics)))
+        },
+        "match" => {
+            let target = doc.field("target")?.decode<str>()?
+            let optics = doc.field("optics")?.decode<SkinOptical>()?
+            let fit = match_tone(target, optics) ?? return .None
+            .Some(std.json.encode(fit))
+        },
+        _ => .None,
+    }
+}
+
+pub fn request(operation: str, input: [u8]) -> Option<str> {
+    if operation.len() > 64 || input.len() > 2_000_000 { return .None }
+    let cursor = std.json.Cursor.new(input)
+    let .Some(doc) = cursor.next_doc() ?? .None else { return .None }
+    if !cursor.at_end() { return .None }
+    request_inner(operation, doc) ?? .None
+}

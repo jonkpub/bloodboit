@@ -1,3 +1,4 @@
+import {engine as blood,input,invoke,output} from '../blood.js'
 import {packFetch} from '../platform/pack-reader.js'
 import {mapSize,unpackFaceMap} from './face-map.js'
 import * as T from 'three'
@@ -6,8 +7,7 @@ import {identityUniforms,updateIdentity,identityGLSL} from './identity-material.
 import {microGLSL} from './micro.js'
 import {libraryGLSL} from './library.js'
 import {diffusionMap} from './diffusion.js'
-import {spectralGain} from './spectrum.js'
-import {readSkin} from './parameters.js'
+import {readSkin,surfaceIds,surfaceVectors} from './parameters.js'
 import {fetchRuntime} from '../epic/package-reader.js'
 
 export async function opticsAttribute(engine,n){
@@ -16,10 +16,7 @@ export async function opticsAttribute(engine,n){
   const bytes=new Uint8Array(await res.arrayBuffer())
   if(!res.ok||bytes.length!==n*2)throw Error('Skin optics data does not match '+engine+' mesh')
   const data=new Float32Array(n*2)
-  for(let i=0;i<data.length;i+=2){
-    data[i]=bytes[i]/510
-    data[i+1]=bytes[i+1]*32/255
-  }
+  invoke(blood.humanoit_skin_optics,input(Uint8Array,bytes),output(Float32Array,data))
   return new T.BufferAttribute(data,2)
 }
 // Live previews and pose updates start from the same authored finish.
@@ -27,19 +24,25 @@ export async function opticsAttribute(engine,n){
 // the broader tissue reflection. Keep the original inspection channel.
 export function updateSkinHighlights(uniforms,look,s=readSkin(look)){
   const {microrelief=100,reflections=100}=look.realisticShading??{}
-  const strength=reflections*.01
-  uniforms.skinLight.value.x=Math.min(1,s.skinSpecular*.01*strength)
-  uniforms.skinOil.value.y=Math.min(1,s.skinGloss*.01*Math.sqrt(strength))
-  uniforms.skinSpecks.value.y=Math.min(1,s.skinNormal*.01*(microrelief*.01))
+  const values=new Float64Array(3)
+  invoke(blood.humanoit_skin_highlights,s.skinSpecular,s.skinGloss,s.skinNormal,reflections,microrelief,
+    output(Float64Array,values))
+  uniforms.skinLight.value.x=values[0]
+  uniforms.skinOil.value.y=values[1]
+  uniforms.skinSpecks.value.y=values[2]
 }
 export function skinMaterial(complexion){
   const lut=diffusionMap(),color=new T.Color()
   const map=complexion.uniforms.dermis.value
   let stamp,patchesLoaded=false
   const uniforms={...identityUniforms(),skinDiffusion:{value:lut}}
-  for(const key of ['Photo','Coverage','Surface','Gain','Spread','Back','Oil','Light','Relief','Pattern','Region','Specks','Patches']){
-    uniforms['skin'+key]={value:new T.Vector4()}
-  }
+  const fields=new Float64Array(surfaceIds.length)
+  const values=new Float64Array(4*(surfaceVectors.length+1))
+  const vectors=surfaceVectors.map(key=>{
+    const value=new T.Vector4()
+    uniforms['skin'+key]={value}
+    return value
+  })
   function update(look){
     const s=readSkin(look)
     const identity=look.faceFidelity===true
@@ -49,7 +52,6 @@ export function skinMaterial(complexion){
       patchesLoaded=true
       map.needsUpdate=true
     }
-    uniforms.skinPatches.value.set(s.skinPatchTone*.01,s.skinPatchFlush*.01,1000/s.skinPatchSize,s.skinPatchSeed)
     if(stamp!==look.faceMap){
       if(look.faceMap){
         const bytes=unpackFaceMap(look.faceMap),data=map.image.data
@@ -60,24 +62,12 @@ export function skinMaterial(complexion){
       }
       stamp=look.faceMap
     }
-    uniforms.skinPhoto.value.set(stamp?s.skinMapDepth*.01:0,stamp?s.skinMapRed*.01:0,s.skinMapWarm*.01,s.skinClusters*.01)
-    uniforms.skinCoverage.value.set(s.skinMapNose*.01,s.skinMapCheek*.01,s.skinMapOuter*.01,stamp?s.skinMapSheen*.01:0)
-    uniforms.skinSurface.value.set(s.skinCheekOil*.01,s.skinOilBreak*.01,s.skinPoreZone*.01,s.skinGrain*.01)
-    const gain=spectralGain(s,color.set(look.skin).r)
-    const scale=s.skinRadius*.01
-    uniforms.skinGain.value.set(...gain,s.skinSaturation*.01)
-    uniforms.skinSpread.value.set(scale*s.skinRed,scale*s.skinGreen,scale*s.skinBlue,s.skinScatter*.01)
-    uniforms.skinBack.value.set(s.skinTransmission*.01,s.skinDepth,s.skinForward*.01,s.skinShadow*.01)
-    uniforms.skinOil.value.set(s.skinOil*.01,0,s.skinZone*.01,s.skinSweat*.01)
-    // Keep the authored fuzz value for the body and uncovered face. The
-    // lighting pass accounts for actual visible fibers locally per camera.
-    uniforms.skinLight.value.set(0,s.skinFuzz*.01,uniforms.skinLight.value.z,((s.skinIOR-1)/(s.skinIOR+1))**2)
-    uniforms.skinRelief.value.set(s.skinPoreScale*.01,s.skinLines*.01,s.skinDry*.01,s.skinCavity*.01)
-    uniforms.skinPattern.value.set(s.skinMottle*.01,s.skinFreckleSize*.01,s.skinFreckleDark*.01,s.skinSpots*.01)
-    uniforms.skinRegion.value.set(s.skinEye*.01,s.skinJoint*.01,s.skinSun*.01,s.skinIndirectAO*.01)
-    uniforms.skinSpecks.value.set(s.skinBodySpots*.01,0,s.skinCrevice*.01,0)
-    updateSkinHighlights(uniforms,look,s)
-    complexion.uniforms.skinFinish.value.set(s.skinTexture*.01,s.skinRoughness*.01,s.skinFlush*.01,s.skinFreckles*.01)
+    const {reflections=100,microrelief=100}=look.realisticShading??{}
+    for(let i=0;i<fields.length;i++)fields[i]=s[surfaceIds[i]]
+    invoke(blood.humanoit_skin_surface,color.set(look.skin).r,+!!stamp,uniforms.skinLight.value.z,
+      reflections,microrelief,input(Float64Array,fields),output(Float64Array,values))
+    for(let i=0;i<vectors.length;i++)vectors[i].fromArray(values,4*i)
+    complexion.uniforms.skinFinish.value.set(values[52],values[53],values[54],values[55])
     return s
   }
   return {uniforms,update,dispose(){lut.dispose()}}

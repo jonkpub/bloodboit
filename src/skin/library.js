@@ -1,3 +1,4 @@
+import {engine,input,invoke,output} from '../blood.js'
 import {directLibrary} from '../platform/library-cache.js'
 import * as T from 'three'
 import {contentImage} from '../platform/content.js'
@@ -6,33 +7,13 @@ import {libraryId,skinSamples} from './parameters.js'
 // Overlap opposite edges in both directions. Layer 0 holds sRGB + roughness,
 // layer 1 holds the authored normal XY and a second slope from gray.
 export function packSample(color,gray,normal,size,overlap){
-  if(!Number.isInteger(size)||!Number.isInteger(overlap)||overlap<2||2*overlap>=size||
+  if(!Number.isInteger(size)||size>4096||!Number.isInteger(overlap)||overlap<2||2*overlap>=size||
       [color,gray,normal].some(a=>a.length!==size*size*4))throw Error('Invalid skin sample dimensions.')
-  const width=size-overlap,plane=width*width*4
-  const pixels=new Uint8ClampedArray(plane*2)
-  const blend=Float32Array.from({length:width},(_,i)=>i<overlap?.5-.5*Math.cos(Math.PI*i/overlap):1)
-  const sums=new Float64Array(6)
-  const maps=[color,color,color,gray,normal,normal],channels=[0,1,2,1,0,1]
-  for(let y=0;y<width;y++)for(let x=0;x<width;x++){
-    const a=blend[x],b=blend[y],o=(x+y*width)*4
-    const i=(x+y*size)*4,j=x<overlap?i+4*width:i,k=y<overlap?i+4*width*size:i,l=k+j-i
-    for(let u=0;u<6;u++){
-      const t=maps[u],h=channels[u]
-      const dest=o+(u<4?u:plane+u-4)
-      pixels[dest]=b*(a*t[i+h]+(1-a)*t[j+h])+(1-b)*(a*t[k+h]+(1-a)*t[l+h])
-      sums[u]+=pixels[dest]
-    }
-  }
-  const mean=Array.from(sums,s=>s/(width*width*255))
-  // Differentiate after tiling so the gradient wraps at the boundary.
-  for(let y=0;y<width;y++)for(let x=0;x<width;x++){
-    const i=(y*width+x)*4+3
-    const right=x===width-1?i+4-4*width:i+4,left=x===0?i+4*width-4:i-4
-    const down=y===width-1?i+4*width-plane:i+4*width,up=y===0?i+plane-4*width:i-4*width
-    pixels[i-1+plane]=128+2*(pixels[right]-pixels[left])
-    pixels[i+plane]=128+2*(pixels[down]-pixels[up])
-  }
-  return {data:new Uint8Array(pixels.buffer),width,mean}
+  const width=size-overlap
+  const data=new Uint8Array(width*width*8),mean=new Array(6)
+  invoke(engine.humanoit_skin_sample,size,overlap,input(Uint8Array,color),input(Uint8Array,gray),input(Uint8Array,normal),
+    output(Uint8Array,data),output(Float64Array,mean))
+  return {data,width,mean}
 }
 
 async function readMap(key){

@@ -76,7 +76,7 @@ test('a capture suspends inspection of both figures without touching the pose',(
 // A synthetic, planar patch of neutral tissue. Read the real material function
 // back as floats to catch inverted slopes and changes to unrelated channels.
 test('GPU folds stay registered, asymmetric and independent of inspection',async()=>{
-  const browser=await chromium.launch({channel:'chrome',headless:true,args:['--enable-unsafe-swiftshader']})
+  const browser=await chromium.launch({headless:true,args:['--enable-unsafe-swiftshader']})
   try{
     const page=await browser.newPage()
     const result=await page.evaluate(source=>{
