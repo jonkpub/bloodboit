@@ -1,0 +1,215 @@
+// Opposing calf and thigh surfaces in a kneeling pose. Positions are
+// metres. Sample the triangles on a shared grid so the support force
+// remains independent of the skin's tessellation.
+namespace humanoit.footloads
+
+const kneel_pitch: f64 = 0.003
+const kneel_header: u64 = 12
+const kneel_stride: u64 = 9
+
+@derive(Copy)
+priv struct KneelGrid {
+    sign: f64
+    z: f64
+    length: f64
+    padding: f64
+    width: u64
+    height: u64
+}
+
+priv struct KneelLayer {
+    near: Vec<f32>
+    far: Vec<f32>
+}
+
+/// The plan records mesh sizes, the knee, sign, shin length and padding,
+/// grid width and height, then four counts and their arrays. The first
+/// pair of arrays contains triangle corners. The second pair contains
+/// movable skin samples. Each pair is ordered shin first, thigh second.
+pub fn bind_kneel(anchor: [f64], triangles: [u32], rest: [f64], joints: [f64],
+        slots: [i32], right: bool, padding: f64, mut out: [f64]) -> i32 {
+    let n = rest.len() / 3
+    let count = joints.len() / 3
+    if n > 4_000_000 || count > 1_000_000 || n * 3 != rest.len() || 3 * count != joints.len() ||
+        anchor.len() != rest.len() || slots.len() != 3 || triangles.len() % 3 != 0 ||
+        triangles.len() > 24_000_000 || !finite_samples(rest) || !finite_samples(anchor) ||
+        !finite_samples(joints) || !padding.is_finite() || padding < 0.0 || !valid_group(triangles, n) { return 0 }
+    for id in slots { if id < 0 || id.to_u64() >= count { return 0 } }
+    let knee = slots[0].to_u64()
+    let shin = read_vec3(joints, knee).sub(read_vec3(joints, slots[1].to_u64()))
+    let length = shin.y.hypot(shin.z)
+    let width = ((joints[slots[2].to_u64() * 3].abs() + length * 0.55) / kneel_pitch).ceil()
+    let height = (1.28 * length / kneel_pitch).ceil()
+    if !width.is_finite() || !height.is_finite() || width > 4096.0 || height > 4096.0 ||
+        width * height > 4_000_000.0 { return 0 }
+    let sign = if right { -1.0 } else { 1.0 }
+    let segments = Vec.filled<u8>(n, 2)
+    let groups: Vec<Vec<u32>> = [[], [], [], []]
+    for i in 0..n {
+        let k = i * 3
+        if anchor[k].abs() > 0.25 || anchor[k + 1] > 1.09 || sign * rest[k] < -0.025 { continue }
+        let part: u8 = if rest[k + 1] > joints[knee * 3 + 1] { 1 } else { 0 }
+        segments[i] = part
+        if sign * rest[k] > 0.0 { groups[2 + part.to_u64()].push(i.to_u32()) }
+    }
+    for i in 0..triangles.len() / 3 {
+        let a = triangles[3 * i]
+        let b = triangles[3 * i + 1]
+        let c = triangles[3 * i + 2]
+        let d = segments[a.to_u64()]
+        if d == 2 || d != segments[b.to_u64()] || d != segments[c.to_u64()] { continue }
+        groups[d.to_u64()].push(a)
+        groups[d.to_u64()].push(b)
+        groups[d.to_u64()].push(c)
+    }
+    let words = kneel_header
+    for group in groups { words += group.len() }
+    let bytes = (words * 8).to_i32()
+    if out.len() < words { return bytes }
+    out[0] = n.to_f64()
+    out[1] = count.to_f64()
+    out[2] = knee.to_f64()
+    out[3] = sign
+    out[4] = length
+    out[5] = padding
+    out[6] = width
+    out[7] = height
+    let at = kneel_header
+    for i in 0..4 {
+        out[8 + i] = groups[i].len().to_f64()
+        for id in groups[i] { out[at] = id.to_f64(); at += 1 }
+    }
+    bytes
+}
+
+priv fn project_kneel(p: [f64], corners: [f64], g: KneelGrid, lower: bool, apply: bool) -> KneelLayer {
+    let size = g.width * g.height
+    let empty = if lower { -std.f32.INFINITY } else { std.f32.INFINITY }
+    let near = Vec.filled<f32>(size, empty)
+    let far = Vec.filled<f32>(if apply { size } else { 0 }, -empty)
+    for face in 0..corners.len() / 3 {
+        let a = read_vec3(p, corners[3 * face].to_u64())
+        let b = read_vec3(p, corners[3 * face + 1].to_u64())
+        let c = read_vec3(p, corners[3 * face + 2].to_u64())
+        let x = g.sign * a.x / kneel_pitch - 0.5
+        let y = (g.z - a.z) / kneel_pitch - 0.5
+        let u = g.sign * b.x / kneel_pitch - 0.5
+        let v = (g.z - b.z) / kneel_pitch - 0.5
+        let r = g.sign * c.x / kneel_pitch - 0.5
+        let s = (g.z - c.z) / kneel_pitch - 0.5
+        let x0 = 0.0f64.max(x.min(u).min(r).ceil())
+        let x1 = (g.width.to_f64() - 1.0).min(x.max(u).max(r).floor())
+        let y0 = 0.0f64.max(y.min(v).min(s).ceil())
+        let y1 = (g.height.to_f64() - 1.0).min(y.max(v).max(s).floor())
+        let det = (u - x) * (s - y) - (r - x) * (v - y)
+        if x0 > x1 || y0 > y1 || det.abs() < 1e-9 { continue }
+        for j in y0.to_u64()..=y1.to_u64() {
+            for i in x0.to_u64()..=x1.to_u64() {
+                let l = ((i.to_f64() - x) * (s - y) - (j.to_f64() - y) * (r - x)) / det
+                let m = ((j.to_f64() - y) * (u - x) - (i.to_f64() - x) * (v - y)) / det
+                if l < -1e-6 || m < -1e-6 || l + m > 1.000001 { continue }
+                let z = a.y + l * (b.y - a.y) + m * (c.y - a.y)
+                let q = j * g.width + i
+                if lower { near[q] = z.to_f32().max(near[q]) } else { near[q] = z.to_f32().min(near[q]) }
+                if apply {
+                    if lower { far[q] = z.to_f32().min(far[q]) } else { far[q] = z.to_f32().max(far[q]) }
+                }
+            }
+        }
+    }
+    KneelLayer { near, far }
+}
+
+priv struct KneelRow {
+    force: f64 = 0.0
+    guard: f64 = 0.0
+    crest: f64
+    plane: f64 = 0.0
+    center: f64 = 0.0
+    depth: f64 = 0.0
+    rear: f64 = 0.0
+    calf: f64 = 0.0
+    thigh: f64 = 0.0
+}
+
+priv struct KneelPatch {
+    calf: f64 = 0.0
+    heel: f64 = 0.0
+    area: f64 = 0.0
+    depth: f64 = 0.0
+    rows: Vec<KneelRow>
+}
+
+// Estimate the lateral spread from the part of this projected section
+// that would otherwise be lost to compression.
+priv fn section_spread(layer: KneelLayer, first: u64, width: u64, plane: f64, dir: f64) -> f64 {
+    let whole = 0.0
+    let lost = 0.0
+    for q in first..first + width {
+        let near = layer.near[q].to_f64()
+        if !near.is_finite() { continue }
+        let depth = dir * (layer.far[q].to_f64() - near)
+        whole += depth
+        lost += depth.min(0.0f64.max(dir * (plane - near)))
+    }
+    0.55f64.min(lost / 0.001f64.max(whole - lost))
+}
+
+priv fn kneel_patch(lower: KneelLayer, upper: KneelLayer, g: KneelGrid,
+        compliance: f64, braced: bool, stiffness: f64, apply: bool) -> KneelPatch {
+    let patch = KneelPatch { rows: Vec.with_capacity(g.height) }
+    for j in 0..g.height {
+        let t = (j.to_f64() + 0.5) * kneel_pitch / g.length
+        let gate = smooth((t - 0.08) / 0.09)
+        let rear = smooth((t - 0.82) / 0.12)
+        let belly = 0.26 + 0.74 * smooth((t - 0.17) / 0.13)
+        // Passive padding remains in series when the calf braces. Heel
+        // and thigh compliance are independent of the muscle control.
+        let tissue = (1.0 - rear) * belly * ((if braced { 0.25 } else { 0.5 }) + 0.28 * g.padding)
+        let top = 0.58
+        let row = KneelRow { rear, crest: -std.f64.INFINITY }
+        let near = -std.f64.INFINITY
+        let index = 0u64
+        let first = j * g.width
+        for i in 0..g.width {
+            if gate == 0.0 { continue }
+            let q = first + i
+            let a = lower.near[q].to_f64()
+            let d = a - upper.near[q].to_f64()
+            if d > near { near = d; index = q }
+            if d <= 0.0 { continue }
+            let ratio = d / 0.016
+            let k = 1.0 + (stiffness - 1.0) / (1.0 + ratio * ratio)
+            let bottom = tissue / k + rear * 0.08
+            let pressure = 240000.0 * d * (1.0 + 12.0 * d) * (1.0 + 2.4 * rear) / ((bottom + top) * compliance)
+            let load = pressure * kneel_pitch * kneel_pitch * gate
+            row.force += load
+            let level = a - d * bottom / (bottom + top)
+            row.plane += load * level
+            row.crest = row.crest.max(level)
+            row.center += load * (i.to_f64() + 0.5) * kneel_pitch
+            row.depth = row.depth.max(d)
+            patch.area += kneel_pitch * kneel_pitch
+        }
+        patch.calf += row.force * (1.0 - rear)
+        patch.heel += row.force * rear
+        patch.depth = patch.depth.max(row.depth)
+        // Extend the separator by a pitch at the two steep ends. The
+        // tolerance band contributes no extra contact area or reaction.
+        if t < 0.23 || t > 0.88 { row.guard = 0.0f64.max(kneel_pitch + near) }
+        if row.force > 0.0 {
+            row.plane /= row.force
+            row.center /= row.force
+            if apply {
+                let blend = smooth(row.depth / kneel_pitch)
+                row.calf = blend * section_spread(lower, first, g.width, row.plane, -1.0)
+                row.thigh = blend * section_spread(upper, first, g.width, row.plane, 1.0)
+            }
+        } else if row.guard > 0.0 {
+            row.plane = (lower.near[index].to_f64() + upper.near[index].to_f64()) * 0.5
+            row.center = ((index % g.width).to_f64() + 0.5) * kneel_pitch
+        }
+        patch.rows.push(row)
+    }
+    patch
+}

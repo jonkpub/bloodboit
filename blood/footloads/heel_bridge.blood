@@ -1,0 +1,113 @@
+// The posterior heel follows a cubic from the shin to the back of the
+// foot. Only the normal plane of that ridge moves. The ankle bones,
+// lateral outline and sole retain their own motion.
+namespace humanoit.footloads
+
+@derive(Copy)
+priv struct HeelSample {
+    id: u64
+    h: f64
+    depth: f64
+}
+
+priv fn heel_score(p: HeelSample, y: f64) -> f64 { p.depth - 2.0 * (p.h - y).abs() }
+
+/// Input axes are the rest ankle, up and front followed by length, pitch
+/// and heel depth. A single zero indicates that no bridge can be fitted.
+pub fn bind_heel(vertices: [u32], axes: [f64], p: [f64], mut out: [f64]) -> i32 {
+    let n = p.len() / 3
+    if p.len() != n * 3 || n > 4_000_000 || vertices.len() > n || axes.len() != 12 ||
+        !valid_group(vertices, n) || !finite_samples(axes) || !finite_samples(p) ||
+        axes[9] <= 0.0 || axes[11] < 0.0 { return 0 }
+    let ankle = read_vec3(axes, 0)
+    let up = read_vec3(axes, 1)
+    let front = read_vec3(axes, 2)
+    let height: f64 = 0.0
+    let samples = Vec.with_capacity<HeelSample>(vertices.len())
+    for v in vertices {
+        let delta = read_vec3(p, v.to_u64()).sub(ankle)
+        let depth = -delta.dot(front)
+        if depth <= 0.0 { continue }
+        let h = delta.dot(up)
+        height = height.max(-h)
+        samples.push(HeelSample { id: v.to_u64(), h, depth })
+    }
+    let start = 0.24 * axes[9]
+    let end = -0.96 * height
+    let upper = HeelSample { id: n, h: 0.0, depth: 0.0 }
+    let lower = upper
+    for v in samples {
+        if v.h > start + 0.02 || v.h < end - 0.01 { continue }
+        if upper.id == n || heel_score(v, start) > heel_score(upper, start) { upper = v }
+        if lower.id == n || heel_score(v, end) > heel_score(lower, end) { lower = v }
+    }
+    if upper.h <= lower.h {
+        if !out.is_empty() { out[0] = 0.0 }
+        return 8
+    }
+    let count = 0u64
+    for v in samples { if v.h < upper.h && v.h > lower.h { count += 1 } }
+    let size = 4 + 4 * count
+    let bytes = (8 * size).to_i32()
+    if out.len() < size { return bytes }
+    out[0] = n.to_f64()
+    out[1] = upper.id.to_f64()
+    out[2] = lower.id.to_f64()
+    out[3] = axes[10]
+    let at = 4u64
+    for v in samples {
+        if v.h >= upper.h || v.h <= lower.h { continue }
+        let t = (upper.h - v.h) / (upper.h - lower.h)
+        let side = if axes[11] > 0.0 { smooth_range(0.04, 0.84, v.depth / axes[11]) } else { 1.0 }
+        out[at] = v.id.to_f64()
+        out[at + 1] = t
+        out[at + 2] = side * smooth_range(0.0, 0.23, t) * smooth_range(1.0, 0.90, t)
+        out[at + 3] = v.depth
+        at += 4
+    }
+    bytes
+}
+
+/// Replay the rest contour against the actual posed ends. Space contains
+/// up, front, lateral, pitch and the current fitted heel depth.
+pub fn heel_bridge(plan: [f64], space: [f64], mut p: [f64]) -> bool {
+    let n = p.len() / 3
+    if p.len() != n * 3 || n > 4_000_000 || plan.len() < 4 || plan.len() % 4 != 0 ||
+        plan.len() > 4 + 4 * n || plan[0] != n.to_f64() || space.len() != 11 ||
+        !finite_samples(space) || !finite_samples(plan) || !finite_samples(p) { return false }
+    let upper = pad_slot(plan[1], n) ?? return false
+    let lower = pad_slot(plan[2], n) ?? return false
+    for i in 1..plan.len() / 4 {
+        let _ = pad_slot(plan[4 * i], n) ?? return false
+        for j in 1..3 { if plan[4 * i + j] < 0.0 || plan[4 * i + j] > 1.0 { return false } }
+    }
+    let amount = smooth_range(0.46, 1.09, space[9] - plan[3])
+    if amount == 0.0 { return true }
+    let up = read_vec3(space, 0)
+    let front = read_vec3(space, 1)
+    let lateral = read_vec3(space, 2)
+    let a = read_vec3(p, upper)
+    let d = read_vec3(p, lower)
+    let reach = a.distance_to(d)
+    let b = a.add_scaled(up, -0.45 * reach).add_scaled(front, 0.145 * reach)
+    let c = d.add_scaled(up, 0.28 * reach).add_scaled(front, 0.10 * reach)
+    for i in 1..plan.len() / 4 {
+        let j = i * 4
+        let t = plan[j + 1]
+        let weight = plan[j + 2]
+        if weight == 0.0 { continue }
+        let id = plan[j].to_u64()
+        let point = read_vec3(p, id)
+        let u = 1.0 - t
+        let ridge = a.scale(u * u * u).add_scaled(b, 3.0 * u * u * t)
+            .add_scaled(c, 3.0 * u * t * t).add_scaled(d, t * t * t)
+        let change = ridge.sub(point)
+        let inset = 0.0f64.max(space[10] * 0.86 - plan[j + 3])
+        let delta = change.add_scaled(lateral, -change.dot(lateral)).add_scaled(front, inset)
+        let next = point.add_scaled(delta, amount * weight)
+        p[3 * id] = next.x
+        p[3 * id + 1] = next.y
+        p[3 * id + 2] = next.z
+    }
+    finite_samples(p)
+}

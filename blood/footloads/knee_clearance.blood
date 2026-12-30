@@ -1,0 +1,241 @@
+// Rigid atlas contact. The 12 x 12 grid is a broad phase only. Lift
+// comes from the exact projected triangles, including edge crossings.
+namespace humanoit.footloads
+
+const plateau_header: u64 = 23
+const plateau_cells: u64 = 144
+const plateau_stride: u64 = 8
+
+priv struct JointFace {
+    a: u64
+    b: u64
+    c: u64
+    h: f64
+    x0: f64
+    x1: f64
+    z0: f64
+    z1: f64
+    rank: u64
+}
+
+priv fn plateau_bin(x: f64, scale: f64) -> u64 {
+    clamp((x * scale + 6.0).floor(), 0.0, 11.0).to_u64()
+}
+
+priv fn joint_face(p: [f64], a: u64, b: u64, c: u64, upper: bool, rank: u64) -> Option<JointFace> {
+    let det = (p[b] - p[a]) * (p[c + 2] - p[a + 2]) - (p[c] - p[a]) * (p[b + 2] - p[a + 2])
+    if det == 0.0 { return .None }
+    let keep = if upper { det > 0.0 } else { det < 0.0 }
+    let h = if upper { p[a + 1].min(p[b + 1]).min(p[c + 1]) } else { p[a + 1].max(p[b + 1]).max(p[c + 1]) }
+    .Some(JointFace {
+        a, b: if keep { b } else { c }, c: if keep { c } else { b }, h, rank
+        x0: p[a].min(p[b]).min(p[c]), x1: p[a].max(p[b]).max(p[c])
+        z0: p[a + 2].min(p[b + 2]).min(p[c + 2]), z1: p[a + 2].max(p[b + 2]).max(p[c + 2])
+    })
+}
+
+/// Fit a tibial plateau or posterior patella in its own moving frame.
+/// Basis: out, up, front, knee origin and shin length. The resulting
+/// plan contains local vertices, sorted faces and a packed bin index.
+pub fn bind_plateau(p: [f64], triangles: [u32], basis: [f64], cap: bool, mut out: [f64]) -> i32 {
+    if p.len() % 3 != 0 || p.len() > 3_000_000 || triangles.len() % 3 != 0 ||
+        triangles.len() > 6_000_000 || basis.len() != 13 || basis[12] <= 0.0 ||
+        !valid_group(triangles, p.len() / 3) || !finite_samples(basis) || !finite_samples(p) { return 0 }
+    let x = read_vec3(basis, 0)
+    let up = read_vec3(basis, 1)
+    let front = read_vec3(basis, 2)
+    let y = if cap { front.negate() } else { up }
+    let z = if cap { up } else { front }
+    let matrix = humanoit.rig.Mat4 { e: [
+        x.x, x.y, x.z, 0.0, y.x, y.y, y.z, 0.0, z.x, z.y, z.z, 0.0, basis[9], basis[10], basis[11], 1.0
+    ] }
+    if humanoit.rig.mat4_determinant(matrix).abs() < 1e-12 { return 0 }
+    let local = humanoit.rig.mat4_invert(matrix)
+    let length = basis[12]
+    let scale = 12.0 / (0.25 * length)
+    if !scale.is_finite() { return 0 }
+    let fixed = Vec.filled<f64>(p.len(), 0.0)
+    let top = -std.f64.INFINITY
+    for i in 0..p.len() / 3 {
+        let v = turn_point(local, read_vec3(p, i))
+        store_skin_point(mut fixed, i, v, false)
+        top = top.max(v.y)
+    }
+    if !finite_samples(fixed) { return 0 }
+    let faces: Vec<JointFace> = []
+    for i in 0..triangles.len() / 3 {
+        let a = 3 * triangles[3 * i].to_u64()
+        let b = 3 * triangles[3 * i + 1].to_u64()
+        let c = 3 * triangles[3 * i + 2].to_u64()
+        let face = joint_face(fixed, a, b, c, false, i) ?? continue
+        if face.h >= top - 0.072 * length { faces.push(face) }
+    }
+    if faces.is_empty() {
+        if !out.is_empty() { out[0] = 0.0 }
+        return 8
+    }
+    // Sorting once before insertion preserves the source order of ties
+    // in every cell, and permits early exit on the first lower face.
+    faces.sort_by { a, b =>
+        if a.h > b.h { .Less } else if a.h < b.h { .Greater } else { a.rank.cmp(b.rank) }
+    }
+    let cells = Vec.filled<Vec<u32>>(plateau_cells, [])
+    let refs = 0u64
+    for f in 0..faces.len() {
+        let face = faces[f]
+        for j in plateau_bin(face.z0, scale)..=plateau_bin(face.z1, scale) {
+            for i in plateau_bin(face.x0, scale)..=plateau_bin(face.x1, scale) {
+                if refs == 16_000_000 { return 0 }
+                cells[12 * j + i].push(f.to_u32())
+                refs += 1
+            }
+        }
+    }
+    let first = plateau_header + p.len()
+    let grid = first + plateau_stride * faces.len()
+    let size = grid + plateau_cells + 1 + refs
+    let bytes = (size * 8).to_i32()
+    if out.len() < size { return bytes }
+    out[0] = length
+    out[1] = top
+    out[2] = (p.len() / 3).to_f64()
+    out[3] = faces.len().to_f64()
+    for i in 0..16 { out[4 + i] = local.e[i] }
+    let axis = if cap { front } else { up }
+    out[20] = axis.x
+    out[21] = axis.y
+    out[22] = axis.z
+    for i in 0..p.len() { out[plateau_header + i] = fixed[i] }
+    for i in 0..faces.len() {
+        let face = faces[i]
+        let k = first + i * plateau_stride
+        out[k] = face.a.to_f64()
+        out[k + 1] = face.b.to_f64()
+        out[k + 2] = face.c.to_f64()
+        out[k + 3] = face.h
+        out[k + 4] = face.x0
+        out[k + 5] = face.x1
+        out[k + 6] = face.z0
+        out[k + 7] = face.z1
+    }
+    let at = grid + plateau_cells + 1
+    out[grid] = at.to_f64()
+    for i in 0..plateau_cells {
+        for id in cells[i] { out[at] = id.to_f64(); at += 1 }
+        out[grid + i + 1] = at.to_f64()
+    }
+    bytes
+}
+
+priv fn valid_plateau(plan: [f64]) -> bool {
+    if plan.len() == 1 { return plan[0] == 0.0 }
+    if plan.len() < plateau_header || !finite_samples(plan) || plan[0] <= 0.0 ||
+        !(12.0 / (0.25 * plan[0])).is_finite() { return false }
+    let n = pad_slot(plan[2], 1_000_001) ?? return false
+    let count = pad_slot(plan[3], 2_000_001) ?? return false
+    let first = plateau_header + 3 * n
+    let grid = first + plateau_stride * count
+    let start = grid + plateau_cells + 1
+    if start > plan.len() || plan.len() - start > 16_000_000 || plan[grid] != start.to_f64() ||
+        plan[grid + plateau_cells] != plan.len().to_f64() { return false }
+    let previous = std.f64.INFINITY
+    for i in 0..count {
+        let k = first + i * plateau_stride
+        for j in 0..3 {
+            let id = pad_slot(plan[k + j], n * 3) ?? return false
+            if id % 3 != 0 { return false }
+        }
+        if plan[k + 3] > previous || plan[k + 4] > plan[k + 5] || plan[k + 6] > plan[k + 7] { return false }
+        previous = plan[k + 3]
+    }
+    let at = start
+    for k in 0..plateau_cells {
+        let end = pad_slot(plan[grid + k + 1], plan.len() + 1) ?? return false
+        if end < at { return false }
+        let next = 0u64
+        for j in at..end {
+            let id = pad_slot(plan[j], count) ?? return false
+            if id < next { return false }
+            next = id + 1
+        }
+        at = end
+    }
+    true
+}
+
+priv fn atlas_transform(q: humanoit.ik.Quat, shift: Vec3) -> humanoit.rig.Mat4 {
+    let rot = humanoit.rig.Quat { x: q.x, y: q.y, z: q.z, w: q.w }
+    humanoit.rig.mat4_compose(humanoit.rig.v3(shift.x, shift.y, shift.z), rot, humanoit.rig.v3(1.0, 1.0, 1.0))
+}
+
+priv fn atlas_shift(state: [f64], k: u64) -> Vec3 { vec3(state[k + 4], state[k + 5], state[k + 6]) }
+
+priv fn atlas_separation(plan: [f64], p: [f64], tri: [u32], state: [f64],
+        k: u64, thigh: Vec3) -> Vec3 {
+    if plan.len() == 1 { return vec3_zero() }
+    let q = humanoit.ik.Quat.from_array(state, k)
+    let inverse = humanoit.rig.mat4_invert(atlas_transform(q, atlas_shift(state, k)))
+    let moving = atlas_transform(humanoit.ik.Quat.from_array(state, 7), thigh)
+    let local = humanoit.rig.mat4_identity()
+    for i in 0..16 { local.e[i] = plan[4 + i] }
+    let pose = humanoit.rig.mat4_mul(local, humanoit.rig.mat4_mul(inverse, moving))
+    let offset = 3 * plan[2].to_u64()
+    let first = plateau_header + offset
+    let count = plan[3].to_u64()
+    let grid = first + plateau_stride * count
+    let samples = Vec.filled<f64>(offset + p.len(), 0.0)
+    for i in 0..offset { samples[i] = plan[plateau_header + i] }
+    for i in 0..p.len() / 3 {
+        store_skin_point(mut samples, offset / 3 + i, turn_point(pose, read_vec3(p, i)), false)
+    }
+    let length = plan[0]
+    let space = 0.0004 * length
+    let best = -space
+    let scale = 12.0 / (0.25 * length)
+    let seen = Vec.filled<u32>(count, 0)
+    for t in 0..tri.len() / 3 {
+        let a = offset + 3 * tri[3 * t].to_u64()
+        let b = offset + 3 * tri[3 * t + 1].to_u64()
+        let c = offset + 3 * tri[3 * t + 2].to_u64()
+        let face = joint_face(samples, a, b, c, true, t) ?? continue
+        if face.h >= plan[1] - best { continue }
+        let visit = (t + 1).to_u32()
+        for j in plateau_bin(face.z0, scale)..=plateau_bin(face.z1, scale) {
+            for i in plateau_bin(face.x0, scale)..=plateau_bin(face.x1, scale) {
+                let cell = grid + 12 * j + i
+                for index in plan[cell].to_u64()..plan[cell + 1].to_u64() {
+                    let f = plan[index].to_u64()
+                    let row = first + f * plateau_stride
+                    if face.h >= plan[row + 3] - best { break }
+                    if seen[f] == visit || face.x0 > plan[row + 5] || face.x1 < plan[row + 4] ||
+                        face.z0 > plan[row + 7] || face.z1 < plan[row + 6] { continue }
+                    seen[f] = visit
+                    best = humanoit.math.overlap(samples, face.a, face.b, face.c,
+                        plan[row].to_u64(), plan[row + 1].to_u64(), plan[row + 2].to_u64(), best)
+                }
+            }
+        }
+    }
+    let axis = vec3(plan[20], plan[21], plan[22])
+    posed_vector(axis, q).scale((0.027 * length).min(best + space))
+}
+
+/// Motion holds calf, thigh and optionally patella, each as XYZW and XYZ.
+/// Return the two adjusted translations together. The patella sees the
+/// corrected thigh, while the shin and character joints remain fixed.
+pub fn knee_clearance(plateau: [f64], cap: [f64], femur: [f64], triangles: [u32],
+        motion: [f64], mut out: [f64]) -> bool {
+    if femur.len() % 3 != 0 || femur.len() > 3_000_000 || triangles.len() % 3 != 0 ||
+        triangles.len() > 6_000_000 || !valid_group(triangles, femur.len() / 3) ||
+        motion.len() != (if cap.is_empty() { 14 } else { 21 }) || out.len() != 6 ||
+        !finite_samples(motion) || !finite_samples(femur) || !valid_plateau(plateau) ||
+        (!cap.is_empty() && !valid_plateau(cap)) { return false }
+    let thigh = atlas_shift(motion, 7)
+    thigh = thigh.add(atlas_separation(plateau, femur, triangles, motion, 0, thigh))
+    let patella = if cap.is_empty() { vec3_zero() } else {
+        atlas_shift(motion, 14).add(atlas_separation(cap, femur, triangles, motion, 14, thigh))
+    }
+    store_skin_point(mut out, 0, thigh, false)
+    store_skin_point(mut out, 1, patella, false)
+    finite_samples(out)
+}

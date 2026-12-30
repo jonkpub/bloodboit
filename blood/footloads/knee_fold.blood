@@ -1,0 +1,273 @@
+// One-ring fairing for the posterior knee and anterior hip. Bind only
+// topological neighbors: opposite faces can occupy the same position
+// in a deep fold without sharing a smoothing neighborhood.
+namespace humanoit.footloads
+
+const fold_header: u64 = 7
+const fold_stride: u64 = 6
+
+@derive(Copy)
+priv struct FoldPoint {
+    id: u64
+    weight: f64
+    t: f64 = 0.0
+    contact: f64 = 0.0
+    slide: f64 = 0.0
+}
+
+priv fn knee_axis(joints: [f64], calf: u64, thigh: u64, foot: u64) -> Vec3 {
+    let knee = read_vec3(joints, calf)
+    let hip = read_vec3(joints, thigh).sub(knee).normalize()
+    let shin = read_vec3(joints, foot).sub(knee).normalize()
+    hip.sub(shin)
+}
+
+priv fn hip_samples(anchor: [f64]) -> Vec<FoldPoint> {
+    let points: Vec<FoldPoint> = []
+    for i in 0..anchor.len() / 3 {
+        let a = read_vec3(anchor, i)
+        if a.y <= 0.68 || a.y >= 0.935 { continue }
+        let w = smooth_range(0.68, 0.765, a.y) * smooth_range(0.935, 0.845, a.y)
+            * smooth_range(-0.01, 0.042, a.z) * smooth_range(0.112, 0.045, a.x.abs())
+        if w > 0.0 { points.push(FoldPoint { id: i, weight: w }) }
+    }
+    points
+}
+
+priv fn knee_samples(anchor: [f64], rest: [f64], joints: [f64], slots: [u32],
+        axes: [f64], right: bool) -> Vec<FoldPoint> {
+    let points: Vec<FoldPoint> = []
+    let sign = if right { -1.0 } else { 1.0 }
+    let origin = read_vec3(joints, slots[0].to_u64())
+    let up = knee_axis(joints, slots[0].to_u64(), slots[1].to_u64(), slots[2].to_u64()).normalize()
+    let length = axes[6]
+    let front = read_vec3(axes, 0)
+    let lateral = read_vec3(axes, 1)
+    for i in 0..anchor.len() / 3 {
+        if sign * anchor[3 * i] <= 0.0 || anchor[3 * i + 1] > 0.67 { continue }
+        let v = read_vec3(rest, i).sub(origin)
+        if v.x.abs() > 0.26 * length { continue }
+        let t = v.dot(up) / length
+        let weight = smooth_range(-0.185, -0.02, t) * smooth_range(0.25, 0.10, t)
+            * smooth_range(0.025, -0.07, v.z / length)
+        let contact = smooth_range(-0.42, -0.205, t) * smooth_range(0.48, 0.27, t)
+            * smooth_range(-0.05, -0.123, v.dot(front) / length)
+            * smooth_range(0.124, 0.057, v.dot(lateral).abs() / length)
+        if weight == 0.0 && contact == 0.0 { continue }
+        let slide = 0.01 * length * weight * (19.0 * (t - 0.042)).tanh()
+        points.push(FoldPoint { id: i, weight, t, contact, slide })
+    }
+    points
+}
+
+/// Pass empty joints, slots, axes and rest positions for the hip. For
+/// a knee, supply calf, thigh and foot joint indices, followed by the
+/// shin's front and lateral axes and fitted length.
+pub fn bind_fold(anchor: [f64], triangles: [u32], rest: [f64], joints: [f64],
+        slots: [u32], axes: [f64], right: bool, mut out: [f64]) -> i32 {
+    let n = anchor.len() / 3
+    if 3 * n != anchor.len() || n > 4_000_000 || triangles.len() > 24_000_000 ||
+        triangles.len() % 3 != 0 || !valid_group(triangles, n) || !finite_samples(anchor) { return 0 }
+    let points = if slots.is_empty() {
+        if !rest.is_empty() || !joints.is_empty() || !axes.is_empty() { return 0 }
+        hip_samples(anchor)
+    } else {
+        if slots.len() != 3 || axes.len() != 7 || axes[6] <= 0.0 || rest.len() != anchor.len() ||
+            joints.len() % 3 != 0 || !valid_group(slots, joints.len() / 3) ||
+            !finite_samples(rest) || !finite_samples(joints) || !finite_samples(axes) { return 0 }
+        knee_samples(anchor, rest, joints, slots, axes, right)
+    }
+    let degrees = Vec.filled<u32>(n, 0)
+    for v in triangles { degrees[v.to_u64()] += 1 }
+    let count = 0u64
+    let edges = 0u64
+    for v in points {
+        let degree = degrees[v.id].to_u64()
+        if degree == 0 { continue }
+        count += 1
+        edges += degree
+    }
+    let start = fold_header + count * fold_stride
+    let size = start + edges
+    let bytes = (size * 8).to_i32()
+    if out.len() < size { return bytes }
+    out[0] = n.to_f64()
+    out[1] = count.to_f64()
+    out[2] = if slots.is_empty() { 0.0 } else { axes[6] }
+    out[3] = (joints.len() / 3).to_f64()
+    for j in 0..3 { out[4 + j] = if slots.is_empty() { 0.0 } else { slots[j].to_f64() } }
+    // Each row ends at an absolute offset in the directed link list.
+    // Appending corners in source order keeps the sums reproducible.
+    let cursor = Vec.filled<u32>(n, 0)
+    let row = fold_header
+    let end = start
+    for v in points {
+        let degree = degrees[v.id].to_u64()
+        if degree == 0 { continue }
+        cursor[v.id] = end.to_u32()
+        end += degree
+        out[row] = v.id.to_f64()
+        out[row + 1] = v.weight
+        out[row + 2] = v.t
+        out[row + 3] = v.contact
+        out[row + 4] = v.slide
+        out[row + 5] = end.to_f64()
+        row += fold_stride
+    }
+    for i in 0..triangles.len() {
+        let v = triangles[i].to_u64()
+        if cursor[v] == 0 { continue }
+        let j = if i % 3 == 2 { i - 2 } else { i + 1 }
+        out[cursor[v].to_u64()] = triangles[j].to_f64()
+        cursor[v] += 1
+    }
+    bytes
+}
+
+priv fn fold_count(plan: [f64], n: u64) -> Option<u64> {
+    if plan.len() < fold_header || plan[0] != n.to_f64() || n > 4_000_000 ||
+        !finite_samples(plan) || plan[2] < 0.0 { return .None }
+    let count = pad_slot(plan[1], n + 1) ?? return .None
+    let first = fold_header + count * fold_stride
+    if first > plan.len() || plan.len() - first > 24_000_000 { return .None }
+    let end = first
+    let next = 0u64
+    for i in 0..count {
+        let k = fold_header + i * fold_stride
+        let id = pad_slot(plan[k], n) ?? return .None
+        if id < next || plan[k + 1] < 0.0 || plan[k + 1] > 1.0 ||
+            plan[k + 3] < 0.0 || plan[k + 3] > 1.0 { return .None }
+        next = id + 1
+        let e = pad_slot(plan[k + 5], plan.len() + 1) ?? return .None
+        if e <= end { return .None }
+        end = e
+    }
+    if end != plan.len() { return .None }
+    for i in first..end { let _ = pad_slot(plan[i], n) ?? return .None }
+    .Some(count)
+}
+
+priv fn store_skin_point(mut p: [f64], id: u64, point: Vec3, narrow: bool) {
+    let k = 3 * id
+    p[k] = humanoit.math.stored(point.x, narrow)
+    p[k + 1] = humanoit.math.stored(point.y, narrow)
+    p[k + 2] = humanoit.math.stored(point.z, narrow)
+}
+
+priv fn fair_fold(plan: [f64], count: u64, passes: u64, amount: f64,
+        narrow: bool, mut p: [f64]) -> Vec<Vec3> {
+    let next = Vec.filled<Vec3>(count, vec3_zero())
+    for step in 0..passes {
+        let start = fold_header + count * fold_stride
+        for i in 0..count {
+            let k = fold_header + i * fold_stride
+            let end = plan[k + 5].to_u64()
+            let mean = vec3_zero()
+            for j in start..end { mean = mean.add(read_vec3(p, plan[j].to_u64())) }
+            let current = read_vec3(p, plan[k].to_u64())
+            next[i] = mean.scale(1.0 / (end - start).to_f64()).lerp(current, 1.0 - plan[k + 1] * amount)
+            start = end
+        }
+        // Retain full precision for sliding on the last pass. Subsequent
+        // Jacobi passes read the values rounded to the skin's precision.
+        if step + 1 < passes {
+            for i in 0..count { store_skin_point(mut p, plan[fold_header + i * fold_stride].to_u64(), next[i], narrow) }
+        }
+    }
+    next
+}
+
+// Two facing rims define the interface. The smaller calf takes less
+// indentation and the rounded transition preserves order across the bend.
+priv fn close_knee(plan: [f64], count: u64, axis: Vec3, gain: f64, narrow: bool, mut p: [f64]) {
+    let lower = -std.f64.INFINITY
+    let upper = std.f64.INFINITY
+    let length = plan[2]
+    for i in 0..count {
+        let k = fold_header + i * fold_stride
+        if plan[k + 3] < 0.8 { continue }
+        let d = read_vec3(p, plan[k].to_u64()).dot(axis)
+        if plan[k + 2] < -0.065 { lower = lower.max(d) }
+        if plan[k + 2] > 0.14 { upper = upper.min(d) }
+    }
+    if !(upper - lower).is_finite() { return }
+    let amount = gain * smooth_range(0.024, 0.003, (upper - lower) / length)
+    if amount == 0.0 { return }
+    let mid = (upper + 2.0 * lower) / 3.0
+    for i in 0..count {
+        let k = fold_header + i * fold_stride
+        let contact = plan[k + 3]
+        if contact == 0.0 { continue }
+        let id = plan[k].to_u64()
+        let point = read_vec3(p, id)
+        let d = point.dot(axis) - mid
+        let u = plan[k + 2] - 0.068
+        let side = if u > 0.0 { 1.0 } else if u < 0.0 { -1.0 } else { 0.0 }
+        let margin = 0.017 * length * u.abs()
+        let gap = side * d - margin
+        let open = 0.5 * (gap + gap.hypot(0.005 * length)) * smooth_range(0.065, 0.18, u.abs())
+        let shift = amount * contact * (side * (margin + open) - d)
+        store_skin_point(mut p, id, point.add_scaled(axis, shift), narrow)
+    }
+}
+
+/// Mode bits: Float32 skin (1), heel-sit contact already solved (2),
+/// no undo buffer (4). The first offset is -1 when idle. A seated knee
+/// keeps just that status word; hip creases omit the buffer.
+pub fn fold_frame(plan: [f64], joints: [f64], gain: f64, padding: f64, mode: u32,
+        mut p: [f64], mut delta: [f32]) -> bool {
+    if mode > 7 || p.len() % 3 != 0 || !gain.is_finite() || !padding.is_finite() ||
+        padding < 0.0 || padding > 1.0 || !finite_samples(joints) || !finite_samples(p) { return false }
+    let count = fold_count(plan, p.len() / 3) ?? return false
+    let hip = plan[2] == 0.0
+    let narrow = mode & 1 != 0
+    let undo = !hip && mode & 4 == 0
+    let words = if hip { 0u64 } else if undo { count * 4 } else { 1u64 }
+    if delta.len() != words || joints.len() % 3 != 0 ||
+        (joints.len() / 3).to_f64() != plan[3] { return false }
+    let axis = if hip {
+        if !joints.is_empty() { return false }
+        vec3_zero()
+    } else {
+        let calf = pad_slot(plan[4], joints.len() / 3) ?? return false
+        let thigh = pad_slot(plan[5], joints.len() / 3) ?? return false
+        let foot = pad_slot(plan[6], joints.len() / 3) ?? return false
+        knee_axis(joints, calf, thigh, foot)
+    }
+    let span = axis.length()
+    let amount = if hip { smooth_range(97.0, 154.0, gain) } else { gain * smooth_range(1.76, 1.43, span) }
+    if count == 0 || amount == 0.0 {
+        if !delta.is_empty() { delta[0] = -1.0 }
+        return true
+    }
+    if undo {
+        for i in 0..count {
+            let k = 3 * plan[fold_header + i * fold_stride].to_u64()
+            delta[4 * i] = k.to_f32()
+            for d in 0..3 { delta[4 * i + 1 + d] = p[k + d].to_f32() }
+        }
+    }
+    if !hip && !undo { delta[0] = 0.0 }
+    let normal = axis.normalize()
+    let passes = if hip { 24u64 } else { 6 + (4.0 * padding).round().to_u64() }
+    let strength = if hip { 0.65 } else { 0.84 }
+    let next = fair_fold(plan, count, passes, strength * amount, narrow, mut p)
+    for i in 0..count {
+        let k = fold_header + i * fold_stride
+        let point = next[i].add_scaled(normal, amount * plan[k + 4])
+        store_skin_point(mut p, plan[k].to_u64(), point, narrow)
+    }
+    if !hip && mode & 2 == 0 && span < 1.43 {
+        close_knee(plan, count, normal, amount * smooth_range(1.43, 1.21, span), narrow, mut p)
+    }
+    if undo {
+        for i in 0..count {
+            let k = 3 * plan[fold_header + i * fold_stride].to_u64()
+            for d in 0..3 {
+                let j = 4 * i + 1 + d
+                delta[j] = (delta[j].to_f64() - p[k + d]).to_f32()
+            }
+        }
+    }
+    true
+}

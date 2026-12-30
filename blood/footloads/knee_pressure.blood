@@ -1,0 +1,209 @@
+// Directional relief, pressure blocking, floor support and volume
+// recovery share the same fitted knee patch in every pose.
+namespace humanoit.footloads
+
+priv struct KneeSkin {
+    normal: Vec3 = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    shift: Vec3 = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    area: f64 = 0.0
+    clear: f64 = 0.0
+    give: f64 = 0.0
+}
+
+priv fn knee_lookup(plan: [f64], n: u64) -> Option<Vec<u32>> {
+    if plan.len() < knee_header || plan.len() > 60_000_000 + knee_header || n > 4_000_000 ||
+        !finite_samples(plan) || plan[0] != n.to_f64() || plan[2] <= 0.0 || plan[3].abs() != 1.0 ||
+        plan[5] < 0.67 || plan[5] > 1.45 || plan[6] < 10.0 || plan[6] > 16.0 || plan[8] <= 0.0 { return .None }
+    let count = pad_slot(plan[1], n + 1) ?? return .None
+    let end = knee_header + knee_stride * count
+    if count < 2 || end > plan.len() || (plan.len() - end) % 3 != 0 || plan.len() - end > 24_000_000 { return .None }
+    let lookup = Vec.filled<u32>(n, 0)
+    let next = 0u64
+    for i in 0..count {
+        let k = knee_header + i * knee_stride
+        let id = pad_slot(plan[k], n) ?? return .None
+        if id < next { return .None }
+        next = id + 1
+        for j in 1..knee_stride {
+            if j == 4 || j == 5 { continue }
+            if plan[k + j] < 0.0 || plan[k + j] > 1.0 { return .None }
+        }
+        lookup[id] = (i + 1).to_u32()
+    }
+    for value in plan[end..plan.len()] { let _ = pad_slot(value, n) ?? return .None }
+    .Some(lookup)
+}
+
+priv fn knee_normals(faces: [f64], lookup: [u32], p: [f64], mut skin: [KneeSkin]) {
+    for i in 0..faces.len() / 3 {
+        let k = 3 * i
+        let a = read_vec3(p, faces[k].to_u64())
+        let b = read_vec3(p, faces[k + 1].to_u64()).sub(a)
+        let c = read_vec3(p, faces[k + 2].to_u64()).sub(a)
+        let cross = b.cross(c)
+        for j in 0..3 {
+            let q = lookup[faces[k + j].to_u64()].to_u64()
+            if q != 0 { skin[q - 1].normal = skin[q - 1].normal.add(cross) }
+        }
+    }
+}
+
+// Average offsets over directed edges in face order. Touching surfaces
+// on different parts of the leg cannot exchange a displacement.
+priv fn diffuse_knee(plan: [f64], faces: [f64], lookup: [u32], mut skin: [KneeSkin]) {
+    let next = Vec.filled<Vec3>(skin.len(), vec3_zero())
+    for pass in 0..2 {
+        for i in 0..faces.len() {
+            let a = lookup[faces[i].to_u64()].to_u64()
+            let j = if i % 3 == 2 { i - 2 } else { i + 1 }
+            let b = lookup[faces[j].to_u64()].to_u64()
+            if a != 0 && b != 0 { next[a - 1] = next[a - 1].add(skin[b - 1].shift) }
+        }
+        for i in 0..skin.len() {
+            let share = plan[knee_header + i * knee_stride + 8]
+            skin[i].shift = next[i].scale(share).add_scaled(skin[i].shift, 0.46)
+            if pass == 0 { next[i] = vec3_zero() }
+        }
+    }
+}
+
+// Split body weight between floor supports by the horizontal moment
+// about the ankle. A partial skeleton falls back to symmetric support.
+priv fn knee_support(state: [f64], links: [f64]) -> f64 {
+    if links.is_empty() { return state[21] * 0.25 }
+    let x = state[9] - state[12]
+    let z = state[11] - state[14]
+    let moment = 0.0
+    for i in 0..links.len() / 3 {
+        let k = 3 * i
+        moment += links[k] * (x * (links[k + 1] - state[12]) + z * (links[k + 2] - state[14]))
+    }
+    0.5 * state[21] * clamp01(moment / 0.001f64.max(x * x + z * z))
+}
+
+@derive(Copy)
+priv struct KneePad {
+    id: u64
+    depth: f64
+    weight: f64
+    area: f64
+}
+
+// Newton iteration starts at maximum travel and sheds contacts. Work in
+// nominal millimetres until the final conversion back to posed metres.
+priv fn settle_knee(plan: [f64], p: [f64], load: f64, stiffness: f64, mut skin: [KneeSkin]) {
+    let patch: Vec<KneePad> = []
+    let gap = std.f64.INFINITY
+    let scale = plan[2]
+    for i in 0..skin.len() {
+        let k = knee_header + knee_stride * i
+        let depth = scale * p[plan[k].to_u64() * 3 + 1] + skin[i].shift.y
+        let w = plan[k + 1] * skin[i].clear * smooth_range(0.0, -0.83, skin[i].normal.y)
+            * smooth_range(33.0, 5.0, depth)
+        if w == 0.0 { continue }
+        gap = gap.min(depth)
+        let area = -skin[i].normal.y * skin[i].area * 1e6 / 6.0
+        patch.push(KneePad { id: i, depth, weight: w, area })
+    }
+    if gap >= 9.0 { return }
+    let size = 1000.0 / scale
+    let sink = plan[6] * smooth_range(9.0, 4.0, gap) * smooth_range(0.0, 40.0 * (size * size * size), load)
+    let target = 0.0f64.max(load) / (0.046 * stiffness * size)
+    for _ in 0..10 {
+        let slope = 0.0
+        let force = 0.0
+        for t in patch {
+            let depth = sink * t.weight - t.depth
+            if depth <= 0.0 { continue }
+            slope += t.area * t.weight
+            force += depth * t.area
+        }
+        if slope == 0.0 || force - target < 0.01 { break }
+        sink -= (force - target) / slope
+        if sink <= -5.0 { sink = -5.0; break }
+    }
+    for t in patch { skin[t.id].shift.y -= sink * t.weight }
+}
+
+// Measure the first-order volume change after projection onto the floor.
+// Return excess volume through the flanks of the thigh.
+priv fn knee_volume(plan: [f64], p: [f64], kneeling: bool, mut skin: [KneeSkin]) -> f64 {
+    let flux = 0.0
+    let capacity = 0.0
+    for i in 0..skin.len() {
+        let k = knee_header + i * knee_stride
+        skin[i].give = plan[k + 1] * plan[k + 7] * skin[i].clear
+        let height = plan[2] * p[3 * plan[k].to_u64() + 1]
+        if height < 25.0 {
+            let h = height + skin[i].shift.y
+            skin[i].shift.y = (-(0.0f64.max(height))).max(skin[i].shift.y)
+            if kneeling && h.abs() < 1.5 {
+                let w = 1.5 - h.abs()
+                skin[i].shift.y += skin[i].clear * plan[k + 1] * (w * w) / 6.0
+            }
+            skin[i].give *= smooth_range(0.0, 13.0, height + skin[i].shift.y)
+        }
+        flux += skin[i].area * skin[i].shift.dot(skin[i].normal)
+        capacity += skin[i].give * skin[i].area
+    }
+    clamp(flux / 1e-12f64.max(capacity), -3.0, 3.0)
+}
+
+/// State: up, front, out, knee, ankle; flexion, load, gain, stiffness,
+/// transmission, remaining reaction, body weight, muscle and external
+/// moments, drive response, and the ball's horizontal coordinates.
+/// Flags: narrow stores, skip undo, kneeling, remaining, weight, calf.
+/// Each optional link is a mass fraction with its horizontal coordinates.
+pub fn knee_frame(plan: [f64], state: [f64], links: [f64], pressure: [f64],
+        mode: u32, mut p: [f64], mut delta: [f32]) -> bool {
+    let n = p.len() / 3
+    if n * 3 != p.len() || mode > 63 || state.len() != 27 || links.len() % 3 != 0 ||
+        (!pressure.is_empty() && pressure.len() != n) || !finite_samples(state) || !finite_samples(links) ||
+        !finite_samples(pressure) || !finite_samples(p) || state[18] <= 0.0 || state[19] <= 0.0 ||
+        (mode & 4 == 0 && mode & 24 != 0) || (mode & 4 != 0 && mode & 32 != 0) { return false }
+    let lookup = knee_lookup(plan, n) ?? return false
+    let count = plan[1].to_u64()
+    let undo = mode & 2 == 0
+    if delta.len() != (if undo { count * 4 } else { 0 }) { return false }
+    let faces = plan[knee_header + count * knee_stride..plan.len()]
+    let skin = Vec.filled<KneeSkin>(count, KneeSkin {})
+    let guide = knee_guide(plan, state, mode)
+    knee_normals(faces, lookup, p, mut skin)
+    for i in 0..count {
+        let k = knee_header + knee_stride * i
+        let v = read_vec3(p, plan[k].to_u64())
+        let area = skin[i].normal.length()
+        skin[i].area = area
+        if area != 0.0 { skin[i].normal = skin[i].normal.scale(1.0 / area) }
+        skin[i].shift = skin[i].normal.scale(knee_relief(plan[k..k + knee_stride], plan, state, v, guide))
+    }
+    diffuse_knee(plan, faces, lookup, mut skin)
+    for i in 0..count {
+        let k = knee_header + knee_stride * i
+        let contact = if pressure.is_empty() { 0.0 } else { pressure[plan[k].to_u64()] }
+        skin[i].clear = 1.0 - smooth_range(0.0, 0.2, contact)
+        skin[i].shift = skin[i].shift.scale(plan[k + 1] * skin[i].clear)
+    }
+    if mode & 16 != 0 { settle_knee(plan, p, knee_support(state, links), state[18], mut skin) }
+    let correction = knee_volume(plan, p, mode & 4 != 0, mut skin)
+    for i in 0..count {
+        let k = 3 * plan[knee_header + knee_stride * i].to_u64()
+        let d = skin[i].shift.add_scaled(skin[i].normal, -correction * skin[i].give).scale(state[17] / plan[2])
+        let next = read_vec3(p, k / 3).add(d)
+        if !next.x.is_finite() || !next.y.is_finite() || !next.z.is_finite() { return false }
+        skin[i].shift = next
+    }
+    for i in 0..count {
+        let id = plan[knee_header + knee_stride * i].to_u64()
+        let before = read_vec3(p, id)
+        store_skin_point(mut p, id, skin[i].shift, mode & 1 != 0)
+        if undo {
+            let d = before.sub(read_vec3(p, id))
+            delta[4 * i] = (3 * id).to_f32()
+            delta[4 * i + 1] = d.x.to_f32()
+            delta[4 * i + 2] = d.y.to_f32()
+            delta[4 * i + 3] = d.z.to_f32()
+        }
+    }
+    true
+}

@@ -1,0 +1,195 @@
+// Project the two skin layers onto their shared pressure surface. The
+// anatomical response is evaluated on the original pose before writeback.
+namespace humanoit.footloads
+
+@derive(Copy)
+priv struct KneeSection {
+    active: bool = false
+    x: f64 = 0.0
+    y: f64 = 0.0
+    depth: f64 = 0.0
+    rear: f64 = 0.0
+    edge: f64 = 0.0
+    spread: [f64; 2] = [0.0, 0.0]
+}
+
+// Smooth over eight neighboring rows on each side. At the heel retain
+// the crest instead of cutting straight across the sloping calcaneus.
+priv fn pressure_sheet(rows: [KneelRow]) -> Vec<KneeSection> {
+    let heel = 0.0
+    let load = 0.0
+    let rim = -std.f64.INFINITY
+    for r in rows {
+        heel += r.force * r.rear * r.plane
+        load += r.force * r.rear
+        if r.rear > 0.9 && r.force > 0.0 { rim = rim.max(r.crest) }
+    }
+    let line = Vec.filled<KneeSection>(rows.len(), KneeSection {})
+    for j in 0..rows.len() {
+        let weight = 0.0
+        let depth: f64 = 0.0
+        let point = KneeSection {}
+        let first = if j < 8 { 0u64 } else { j - 8 }
+        for i in first..std.num.min(rows.len(), j + 9) {
+            let r = rows[i]
+            if r.force == 0.0 && r.guard == 0.0 { continue }
+            let k = 1.0 - (j.to_f64() - i.to_f64()).abs() / 9.0
+            weight += k
+            point.y += k * r.plane
+            point.x += k * r.center
+            point.rear += k * r.rear
+            point.edge = point.edge.max(smooth(k * 1.5))
+            if r.force > 0.0 {
+                point.spread[0] += k * r.calf
+                point.spread[1] += k * r.thigh
+            }
+            let gap = if r.guard > 0.0 { r.guard } else { r.depth }
+            point.depth += k * gap
+            depth = depth.max(k * gap)
+        }
+        if weight == 0.0 { continue }
+        point.active = true
+        point.y /= weight
+        point.x /= weight
+        point.rear /= weight
+        point.depth = (point.depth / weight).min(depth)
+        point.spread[0] /= 9.0
+        point.spread[1] /= 9.0
+        if load > 0.0 && point.rear > 0.0 {
+            point.y += ((rim - 0.002).max(heel / load) - point.y) * point.rear
+        }
+        line[j] = point
+    }
+    line
+}
+
+// Suppress relief by the actual facing skin, even at first contact
+// where the pressure centroid can jump by several rows.
+priv fn heel_row(upper: [f32], g: KneelGrid, col: f64, row: f64, y: f64) -> f64 {
+    if row < 0.0 || row >= g.height.to_f64() { return 0.0 }
+    let x = col.floor()
+    let origin = row.to_u64() * g.width
+    let a = if x < 0.0 { 0.0 } else {
+        smooth(1.0 - (upper[origin + x.to_u64()].to_f64() - y) / kneel_pitch)
+    }
+    let b = if x + 1.0 >= g.width.to_f64() { 0.0 } else {
+        smooth(1.0 - (upper[origin + (x + 1.0).to_u64()].to_f64() - y) / kneel_pitch)
+    }
+    a + (b - a) * (col - x)
+}
+
+priv fn press_section(g: KneelGrid, vertices: [f64], part: u64, line: [KneeSection],
+        upper: [f32], mut p: [f64], mut mask: [f64]) -> f64 {
+    let dir = if part == 0 { -1.0 } else { 1.0 }
+    let reach = if part == 0 { 0.095 } else { 0.149 }
+    let side_gain = if part == 0 { 1.17 } else { 1.48 }
+    let peak: f64 = 0.0
+    for vertex in vertices {
+        let k = vertex.to_u64() * 3
+        let u = (g.z - p[k + 2]) / kneel_pitch - 0.5
+        let j = u.floor()
+        let t = u - j
+        if part == 0 && !mask.is_empty() {
+            let col = g.sign * p[k] / kneel_pitch - 0.5
+            if col >= -1.0 && col < g.width.to_f64() {
+                let a = heel_row(upper, g, col, j, p[k + 1])
+                let b = heel_row(upper, g, col, j + 1.0, p[k + 1])
+                mask[k / 3] = (1.0 - t) * a + t * b
+            }
+        }
+        if j < 0.0 || j + 1.0 >= line.len().to_f64() { continue }
+        let a = line[j.to_u64()]
+        let b = line[j.to_u64() + 1]
+        if !a.active || !b.active { continue }
+        let y = a.y + (b.y - a.y) * t
+        let x = a.x + (b.x - a.x) * t
+        let depth = a.depth + (b.depth - a.depth) * t
+        let dx = g.sign * p[k] - x
+        let dist = (p[k + 1] - y) * dir
+        let rear = a.rear + (b.rear - a.rear) * t
+        let activation = (a.edge + (b.edge - a.edge) * t) * (1.0 - rear * smooth((dx.abs() - 0.043) / 0.04))
+        let radius = clamp(depth * 0.2, 0.0001, 0.008)
+        let dent = 0.0f64.max(-dist) + radius * (-dist.abs() / radius).exp().log1p()
+        let movement = (depth * 2.4).min(dent + 0.00045f64.min(depth) * smooth(1.0 - dist / 0.006)) * activation
+        p[k + 1] = 0.0f64.max(p[k + 1] + dir * movement)
+        peak = peak.max(movement)
+        let gain = a.spread[part] + (b.spread[part] - a.spread[part]) * t
+        let lateral = smooth(1.0 - 0.0f64.max(dist - 0.018) / reach) * (1.0 - 0.65 * rear) * side_gain
+        p[k] += g.sign * lateral * gain * dx * smooth(p[k].abs() / 0.06)
+    }
+    peak
+}
+
+priv fn kneel_grid(plan: [f64], p: [f64], joints: [f64]) -> Option<KneelGrid> {
+    if plan.len() < kneel_header || plan.len() > 28_000_000 + kneel_header || !finite_samples(plan) ||
+        p.len() % 3 != 0 || joints.len() % 3 != 0 || plan[0] * 3.0 != p.len().to_f64() ||
+        plan[1] * 3.0 != joints.len().to_f64() || plan[3].abs() != 1.0 || plan[4] < 0.0 ||
+        plan[5] < 0.0 || !finite_samples(joints) || !finite_samples(p) { return .None }
+    let knee = pad_slot(plan[2], joints.len() / 3) ?? return .None
+    let w = pad_slot(plan[6], 4097) ?? return .None
+    let h = pad_slot(plan[7], 4097) ?? return .None
+    if w * h > 4_000_000 || (h > 0 && (plan[4] == 0.0 || w == 0)) { return .None }
+    let end = kneel_header
+    for i in 0..4 {
+        let size = pad_slot(plan[i + 8], plan.len() + 1) ?? return .None
+        if i < 2 && size % 3 != 0 { return .None }
+        end += size
+    }
+    if end != plan.len() { return .None }
+    for value in plan[kneel_header..end] {
+        let _ = pad_slot(value, p.len() / 3) ?? return .None
+    }
+    .Some(KneelGrid {
+        sign: plan[3], z: joints[3 * knee + 2], length: plan[4], padding: plan[5], width: w, height: h
+    })
+}
+
+/// The first six doubles hold calf and heel forces, contact area, maximum
+/// penetration and both peak displacements. Each following row carries
+/// force, guard, crest, height, center, depth, rear weight and two spreads.
+/// The crest of a row with no contact is negative infinity. Request
+/// just the six summary values for a load probe.
+pub fn kneel_frame(plan: [f64], joints: [f64], compliance: f64, stiffness: f64,
+        mode: u32, mut p: [f64], mut mask: [f64], mut out: [f64]) -> bool {
+    // Bit zero applies skin motion, bit one braces the calf.
+    if mode > 3 { return false }
+    let apply = mode & 1 != 0
+    let braced = mode & 2 != 0
+    if !compliance.is_finite() || compliance <= 0.0 || !stiffness.is_finite() || stiffness <= 0.0 ||
+        (!mask.is_empty() && mask.len() * 3 != p.len()) { return false }
+    let g = kneel_grid(plan, p, joints) ?? return false
+    if out.len() != 6 && out.len() != 6 + kneel_stride * g.height { return false }
+    let a = kneel_header + plan[8].to_u64()
+    let b = a + plan[9].to_u64()
+    let c = b + plan[10].to_u64()
+    let lower = project_kneel(p, plan[kneel_header..a], g, true, apply)
+    let upper = project_kneel(p, plan[a..b], g, false, apply)
+    let patch = kneel_patch(lower, upper, g, compliance, braced, stiffness, apply)
+    if !patch.calf.is_finite() || !patch.heel.is_finite() { return false }
+    out[0] = patch.calf
+    out[1] = patch.heel
+    out[2] = patch.area
+    out[3] = patch.depth
+    out[4] = 0.0
+    out[5] = 0.0
+    if apply {
+        let line = pressure_sheet(patch.rows)
+        out[4] = press_section(g, plan[b..c], 0, line, upper.near, mut p, mut mask)
+        out[5] = press_section(g, plan[c..plan.len()], 1, line, upper.near, mut p, mut mask)
+    }
+    if out.len() == 6 { return true }
+    for i in 0..patch.rows.len() {
+        let row = patch.rows[i]
+        let k = 6 + kneel_stride * i
+        out[k] = row.force
+        out[k + 1] = row.guard
+        out[k + 2] = row.crest
+        out[k + 3] = row.plane
+        out[k + 4] = row.center
+        out[k + 5] = row.depth
+        out[k + 6] = row.rear
+        out[k + 7] = row.calf
+        out[k + 8] = row.thigh
+    }
+    true
+}

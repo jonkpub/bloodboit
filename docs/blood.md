@@ -308,6 +308,38 @@ the native hinge rotations to the existing local channels and stores the
 virtual tip bends in the editable controls. Run
 `node --test tests/platform/blood-toes.test.mjs` after rebuilding WASM.
 
+### Kneeling and knee relief
+
+`bind_seat` stores the fitted thigh, calf, foot and ball frames for both
+legs. `seat_pitch` calibrates the shin and instep from the posed skin.
+`seat_pose` writes root depth and eight local rotations. `seated_limit`
+requests the 164° stop first, followed by up to fifteen bisections. The
+editor evaluates its rig once per requested angle and reuses the limit
+until weight, compliance, bracing or either material changes.
+
+`bind_kneel` partitions the lower and upper skin in the rest shape.
+`kneel_frame` projects the triangles onto a common 3 mm grid and returns
+the calf and heel reactions in newtons, contact area in square metres,
+depth and peak travel in metres. Request the six-value summary or append
+nine values per grid row for inspection. `seat_contact` evaluates both
+legs and commits the paired skin and relief mask together. The top of a
+pointed foot can carry load here without creating plantar pressure.
+
+`bind_heel` and `heel_bridge` follow the back of the ankle between its
+moving endpoints. `bind_fold` and `fold_frame` smooth the hip and knee
+creases over connected triangles. `bind_knee` and `knee_frame` use the
+inspector's patellar arc, respect existing contact and settle the front
+of a planted knee against the floor. The preview retains per-frame
+corrections for the subsequent inverse kinematics pass.
+
+`bind_plateau` indexes the fitted tibial plateau and the back of the
+patella in separate 12 × 12 grids. `knee_clearance` resolves the femur
+first, then computes patellar clearance against its corrected position.
+These bounded translations move only the inspector's rigid atlas parts.
+
+After rebuilding WASM, run `node --test tests/platform/blood-kneeling.test.mjs`
+for paired contact, reverse seeks, load changes and rollback.
+
 ### Pressure and garment contact
 
 `createPressure` binds the fitted mesh and stores the returned Blood history
