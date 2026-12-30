@@ -1,0 +1,154 @@
+// Source emitted for Bloodshot's pinned Blood compiler.
+namespace humanoit.shot
+
+priv const COVERAGE: str = """
+// Coverage lives in a separate linear red map in Bloodshot. The source
+// texture is still used as the sRGB base colour. Only the PNG alpha bytes
+// need unfiltering: PNG predictors never mix colour components.
+priv fn big(a: [u8], p: u64) -> u64 {
+    (a[p].to_u64() << 24) | (a[p + 1].to_u64() << 16) | (a[p + 2].to_u64() << 8) | a[p + 3].to_u64()
+}
+
+priv fn predict(a: u8, b: u8, c: u8) -> u8 {
+    let da = (b.to_i32() - c.to_i32()).abs()
+    let db = (a.to_i32() - c.to_i32()).abs()
+    let dc = (a.to_i32() + b.to_i32() - 2 * c.to_i32()).abs()
+    if da <= db && da <= dc { a } else if db <= dc { b } else { c }
+}
+
+priv fn opacity_byte(u: f32) -> u8 { (255.0 * ui.clamp01(u) + 0.5).to_u8() }
+
+// Multiple primitives can share an eyelash card or a material. Cache
+// coverage separately from the sRGB texture, once per image and factor.
+priv struct Coverage {
+    masks: Map<u64, bloodshot.Map3D> = Map.new()
+    ramp: Option<bloodshot.Map3D> = .None
+    pixels: u64 = 134217728
+}
+
+priv fn coverage_png(mut g: bloodshot.Geometry3D, data: [u8], factor: f32, mut pixels_left: u64) -> bloodshot.Map3D fails { bloodshot.Error } {
+    if data.len < 45 || big(data, 0) != 0x89504e47 || big(data, 4) != 0x0d0a1a0a ||
+        big(data, 8) != 13 || big(data, 12) != 0x49484452 {
+        fail invalid("Invalid alpha PNG.")
+    }
+    let w = big(data, 16)
+    let h = big(data, 20)
+    let mode = data[25]
+    if w == 0 || h == 0 || w > 16384 || h > 16384 || w * h > 67108864 ||
+        data[24] != 8 || data[26] != 0 || data[27] != 0 || data[28] != 0 {
+        fail invalid("Use non-interlaced 8-bit PNG textures for transparency.")
+    }
+    if mode == 2u8 || mode == 0u8 { return solid_alpha(mut g, factor)? }
+    if mode != 6u8 && mode != 4u8 { fail invalid("Export cutouts as RGBA PNG.") }
+    if w * h > pixels_left { fail invalid("Coverage map budget exceeded.") }
+    pixels_left -= w * h
+    let stride = if mode == 6u8 { 4u64 } else { 2u64 }
+    let line = w * stride + 1
+    let z = std.bytes.Bytes.new()
+    let pos = 33u64
+    while pos + 12 <= data.len {
+        let size = big(data, pos)
+        let kind = big(data, pos + 4)
+        if size > data.len - pos - 12 { fail invalid("Truncated PNG.") }
+        if kind == 0x49444154 { z.push_bytes(data[pos + 8..pos + 8 + size]) }
+        pos += 12 + size
+        if kind == 0x49454e44 { break }
+    }
+    let pixels = try {
+        std.compress.deflate.inflate_zlib(z.view_of(), std.compress.deflate.Options { max_out: h * line })?
+    } catch { _ => fail invalid("Malformed alpha PNG.") }
+    if pixels.len() != h * line { fail invalid("Wrong PNG size.") }
+    let rgba = Vec.filled<u8>(w * h * 4, 255u8)
+    for y in 0..h {
+        let kind = pixels[line * y]
+        if kind > 4u8 { fail invalid("Invalid PNG row filter.") }
+        for x in 0..w {
+            let i = (y * w + x) * 4
+            let a = if x > 0 { rgba[i - 4] } else { 0u8 }
+            let b = if y > 0 { rgba[i - w * 4] } else { 0u8 }
+            let c = if x > 0 && y > 0 { rgba[i - w * 4 - 4] } else { 0u8 }
+            let delta = if kind == 0u8 { 0u8 } else if kind == 1u8 { a } else if kind == 2u8 { b }
+                else if kind == 3u8 { ((a.to_u32() + b.to_u32()) / 2u32).to_u8() } else { predict(a, b, c) }
+            rgba[i] = pixels[line * y + (x + 1) * stride].wrapping_add(delta)
+        }
+    }
+    for i in 0..w * h { rgba[4 * i] = opacity_byte(factor * (rgba[4 * i].to_f32() / 255.0)) }
+    g.image(w.to_u32(), h.to_u32(), rgba)?
+}
+
+priv fn solid_alpha(mut g: bloodshot.Geometry3D, value: f32) -> bloodshot.Map3D fails { bloodshot.Error } {
+    g.image(1u32, 1u32, [opacity_byte(value), 0u8, 0u8, 255u8])?
+}
+
+// Strand meshes without maps can address a linear ramp with their vertex
+// alpha. UV interpolation then interpolates their coverage as well.
+priv fn strand_alpha(doc: Document, bin: [u8], index: u64, factor: f32, mut bank: Coverage,
+        mut mesh: bloodshot.Mesh3D, mut g: bloodshot.Geometry3D) -> bloodshot.Map3D fails { bloodshot.Error } {
+    let s = dense(doc, index, "VEC4", 4)?
+    if s.count != mesh.uvs.len() { fail invalid("Vertex coverage count mismatch.") }
+    for i in 0..s.count {
+        let p = s.at + i * s.stride + 3 * s.bytes
+        let v = if s.bytes == 4 { scalar(bin, p)? }
+            else { unsigned(bin, p, s.bytes).to_f32() / (if s.bytes == 1 { 255.0 } else { 65535.0 }) }
+        mesh.uvs[i].u = (0.5 + 255.0 * factor * v) / 256.0
+        mesh.uvs[i].v = 0.5
+    }
+    if bank.ramp is .Some(value) { return value }
+    let ramp = Vec.filled<u8>(256 * 4, 255u8)
+    for i in 0..256 { ramp[4 * i] = i.to_u8() }
+    let map = g.image(256u32, 1u32, ramp)?.clamp()
+    bank.ramp = .Some(map)
+    map
+}
+
+priv fn coverage(doc: Document, bin: [u8], p: Primitive, mut bank: Coverage, mut mat: bloodshot.Material3D,
+        mut mesh: bloodshot.Mesh3D, mut g: bloodshot.Geometry3D) fails { bloodshot.Error } {
+    let id = p.material ?? return
+    if id >= doc.materials.len() { fail invalid("Invalid material.") }
+    let m = doc.materials[id]
+    if m.alphaMode == "OPAQUE" { return }
+    if m.alphaMode == "MASK" {
+        if !(m.alphaCutoff >= 0.0 && m.alphaCutoff <= 1.0) { fail invalid("Invalid cutout threshold.") }
+        if m.alphaCutoff == 0.0 { return }
+        mat.alpha_cutoff = m.alphaCutoff
+    } else if m.alphaMode != "BLEND" { fail invalid("Unsupported alpha mode.") }
+    let factor = 1.0f32
+    if m.pbrMetallicRoughness is .Some(finish) {
+        if finish.baseColorFactor is .Some(c) {
+            if c.len() != 4 { fail invalid("Invalid material RGBA.") }
+            factor = c[3]
+        }
+        if finish.baseColorTexture is .Some(tex) {
+            if tex.index >= doc.textures.len() { fail invalid("Invalid alpha map.") }
+            let k = doc.textures[tex.index].source
+            if k >= doc.images.len() { fail invalid("Missing alpha image.") }
+            let image = doc.images[k]
+            if image.mimeType == "image/png" {
+                if image.bufferView >= doc.bufferViews.len() { fail invalid("Invalid alpha image.") }
+                let v = doc.bufferViews[image.bufferView]
+                let key = ((k + 1) << 32) | factor.to_bits().to_u64()
+                let cached = bank.masks.get_cloned(key)
+                let map = if cached is .Some(value) { value } else {
+                    let value = coverage_png(mut g, bin[v.byteOffset..v.byteOffset + v.byteLength], factor, mut bank.pixels)?
+                    bank.masks.insert(key, value)
+                    value
+                }
+                mat.alpha_map = bloodshot.Map3D { index: map.index, wrap_u: mat.albedo_map.wrap_u, wrap_v: mat.albedo_map.wrap_v }
+                return
+            }
+        }
+    }
+    if p.attributes.get_cloned("COLOR_0") is .Some(k) {
+        if k < doc.accessors.len() && doc.accessors[k].type == "VEC4" && mat.albedo_map.index == 0u32 &&
+            mat.normal_map.index == 0u32 && mat.metallic_roughness_map.index == 0u32 &&
+            mat.ao_map.index == 0u32 && mat.emissive_map.index == 0u32 {
+            mat.alpha_map = strand_alpha(doc, bin, k, factor, mut bank, mut mesh, mut g)?
+            return
+        }
+    }
+    let key = factor.to_bits().to_u64()
+    if bank.masks.get_cloned(key) is .Some(value) { mat.alpha_map = value; return }
+    mat.alpha_map = solid_alpha(mut g, factor)?
+    bank.masks.insert(key, mat.alpha_map)
+}
+"""

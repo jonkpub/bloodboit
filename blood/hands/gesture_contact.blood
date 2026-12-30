@@ -1,0 +1,100 @@
+// Close a precision pinch on the actual skin, after shaping and grid
+// smoothing. Two identical joint poses can have different flesh thickness.
+// Bake the small soft-tissue displacement into the existing corrective
+// morphs, keeping joint positions, plate geometry and the bind mesh intact.
+namespace humanoit.hands
+
+@derive(Copy)
+priv struct PadSample {
+    vertex: u64
+    p: Point
+    weight: f64
+}
+
+priv fn bone_vector(frame: BoneFrame, v: Point) -> Point {
+    frame.x.times(v.x).along(frame.y, v.y).along(frame.z, v.z)
+}
+
+priv fn pad_samples(mesh: Mesh, weights: [Weights], bind: [BoneFrame], pose: [BoneFrame],
+                    joint: u64, unit: f64) -> Vec<PadSample> {
+    let samples = Vec.new<PadSample>()
+    for i in 0..weights.len() {
+        let row = weights[i]
+        let weight = 0.0f64
+        for k in 0..4 {
+            if row.ids[k].to_u64() == joint { weight += row.values[k].to_f64() }
+        }
+        if weight < 0.5 { continue }
+        let p = coordinates(mesh.positions, i)
+        let q = origin()
+        for k in 0..4 {
+            if row.values[k] == 0.0 { continue }
+            let j = row.ids[k].to_u64()
+            let v = bone_local(bind[j], p.minus(bind[j].p))
+            q = q.along(pose[j].p.plus(bone_vector(pose[j], v)), row.values[k].to_f64())
+        }
+        let r = q.minus(pose[joint + 1].p).length() / unit
+        if r < 18.0 {
+            let fade = hand_smooth(18.0, 12.0, r) * hand_smooth(0.5, 0.9, weight)
+            samples.push(PadSample { vertex: i, p: q, weight: fade })
+        }
+    }
+    samples
+}
+
+priv fn pad_support(samples: [PadSample], direction: Point) -> f64 {
+    let high = -1e6f64
+    for s in samples { high = high.maximum(s.p.dot(direction)) }
+    high
+}
+
+// Find the common supporting plane of two convex pads. Searching a small
+// cone at each step also works at coarse pitches and on faceted fingertips.
+priv fn pinch_axis(a: [PadSample], b: [PadSample], initial: Point) -> Point {
+    let best = initial.unit()
+    let distance = -1e6f64
+    for step in [0.42f64, 0.20, 0.090, 0.040, 0.018, 0.008, 0.003] {
+        let center = best
+        let lateral = if center.z.abs() < 0.8 { point(0.0, 0.0, 1.0) } else { point(1.0, 0.0, 0.0) }
+        let u = center.cross(lateral).unit().times(step)
+        let v = center.cross(u)
+        for x in 0..5 {
+            for y in 0..5 {
+                let n = center.along(u, x.to_f64() - 2.0).along(v, y.to_f64() - 2.0).unit()
+                let gap = -pad_support(a, n.times(-1.0)) - pad_support(b, n)
+                if gap > distance { distance = gap; best = n }
+            }
+        }
+    }
+    best
+}
+
+priv fn seat_pad(mut mesh: Mesh, samples: [PadSample], bind: BoneFrame, pose: BoneFrame,
+                 axis: Point, correction: f64, unit: f64) {
+    let highest = pad_support(samples, axis)
+    let movement = bone_vector(bind, bone_local(pose, axis)).times(correction)
+    for s in samples {
+        let offset = (highest - s.p.dot(axis)) / unit
+        let gain = s.weight * hand_smooth(5.5, 0.35, offset)
+        let p = coordinates(mesh.positions, s.vertex)
+        write_point(mut mesh.positions, s.vertex, p.along(movement, gain))
+    }
+}
+
+priv fn pinch_contact(mut mesh: Mesh, weights: [Weights], bind: [BoneFrame], pose: [BoneFrame], unit: f64) {
+    let separation = pose[4].p.minus(pose[8].p)
+    // Preserve a deliberate gap in an open grasp. This is a correction
+    // for opposed pads at contact, never an extra stretch of the thumb.
+    if separation.length() >= 9.0 * unit { return }
+    let a = pad_samples(mesh, weights, bind, pose, 3, unit)
+    let b = pad_samples(mesh, weights, bind, pose, 7, unit)
+    if a.is_empty() || b.is_empty() { return }
+    let axis = pinch_axis(a, b, separation)
+    let gap = -pad_support(a, axis.times(-1.0)) - pad_support(b, axis)
+    if gap.abs() > 2.5 * unit { return }
+    // Allow a tenth of a millimetre of compression so the pads meet
+    // across a small area even between tessellation vertices.
+    let correction = (gap + 0.10 * unit) * 0.5
+    seat_pad(mut mesh, a, bind[3], pose[3], axis.times(-1.0), correction, unit)
+    seat_pad(mut mesh, b, bind[7], pose[7], axis, correction, unit)
+}

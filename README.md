@@ -5,6 +5,7 @@
 <p align="center">
   <a href="docs/blood.md">Blood engine and CLI</a> ·
   <a href="docs/hands.md">Hand Studio</a> ·
+  <a href="docs/bloodshot.md">Bloodshot</a> ·
   <a href="#run-locally">Run the editor</a> ·
   <a href="docs/editor.md">Editor guide</a> ·
   <a href="CONTRIBUTING.md">Contribute</a>
@@ -20,7 +21,8 @@ The editor runs Blood code through WebAssembly. A native executable uses the sam
 
 | What you can use | Where it runs |
 | --- | --- |
-| Pose, sculpt and export a standalone hand for Blood or Bloodshot | [Hand Studio and native CLI](docs/hands.md) |
+| Pose, sculpt and animate a standalone hand | [Hand Studio and native CLI](docs/hands.md) |
+| Render a gesture or a character GLB, or reuse the actor in a native film | [Bloodshot films and actors](docs/bloodshot.md) |
 | Create, inspect and edit projects, change a pose, undo edits and validate GLB files | [Native CLI](docs/blood.md#work-with-local-files) |
 | Load and save project archives, recover drafts, manage history and preview edits | [Browser editor](src/app/) with the [Blood engine](blood/) |
 | Apply character controls, morph shapes, calculate skin weights, read DNA and rig data, and run measurement, skirt and lip tools | [WebAssembly bindings](blood/wasm/) |
@@ -60,7 +62,19 @@ The ZIP contains a runnable Blood workspace, a Bloodshot film with a posed GLB,
 and a Bloodshot timeline with a transparent still. From the extracted `native/`
 folder, run `blood pkg fetch` once, then `blood --frozen run write_hand.main -- rebuilt.glb`.
 Open **Hand Studio** from the project launcher or visit `/hands.html`.
-See [Hand Studio](docs/hands.md) for file layouts, integration and rendering.
+Play a gesture, scrub to contact and choose **Export → Bloodshot gesture**.
+You can also animate the pose or make a film from an existing GLB in the CLI:
+
+```sh
+output/humanoit hand animate pinch.hand.json open release_loop.zip
+output/humanoit hand animate pinch.hand.json open release.glb
+output/humanoit shot release.glb release_study.zip
+```
+
+See [Hand Studio](docs/hands.md) for editable projects and
+[Bloodshot films and actors](docs/bloodshot.md) for rendering, clip selection
+recorded takes and wrist attachments. The [Reply example](examples/bloodshot/reply.blood)
+uses two animated actors and runs without a character package.
 
 With a character package installed, the [character editor](docs/hands.md#hands-in-the-character-editor)
 also uses Blood for fitted landmarks, raised nails, hand and foot identities,

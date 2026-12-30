@@ -1,0 +1,115 @@
+// Browser decoders deliver planar floats at Bloodshot's 48 kHz mix rate.
+// Preserve the recording's sample count, channel order and level. Interleave
+// directly into the host buffer, including the RIFF header.
+namespace humanoit.shot
+
+pub const RECORDING_RATE: u64 = 48000
+pub const RECORDING_FRAMES: u64 = RECORDING_RATE * 180
+
+priv fn pcm_sample(mut output: [u8], offset: u64, sample: f32) -> bool {
+    if !sample.is_finite() { return false }
+    let value = (sample.to_f64().maximum(-1.0).minimum(1.0) * 32768.0).round().minimum(32767.0).to_i64()
+    let bits = (value + 65536).to_u64()
+    output[offset] = (bits & 255).to_u8()
+    output[offset + 1] = ((bits >> 8) & 255).to_u8()
+    true
+}
+
+/// Write a 16-bit mono or stereo WAV for a recorded performance. Pass an
+/// empty second channel for mono. Discard the output on any error.
+pub fn recording_wav(left: [f32], right: [f32], mut output: [u8]) -> bool {
+    if left.is_empty() || left.len() > RECORDING_FRAMES ||
+       (!right.is_empty() && right.len() != left.len()) { return false }
+    let channels = if right.is_empty() { 1u64 } else { 2u64 }
+    let stride = 2 * channels
+    let size = stride * left.len()
+    if output.len() != 44 + size { return false }
+    let h = std.bytes.Bytes.with_capacity(44)
+    h.push_str("RIFF")
+    h.push_u32_le((36 + size).to_u32())
+    h.push_str("WAVEfmt ")
+    h.push_u32_le(16)
+    h.push_u16_le(1)
+    h.push_u16_le(channels.to_u16())
+    h.push_u32_le(RECORDING_RATE.to_u32())
+    h.push_u32_le((RECORDING_RATE * stride).to_u32())
+    h.push_u16_le(stride.to_u16())
+    h.push_u16_le(16)
+    h.push_str("data")
+    h.push_u32_le(size.to_u32())
+    let header = h.view_of()
+    for i in 0..44 { output[i] = header[i] }
+    for i in 0..left.len() {
+        let at = 44 + i * stride
+        if !pcm_sample(mut output, at, left[i]) { return false }
+        if channels == 2 && !pcm_sample(mut output, at + 2, right[i]) { return false }
+    }
+    true
+}
+
+// Only a caller-selected take is attached. Preserve every PCM word while
+// dropping RIFF tags (which can contain machine names or recording notes).
+pub const WAV_LIMIT: u64 = 64 * 1024 * 1024
+
+pub struct Recording {
+    pub frames: u64
+    pub wav: Vec<u8>
+}
+
+priv fn recording_error() -> Error {
+    bad("Use a 48 kHz mono or stereo PCM WAV (16 or 24 bit, up to 3 minutes).")
+}
+
+/// Inspect bounded RIFF chunks before allocating the exported recording.
+/// PCM layout is little-endian. An odd-length chunk has one padding byte,
+/// outside its size, including the final mono 24-bit sample.
+pub fn read_recording(data: [u8]) -> Recording fails { Error } {
+    if data.len() < 44 || data.len() > WAV_LIMIT ||
+       std.bytes.load_u32_le(data, 0) != 0x46464952 ||
+       std.bytes.load_u32_le(data, 4).to_u64() != data.len() - 8 ||
+       std.bytes.load_u32_le(data, 8) != 0x45564157 { fail recording_error() }
+    let at = 12u64
+    let stride = 0u64
+    let fmt = 0u64
+    let start = 0u64
+    let size = 0u64
+    let chunks = 0u64
+    while at < data.len() {
+        chunks += 1
+        if chunks > 4096 || data.len() - at < 8 { fail recording_error() }
+        let kind = std.bytes.load_u32_le(data, at)
+        let n = std.bytes.load_u32_le(data, at + 4).to_u64()
+        at += 8
+        if n + n % 2 > data.len() - at { fail recording_error() }
+        if kind == 0x20746d66 {
+            if fmt != 0 || (n != 16 && n != 18) || std.bytes.load_u16_le(data, at) != 1 ||
+               (n == 18 && std.bytes.load_u16_le(data, at + 16) != 0) { fail recording_error() }
+            let count = std.bytes.load_u16_le(data, at + 2).to_u64()
+            let bits = std.bytes.load_u16_le(data, at + 14).to_u64()
+            stride = count * (bits / 8)
+            if (count != 1 && count != 2) || (bits != 16 && bits != 24) ||
+               std.bytes.load_u32_le(data, at + 4).to_u64() != RECORDING_RATE ||
+               std.bytes.load_u32_le(data, at + 8).to_u64() != stride * RECORDING_RATE ||
+               std.bytes.load_u16_le(data, at + 12).to_u64() != stride { fail recording_error() }
+            fmt = at
+        } else if kind == 0x61746164 {
+            if start != 0 || stride == 0 || n == 0 || n % stride != 0 ||
+               n / stride > RECORDING_FRAMES { fail recording_error() }
+            start = at
+            size = n
+        }
+        at += n + n % 2
+    }
+    if start == 0 { fail recording_error() }
+    let result = std.bytes.Bytes.with_capacity(44 + size + size % 2)
+    result.push_str("RIFF")
+    result.push_u32_le((36 + size + size % 2).to_u32())
+    result.push_str("WAVEfmt ")
+    result.push_u32_le(16)
+    result.push_bytes(data[fmt..fmt + 16])
+    result.push_str("data")
+    result.push_u32_le(size.to_u32())
+    result.push_bytes(data[start..start + size])
+    if size % 2 == 1 { result.push_byte(0) }
+    Recording { frames: size / stride, wav: std.bytes.Bytes.into_vec(move result) }
+}

@@ -1,0 +1,270 @@
+// Source emitted for Bloodshot's pinned Blood compiler.
+namespace humanoit.shot
+
+priv const PLAYBACK: str = """
+// The scene graph is walked once at load time. Evaluating a shutter endpoint
+// does not depend on which frame was drawn last.
+priv struct Local {
+    position: bloodshot.V3
+    rotation: [f32; 4]
+    scale: bloodshot.V3
+    matrix: Option<bloodshot.Transform3D>
+}
+
+priv fn transform(row: Local) -> bloodshot.Transform3D {
+    if row.matrix is .Some(m) { return m }
+    let q = row.rotation
+    let s = row.scale
+    let t = bloodshot.Transform3D.quaternion(vec(q[0], q[1], q[2]), q[3]).scaled(s.x, s.y, s.z)
+    t.origin = row.position
+    t
+}
+
+priv fn local(node: Node) -> Local fails { bloodshot.Error } {
+    let row = Local {
+        position: vec(0.0, 0.0, 0.0), rotation: [0.0, 0.0, 0.0, 1.0]
+        scale: vec(1.0, 1.0, 1.0), matrix: .None
+    }
+    if node.matrix is .Some(m) {
+        if node.translation is .Some(_) || node.rotation is .Some(_) || node.scale is .Some(_) {
+            fail invalid("A matrix node cannot have TRS properties.")
+        }
+        row.matrix = .Some(affine(m)?)
+    }
+    if node.translation is .Some(p) {
+        if p.len() != 3 { fail invalid("Expected a translation vector.") }
+        row.position = column(p, 0)
+    }
+    if node.rotation is .Some(q) {
+        if q.len() != 4 || std.f32.abs(column(q, 0).dot(column(q, 0)) + q[3] * q[3] - 1.0) > 0.001 {
+            fail invalid("Expected a unit quaternion.")
+        }
+        row.rotation = [q[0], q[1], q[2], q[3]]
+    }
+    if node.scale is .Some(s) {
+        if s.len() != 3 { fail invalid("Expected a scale vector.") }
+        row.scale = column(s, 0)
+    }
+    let m = transform(row)
+    let d = m.x.cross(m.y).dot(m.z)
+    if !std.f32.is_finite(d) || std.f32.abs(d) < 1.0e-12 { fail invalid("Singular node transform.") }
+    row
+}
+
+@derive(Copy)
+priv struct Visit { id: u64, parent: u64 }
+priv struct Graph {
+    order: Vec<Visit> = []
+    labels: Map<str, u64> = Map.new()
+    rest: Vec<Local> = []
+    weights: Vec<Vec<f32>> = []
+    skins: Vec<Binding> = []
+}
+
+priv fn graph(doc: Document, bin: [u8]) -> Graph fails { bloodshot.Error } {
+    let result = Graph {}
+    let n = doc.nodes.len()
+    let seen = Vec.filled<bool>(n, false)
+    let used = Vec.filled<bool>(doc.skins.len(), false)
+    for i in doc.scenes[doc.scene].nodes { result.order.push(Visit { id: i, parent: n }) }
+    let at = 0u64
+    let total = 0u64
+    while at < result.order.len() {
+        let i = result.order[at].id
+        if i >= n || seen[i] { fail invalid("Invalid node or repeated parent.") }
+        seen[i] = true
+        at += 1
+        let node = doc.nodes[i]
+        if !node.name.is_empty() {
+            // Keep only unambiguous anchors in the selected scene. A name is
+            // never a filename, a source identifier or an array index.
+            let index = if result.labels.contains(node.name) { n } else { i }
+            result.labels.insert(node.name.clone(), index)
+        }
+        if node.skin is .Some(k) {
+            if k >= doc.skins.len() || node.mesh is .None { fail invalid("Invalid skin index.") }
+            used[k] = true
+        }
+        if node.mesh is .Some(k) {
+            if k >= doc.meshes.len() || doc.meshes[k].primitives.is_empty() { fail invalid("Invalid mesh.") }
+            total += doc.meshes[k].primitives.len()
+            if total > 4096 { fail invalid("Too many draws.") }
+        }
+        for child in node.children { result.order.push(Visit { id: child, parent: i }) }
+    }
+    if total == 0 { fail invalid("No meshes in the scene.") }
+    let count = 0u64
+    for node in doc.nodes {
+        result.rest.push(local(node)?)
+        let weights = Vec.new<f32>()
+        if node.mesh is .Some(k) {
+            if k >= doc.meshes.len() || doc.meshes[k].primitives.is_empty() { fail invalid("Invalid mesh.") }
+            let size = doc.meshes[k].primitives[0].targets.len()
+            count += size
+            if size > 4096 || count > 1048576 { fail invalid("Shape weight budget exceeded.") }
+            weights = if node.weights is .Some(w) { w.clone() } else { doc.meshes[k].weights.clone() }
+            if weights.is_empty() { weights = Vec.filled<f32>(size, 0.0) }
+            if weights.len() != size { fail invalid("Shape weight count does not match targets.") }
+        }
+        result.weights.push(move weights)
+    }
+    result.skins = bindings(doc, bin, seen, used)?
+    result
+}
+
+@derive(Copy)
+priv enum Path { Position, Rotation, Scale, Weights }
+priv struct Track {
+    id: u64, path: Path, width: u64, times: Vec<f32>, values: Vec<f32>, step: bool, cubic: bool
+}
+priv struct Clip { tracks: Vec<Track> = [], duration: f32 = 0.0 }
+
+priv fn read_clip(doc: Document, bin: [u8], rig: Graph, selected: i64) -> Clip fails { bloodshot.Error } {
+    let clip = Clip {}
+    if selected == 0 || (selected < 0 && doc.animations.is_empty()) { return clip }
+    let index = if selected < 0 { 0u64 } else { selected.to_u64() - 1 }
+    if index >= doc.animations.len() { fail invalid("No such animation. Clip numbers start at 1.") }
+    let anim = doc.animations[index]
+    if anim.channels.is_empty() { fail invalid("Empty animation.") }
+    let samples = 0u64
+    let seen = Set.new<u64>()
+    for c in anim.channels {
+        let id = c.target.node
+        let morph = c.target.path == "weights"
+        if c.sampler >= anim.samplers.len() || id >= rig.rest.len() || (rig.rest[id].matrix is .Some(_) && !morph) {
+            fail invalid("Invalid animation target.")
+        }
+        let (path, width, shape, key) = match c.target.path {
+            "translation" => (Path.Position, 3u64, "VEC3", 0u64),
+            "rotation" => (Path.Rotation, 4u64, "VEC4", 1u64),
+            "scale" => (Path.Scale, 3u64, "VEC3", 2u64),
+            "weights" => (Path.Weights, rig.weights[id].len(), "SCALAR", 3u64),
+            _ => fail invalid("Unsupported animation path."),
+        }
+        if width == 0 || !seen.insert(id * 4 + key) { fail invalid("Empty or duplicate channel.") }
+        let s = anim.samplers[c.sampler]
+        let cubic = s.interpolation == "CUBICSPLINE"
+        let step = s.interpolation == "STEP"
+        if !cubic && !step && s.interpolation != "LINEAR" { fail invalid("Unknown animation interpolation.") }
+        let input = float_stream(doc, s.input, "SCALAR", 1)?
+        let columns = if morph { 1u64 } else { width }
+        let output = float_stream(doc, s.output, shape, columns)?
+        let factor = if cubic { 3u64 } else { 1u64 }
+        samples += input.count + output.count * columns
+        if samples > 33554432 || output.count * columns != input.count * width * factor {
+            fail invalid("Wrong number of animation samples or clip too large.")
+        }
+        let times = Vec.with_capacity<f32>(input.count)
+        let values = Vec.with_capacity<f32>(output.count * columns)
+        for i in 0..input.count {
+            let t = scalar(bin, input.at + i * input.stride)?
+            if t < 0.0 || t > 3600.0 || (i > 0 && t <= times[i - 1]) { fail invalid("Invalid key times.") }
+            times.push(t)
+        }
+        for i in 0..output.count {
+            for j in 0..columns {
+                values.push(scalar(bin, output.at + i * output.stride + 4 * j)?)
+            }
+        }
+        if path is .Rotation {
+            for i in 0..input.count {
+                let k = (i * factor + factor / 2) * 4
+                let a = column(values, k)
+                if std.f32.abs(a.dot(a) + values[k + 3] * values[k + 3] - 1.0) > 0.002 {
+                    fail invalid("Non-unit rotation key.")
+                }
+            }
+        }
+        clip.duration = clip.duration.maximum(times[times.len() - 1])
+        clip.tracks.push(Track { id, path, width, times: move times, values: move values, step, cubic })
+    }
+    clip
+}
+
+@derive(Copy)
+priv struct Segment { a: u64, b: u64, t: f32, dt: f32 }
+
+priv fn segment(track: Track, t: f32) -> Segment {
+    let lo = 0u64
+    let hi = track.times.len()
+    while lo + 1 < hi {
+        let mid = (lo + hi) / 2
+        if track.times[mid] <= t { lo = mid } else { hi = mid }
+    }
+    let next = if track.step || hi == track.times.len() { lo } else { hi }
+    let span = track.times[next] - track.times[lo]
+    let u = if span > 0.0 { ui.clamp01((t - track.times[lo]) / span) } else { 0.0f32 }
+    let stride = if track.cubic { 3u64 } else { 1u64 }
+    let center = stride / 2
+    Segment { a: (lo * stride + center) * track.width, b: (next * stride + center) * track.width, t: u, dt: span }
+}
+
+priv fn component(track: Track, s: Segment, k: u64) -> f32 {
+    let x = track.values[s.a + k]
+    let y = track.values[s.b + k]
+    let u = s.t
+    if !track.cubic { return x + u * (y - x) }
+    let m0 = s.dt * track.values[s.a + track.width + k]
+    let m1 = s.dt * track.values[s.b - track.width + k]
+    x + u * (m0 + u * (3.0 * (y - x) - 2.0 * m0 - m1 + u * (2.0 * (x - y) + m0 + m1)))
+}
+
+// Shortest-arc slerp for LINEAR rotations. Cubic channels interpolate
+// the four authored components and normalize in Transform3D.quaternion.
+priv fn orientation(track: Track, s: Segment) -> [f32; 4] {
+    let out: [f32; 4] = [0.0; 4]
+    if track.cubic {
+        for k in 0..4 { out[k] = component(track, s, k) }
+        return out
+    }
+    let dot = 0.0f32
+    for k in 0..4 { dot += track.values[s.a + k] * track.values[s.b + k] }
+    let a = 1.0f32 - s.t
+    let b = s.t
+    let c = std.f32.abs(dot)
+    if c < 0.9995 {
+        let sine = std.f32.sqrt(1.0 - c * c)
+        let angle = std.f32.atan2(sine, c)
+        a = std.f32.sin(a * angle) / sine
+        b = std.f32.sin(b * angle) / sine
+    }
+    if dot < 0.0 { b = -b }
+    for k in 0..4 { out[k] = a * track.values[s.a + k] + b * track.values[s.b + k] }
+    out
+}
+
+priv struct Pose {
+    world: Vec<bloodshot.Transform3D>
+    palettes: Vec<Vec<bloodshot.Transform3D>>
+    weights: Vec<Vec<f32>>
+}
+
+priv fn pose(rig: Graph, clip: Clip, t: f32) -> Pose {
+    let rows = rig.rest.clone()
+    let weights = rig.weights.clone()
+    for track in clip.tracks {
+        let s = segment(track, t)
+        let id = track.id
+        if track.path is .Rotation {
+            rows[id].rotation = orientation(track, s)
+        } else if track.path is .Weights {
+            for i in 0..track.width { weights[id][i] = component(track, s, i) }
+        } else {
+            let p = vec(component(track, s, 0), component(track, s, 1), component(track, s, 2))
+            if track.path is .Position { rows[id].position = p } else { rows[id].scale = p }
+        }
+    }
+    let world = Vec.filled<bloodshot.Transform3D>(rows.len() + 1, bloodshot.Transform3D {})
+    for v in rig.order {
+        let parent = world[v.parent]
+        world[v.id] = parent.compose(transform(rows[v.id]))
+    }
+    let palettes = Vec.new<Vec<bloodshot.Transform3D>>()
+    for skin in rig.skins {
+        let palette = Vec.with_capacity<bloodshot.Transform3D>(skin.joints.len())
+        for j in 0..skin.joints.len() { palette.push(world[skin.joints[j]].compose(skin.inverse[j])) }
+        palettes.push(move palette)
+    }
+    Pose { world: move world, weights: move weights, palettes: move palettes }
+}
+"""

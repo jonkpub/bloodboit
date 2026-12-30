@@ -10,9 +10,10 @@ eight starting poses and separate skin and nail materials.
 | --- | --- |
 | Keep editing a hand | `name.hand.json` or a Bloodboit hand `.glb` |
 | Generate or change the mesh in a Blood program | `native/blood/studio/name.blood` and `humanoit.hands` |
+| Animate the fingers and reuse a rigged actor | **Bloodshot gesture** ZIP or `hand animate` |
 | Light a 3D hand and animate the camera in Bloodshot | `bloodshot/src/examples/studies/name.blood` and `name.glb` |
 | Composite a still on a Bloodshot timeline | `bloodshot/name.json` and `name.png` |
-| Take all of these together | The ZIP from **Export → Blood + Bloodshot** or `hand bundle` |
+| Bundle the posed hand, film, recipe and timeline | The ZIP from **Export → Blood + Bloodshot** or `hand bundle` |
 
 ## In the browser
 
@@ -34,6 +35,19 @@ accept recipes and GLBs that contain Bloodboit hand settings. Reopening a
 GLB rebuilds the hand from those settings. Edits to its triangles in another
 application do not transfer. **Export** also offers an editable `.blood`
 file, a `.glb`, a transparent PNG or the complete ZIP.
+
+### Play a gesture
+
+Choose a target beside **Play gesture**. Play or pause, or drag the time
+slider to inspect any of the 144 frames. **Joints** follows the animated
+skeleton. **Return to pose** or editing a control restores the editable
+starting pose. Playback uses the same rigged GLB as the download and
+requires WebGL 2.
+
+Use **Export → Animated mesh** for the GLB alone, or **Bloodshot gesture**
+for the editable Blood workspace, starting recipe and native film. Reopen
+the animated GLB to restore both the starting design and its target. The
+recipe alone stores only the starting design.
 
 ## From the command line
 
@@ -82,6 +96,25 @@ is in millimetres (−2 to 12), and `nail_taper` ranges from 0 to 0.8.
 The [reader](../blood/hands/files.blood) accepts up to 64 KiB of recipe
 JSON or a 32 MiB GLB and rejects duplicate and unknown recipe fields.
 
+### Animate a hand
+
+Choose a second preset as the target. The gesture keeps the hand's shape,
+side, wrist, materials and scale. It starts from your current finger angles,
+moves to the preset, holds briefly and returns over 2.4 seconds.
+
+```sh
+output/humanoit hand new ready.hand.json --preset open --resolution 1.4
+output/humanoit hand animate ready.hand.json pinch contact.glb
+output/humanoit hand animate ready.hand.json pinch pinch_loop.zip
+output/humanoit hand animate ready.hand.json fist fist_loop.blood
+```
+
+The `.blood` form writes a native Bloodshot film and its adjacent GLB.
+The ZIP also includes a `native/` workspace. Its writer regenerates the
+animated GLB. Run the same fetch, test and write commands as for a posed
+hand. See [Bloodshot films and actors](bloodshot.md) for rendering and
+timeline instructions.
+
 ## In a Blood project
 
 Use Blood 0.0.26. If your compiler rejects the checkout pin, [select the
@@ -103,7 +136,7 @@ the writer with a new filename. It never replaces an existing file. Copy
 the result to `bloodshot/src/examples/studies/hand_study.glb` to use that
 pose in the film. A timeline still is a separate export.
 
-The `studio` package exposes three functions:
+For the posed export, the `studio` package exposes three functions:
 - `hand_study_design()` returns the typed settings.
 - `hand_study_model()` returns `Option<humanoit.hands.Hand>` with skin,
   nails, bounds, landmark names and coordinates.
@@ -136,13 +169,28 @@ direct file integration. The [GLB writer](../blood/hands/glb.blood) emits
 an indexed posed mesh with normals and PBR materials. Positions and
 landmarks are in metres. In the default right hand +Y points toward the
 fingertips, +Z toward the nails, +X toward the little finger. Root `extras`
-holds `bloodboit`, `landmarkNames` and `landmarks`. The mesh has a fixed pose;
-the landmarks are reference points, without a skinning rig or keyframes.
+holds `bloodboit`, `landmarkNames` and `landmarks`. In a posed export,
+the landmarks are reference points and there are no animation tracks.
+
+`humanoit.hands.animated_glb(d, "pinch")` creates a single skinned mesh
+with an open bind pose, 21 joints, inverse binds, up to four weights per
+vertex, position and rotation tracks, and three corrective shapes for
+bent joints and pinch contact. The clip has 49 keys at 20 Hz. The nail
+plates follow the last phalanx of each finger. Vertex colors tint the
+palm, folds, fingertips and nail beds. The static surface is extracted
+in its posed shape; it can differ slightly from the animated surface at
+the same pose.
+
+`humanoit.hands.read_saved_hand(bytes)` returns the design with an
+optional gesture target, stored as `extras.motionTarget`. In the animated
+ZIP, `studio.pinch_loop_motion()` builds the gesture and
+`studio.pinch_loop_glb()` builds the static starting pose. Replace
+`pinch_loop` with your film ID.
 
 ## In Bloodshot
 
 Use a configured Bloodshot checkout and its own pinned compiler. Open a
-fresh shell if you set `BLOOD_TOOLCHAIN` for Bloodboit. The film
+fresh shell if you set `BLOOD_TOOLCHAIN` for Bloodboit. The posed film
 uses Bloodshot's `Geometry3D.glb` loader and has no Bloodboit package
 dependency. Copy the ZIP's `bloodshot/src/examples/studies/` pair into the
 matching directory in Bloodshot. Alternatively, from the Bloodboit root
@@ -163,7 +211,7 @@ Run these commands from the **Bloodshot root**:
 ./target/hand_study --still target/palm.png --at f72 --size 960x768 --set yaw=180
 ```
 
-The silent film orbits the posed hand for 144 frames at 60 fps. `yaw`
+The silent static study orbits the posed hand for 144 frames at 60 fps. `yaw`
 turns the subject in degrees. `orbit` sets camera travel; zero locks the
 camera. The study normalizes display size while preserving the GLB's scale.
 
@@ -212,7 +260,8 @@ do not.
 the CLI, browser engine, GLB topology, ZIP members, PNG data and history.
 The browser check needs a built `output/web` and a Playwright Chromium
 installation. Use a separate `HUMANOIT_HOME` when testing local Companion
-staging.
+staging. For the native animation and render checks, see the
+[Bloodshot integration guide](bloodshot.md#run-the-integration-checks).
 
 ```sh
 blood --frozen test blood/hands blood/handalign blood/handdetail blood/digitpanel --all-reaching --engine native

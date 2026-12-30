@@ -1,0 +1,120 @@
+// Standalone consumer of an exported film, compiled in the isolated Bloodshot
+// test checkout. Use only the public actor API, including the failure path.
+namespace bloodshot.cast_study
+
+priv struct Cast {
+    forward: bloodshot.test_actor.Actor
+    reverse: bloodshot.test_actor.Actor
+    ground: bloodshot.MeshId
+    paint: bloodshot.Map3D
+    card: bloodshot.MeshId
+}
+
+priv fn mount(x: f32, t: f32) -> bloodshot.Transform3D {
+    let p = bloodshot.v3(x - 0.12, 0.06 * std.f32.sin(3.0 * t), 0.0)
+    bloodshot.Transform3D.at(p).yaw(0.22 * t).scaled(0.74, 0.74, 0.74)
+}
+
+impl bloodshot.Painter for Cast {
+    fn draw(r: Cast, sample: bloodshot.Sample, mut stage: bloodshot.Stage, mut view: ui.View<bloodshot.PreviewMsg>) {
+        view.stack("cast", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill }) { mut _v =>
+            let a = bloodshot.secs(sample.t_ns)
+            let b = a + stage.shutter_s
+            let origin = bloodshot.v3(0.0, 0.0, 0.0)
+            let camera = bloodshot.Camera3D.photograph(bloodshot.v3(0.0, 0.12, 6.0), origin, 5.95, 0.24, 0.54, 0.0)
+            stage.scene3d.begin(camera, bloodshot.Trace3D {
+                spp: 12u32, bounces: 3u32, sample_key: .Some(922u64)
+                environment: bloodshot.v3(0.13, 0.16, 0.22)
+            })
+            stage.scene3d.instance(r.ground, bloodshot.Transform3D.at(bloodshot.v3(0.0, -0.82, 0.0)),
+                bloodshot.Material3D { albedo_map: r.paint })
+            let left = r.forward.place(mut stage, a, b, mount(-0.88, a), mount(-0.88, b))
+            let right = r.reverse.place(mut stage, 1.0 - a, 1.0 - b, mount(0.88, -a), mount(0.88, -b))
+            if stage.scouting {
+                let finder = camera.finder(stage.canvas.w / stage.canvas.h)
+                stage.subject("Forward", finder, left)
+                stage.subject("Reverse", finder, right)
+            }
+            stage.scene3d.area_light(r.card, bloodshot.v3(-1.6, 2.15, 2.8), origin,
+                bloodshot.v3(0.0, 1.0, 0.0), 2.5, 2.4, bloodshot.v3(153.0, 132.0, 118.0))
+        }
+    }
+}
+
+priv fn invalid(reason: str) -> bloodshot.Error { bloodshot.err(.Io, reason) }
+
+priv fn check_anchors(actor: bloodshot.test_actor.Actor, timeline: bloodshot.CompiledTimeline)
+        fails { bloodshot.Error } {
+    if !actor.has_anchor("Marker") || !actor.has_anchor("Hinge") || actor.has_anchor("Missing") {
+        fail invalid("Unexpected anchor inventory.")
+    }
+    let stage = bloodshot.Stage.new(timeline.clone())
+    let from = mount(-0.9, 0.0)
+    let to = mount(0.4, 1.0)
+    let p = actor.place_tracked(mut stage, 0.0, 1.0, from, to, ["Marker", "Missing", "Marker"])
+    let a = p.anchors.get_cloned("Marker") ?? fail invalid("Lost rigid attachment.")
+    // At t=1 the hinge has rotated 45 degrees around Z. The scaled parent,
+    // marker offset and two distinct mounts must each appear exactly once.
+    let dy = 0.92f32 * 1.25
+    let d = dy / std.f32.sqrt(2.0)
+    let start = from.point(bloodshot.v3(0.2, dy - 0.1, 0.05))
+    let end = to.point(bloodshot.v3(0.2 - d, d - 0.1, 0.05))
+    if p.anchors.len() != 1 || a.open.origin.sub(start).length() > 0.000002 ||
+       a.close.origin.sub(end).length() > 0.000002 ||
+       std.f32.abs(a.close.x.length() - 0.925) > 0.000002 {
+        fail invalid("Shutter transforms for the marker disagree with the authored pose.")
+    }
+}
+
+priv fn cast(data: [u8], bad: [u8], duplicates: [u8]) -> bloodshot.Scene<Cast> needs { std.sys.Fs } fails { bloodshot.Error } {
+    let scratch = bloodshot.Geometry3D {}
+    let ambiguous = bloodshot.test_actor.load_actor(mut scratch, duplicates, 1)?
+    if ambiguous.has_anchor("Marker") || !ambiguous.has_anchor("Hinge") {
+        fail invalid("Duplicate node names must never resolve to an arbitrary attachment.")
+    }
+    let g = bloodshot.Geometry3D {}
+    let ground = g.add(bloodshot.Mesh3D.cyclorama(18.0, 8.0, -4.6, 2.8, 9.0))
+    let paint = g.image(1u32, 1u32, [36u8, 54, 81, 255])?
+    let first = g.mark()
+    let forward = bloodshot.test_actor.load_study(mut g, 1)?
+    let ready = g.mark()
+    if ready.map_count <= first.map_count || ready.spans <= first.spans || forward.duration_s() != 2.0 {
+        fail invalid("The first actor did not append its meshes, maps and animation.")
+    }
+    // The bad skin is discovered after the texture bank has been appended.
+    let rejected = try { let _ = bloodshot.test_actor.load_actor(mut g, bad, 1)?; false } catch {
+        bloodshot.Error { detail, .. } => detail.contains("WEIGHTS")
+    }
+    if !rejected || g.mark() != ready { fail invalid("A failed actor import changed the geometry bank.") }
+    let reverse = bloodshot.test_actor.load_actor(mut g, data, 2)?
+    let end = g.mark()
+    if end.map_count - ready.map_count != ready.map_count - first.map_count ||
+        end.spans - ready.spans != ready.spans - first.spans || reverse.duration_s() != 1.0 {
+        fail invalid("The second actor did not get independent geometry and a clip.")
+    }
+    let spec = bloodshot.CanvasSpec.hd1080p60()
+    let seq = bloodshot.Seq.new()
+    let _ = seq.beat("Cast")
+    let duration = bloodshot.frame_to_ns(60, spec.fps)
+    seq.seek(duration)
+    check_anchors(forward, seq.compile_timeline()?)?
+    let rig = Cast { forward: move forward, reverse: move reverse, ground, paint, card: g.add(bloodshot.Mesh3D.panel()) }
+    bloodshot.Scene<Cast> {
+        title: "Cast", duration_ns: duration, rig: move rig, geometry: move g
+        spec, tl: seq.compile_timeline()?, audio: []
+    }
+}
+
+pub fn main() -> u8 {
+    provide { bloodshot.FilmHost } {
+        try {
+            let data = std.sys.Fs.read("src/examples/studies/test_actor.glb")?
+            let bad = std.sys.Fs.read("target/bad_skin.glb")?
+            let duplicates = std.sys.Fs.read("target/duplicates.glb")?
+            bloodshot.run_cli(cast(data, bad, duplicates)?)
+        } catch {
+            bloodshot.Error { detail, .. } => { std.sys.Stdio.eprintln(detail); 1u8 }
+            std.sys.IoError { .. } => { std.sys.Stdio.eprintln("Cannot read the cast fixtures."); 2u8 }
+        }
+    }
+}

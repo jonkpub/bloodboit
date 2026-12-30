@@ -1,0 +1,191 @@
+// Header-only preflight. Both the CLI and browser can reject missing data,
+// out-of-range references and runaway allocation counts before downloading
+// a film. The film independently validates the binary payload it loads.
+namespace humanoit.shot
+
+priv fn byte_width(kind: u64) -> u64 fails { Error } {
+    match kind {
+        5120 | 5121 => 1,
+        5122 | 5123 => 2,
+        5125 | 5126 => 4,
+        _ => fail bad("Unknown accessor component type."),
+    }
+}
+
+priv fn element_size(kind: str, width: u64) -> u64 fails { Error } {
+    match kind {
+        "SCALAR" => width,
+        "VEC2" => 2 * width,
+        "VEC3" => 3 * width,
+        "VEC4" => 4 * width,
+        "MAT2" => 2 * std.num.max(4, 2 * width),
+        "MAT3" => 3 * ((3 * width + 3) / 4 * 4),
+        "MAT4" => 16 * width,
+        _ => fail bad("Unknown accessor shape."),
+    }
+}
+
+priv fn check_range(doc: Document, id: u64, offset: u64, count: u64, size: u64, width: u64) fails { Error } {
+    if id >= doc.bufferViews.len() || count == 0 || count > 16_777_216 {
+        fail bad("Missing or oversized accessor.")
+    }
+    let v = doc.bufferViews[id]
+    let step = if v.byteStride == 0 { size } else { v.byteStride }
+    if step < size || offset > v.byteLength || offset % width != 0 || (v.byteOffset + offset) % width != 0 ||
+        (count - 1) * step + size > v.byteLength - offset {
+        fail bad("Misaligned accessor or buffer view overrun.")
+    }
+}
+
+priv fn check_accessors(doc: Document) fails { Error } {
+    for a in doc.accessors {
+        let width = byte_width(a.componentType)?
+        let size = element_size(a.type, width)?
+        if a.count == 0 || a.count > 16_777_216 || (a.normalized && width == 4) {
+            fail bad("Invalid accessor count or normalization.")
+        }
+        if a.bufferView is .Some(id) {
+            check_range(doc, id, a.byteOffset, a.count, size, width)?
+        } else if a.byteOffset != 0 { fail bad("An offset requires a buffer view.") }
+        if a.sparse is .Some(s) {
+            let i = s.indices
+            let v = s.values
+            if s.count > a.count || !(i.componentType == 5121 || i.componentType == 5123 || i.componentType == 5125) {
+                fail bad("Invalid sparse accessor.")
+            }
+            let bytes = byte_width(i.componentType)?
+            check_range(doc, i.bufferView, i.byteOffset, s.count, bytes, bytes)?
+            check_range(doc, v.bufferView, v.byteOffset, s.count, size, width)?
+            if doc.bufferViews[i.bufferView].byteStride != 0 || doc.bufferViews[v.bufferView].byteStride != 0 {
+                fail bad("Sparse streams must be tightly packed.")
+            }
+        }
+    }
+}
+
+priv fn expect_float(doc: Document, index: u64, kind: str) -> u64 fails { Error } {
+    if index >= doc.accessors.len() { fail bad("Missing float accessor.") }
+    let a = doc.accessors[index]
+    if a.componentType != 5126 || a.type != kind || a.sparse is .Some(_) || a.bufferView is .None {
+        fail bad("Expected dense float $kind data.")
+    }
+    a.count
+}
+
+priv fn triangle_indices(doc: Document, index: u64) -> u64 fails { Error } {
+    if index >= doc.accessors.len() { fail bad("Invalid triangle index accessor.") }
+    let a = doc.accessors[index]
+    let id = a.bufferView ?? fail bad("Missing triangle index stream.")
+    if a.type != "SCALAR" || a.normalized || a.sparse is .Some(_) || doc.bufferViews[id].byteStride != 0 ||
+        !(a.componentType == 5121 || a.componentType == 5123 || a.componentType == 5125) {
+        fail bad("Expected unsigned triangle indices.")
+    }
+    a.count
+}
+
+// Extra influences are consecutive pairs, numbered from zero. Looking at
+// just the first four weights can silently drop most of a face binding.
+priv fn joint_sets(doc: Document, p: Part) -> u64 fails { Error } {
+    let fields = 0u64
+    for name in p.attributes.keys_view() {
+        if name.starts_with("WEIGHTS_") || name.starts_with("JOINTS_") { fields += 1 }
+    }
+    if fields > 128 || fields % 2 != 0 { fail bad("Invalid number of skin attribute sets.") }
+    for k in 0..fields / 2 {
+        let j = p.attributes.lookup("JOINTS_$k") ?? fail bad("Missing joint attribute.")
+        let w = p.attributes.lookup("WEIGHTS_$k") ?? fail bad("Missing weight attribute.")
+        let ids = doc.accessors[j]
+        let weights = doc.accessors[w]
+        let floats = weights.componentType == 5126 && !weights.normalized
+        let packed = (weights.componentType == 5121 || weights.componentType == 5123) && weights.normalized
+        if ids.type != "VEC4" || ids.normalized || (ids.componentType != 5121 && ids.componentType != 5123) ||
+            weights.type != "VEC4" || (!floats && !packed) {
+            fail bad("Invalid skin attribute type or normalization.")
+        }
+    }
+    fields / 2
+}
+
+priv fn check_meshes(doc: Document) fails { Error } {
+    let vertices = 0u64
+    let indices = 0u64
+    for mesh in doc.meshes {
+        if mesh.primitives.is_empty() { fail bad("Empty GLB mesh.") }
+        let shapes = mesh.primitives[0].targets.len()
+        if shapes > 4096 || (!mesh.weights.is_empty() && mesh.weights.len() != shapes) {
+            fail bad("Invalid morph weight count.")
+        }
+        for p in mesh.primitives {
+            if p.mode != 4 { fail bad("Only triangle primitives are supported.") }
+            if p.material is .Some(m) {
+                if m >= doc.materials.len() { fail bad("Invalid material reference.") }
+            }
+            let pos = p.attributes.lookup("POSITION") ?? fail bad("Missing vertex positions.")
+            let n = expect_float(doc, pos, "VEC3")?
+            let count = if p.indices is .Some(k) { triangle_indices(doc, k)? } else { n }
+            if count % 3 != 0 { fail bad("Incomplete triangle.") }
+            vertices += n
+            indices += count
+            if vertices > 16_777_216 || indices > 50_331_648 { fail bad("Mesh budget exceeded.") }
+            for name in p.attributes.keys_view() {
+                let id = p.attributes.lookup(name) ?? doc.accessors.len()
+                if id >= doc.accessors.len() || doc.accessors[id].count != n ||
+                    doc.accessors[id].bufferView is .None || doc.accessors[id].sparse is .Some(_) {
+                    fail bad("Invalid or sparse base attribute.")
+                }
+            }
+            let _ = joint_sets(doc, p)?
+            if p.targets.len() != shapes { fail bad("Inconsistent primitive morph counts.") }
+            for shape in p.targets {
+                for name in shape.keys_view() {
+                    let id = shape.lookup(name) ?? doc.accessors.len()
+                    if id >= doc.accessors.len() || doc.accessors[id].count != n ||
+                        doc.accessors[id].type != "VEC3" || doc.accessors[id].componentType != 5126 {
+                        fail bad("Invalid morph target.")
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn check_clips(doc: Document) fails { Error } {
+    for clip in doc.animations {
+        if clip.channels.is_empty() { fail bad("Empty animation.") }
+        let seen = Set.new<u64>()
+        let samples = 0u64
+        for c in clip.channels {
+            let id = c.target.node
+            if id >= doc.nodes.len() || c.sampler >= clip.samplers.len() {
+                fail bad("Invalid animation target or sampler.")
+            }
+            let node = doc.nodes[id]
+            let s = clip.samplers[c.sampler]
+            let cubic = s.interpolation == "CUBICSPLINE"
+            if !cubic && s.interpolation != "LINEAR" && s.interpolation != "STEP" {
+                fail bad("Unsupported animation interpolation.")
+            }
+            let input = expect_float(doc, s.input, "SCALAR")?
+            let (channel, kind, width) = match c.target.path {
+                "translation" => (0u64, "VEC3", 3u64),
+                "rotation" => (1u64, "VEC4", 4u64),
+                "scale" => (2u64, "VEC3", 3u64),
+                "weights" => {
+                    let mesh = node.mesh ?? fail bad("Missing morph mesh.")
+                    if mesh >= doc.meshes.len() { fail bad("Invalid morph mesh.") }
+                    (3u64, "SCALAR", doc.meshes[mesh].primitives[0].targets.len())
+                },
+                _ => fail bad("Unsupported animation path."),
+            }
+            if width == 0 || !seen.insert(id * 4 + channel) || (channel != 3 && node.matrix is .Some(_)) {
+                fail bad("Invalid or duplicate animation channel.")
+            }
+            let output = expect_float(doc, s.output, kind)?
+            let elements = input * (if cubic { 3u64 } else { 1u64 })
+            samples += input + elements * width
+            if samples > 33_554_432 || output != elements * (if channel == 3 { width } else { 1u64 }) {
+                fail bad("Invalid animation sample count or oversized clip.")
+            }
+        }
+    }
+}

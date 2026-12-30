@@ -219,10 +219,10 @@ export function bindDialogs(ctx){
     if(ctx.hairPreview)return ctx.notify('Apply or leave the hairstyle preview before exporting.')
     const {main,close}=modal('Export '+ctx.s.name,{cls:'export-window'})
     const save=(name,description,ico,fn)=>main.append(action(name,description,ico,()=>{close();fn()}))
-    let textures='embedded',hair='',cards=''
+    let textures='embedded',hair='',cards='',delivery='model'
     const send=kind=>()=>ctx.task('Preparing export…',async()=>{
       const {exportAsset}=await import('./export.js')
-      await exportAsset(ctx,kind,undefined,{textures:textures!=='none',hair:hair||undefined,cards:cards||undefined})
+      await exportAsset(ctx,kind,undefined,{textures:textures!=='none',hair:hair||undefined,cards:cards||undefined,bloodshot:delivery==='bloodshot'})
     })
     const size=button(ctx.resolution+' px',()=>{
       ctx.preferences('textures').addEventListener('settings-saved',updateSize)
@@ -230,6 +230,8 @@ export function bindDialogs(ctx){
     const updateSize=()=>size.lastChild.textContent=ctx.resolution+' px'
     size.setAttribute('aria-label','Texture settings')
     main.append(div('line atlas',span('','Texture size per tile'),size),
+      div('line atlas game-bones',span('','GLB delivery'),
+        select('GLB delivery',{model:'Model only',bloodshot:'Bloodshot film + GLB · ZIP'},delivery,v=>delivery=v)),
       div('line atlas game-bones',span('','GLB textures'),
         select('GLB textures',{embedded:'Embedded',none:'None · Geometry only'},textures,v=>textures=v)))
     if(ctx.s.engine==='epic')main.append(div('line atlas game-bones',span('','Game bone names'),

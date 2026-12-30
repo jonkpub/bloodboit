@@ -175,3 +175,79 @@ priv fn relax_skin(mut mesh: Mesh) {
         }
     }
 }
+
+// At the end of a narrow gap, two skin triangles sometimes meet at an
+// acute internal angle. Round just this ridge, leaving the wider bends,
+// fingertip pads and relief on the rest of the surface untouched.
+@derive(Copy)
+priv struct Ridge { a: u32, b: u32, c: u32, d: u32 }
+
+priv fn soften(mut mesh: Mesh, edge: Ridge) -> bool {
+    let i = edge.a.to_u64()
+    let j = edge.b.to_u64()
+    let a = coordinates(mesh.positions, i)
+    let b = coordinates(mesh.positions, j)
+    let axis = b.minus(a).unit()
+    let c = coordinates(mesh.positions, edge.c.to_u64()).minus(a)
+    let d = coordinates(mesh.positions, edge.d.to_u64()).minus(a)
+    let u = c.along(axis, -axis.dot(c))
+    let v = d.along(axis, -axis.dot(d))
+    let x = u.length()
+    let y = v.length()
+    if x < 1e-8 || y < 1e-8 { return false }
+    let r = u.times(1.0 / x)
+    let s = v.times(1.0 / y)
+    let cosine = r.dot(s)
+    if cosine > -0.10 {
+        // Project the angle constraint on all four corners. Barycentric
+        // distances along the edge prevent a short triangle twisting its
+        // neighbour, and the corrections sum to zero.
+        let length = b.minus(a).length().maximum(1e-8)
+        let gc = s.along(r, -cosine).times(1.0 / x)
+        let gd = r.along(s, -cosine).times(1.0 / y)
+        let gb = gc.times(-axis.dot(c) / length).along(gd, -axis.dot(d) / length)
+        let ga = gc.plus(gd).plus(gb).times(-1.0)
+        let norm = ga.dot(ga) + gb.dot(gb) + gc.dot(gc) + gd.dot(gd)
+        // Bound each correction relative to the smallest local height
+        // even when the faces are nearly parallel.
+        let bound = 0.18 * x.minimum(y).minimum(length)
+        let divisor = norm.maximum(1e-8)
+        let gain = -(0.8 * (cosine + 0.11) / divisor).minimum(bound / divisor.sqrt())
+        write_point(mut mesh.positions, i, a.along(ga, gain))
+        write_point(mut mesh.positions, j, b.along(gb, gain))
+        write_point(mut mesh.positions, edge.c.to_u64(), a.plus(c).along(gc, gain))
+        write_point(mut mesh.positions, edge.d.to_u64(), a.plus(d).along(gd, gain))
+    }
+    cosine > -0.68
+}
+
+priv fn ease_folds(mut mesh: Mesh) {
+    // Match oppositely directed edges through the short incident lists
+    // of each grid vertex. A packed half-edge index also identifies the
+    // third corner of its triangle. Keep only nearby ridges for refinement.
+    let end = mesh.indices.len()
+    let head = Vec.filled<u64>(mesh.positions.len() / 3, end)
+    let next = Vec.filled<u64>(end, end)
+    let edges = Vec.new<Ridge>()
+    for k in 0..end {
+        let base = k - k % 3
+        let a = mesh.indices[k]
+        let b = mesh.indices[base + (k + 1) % 3]
+        let other = head[b.to_u64()]
+        while other != end {
+            let face = other - other % 3
+            if mesh.indices[face + (other + 1) % 3] == a {
+                let edge = Ridge { a, b, c: mesh.indices[base + (k + 2) % 3],
+                    d: mesh.indices[face + (other + 2) % 3] }
+                if soften(mut mesh, edge) { edges.push(edge) }
+                break
+            }
+            other = next[other]
+        }
+        next[k] = head[a.to_u64()]
+        head[a.to_u64()] = k
+    }
+    for _ in 0..28 {
+        for edge in edges { let _ = soften(mut mesh, edge) }
+    }
+}

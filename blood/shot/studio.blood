@@ -1,0 +1,202 @@
+// Source emitted for Bloodshot's pinned Blood compiler.
+namespace humanoit.shot
+
+priv const STUDIO: str = """
+priv struct Studio {
+    actor: Actor, width: f32
+    mount: bloodshot.Transform3D, orbit: f32, duration: f32
+    floor: bloodshot.MeshId, card: bloodshot.MeshId, floor_y: f32
+}
+
+priv fn lens(time: f32, duration: f32, orbit: f32, aspect: f32) -> bloodshot.Camera3D {
+    let u = ui.clamp01(time / duration)
+    let angle = 0.5 * orbit * std.f32.sin(2.0 * std.f32.PI * u)
+    let eye = vec(5.9 * std.f32.sin(angle), 0.16, 5.9 * std.f32.cos(angle))
+    let fit = std.num.min<f32>(1.0, aspect)
+    bloodshot.Camera3D.photograph(eye, vec(0.0, 0.0, 0.0), 5.84, 0.24, 0.554 * fit, 0.0)
+}
+
+priv fn bounds(vertices: [bloodshot.PatchVertex], m: bloodshot.Transform3D,
+        mut low: bloodshot.V3, mut high: bloodshot.V3) {
+    for v in vertices {
+        let p = m.point(v.point)
+        low = low.min(p)
+        high = high.max(p)
+    }
+}
+
+// Normalize only the display transform. Fit the motion envelope once,
+// avoiding camera breathing when the fingers close or the actor turns.
+priv fn framing(rig: Graph, clip: Clip, items: [Part], yaw: f32, orbit: f32)
+        -> (bloodshot.Transform3D, f32, f32) fails { bloodshot.Error } {
+    let rotate = bloodshot.Transform3D {}.yaw(yaw)
+    let low = vec(1.0e30, 1.0e30, 1.0e30)
+    let high = low.mul(-1.0)
+    let steps = if clip.tracks.is_empty() { 1u64 } else { 17u64 }
+    for i in 0..steps {
+        let current = pose(rig, clip, i.to_f32() * clip.duration / 16.0)
+        for item in items {
+            let m = placement(item, current, rotate)
+            if item.moving is .Some(_) {
+                let v = deform(item, current)
+                bounds(v, m, mut low, mut high)
+            } else { bounds(item.rest, m, mut low, mut high) }
+        }
+    }
+    let size = high.sub(low)
+    let extent = size.x.maximum(size.y).maximum(size.z)
+    if !std.f32.is_finite(extent) || !(extent > 0.000001 && extent < 1.0e8) {
+        fail invalid("The model has no usable extent.")
+    }
+    let s = 1.94 / extent
+    let mount = rotate.scaled(s, s, s)
+    mount.origin = low.add(high).mul(-0.5 * s)
+    // Account for the depth swept into view as the camera arcs. A portrait
+    // canvas only pulls back as far as this particular subject needs.
+    let swing = std.f32.sin(0.5 * std.f32.abs(orbit))
+    let width = ((size.x + size.z * swing) / extent).maximum(0.1)
+    // Seat the subject on the sweep at its lowest sampled point. Keep a
+    // submillimetre gap to avoid coplanar contact with the wrist or soles.
+    (mount, width, -0.5 * s * size.y - 0.0004)
+}
+
+priv fn landmarks(vertices: [bloodshot.PatchVertex], m: bloodshot.Transform3D, mut marks: Vec<bloodshot.V3>) {
+    let stride = 1 + vertices.len / 2048
+    let i = 0u64
+    while i < vertices.len { marks.push(m.point(vertices[i].point)); i += stride }
+}
+
+priv fn play(r: Studio, sample: bloodshot.Sample, mut stage: bloodshot.Stage) {
+    let t = bloodshot.secs(sample.t_ns)
+    let aspect = stage.canvas.w / stage.canvas.h
+    let camera = lens(t, r.duration, r.orbit, aspect / r.width)
+    let close = lens(t + stage.shutter_s, r.duration, r.orbit, aspect / r.width)
+    stage.scene3d.begin_shutter(camera, close, bloodshot.Trace3D {
+        spp: 20u32, bounces: 4u32, sample_key: .Some(391u64)
+        denoise_passes: 3u32, coverage_filter: 0.6
+        environment: vec(0.098, 0.113, 0.139), exposure: 1.08
+    })
+    let marks = r.actor.place(mut stage, t, t + stage.shutter_s, r.mount, r.mount)
+    if stage.scouting { stage.subject("Model", camera.finder(aspect), marks) }
+    let up = vec(0.0, 1.0, 0.0)
+    let aim = vec(0.0, 0.07, 0.0)
+    stage.scene3d.instance(r.floor, bloodshot.Transform3D.at(vec(0.0, r.floor_y, 0.0)),
+        bloodshot.Material3D { albedo: vec(0.026, 0.043, 0.068), roughness: 0.83 })
+    stage.scene3d.area_light(r.card, vec(-2.16, 2.35, 2.85), aim, up, 2.1, 2.68, vec(121.0, 104.0, 89.0))
+    stage.scene3d.area_light(r.card, vec(2.54, 1.64, -1.85), aim, up, 0.74, 2.60, vec(68.0, 87.0, 111.0))
+    stage.scene3d.area_light(r.card, vec(2.96, -0.50, 2.36), aim, up, 1.60, 2.16, vec(28.0, 30.0, 37.0))
+    stage.set_cinema_grade(bloodshot.gpu.CinemaGrade {
+        log_contrast: 1.025, vignette: 0.14, bloom_intensity: 0.018, bloom_threshold: 1.52
+    })
+}
+
+impl bloodshot.Painter for Studio {
+    fn draw(r: Studio, sample: bloodshot.Sample, mut stage: bloodshot.Stage, mut view: ui.View<bloodshot.PreviewMsg>) {
+        view.stack("performance", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill }) { mut _v =>
+            play(r, sample, mut stage)
+        }
+    }
+}
+
+priv fn film(data: [u8], selected: i64, yaw: f32, orbit: f32) -> bloodshot.Scene<Studio> fails { bloodshot.Error } {
+    let g = bloodshot.Geometry3D {}
+    let actor = load_actor(mut g, data, selected)?
+    let (mount, width, floor_y) = framing(actor.graph, actor.clip, actor.parts, yaw, orbit)?
+    let spec = bloodshot.CanvasSpec.hd1080p60()
+    let frames = if actor.duration_s() > 0.0 {
+        std.num.max<u64>(1, (actor.duration_s().to_f64() * 60.0 + 0.5).to_u64())
+    } else { 144u64 }
+__RECORDING_SPAN__    let duration = bloodshot.frame_to_ns(frames, spec.fps)
+    let seq = bloodshot.Seq.new()
+    let _ = seq.beat("Start")
+    if frames > 1 {
+        seq.seek(bloodshot.frame_to_ns(frames / 2, spec.fps))
+        let _ = seq.beat("Middle")
+    }
+    seq.seek(duration)
+    let study = Studio {
+        actor: move actor, width, mount, orbit, floor_y, duration: bloodshot.secs(duration)
+        floor: g.add(bloodshot.Mesh3D.cyclorama(26.0, 8.0, -4.6, 2.8, 9.0))
+        card: g.add(bloodshot.Mesh3D.panel())
+    }
+    bloodshot.Scene<Studio> {
+        title: "Bloodboit · __MODEL__", duration_ns: duration, rig: move study, geometry: move g
+        spec, tl: seq.compile_timeline()?, audio: []
+    }
+}
+
+// The GLB can be replaced beside the film after export. Check the descriptor
+// and cap the read before allocating, including if the file grows mid-read.
+priv fn read_asset() -> std.bytes.Bytes needs { std.sys.Fs } fails { bloodshot.Error, std.sys.IoError } {
+    let stat = std.sys.Fs.stat(ASSET)?
+    if !(stat.kind is .File) || stat.len < 32 || stat.len > 256000000 {
+        fail invalid("Expected a regular GLB file up to 256 MB.")
+    }
+    let fd = std.sys.Fs.open(ASSET, .Read)?
+    defer std.sys.close_quiet(move fd)
+    let bytes = std.bytes.Bytes.new()
+    if std.sys.Fs.stat_fd(fd)? != stat || std.sys.Fs.read_at(fd, 0, stat.len + 1, mut bytes)? != stat.len {
+        fail invalid("The GLB changed while loading.")
+    }
+    bytes
+}
+
+// A recording is opt-in. Never follow paths in GLB metadata or infer sound
+// from another file that happens to have the same stem.
+priv fn recording() -> bloodshot.AudioClip needs { std.sys.Fs } fails { bloodshot.Error } {
+    let path = "src/examples/studies/__MODEL__.wav"
+    let stat = std.sys.Fs.stat(path) ?? fail invalid("Keep the WAV beside the film or use --set voice=false.")
+    if !(stat.kind is .File) || stat.len < 44 || stat.len > 67108864 {
+        fail invalid("Expected a mono or stereo WAV up to 64 MiB.")
+    }
+    bloodshot.AudioClip.single(path)
+}
+
+pub fn main() -> u8 {
+    provide { bloodshot.FilmHost } {
+        let params = try { bloodshot.FilmParams.parse(std.os.args())? } catch { u => return cli.report(u) }
+        try {
+            params.apply_cli_overrides()?
+            let clip = params.integer(bloodshot.IntParam {
+                name: "clip", domain: .Edit, initial: -1, min: -1, max: 65535
+                help: "Animation number (1-based); -1 auto, 0 holds the authored pose"
+            })?
+            let yaw = params.float(bloodshot.FloatParam {
+                name: "yaw", domain: .Camera, initial: __YAW__, min: -180.0, max: 180.0
+                help: "Rotate the subject in degrees"
+            })?
+            let orbit = params.float(bloodshot.FloatParam {
+                name: "orbit", domain: .Camera, initial: 24.0, min: -72.0, max: 72.0
+                help: "Camera travel in degrees; zero locks the camera"
+            })?
+            let voice = params.boolean(bloodshot.BoolParam {
+                name: "voice", domain: .Audio, initial: __VOICE__
+                help: "Mix the adjacent WAV from frame zero"
+            })?
+            let gain = params.float(bloodshot.FloatParam {
+                name: "gain", domain: .Audio, initial: 0.0, min: -60.0, max: 24.0, unit: "dB"
+                help: "Recording gain in decibels"
+            })?
+            match params.finish()? {
+                .Some(opts) => {
+                    let bytes = try { read_asset()? } catch {
+                        std.sys.IoError { .. } => fail invalid("Run from the Bloodshot root with the GLB beside the film."),
+                        _ => ?
+                    }
+                    let rad = std.f32.PI / 180.0
+                    let scene = film(bytes.view_of(), clip, yaw.to_f32() * rad, orbit.to_f32() * rad)?
+                    if voice && opts.uses_audio() {
+                        let track = recording()?
+                        track.gain_db = gain.to_f32()
+                        scene.audio.push(move track)
+                    }
+                    bloodshot.run_scene_cli(scene, opts)
+                },
+                .None => 0u8
+            }
+        } catch {
+            e => { std.sys.Stdio.eprintln(e.detail); 1u8 }
+        }
+    }
+}
+"""

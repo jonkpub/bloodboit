@@ -1,0 +1,163 @@
+// Source emitted for Bloodshot's pinned Blood compiler.
+namespace humanoit.shot
+
+priv const STREAMS: str = """
+// Each stride is checked against its own view. Validate counts and offsets
+// before any allocation or multiplication involving asset-supplied values.
+@derive(Copy)
+priv struct Stream { at: u64, stride: u64, bytes: u64, count: u64 }
+
+priv fn stream(doc: Document, id: u64, offset: u64, count: u64, kind: u64, width: u64)
+        -> Stream fails { bloodshot.Error } {
+    if id >= doc.bufferViews.len() || count == 0 || count > 16777216 ||
+        !(kind == 5121 || kind == 5123 || kind == 5125 || kind == 5126) {
+        fail invalid("Invalid accessor header.")
+    }
+    let v = doc.bufferViews[id]
+    let bytes = if kind == 5121 { 1u64 } else if kind == 5123 { 2u64 } else { 4u64 }
+    let size = bytes * width
+    let stride = if v.byteStride == 0 { size } else { v.byteStride }
+    if stride < size || stride > 252 || (v.byteStride != 0 && stride % 4 != 0) ||
+        offset > v.byteLength || offset % bytes != 0 || (v.byteOffset + offset) % bytes != 0 ||
+        (count - 1) * stride + size > v.byteLength - offset {
+        fail invalid("Accessor overrun or bad alignment.")
+    }
+    Stream { at: v.byteOffset + offset, stride, bytes, count }
+}
+
+priv fn dense(doc: Document, i: u64, shape: str, width: u64) -> Stream fails { bloodshot.Error } {
+    if i >= doc.accessors.len() { fail invalid("Invalid accessor index.") }
+    let a = doc.accessors[i]
+    if a.type != shape || a.sparse is .Some(_) { fail invalid("Unexpected accessor layout.") }
+    let b = a.bufferView ?? fail invalid("Missing buffer view.")
+    stream(doc, b, a.byteOffset, a.count, a.componentType, width)?
+}
+
+priv fn float_stream(doc: Document, i: u64, shape: str, width: u64) -> Stream fails { bloodshot.Error } {
+    let s = dense(doc, i, shape, width)?
+    if doc.accessors[i].componentType != 5126 || doc.accessors[i].normalized {
+        fail invalid("Expected float animation data.")
+    }
+    s
+}
+
+priv fn unsigned(bin: [u8], at: u64, bytes: u64) -> u64 {
+    if bytes == 1 { return bin[at].to_u64() }
+    if bytes == 2 { return bin[at].to_u64() + 256 * bin[at + 1].to_u64() }
+    std.bytes.load_u32_le(bin, at).to_u64()
+}
+
+priv fn scalar(bin: [u8], at: u64) -> f32 fails { bloodshot.Error } {
+    let x = std.f32.from_bits(std.bytes.load_u32_le(bin, at))
+    if !std.f32.is_finite(x) { fail invalid("Non-finite animation data.") }
+    x
+}
+
+priv fn vector(bin: [u8], at: u64) -> bloodshot.V3 fails { bloodshot.Error } {
+    vec(scalar(bin, at)?, scalar(bin, at + 4)?, scalar(bin, at + 8)?)
+}
+
+priv fn column(a: [f32], i: u64) -> bloodshot.V3 { vec(a[i], a[i + 1], a[i + 2]) }
+
+priv fn affine(a: [f32]) -> bloodshot.Transform3D fails { bloodshot.Error } {
+    if a.len != 16 || a[3] != 0.0 || a[7] != 0.0 || a[11] != 0.0 || a[15] != 1.0 {
+        fail invalid("Expected an affine glTF matrix.")
+    }
+    bloodshot.Transform3D { x: column(a, 0), y: column(a, 4), z: column(a, 8), origin: column(a, 12) }
+}
+
+priv struct Binding { joints: Vec<u64>, inverse: Vec<bloodshot.Transform3D> }
+
+priv fn bindings(doc: Document, bin: [u8], visible: [bool], used: [bool]) -> Vec<Binding> fails { bloodshot.Error } {
+    let result = Vec.new<Binding>()
+    let total = 0u64
+    for k in 0..doc.skins.len() {
+        let s = doc.skins[k]
+        let n = s.joints.len()
+        if !used[k] {
+            result.push(Binding { joints: [], inverse: [] })
+            continue
+        }
+        let unique = Set.new<u64>()
+        total += n
+        if n == 0 || total > 1048576 { fail invalid("Invalid joint count.") }
+        for id in s.joints {
+            if id >= visible.len || !visible[id] || !unique.insert(id) { fail invalid("Duplicate joint or joint outside the scene.") }
+        }
+        let matrices = Vec.new<bloodshot.Transform3D>()
+        if s.inverseBindMatrices is .Some(accessor) {
+            let input = float_stream(doc, accessor, "MAT4", 16)?
+            if input.count != n { fail invalid("Missing inverse bind matrix.") }
+            for i in 0..n {
+                let pos = input.at + i * input.stride
+                let a: [f32; 16] = [0.0; 16]
+                for k in 0..16 { a[k] = scalar(bin, pos + k * 4)? }
+                matrices.push(affine(a)?)
+            }
+        } else {
+            for _ in 0..n { matrices.push(bloodshot.Transform3D {}) }
+        }
+        result.push(Binding { joints: s.joints.clone(), inverse: move matrices })
+    }
+    result
+}
+
+@derive(Copy)
+priv struct Weight { joint: u64, value: f32 }
+priv struct Influences { ends: Vec<u64> = [], values: Vec<Weight> = [] }
+@derive(Copy)
+priv struct Pair { joints: Stream, weights: Stream }
+
+priv fn influences(doc: Document, bin: [u8], p: Primitive, skin: u64, n: u64, mut budget: u64)
+        -> Influences fails { bloodshot.Error } {
+    let pairs = Vec.new<Pair>()
+    let rows = Influences {}
+    let count = doc.skins[skin].joints.len()
+    let suffix = 0u64
+    loop {
+        let js = p.attributes.get_cloned("JOINTS_$$suffix")
+        let ws = p.attributes.get_cloned("WEIGHTS_$$suffix")
+        if js is .None && ws is .None { break }
+        let j = js ?? fail invalid("Missing JOINTS attribute.")
+        let w = ws ?? fail invalid("Missing WEIGHTS attribute.")
+        let ids = dense(doc, j, "VEC4", 4)?
+        let weights = dense(doc, w, "VEC4", 4)?
+        let floats = doc.accessors[w].componentType == 5126
+        if ids.bytes > 2 || doc.accessors[j].normalized || ids.count != n || weights.count != n ||
+            !(floats || weights.bytes < 4) || floats == doc.accessors[w].normalized || suffix >= 64 {
+            fail invalid("Invalid joint or skin weight stream.")
+        }
+        pairs.push(Pair { joints: ids, weights })
+        suffix += 1
+    }
+    let fields = 0u64
+    for key in p.attributes.keys_view() {
+        if key.starts_with("JOINTS_") || key.starts_with("WEIGHTS_") { fields += 1 }
+    }
+    if fields != suffix * 2 { fail invalid("Skin attribute sets are not consecutive.") }
+    if pairs.is_empty() || n * pairs.len() > budget { fail invalid("Missing or oversized skin weights.") }
+    budget -= n * pairs.len()
+    rows.ends.push(0)
+    for i in 0..n {
+        let sum = 0.0f32
+        for pair in pairs {
+            let j = pair.joints
+            let w = pair.weights
+            for k in 0..4 {
+                let id = unsigned(bin, j.at + i * j.stride + k * j.bytes, j.bytes)
+                let pos = w.at + i * w.stride + k * w.bytes
+                let v = if w.bytes == 4 { scalar(bin, pos)? }
+                    else { unsigned(bin, pos, w.bytes).to_f32() / (if w.bytes == 1 { 255.0 } else { 65535.0 }) }
+                if id >= count || !(v >= 0.0 && v <= 1.0) { fail invalid("Invalid skin influence.") }
+                if v == 0.0 { continue }
+                rows.values.push(Weight { joint: id, value: v })
+                sum += v
+            }
+        }
+        if !(sum > 0.000001) { fail invalid("Vertex without skin weights.") }
+        for k in rows.ends[i]..rows.values.len() { rows.values[k].value /= sum }
+        rows.ends.push(rows.values.len())
+    }
+    rows
+}
+"""

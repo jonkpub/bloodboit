@@ -1,0 +1,272 @@
+// A gesture uses one open bind mesh. Re-meshing the distance field at every
+// sample would change vertex identity and prevent interpolation in a film.
+namespace humanoit.hands
+
+priv struct BoneFrame {
+    p: Point
+    x: Point
+    y: Point
+    z: Point
+}
+
+priv fn parent_joint(i: u64) -> u64 {
+    if i == 0 || i % 4 == 1 { 0 } else { i - 1 }
+}
+
+priv fn bone_local(b: BoneFrame, v: Point) -> Point {
+    point(b.x.dot(v), b.y.dot(v), b.z.dot(v))
+}
+
+priv fn bone_frames(d: Design, c: Map<str, f64>) -> Vec<BoneFrame> {
+    let wrist = wrist_frame(c, if d.side == "left" { -1.0 } else { 1.0 }, d.scale)
+    let frames = [BoneFrame { p: origin(), x: point(1.0, 0.0, 0.0),
+        y: point(0.0, 1.0, 0.0), z: point(0.0, 0.0, 1.0) }]
+    for finger in articulate(c) {
+        let points = [finger.root, finger.hinge, finger.joint, finger.tip]
+        // A cross product after reflection keeps both joint bases right-handed.
+        let side = place(wrist, finger.side).unit()
+        for i in 0..4 {
+            let k = if i == 3 { 2 } else { i }
+            let y = place(wrist, points[k + 1].minus(points[k])).unit()
+            let z = side.cross(y).unit()
+            frames.push(BoneFrame { p: place(wrist, points[i]), x: y.cross(z), y, z })
+        }
+    }
+    frames
+}
+
+@derive(Copy)
+priv struct Spin {
+    v: Point
+    w: f64
+}
+
+// Choose the largest diagonal term to avoid cancellation near a half turn.
+priv fn relative_spin(base: BoneFrame, bone: BoneFrame) -> Spin {
+    let x = bone_local(base, bone.x)
+    let y = bone_local(base, bone.y)
+    let z = bone_local(base, bone.z)
+    let trace = x.x + y.y + z.z
+    let q = if trace > 0.0 {
+        Spin { v: point(y.z - z.y, z.x - x.z, x.y - y.x), w: 1.0 + trace }
+    } else if x.x >= y.y && x.x >= z.z {
+        Spin { v: point(1.0 + x.x - y.y - z.z, x.y + y.x, x.z + z.x), w: y.z - z.y }
+    } else if y.y >= z.z {
+        Spin { v: point(x.y + y.x, 1.0 - x.x + y.y - z.z, y.z + z.y), w: z.x - x.z }
+    } else {
+        Spin { v: point(x.z + z.x, y.z + z.y, 1.0 - x.x - y.y + z.z), w: x.y - y.x }
+    }
+    let inv = 1.0 / (q.v.dot(q.v) + q.w * q.w).sqrt()
+    Spin { v: q.v.times(inv), w: q.w * inv }
+}
+
+// A preset replaces finger articulation. Keep the artist's proportions,
+// surface details and wrist angle, including when the starting fist is closed.
+priv fn finger_preset(d: Design, preset: str) -> Design {
+    let to = d.clone()
+    to.preset = preset.clone()
+    for limit in hand_pose_limits() {
+        if !limit.id.starts_with("wrist") { let _ = to.controls.remove(limit.id) }
+    }
+    to
+}
+
+// Very narrow palms and broad finger shafts can fuse beyond the web in an
+// ordinary open pose. Keep the bind surface separated there; animation keys
+// and landmarks still use the artist's exact spacing and thumb placement.
+priv fn bind_design(d: Design) -> Design {
+    let rest = finger_preset(d, "open")
+    let c = resolved_controls(rest)
+    let rays = articulate(c)
+    let crowd = 0.0f64
+    for i in 1..4 {
+        let a = rays[i]
+        let b = rays[i + 1]
+        let gap = b.root.x - a.root.x - a.width - b.width
+        crowd = crowd.maximum(1.10 - gap)
+    }
+    let inset = gesture(c, "thumbPlacement")
+    if crowd > 0.0 {
+        let spacing = gesture(c, "fingerSpacing")
+        rest.controls.insert("fingerSpacing", (spacing + 0.86 * crowd).minimum(4.0))
+        rest.controls.insert("fingerSpread", (34.0 + 7.0 * crowd).minimum(80.0))
+    }
+    if inset > 2.5 || crowd > 0.0 {
+        rest.controls.insert("thumbSpread", (1.1 * crowd + 0.64 * inset.maximum(0.0)).minimum(16.0))
+        rest.controls.insert("thumbPlacement", inset.minimum(2.5))
+    }
+    rest
+}
+
+priv fn at_pose(d: Design, start: Map<str, f64>, end: Map<str, f64>, limits: [Limit], u: f64) -> Vec<BoneFrame> {
+    let c = start.clone()
+    for limit in limits {
+        c.insert(limit.id.clone(), mix(gesture(start, limit.id), gesture(end, limit.id), u))
+    }
+    bone_frames(d, c)
+}
+
+// The grip and the thumb's two-link reach are nonlinear. Distribute keys
+// by the distance travelled by the fastest landmark. This avoids racing
+// through the last part of a curl or snapping into contact.
+priv fn gesture_keys(d: Design, to: Design) -> Vec<Vec<BoneFrame>> {
+    let start = resolved_controls(d)
+    let end = resolved_controls(to)
+    let limits = hand_pose_limits()
+    let lengths: Vec<f64> = [0.0]
+    let prev = bone_frames(d, start)
+    let samples = 96u64
+    for i in 1..=samples {
+        let pose = at_pose(d, start, end, limits, i.to_f64() / samples.to_f64())
+        let step = 0.0f64
+        for k in 1..pose.len() {
+            step = step.maximum(pose[k].p.minus(prev[k].p).length())
+        }
+        lengths.push(lengths[i - 1] + step)
+        prev = pose
+    }
+    // 20 Hz, with a short hold around contact and an exact mirror on release.
+    let frames = Vec.new<Vec<BoneFrame>>()
+    let at = 1u64
+    for i in 0..=22 {
+        let t = 0.5 - 0.5 * (std.f64.PI * i.to_f64() / 22.0).cos()
+        let distance = lengths[samples] * t
+        while at < samples && lengths[at] < distance { at += 1 }
+        let span = lengths[at] - lengths[at - 1]
+        let u = if i == 22 { 1.0 } else if i == 0 { 0.0 } else if span < 1e-12 { t }
+            else { ((at - 1).to_f64() + (distance - lengths[at - 1]) / span) / samples.to_f64() }
+        frames.push(at_pose(d, start, end, limits, u))
+    }
+    for i in 23..=48 {
+        let frame = frames[std.num.min(22, 48 - i)].clone()
+        frames.push(move frame)
+    }
+    frames
+}
+@derive(Copy)
+priv struct Weights {
+    ids: [u8; 4]
+    values: [f32; 4]
+}
+
+priv fn rigid_weight(id: u8) -> Weights {
+    Weights { ids: [id, 0, 0, 0], values: [1.0, 0.0, 0.0, 0.0] }
+}
+
+// The five digits meet in one surface. Diffuse their influences across
+// mesh edges, so the webs stretch smoothly and two close fingertips cannot
+// pull each other just because they are close in space.
+@derive(Copy)
+priv struct Rays {
+    weight: [f32; 5] = [0.0, 0.0, 0.0, 0.0, 0.0]
+}
+
+priv fn nearest_ray(p: Point, bones: [BoneFrame], mm: f64) -> Rays {
+    let nearest = 1u64
+    let dist = 100.0
+    for finger in 0..5 {
+        let root = 1 + finger * 4
+        for j in root..root + 3 {
+            let a = bones[j]
+            let delta = p.minus(a.p)
+            let t = hand_clamp(delta.dot(a.y), 0.0, bones[j + 1].p.minus(a.p).length())
+            let gap = delta.along(a.y, -t)
+            let d2 = gap.dot(gap)
+            if d2 < dist { nearest = root; dist = d2 }
+        }
+    }
+    let i = nearest
+    let s = p.minus(bones[i].p).dot(bones[i].y) * mm
+    let w = if i == 1 { hand_smooth(7.0, 40.0, s) } else { hand_smooth(-23.5, 23.5, s) }
+    let rays = Rays {}
+    rays.weight[i / 4] = (w * (1.0 - hand_smooth(13.0, 23.0, dist.sqrt() * mm))).to_f32()
+    rays
+}
+
+priv fn bind_rays(mesh: Mesh, bones: [BoneFrame], d: Design) -> Vec<Rays> {
+    let n = mesh.positions.len() / 3
+    let rays = Vec.with_capacity<Rays>(n)
+    let degree = Vec.filled<f32>(n, 0.0)
+    let sum = Vec.filled<Rays>(n, Rays {})
+    for i in 0..n {
+        rays.push(nearest_ray(coordinates(mesh.positions, i), bones, 1000.0 / d.scale))
+    }
+    // A closed quad mesh visits each neighbour once in each direction.
+    // Heat spreads as the square root of pass count; keep the width in mm.
+    let passes = (83.0 / (d.resolution * d.resolution)).ceil().to_u64()
+    for pass in 0..passes {
+        for q in 0..mesh.indices.len() / 6 {
+            let k = 6 * q
+            let ids = [mesh.indices[k], mesh.indices[k + 1], mesh.indices[k + 2], mesh.indices[k + 5]]
+            for j in 0..4 {
+                let a = ids[j].to_u64()
+                let b = ids[(j + 1) % 4].to_u64()
+                if pass == 0 { degree[a] += 1.0 }
+                for f in 0..5 { sum[a].weight[f] += rays[b].weight[f] }
+            }
+        }
+        for i in 0..n {
+            let gain = 0.80f32 / degree[i].maximum(1.0)
+            for f in 0..5 {
+                rays[i].weight[f] = 0.20 * rays[i].weight[f] + gain * sum[i].weight[f]
+            }
+            sum[i] = Rays {}
+        }
+    }
+    rays
+}
+
+// Keep the four strongest influences. Subtract the first omitted weight
+// from each retained one, so ties at the cut-off cannot cause a jump.
+priv fn add_influence(mut row: Weights, mut floor: f32, id: u8, amount: f32) {
+    if amount <= floor { return }
+    let weak = 0u64
+    for j in 1..4 { if row.values[j] < row.values[weak] { weak = j } }
+    if amount <= row.values[weak] { floor = amount; return }
+    floor = floor.maximum(row.values[weak])
+    row.ids[weak] = id
+    row.values[weak] = amount
+}
+
+priv fn hinge_weight(p: Point, bone: BoneFrame, mm: f64, sign: f64, wide: f64, narrow: f64) -> f64 {
+    let v = p.minus(bone.p)
+    let s = v.dot(bone.y) * mm
+    // A wider falloff on the inside of a bend compensates for compression.
+    // On the outside a short transition retains the bony ridge.
+    let inside = hand_smooth(6.0, -4.5, v.dot(bone.z) * mm * sign)
+    let r = mix(narrow, wide, inside)
+    let t = hand_clamp(0.5 + s / (2.0 * r), 0.0, 1.0)
+    let q = t * (1.0 - t)
+    // Lower the gradient at the compressed crease. The value and slope
+    // still join the rigid end of each phalanx continuously.
+    t * t * (3.0 - 2.0 * t) - 7.5 * inside * q * q * (t - 0.5)
+}
+
+priv fn gesture_weights(p: Point, bones: [BoneFrame], d: Design, rays: Rays) -> Weights {
+    let mm = 1000.0 / d.scale
+    let sign = if d.side == "left" { -1.0 } else { 1.0 }
+    let palm = 1.0f32
+    let row = Weights { ids: [0, 0, 0, 0], values: [0.0, 0.0, 0.0, 0.0] }
+    let floor = 0.0f32
+    for f in 0..5 {
+        let w = rays.weight[f]
+        if w <= 0.00001 { continue }
+        palm -= w
+        let i = f * 4 + 1
+        let a = hinge_weight(p, bones[i + 1], mm, sign, 20.0, 7.5)
+        let b = hinge_weight(p, bones[i + 2], mm, sign, 12.1, 6.0)
+        add_influence(mut row, mut floor, i.to_u8(), w * (1.0 - a).to_f32())
+        add_influence(mut row, mut floor, (i + 1).to_u8(), w * (a * (1.0 - b)).to_f32())
+        add_influence(mut row, mut floor, (i + 2).to_u8(), w * (a * b).to_f32())
+    }
+    add_influence(mut row, mut floor, 0, palm)
+    let total = 0.0f32
+    for k in 0..4 {
+        row.values[k] = (row.values[k] - floor).maximum(0.0)
+        if row.values[k] == 0.0 { row.ids[k] = 0 }
+        total += row.values[k]
+    }
+    if total < 1e-8 { return rigid_weight(0) }
+    for k in 0..4 { row.values[k] /= total }
+    row
+}

@@ -1,0 +1,94 @@
+// A linear blend of rotations shortens the radius at a flexed hinge by
+// cos(bend / 2). Restore the dorsal capsule and let the sides spread a
+// little. The palmar crease must still fold inwards. Bake the displacement
+// as standard glTF morphs so any skinning host can reproduce the correction.
+namespace humanoit.hands
+
+priv fn capsule_gains(bind: [BoneFrame], pose: [BoneFrame]) -> Vec<f64> {
+    let gains = Vec.filled<f64>(bind.len(), 0.0)
+    for i in 2..bind.len() {
+        if i % 4 == 0 { continue }
+        let parent = parent_joint(i)
+        let y = bone_local(bind[parent], bind[i].y)
+        let v = bone_local(pose[parent], pose[i].y)
+        let cosine = hand_clamp(y.dot(v), -1.0, 1.0)
+        let half = (0.5 + 0.5 * cosine).sqrt()
+        gains[i] = (1.0 / half.maximum(0.66) - 1.0).minimum(0.48)
+    }
+    gains
+}
+
+priv fn capsule_offset(p: Point, row: Weights, bind: [BoneFrame], gains: [f64], unit: f64, sign: f64) -> Point {
+    let offset = origin()
+    for k in 0..4 {
+        let i = row.ids[k].to_u64()
+        if gains[i] < 1e-6 { continue }
+        let parent = parent_joint(i)
+        let prev = 0.0f64
+        for j in 0..4 {
+            if row.ids[j].to_u64() == parent { prev += row.values[j].to_f64() }
+        }
+        if prev == 0.0 { continue }
+        let frame = bind[i]
+        let v = bone_local(frame, p.minus(frame.p)).times(1.0 / unit)
+        let depth = (v.z * sign).maximum(0.0)
+        // Keep skin away from neighbouring rays and rigid nail beds.
+        let band = if parent == 0 { 21.0 } else { 15.0 }
+        let gain = 4.0 * gains[i] * prev * row.values[k].to_f64() *
+            hand_smooth(band, 0.0, v.y.abs()) * hand_smooth(19.0, 10.0, v.x.abs())
+        offset = offset.along(frame.z, gain * depth * sign * unit)
+            .along(frame.x, 0.20 * gain * v.x * unit)
+    }
+    offset
+}
+
+priv fn corrective_targets(mut data: GlbData, mesh: Mesh, weights: [Weights], bind: [BoneFrame],
+                        keys: [Vec<BoneFrame>], d: Design, nails: bool) -> str {
+    let targets = Vec.new<GlbAttributes>()
+    if nails {
+        // Every primitive in one mesh must have the same target count.
+        // The plates follow their distal bones without changing shape.
+        let id = data.accessors.len()
+        float_stream(mut data, Vec.filled<f32>(mesh.positions.len(), 0.0), true)
+        for _ in 0..3 { targets.push(GlbAttributes { POSITION: id, NORMAL: id }) }
+    } else {
+        let sign = if d.side == "left" { -1.0 } else { 1.0 }
+        let unit = d.scale * 0.001
+        let posed = mesh.clone()
+        for frame in [0u64, 11, 22] {
+            let gains = capsule_gains(bind, keys[frame])
+            for i in 0..weights.len() {
+                let p = coordinates(mesh.positions, i)
+                let change = capsule_offset(p, weights[i], bind, gains, unit, sign)
+                write_point(mut posed.positions, i, p.plus(change))
+            }
+            pinch_contact(mut posed, weights, bind, keys[frame], unit)
+            surface_normals(mut posed)
+            for i in 0..mesh.positions.len() {
+                posed.positions[i] -= mesh.positions[i]
+                posed.normals[i] -= mesh.normals[i]
+            }
+            let id = data.accessors.len()
+            float_stream(mut data, posed.positions, true)
+            float_stream(mut data, posed.normals, false)
+            targets.push(GlbAttributes { POSITION: id, NORMAL: id + 1 })
+        }
+    }
+    std.json.encode(targets)
+}
+
+priv fn corrective_channel(mut data: GlbData, mut clip: GestureClip, clock: u64) {
+    let track = Vec.new<f32>()
+    for i in 0..=48 {
+        let step = std.num.min(22, std.num.min(i, 48 - i))
+        let t = 0.5f32 - 0.5 * (std.f32.PI * (step % 11).to_f32() / 11.0).cos()
+        track.push(if step < 11 { 1.0 - t } else { 0.0 })
+        track.push(if step < 11 { t } else if step < 22 { 1.0 - t } else { 0.0 })
+        track.push(if step < 11 { 0.0 } else if step < 22 { t } else { 1.0 })
+    }
+    let id = channel_stream(mut data, track, "SCALAR", 1)
+    data.accessors[id].min = [0.0]
+    data.accessors[id].max = [1.0]
+    clip.channels.push(JointChannel { sampler: clip.samplers.len(), target: TargetPath { node: 21, path: "weights" } })
+    clip.samplers.push(JointSampler { input: clock, output: id })
+}

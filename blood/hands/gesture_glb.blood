@@ -1,0 +1,177 @@
+// Standard glTF 2.0 skin, inverse binds and TRS channels. The adjacent
+// Bloodshot film reads these same buffers; there is no frame cache.
+namespace humanoit.hands
+
+@derive(std.Json)
+priv struct JointNode {
+    name: str
+    translation: Vec<f32>
+    rotation: Vec<f32>
+    @std.Json(omit_empty)
+    children: Vec<u64> = []
+}
+
+@derive(std.Json)
+priv struct TargetPath { node: u64, path: str }
+@derive(std.Json)
+priv struct JointChannel { sampler: u64, target: TargetPath }
+@derive(Copy, std.Json)
+priv struct JointSampler { input: u64, output: u64 }
+@derive(std.Json)
+priv struct GestureClip {
+    name: str
+    channels: Vec<JointChannel> = []
+    samplers: Vec<JointSampler> = []
+}
+
+priv fn channel_stream(mut data: GlbData, samples: [f32], kind: str, width: u64) -> u64 {
+    let start = data.bytes.len()
+    let id = data.accessors.len()
+    for x in samples { data.bytes.push_u32_le(x.to_bits()) }
+    let accessor = GlbAccessor { bufferView: data.views.len(), componentType: 5126,
+        count: samples.len() / width, type: kind.clone() }
+    if kind == "SCALAR" {
+        accessor.min = [samples[0]]
+        accessor.max = [samples[samples.len() - 1]]
+    }
+    data.accessors.push(move accessor)
+    data.views.push(GlbView { byteOffset: start, byteLength: samples.len() * 4 })
+    id
+}
+
+priv fn inverse_binds(mut data: GlbData, bones: [BoneFrame]) -> u64 {
+    let matrices = Vec.new<f32>()
+    for b in bones {
+        for axis in [point(1.0, 0.0, 0.0), point(0.0, 1.0, 0.0), point(0.0, 0.0, 1.0)] {
+            push_point(mut matrices, bone_local(b, axis))
+            matrices.push(0.0)
+        }
+        push_point(mut matrices, bone_local(b, b.p).times(-1.0))
+        matrices.push(1.0)
+    }
+    channel_stream(mut data, matrices, "MAT4", 16)
+}
+
+priv fn weight_streams(mut data: GlbData, mesh: Mesh, bind: [BoneFrame], d: Design, nails: bool,
+                       keys: [Vec<BoneFrame>]) -> (u64, str) {
+    let start = data.bytes.len()
+    let id = data.accessors.len()
+    let count = mesh.positions.len() / 3
+    let weights = Vec.with_capacity<f32>(count * 4)
+    let rows = Vec.with_capacity<Weights>(count)
+    let rays = if nails { Vec.new<Rays>() } else { bind_rays(mesh, bind, d) }
+    for v in 0..count {
+        // Each nail is a closed shell with two grids, in digit order.
+        let row = if nails {
+            rigid_weight((3 + 4 * (v / (2 * NAIL_COLS * NAIL_ROWS))).to_u8())
+        } else {
+            gesture_weights(coordinates(mesh.positions, v), bind, d, rays[v])
+        }
+        rows.push(row)
+        for k in 0..4 {
+            data.bytes.push_byte(row.ids[k])
+            weights.push(row.values[k])
+        }
+    }
+    data.accessors.push(GlbAccessor { bufferView: data.views.len(), componentType: 5121, count, type: "VEC4" })
+    data.views.push(GlbView { byteOffset: start, byteLength: count * 4, target: .Some(34962) })
+    let _ = channel_stream(mut data, weights, "VEC4", 4)
+    data.views[data.views.len() - 1].target = .Some(34962)
+    (id, corrective_targets(mut data, mesh, rows, bind, keys, d, nails))
+}
+
+priv fn gesture_tracks(mut data: GlbData, keys: [Vec<BoneFrame>], names: [str], label: str) -> (str, GestureClip) {
+    let times = Vec.new<f32>()
+    for i in 0..keys.len() { times.push(i.to_f32() / 20.0) }
+    let clock = channel_stream(mut data, times, "SCALAR", 1)
+    let clip = GestureClip { name: label.clone() }
+    let nodes = "["
+    for i in 0..21 {
+        let parent = parent_joint(i)
+        let positions = Vec.new<f32>()
+        let spins = Vec.new<f32>()
+        let last = Spin { v: origin(), w: 1.0 }
+        for pose in keys {
+            let base = pose[parent]
+            let loc = bone_local(base, pose[i].p.minus(base.p))
+            let q = relative_spin(base, pose[i])
+            if last.v.dot(q.v) + last.w * q.w < 0.0 {
+                q.v = q.v.times(-1.0)
+                q.w = -q.w
+            }
+            push_point(mut positions, loc)
+            push_point(mut spins, q.v)
+            spins.push(q.w.to_f32())
+            last = q
+        }
+        let node = JointNode { name: names[i].clone(),
+            translation: positions.slice(0, 3), rotation: spins.slice(0, 4) }
+        if i == 0 { node.children = [1, 5, 9, 13, 17] }
+        else if i % 4 != 0 { node.children = [i + 1] }
+        nodes.push(std.json.encode(node))
+        nodes.push(",")
+        if i == 0 { continue }
+        let pos = channel_stream(mut data, positions, "VEC3", 3)
+        let rot = channel_stream(mut data, spins, "VEC4", 4)
+        for path in ["translation", "rotation"] {
+            let output = if path == "translation" { pos } else { rot }
+            clip.channels.push(JointChannel { sampler: clip.samplers.len(),
+                target: TargetPath { node: i, path: path.clone() } })
+            clip.samplers.push(JointSampler { input: clock, output })
+        }
+    }
+    corrective_channel(mut data, mut clip, clock)
+    nodes.push(r#"{"name":"Hand","mesh":0,"skin":0}]"#)
+    (nodes, clip)
+}
+
+priv fn gesture_mesh(mut data: GlbData, hand: Hand, bind: [BoneFrame], d: Design, keys: [Vec<BoneFrame>]) -> str {
+    add_primitive(mut data, hand.skin, "Skin", d.skin, 0.51)
+    if d.nails { add_primitive(mut data, hand.nails, "Nails", d.polish, 0.24) }
+    add_tints(mut data, hand)
+    let primitives = "["
+    for i in 0..data.primitives.len() {
+        let p = data.primitives[i]
+        if i > 0 { primitives.push(",") }
+        let (j, targets) = if i == 0 { weight_streams(mut data, hand.skin, bind, d, false, keys) }
+            else { weight_streams(mut data, hand.nails, bind, d, true, keys) }
+        primitives.push("{\"attributes\":{\"POSITION\":${p.attributes.POSITION},\"NORMAL\":${p.attributes.NORMAL},")
+        if p.attributes.COLOR_0 is .Some(tint) { primitives.push("\"COLOR_0\":$tint,") }
+        primitives.push("\"JOINTS_0\":$j,\"WEIGHTS_0\":${j + 1}},\"indices\":${p.indices},\"material\":$i,\"targets\":$targets}")
+    }
+    primitives.push("]")
+    primitives
+}
+
+/// A 2.4-second loop from the edited hand to a preset and back. Shape and
+/// wrist overrides survive the transition. The source recipe stays editable.
+pub fn animated_glb(d: Design, preset: str) -> Option<Vec<u8>> {
+    if design_problem(d) is .Some(_) || !preset_names().contains(preset) { return .None }
+    let rest = bind_design(d)
+    let to = finger_preset(d, preset)
+    let .Some(hand) = model(rest) else { return .None }
+    let bind = bone_frames(rest, resolved_controls(rest))
+    let frames = gesture_keys(d, to)
+    let data = GlbData { bytes: std.bytes.Bytes.new() }
+    let primitives = gesture_mesh(mut data, hand, bind, d, frames)
+    let inverse = inverse_binds(mut data, bind)
+    let (nodes, clip) = gesture_tracks(mut data, frames, hand.names, "${d.preset}_to_$preset")
+    let ids = Vec.new<u64>()
+    let landmarks = Vec.new<Point>()
+    for i in 0..21 {
+        ids.push(i)
+        landmarks.push(frames[0][i].p)
+    }
+    let text = r#"{"asset":{"generator":"Bloodboit","version":"2.0"},"scene":0,"scenes":[{"nodes":[0,21]}],"#
+    text.push("\"nodes\":$nodes,\"meshes\":[{\"name\":\"Hand\",\"primitives\":$primitives,\"weights\":[1,0,0]}],")
+    text.push("\"skins\":[{\"skeleton\":0,\"joints\":${std.json.encode(ids)},\"inverseBindMatrices\":$inverse}],")
+    text.push("\"animations\":[${std.json.encode(clip)}],\"materials\":${std.json.encode(data.materials)},")
+    text.push("\"buffers\":[{\"byteLength\":${data.bytes.len()}}],")
+    text.push("\"bufferViews\":${std.json.encode(data.views)},\"accessors\":${std.json.encode(data.accessors)},")
+    text.push("\"extras\":{\"bloodboit\":${std.json.encode(d)},\"landmarkNames\":${std.json.encode(hand.names)},")
+    text.push("\"landmarks\":${std.json.encode(landmarks)},\"motionTarget\":${std.json.encode(preset)}}}")
+    while text.len() % 4 != 0 { text.push(" ") }
+    let bytes = pack_glb(text, data.bytes.view_of())
+    if bytes.len() > HAND_FILE_LIMIT { return .None }
+    .Some(bytes)
+}

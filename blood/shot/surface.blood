@@ -1,0 +1,230 @@
+// Source emitted for Bloodshot's pinned Blood compiler.
+namespace humanoit.shot
+
+priv const SURFACE: str = """
+// Morph targets precede skinning. Keep only nonzero deltas, including
+// Bloodboit's compact sparse facial and eyelash tracks.
+@derive(Copy)
+priv struct Delta { vertex: u64, change: bloodshot.V3 }
+priv struct Shape { points: Vec<Delta>, normals: Vec<Delta> }
+
+priv fn deltas(doc: Document, bin: [u8], id: Option<u64>, count: u64, mut budget: u64)
+        -> Vec<Delta> fails { bloodshot.Error } {
+    let i = id ?? return []
+    if i >= doc.accessors.len() { fail invalid("Invalid morph index.") }
+    let a = doc.accessors[i]
+    if a.count != count || a.type != "VEC3" || a.componentType != 5126 || a.normalized {
+        fail invalid("Expected float VEC3 morph data.")
+    }
+    let out = Vec.new<Delta>()
+    let base: Option<Stream> = .None
+    if a.bufferView is .Some(view_id) {
+        if count > budget { fail invalid("Morph budget exceeded.") }
+        budget -= count
+        base = .Some(stream(doc, view_id, a.byteOffset, count, 5126, 3)?)
+    } else if a.byteOffset != 0 { fail invalid("A morph offset requires a buffer view.") }
+    // Sparse values replace their base entries, including explicit zeroes.
+    // Consume both ordered streams without expanding a sparse facial shape.
+    let next = 0u64
+    if a.sparse is .Some(s) {
+        if s.count > count || s.indices.componentType == 5126 {
+            fail invalid("Invalid sparse morph target.")
+        }
+        let index = stream(doc, s.indices.bufferView, s.indices.byteOffset, s.count, s.indices.componentType, 1)?
+        let values = stream(doc, s.values.bufferView, s.values.byteOffset, s.count, 5126, 3)?
+        if doc.bufferViews[s.indices.bufferView].byteStride != 0 || doc.bufferViews[s.values.bufferView].byteStride != 0 {
+            fail invalid("Sparse morph data must be tightly packed.")
+        }
+        if base is .None {
+            if s.count > budget { fail invalid("Morph budget exceeded.") }
+            budget -= s.count
+        }
+        for j in 0..s.count {
+            let at = unsigned(bin, index.at + index.stride * j, index.bytes)
+            if at >= count || at < next { fail invalid("Invalid sparse vertex index.") }
+            if base is .Some(source) { copy_deltas(mut out, bin, source, next, at)? }
+            let change = vector(bin, values.at + values.stride * j)?
+            if change.dot(change) != 0.0 { out.push(Delta { vertex: at, change }) }
+            next = at + 1
+        }
+    }
+    if base is .Some(source) { copy_deltas(mut out, bin, source, next, count)? }
+    out
+}
+
+priv fn copy_deltas(mut out: Vec<Delta>, bin: [u8], source: Stream, start: u64, end: u64) fails { bloodshot.Error } {
+    for j in start..end {
+        let change = vector(bin, source.at + j * source.stride)?
+        if change.dot(change) != 0.0 { out.push(Delta { vertex: j, change }) }
+    }
+}
+
+priv struct Part {
+    node: u64, material: bloodshot.Material3D, mesh: bloodshot.MeshId
+    moving: Option<bloodshot.DynamicMesh3D>, rest: Vec<bloodshot.PatchVertex>
+    skin: Option<u64>, influences: Influences, shapes: Vec<Shape>, dermis: bool
+}
+
+// Copy each primitive into an independent rest mesh so two instances can
+// carry different palettes and shape weights. Map IDs stay in the same order.
+priv fn unpack(bank: bloodshot.Geometry3D, mesh: bloodshot.MeshId, n: u64, painted: bool)
+        -> (bloodshot.Mesh3D, Vec<bloodshot.Paint3D>) fails { bloodshot.Error } {
+    let k = mesh.index.to_u64() * 4
+    if k + 4 > bank.spans.len() { fail invalid("Invalid mesh span.") }
+    let first = bank.spans[k].to_u64()
+    let start = bank.spans[k + 2].to_u64()
+    let count = bank.spans[k + 3].to_u64()
+    let slots = if painted { 2u64 } else { 1u64 }
+    if (first + n * slots) * 8 > bank.vertices.len() || start + count > bank.indices.len() {
+        fail invalid("Inconsistent rest mesh storage.")
+    }
+    let result = bloodshot.Mesh3D {}
+    let paint = Vec.new<bloodshot.Paint3D>()
+    let v = bank.vertices.view_of()
+    for i in 0..n {
+        let at = 8 * (first + i)
+        result.vertex(column(v, at), column(v, at + 3), v[at + 6], v[at + 7])
+        if painted {
+            let p = at + 8 * n
+            paint.push(bloodshot.Paint3D { tint: column(v, p), source: column(v, p + 3) })
+        }
+    }
+    for i in start..start + count { result.indices.push(bank.indices[i]) }
+    (result, paint)
+}
+
+priv fn parts(doc: Document, bin: [u8], rig: Graph, bank: bloodshot.Geometry3D, entries: [bloodshot.GlbPart3D],
+        mut g: bloodshot.Geometry3D) -> Vec<Part> fails { bloodshot.Error } {
+    let offsets: Vec<u64> = [0u64]
+    for m in doc.meshes { offsets.push(offsets[offsets.len() - 1] + m.primitives.len()) }
+    if offsets[doc.meshes.len()] != entries.len { fail invalid("Missing mesh primitives.") }
+    let out = Vec.new<Part>()
+    let moving = 0u64
+    let masks = Coverage {}
+    let remaining = 33554432u64
+    let vertices = 0u64
+    let indices = 0u64
+    let influence_budget = 8388608u64
+    for visit in rig.order {
+        let node = doc.nodes[visit.id]
+        let .Some(id) = node.mesh else { continue }
+        for j in 0..doc.meshes[id].primitives.len() {
+            let p = doc.meshes[id].primitives[j]
+            let attr = p.attributes.get_cloned("POSITION") ?? fail invalid("Missing positions.")
+            let count = doc.accessors[attr].count
+            let part = entries[offsets[id] + j]
+            let painted = p.attributes.contains("COLOR_0") || p.attributes.contains("_GENERATED")
+            let animate = node.skin is .Some(_) || !p.targets.is_empty()
+            vertices += count
+            let size = if p.indices is .Some(k) { doc.accessors[k].count } else { count }
+            indices += size
+            if vertices > 8388608 || indices > 50331648 ||
+                (animate && (moving >= 256 || count > 2097152 || size > 12582912)) {
+                fail invalid("Scene exceeds the Bloodshot deformation budget.")
+            }
+            let (mesh, paint) = unpack(bank, part.mesh, count, painted)?
+            let material = part.material
+            // Apply the same finishes as the standalone posed hand. Imported
+            // character and third-party materials retain their own settings.
+            let dermis = false
+            if doc.asset.generator == "Bloodboit" && p.material is .Some(k) {
+                if k >= doc.materials.len() { fail invalid("Invalid material index.") }
+                if doc.materials[k].name == "Skin" {
+                    material.base_ior = 1.40
+                    dermis = true
+                } else if doc.materials[k].name == "Nails" {
+                    material.clearcoat = 0.38
+                    material.coat_roughness = 0.17
+                }
+            }
+            coverage(doc, bin, p, mut masks, mut material, mut mesh, mut g)?
+            let samples = Vec.with_capacity<bloodshot.PatchVertex>(count)
+            for i in 0..count {
+                samples.push(bloodshot.PatchVertex { point: mesh.positions[i], normal: mesh.normals[i] })
+            }
+            let links = if node.skin is .Some(k) { influences(doc, bin, p, k, count, mut influence_budget)? } else { Influences {} }
+            if p.targets.len() != rig.weights[visit.id].len() { fail invalid("Inconsistent shape count.") }
+            let shapes = Vec.new<Shape>()
+            for target in p.targets {
+                let points = deltas(doc, bin, target.get_cloned("POSITION"), count, mut remaining)?
+                let normals = deltas(doc, bin, target.get_cloned("NORMAL"), count, mut remaining)?
+                shapes.push(Shape { points: move points, normals: move normals })
+            }
+            let dyn: Option<bloodshot.DynamicMesh3D> = .None
+            let stored = if animate {
+                moving += 1
+                let slot = if painted { g.painted_dynamic_mesh(move mesh, paint, true)? }
+                    else { g.add_dynamic_mesh(move mesh, true)? }
+                dyn = .Some(slot)
+                slot.mesh
+            } else if painted { g.painted_mesh(move mesh, paint)? } else { g.add(move mesh) }
+            if stored.index == 0xffff_ffffu32 { fail invalid("Invalid geometry bank entry.") }
+            out.push(Part {
+                node: visit.id, material, mesh: stored, moving: dyn, rest: move samples
+                skin: node.skin, dermis, influences: move links, shapes: move shapes
+            })
+        }
+    }
+    out
+}
+
+priv fn normal(m: bloodshot.Transform3D, n: bloodshot.V3) -> bloodshot.V3 {
+    let a = m.y.cross(m.z)
+    let b = m.z.cross(m.x)
+    let c = m.x.cross(m.y)
+    let v = a.mul(n.x).add(b.mul(n.y)).add(c.mul(n.z))
+    if v.dot(v) < 1.0e-18 { return m.vector(n).unit() }
+    if m.x.dot(a) < 0.0 { v.mul(-1.0).unit() } else { v.unit() }
+}
+
+priv fn deform(part: Part, state: Pose) -> Vec<bloodshot.PatchVertex> {
+    let result = part.rest.clone()
+    for i in 0..part.shapes.len() {
+        let u = state.weights[part.node][i]
+        if u == 0.0 { continue }
+        for delta in part.shapes[i].points {
+            let p = result[delta.vertex].point
+            result[delta.vertex].point = p.add(delta.change.mul(u))
+        }
+        for delta in part.shapes[i].normals {
+            let n = result[delta.vertex].normal
+            result[delta.vertex].normal = n.add(delta.change.mul(u))
+        }
+    }
+    if part.skin is .Some(skin) {
+        let links = part.influences
+        let zero = vec(0.0, 0.0, 0.0)
+        for i in 0..result.len() {
+            let m = bloodshot.Transform3D { origin: zero, x: zero, y: zero, z: zero }
+            for k in links.ends[i]..links.ends[i + 1] {
+                let w = links.values[k]
+                let t = state.palettes[skin][w.joint]
+                m.x = m.x.add(t.x.mul(w.value))
+                m.y = m.y.add(t.y.mul(w.value))
+                m.z = m.z.add(t.z.mul(w.value))
+                m.origin = m.origin.add(t.origin.mul(w.value))
+            }
+            let v = result[i]
+            result[i] = bloodshot.PatchVertex { point: m.point(v.point), normal: normal(m, v.normal) }
+        }
+    } else {
+        for v in mut result { v.normal = v.normal.unit() }
+    }
+    result
+}
+
+// glTF skins produce world-space points. Rigid attachments and unskinned
+// morphs still need their composed node transform.
+priv fn placement(part: Part, state: Pose, mount: bloodshot.Transform3D) -> bloodshot.Transform3D {
+    if part.skin is .Some(_) { mount } else { mount.compose(state.world[part.node]) }
+}
+
+priv struct Exposure {
+    open: Vec<bloodshot.PatchVertex>, close: Vec<bloodshot.PatchVertex>
+}
+impl bloodshot.PatchSource for Exposure {
+    fn sample_vertex(e: Exposure, i: u64, time: u64) -> bloodshot.PatchVertex {
+        if time == 0 { e.open[i] } else { e.close[i] }
+    }
+}
+"""

@@ -1,0 +1,91 @@
+// The upper face of the plate follows the finger after surface extraction.
+// Use bone-local millimetres throughout: scale, handedness and wrist angles
+// must affect the nail and its bed identically.
+namespace humanoit.hands
+
+priv struct BedFacet { p: Point, a: Point, b: Point, inverse: f64 }
+
+priv fn tip_local(tip: Tip, p: Point) -> Point {
+    let v = p.minus(tip.center)
+    point(v.dot(tip.side), v.dot(tip.axis), v.dot(tip.back))
+}
+
+priv fn nail_bed(skin: Mesh, tip: Tip) -> Vec<BedFacet> {
+    let facets = Vec.new<BedFacet>()
+    let reach = tip.radius * 2.5 + 5.0
+    for i in 0..skin.indices.len() / 3 {
+        let p = coordinates(skin.positions, skin.indices[3 * i].to_u64())
+        let v = p.minus(tip.center)
+        if v.dot(v) > reach * reach { continue }
+        let o = tip_local(tip, p)
+        let a = tip_local(tip, coordinates(skin.positions, skin.indices[3 * i + 1].to_u64())).minus(o)
+        let b = tip_local(tip, coordinates(skin.positions, skin.indices[3 * i + 2].to_u64())).minus(o)
+        let area = a.x * b.y - a.y * b.x
+        if area < 1e-7 || o.z.maximum(o.z + a.z).maximum(o.z + b.z) < 0.2 * tip.height { continue }
+        facets.push(BedFacet { p: o, a, b, inverse: 1.0 / area })
+    }
+    facets
+}
+
+priv fn bed_height(bed: [BedFacet], p: Point) -> Option<f64> {
+    let best: Option<f64> = .None
+    let distance = 3.4f64
+    for f in bed {
+        let x = p.x - f.p.x
+        let y = p.y - f.p.y
+        let u = (x * f.b.y - y * f.b.x) * f.inverse
+        if u < 0.0 || u > 1.0 { continue }
+        let v = (y * f.a.x - x * f.a.y) * f.inverse
+        if v < 0.0 || u + v > 1.0 { continue }
+        let z = f.p.z + u * f.a.z + v * f.b.z
+        let gap = (p.z - 0.45 - z).abs()
+        if gap < distance { best = .Some(z); distance = gap }
+    }
+    best
+}
+
+// Filter only the offset, preserving the analytic longitudinal curve and
+// the crosswise arch. Do not chase the skin around the end of the finger.
+priv fn seat_nail(mut nails: Mesh, skin: Mesh, tip: Tip, first: u64) {
+    let bed = nail_bed(skin, tip)
+    let count = NAIL_ROWS * NAIL_COLS
+    let delta = Vec.filled<f64>(count, 0.0)
+    let scratch = Vec.filled<f64>(count, 0.0)
+    let span = tip.radius.minimum(tip.height + 0.5)
+    for i in 0..count {
+        let p = tip_local(tip, coordinates(nails.positions, first + i))
+        let x = ((i % NAIL_COLS).to_f64() / (NAIL_COLS - 1).to_f64() * 2.0 - 1.0).abs()
+        let t = (i / NAIL_COLS).to_f64() / (NAIL_ROWS - 1).to_f64()
+        let margin = 0.17 + (0.32 - 0.28 * x * x) * hand_smooth(0.0, 0.18, t)
+        let release = hand_smooth(0.85, 0.27, p.y / span)
+        let edge = -0.38 - 0.31 * x * x
+        let z = bed_height(bed, p) ?? p.z - margin + edge
+        delta[i] = mix(edge, hand_clamp(z + margin - p.z, -1.65, 0.7), release)
+    }
+    for _ in 0..6 {
+        for i in 0..count {
+            let left = if i % NAIL_COLS > 0 { i - 1 } else { i }
+            let right = if i % NAIL_COLS + 1 < NAIL_COLS { i + 1 } else { i }
+            let lower = if i >= NAIL_COLS { i - NAIL_COLS } else { i }
+            let upper = if i + NAIL_COLS < count { i + NAIL_COLS } else { i }
+            scratch[i] = 0.52 * delta[i] + 0.12 * (delta[left] + delta[right] + delta[lower] + delta[upper])
+        }
+        for i in 0..count { delta[i] = scratch[i] }
+    }
+    for i in 0..count {
+        let j = first + i
+        let p = coordinates(nails.positions, j).along(tip.back, delta[i])
+        let q = coordinates(nails.positions, j + count).along(tip.back, delta[i])
+        write_point(mut nails.positions, j, p)
+        write_point(mut nails.positions, j + count, q)
+    }
+}
+
+priv fn seat_nails(mut nails: Mesh, skin: Mesh, c: Map<str, f64>, digits: [Digit]) {
+    if nails.positions.is_empty() { return }
+    let ids = digit_ids()
+    for i in 0..5 {
+        let tip = fingertip(digits[i], c, ids[i])
+        seat_nail(mut nails, skin, tip, i * 2 * NAIL_ROWS * NAIL_COLS)
+    }
+}

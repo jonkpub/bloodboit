@@ -1,0 +1,120 @@
+namespace humanoit.shot
+
+priv const TRIANGLE: str = """
+{
+    "asset":{"version":"2.0"},
+    "buffers":[{"byteLength":36}],
+    "bufferViews":[{"buffer":0,"byteLength":36}],
+    "accessors":[{"bufferView":0,"type":"VEC3","componentType":5126,"count":3}],
+    "meshes":[{"primitives":[{"attributes":{"POSITION":0}}]}],
+    "scenes":[{"nodes":[0]}],
+    "nodes":[{"mesh":0}]
+}
+"""
+
+priv fn triangle_file(json: str) -> Vec<u8> {
+    let text = json.clone()
+    while text.len() % 4 != 0 { text.push(" ") }
+    let buf = std.bytes.Bytes.new()
+    buf.push_u32_le(0x46546c67)
+    buf.push_u32_le(2)
+    buf.push_u32_le((text.len() + 64).to_u32())
+    buf.push_u32_le(text.len().to_u32())
+    buf.push_u32_le(0x4e4f534a)
+    buf.push_str(text)
+    buf.push_u32_le(36)
+    buf.push_u32_le(0x004e4942)
+    for f in [0.0f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0] { buf.push_u32_le(f.to_bits()) }
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+test "film source only needs the header and never interpolates scene metadata" {
+    let json = TRIANGLE.replace("\"mesh\":0", "\"mesh\":0,\"name\":\"__MODEL__ user-supplied\"")
+    let data = triangle_file(json)
+    let header = data.view_of()[0..data.len() - 36]
+    let text = film(header, data.len(), "stage_a")?
+    assert text == source(data, "stage_a")?
+    assert text.contains("namespace bloodshot.stage_a\n")
+    assert text.contains("src/examples/studies/stage_a.glb")
+    assert text.contains("pub fn Actor.place(") && text.contains("pub fn load_actor(")
+    assert !text.contains("user-supplied") && !text.contains("__MODEL__") && !text.contains("__YAW__")
+    for name in ["", "../film", "film.name", "test", "nul", "Bad", "movie_tests", "a\nfn"] {
+        assert (source(data, name) ?? "").is_empty()
+    }
+}
+
+test "wrong chunk kinds, incomplete headers and oversized GLBs fail before export" {
+    let data = triangle_file(TRIANGLE)
+    let length = data.len()
+    for n in [0u64, 19, 20, length - 37] {
+        assert (film(data.view_of()[0..n], length, "plate") ?? "").is_empty()
+    }
+    assert (film(data, length - 4, "plate") ?? "").is_empty()
+    assert (film(data, GLB_LIMIT + 4, "plate") ?? "").is_empty()
+    for i in [0u64, 4, 8, 12, 16, length - 44, length - 40] {
+        let broken = data.clone()
+        broken[i] ^= 1
+        assert (source(broken, "plate") ?? "").is_empty()
+    }
+}
+
+priv fn rejects(find: str, replacement: str) -> bool {
+    let changed = TRIANGLE.replace(find, replacement)
+    changed != TRIANGLE && (source(triangle_file(changed), "study") ?? "").is_empty()
+}
+
+test "preflight checks references, interleaving, dense storage and arithmetic limits" {
+    assert rejects("\"count\":3", "\"count\":0")
+    assert rejects("\"count\":3", "\"count\":18446744073709551615")
+    assert rejects("\"count\":3", "\"count\":3,\"byteOffset\":18446744073709551615")
+    assert rejects("\"buffer\":0", "\"buffer\":0,\"byteStride\":18446744073709551615")
+    assert rejects("\"buffer\":0", "\"buffer\":0,\"byteStride\":16")
+    assert rejects("\"bufferView\":0", "\"bufferView\":4")
+    assert rejects("\"bufferView\":0,", "")
+    assert rejects("\"buffer\":0", "\"buffer\":2")
+    assert rejects("\"POSITION\":0", "\"POSITION\":0,\"NORMAL\":9")
+    assert rejects("\"attributes\":", "\"material\":0,\"attributes\":")
+    assert rejects("\"attributes\":", "\"indices\":0,\"attributes\":")
+    assert rejects("\"attributes\":", "\"targets\":[{\"POSITION\":8}],\"attributes\":")
+    assert rejects("\"version\":\"2.0\"", "\"version\":\"1.0\"")
+}
+
+test "the default scene cannot be empty, repeated, cyclic, external or compressed" {
+    assert rejects("\"nodes\":[0]", "\"nodes\":[]")
+    assert rejects("\"nodes\":[0]", "\"nodes\":[0,0]")
+    assert rejects("\"mesh\":0", "\"mesh\":0,\"children\":[0]")
+    assert rejects("\"mesh\":0", "\"mesh\":0,\"skin\":0")
+    assert rejects("\"mesh\":0", "\"mesh\":1")
+    assert rejects("\"buffers\":", "\"textures\":[{\"source\":0}],\"buffers\":")
+    assert rejects("\"buffers\":", "\"extensionsRequired\":[\"KHR_draco_mesh_compression\"],\"buffers\":")
+    assert rejects("\"buffers\":[{", "\"buffers\":[{\"uri\":\"outside.bin\",")
+}
+
+test "real animated assets preflight with mirrored automatic camera angles" {
+    for side in ["left", "right"] {
+        let design = humanoit.hands.Design { preset: "open", side: side.clone(), resolution: 3.0 }
+        let bytes = humanoit.hands.animated_glb(design, "pinch") ?? []
+        let film_text = source(bytes, "pinch_study")?
+        let angle = if side == "left" { "108.0" } else { "-108.0" }
+        assert film_text.contains("name: \"yaw\", domain: .Camera, initial: $angle,")
+    }
+}
+
+test "reject malformed transforms and materials in the header, before reading mesh bytes" {
+    for change in [
+        "\"scale\":[1,0,1]", "\"rotation\":[0,0,0,0]", "\"translation\":[4]",
+        "\"matrix\":[1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1],\"scale\":[1,1,1]"
+    ] {
+        assert rejects("\"mesh\":0", "\"mesh\":0,$change")
+    }
+    for change in [
+        "\"alphaMode\":\"MASK\",\"alphaCutoff\":1.1", "\"normalTexture\":{\"index\":0}",
+        "\"pbrMetallicRoughness\":{\"baseColorFactor\":[0.5,0.2,0.8]}",
+        "\"pbrMetallicRoughness\":{\"roughnessFactor\":2}"
+    ] {
+        assert rejects("\"buffers\":", "\"materials\":[{$change}],\"buffers\":")
+    }
+    assert rejects("\"POSITION\":0", "\"POSITION\":0,\"JOINTS_0\":0")
+    assert rejects("\"POSITION\":0", "\"POSITION\":0,\"JOINTS_1\":0,\"WEIGHTS_1\":0")
+    assert rejects("\"POSITION\":0", "\"POSITION\":0,\"JOINTS_0\":0,\"WEIGHTS_0\":0")
+}

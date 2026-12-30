@@ -1,6 +1,6 @@
-import {createExportConsent} from '../epic/export-terms.js'
+import {createExportConsent,epicExportNotice} from '../epic/export-terms.js'
 import {characterNotice} from '../character/export-source.js'
-import {exportGroom,hairExportConsent} from '../hair-studio/export-terms.js'
+import {exportGroom,hairExportConsent,includeHairNotice} from '../hair-studio/export-terms.js'
 
 export const confirmExport=createExportConsent()
 
@@ -24,4 +24,17 @@ export async function download(data,name,type='application/octet-stream',{kind,c
   document.body.append(a);a.click();a.remove()
   setTimeout(()=>URL.revokeObjectURL(a.href),60000)
   return true
+}
+
+// Export callers have already checked the character and hair permissions.
+// Keep both notices with the original binary and the generated film.
+export async function saveFilm(save,glb,title,{notice,groom,studio,recording}){
+  const {shotBundle,shotName}=await import('../bloodshot.js')
+  const id=shotName(title)
+  const files={}
+  includeHairNotice(files,groom,studio?.asset,studio?.assetId)
+  const terms=[notice?epicExportNotice.join('\n').trim():'',
+    files['TERMS.txt']?new TextDecoder().decode(files['TERMS.txt']):''].filter(Boolean).join('\n\n')
+  const archive=shotBundle(glb,id,terms?new TextEncoder().encode(terms):undefined,recording)
+  return save(archive,id+'.zip','application/zip',{covered:!!notice,kind:notice})
 }

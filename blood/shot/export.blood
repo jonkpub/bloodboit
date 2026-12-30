@@ -1,0 +1,276 @@
+// Validate the portable envelope before creating any files. The film checks
+// animation streams and delegates all mesh and PBR decoding to Bloodshot.
+// The only user input interpolated into program text is a checked identifier.
+namespace humanoit.shot
+
+pub const GLB_LIMIT: u64 = 256_000_000
+pub const JSON_LIMIT: u64 = 16_777_216
+
+@derive(Show)
+pub struct Error { pub message: str }
+
+@derive(std.Json)
+priv struct Asset { version: str }
+@derive(std.Json)
+priv struct Buffer { byteLength: u64, uri: Option<str> }
+@derive(std.Json)
+priv struct Image { bufferView: u64, mimeType: str, uri: Option<str> }
+@derive(Copy, std.Json)
+priv struct BufferView { buffer: u64, byteOffset: u64 = 0, byteLength: u64, byteStride: u64 = 0 }
+@derive(Copy, std.Json)
+priv struct SparseIds { bufferView: u64, byteOffset: u64 = 0, componentType: u64 }
+@derive(Copy, std.Json)
+priv struct SparseValues { bufferView: u64, byteOffset: u64 = 0 }
+@derive(Copy, std.Json)
+priv struct Sparse { count: u64, indices: SparseIds, values: SparseValues }
+@derive(std.Json)
+priv struct Accessor {
+    count: u64, type: str, componentType: u64, bufferView: Option<u64>
+    byteOffset: u64 = 0, normalized: bool = false, sparse: Option<Sparse>
+}
+@derive(std.Json)
+priv struct Part {
+    attributes: Map<str, u64>
+    mode: u64 = 4
+    indices: Option<u64>
+    material: Option<u64>
+    targets: Vec<Map<str, u64>> = []
+}
+@derive(std.Json)
+priv struct Mesh { primitives: Vec<Part>, weights: Vec<f32> = [] }
+@derive(std.Json)
+priv struct Scene { nodes: Vec<u64> }
+@derive(std.Json)
+priv struct Node {
+    mesh: Option<u64>, skin: Option<u64>, children: Vec<u64> = []
+    weights: Option<Vec<f32>>, matrix: Option<Vec<f32>>
+    translation: Option<Vec<f32>>, rotation: Option<Vec<f32>>, scale: Option<Vec<f32>>
+}
+@derive(std.Json)
+priv struct Skin { joints: Vec<u64>, inverseBindMatrices: Option<u64> }
+@derive(Copy, std.Json)
+priv struct TextureRef { index: u64, texCoord: u64 = 0 }
+@derive(std.Json)
+priv struct Pbr {
+    baseColorTexture: Option<TextureRef>
+    metallicRoughnessTexture: Option<TextureRef>
+    baseColorFactor: Option<Vec<f32>>
+    metallicFactor: f32 = 1.0, roughnessFactor: f32 = 1.0
+}
+@derive(std.Json)
+priv struct Material {
+    alphaMode: str = "OPAQUE", alphaCutoff: f32 = 0.5
+    pbrMetallicRoughness: Option<Pbr>
+    emissiveTexture: Option<TextureRef>
+    normalTexture: Option<TextureRef>
+    occlusionTexture: Option<TextureRef>
+}
+@derive(Copy, std.Json)
+priv struct Texture { source: u64, sampler: Option<u64> }
+@derive(Copy, std.Json)
+priv struct Wrap { wrapS: u64 = 10497, wrapT: u64 = 10497 }
+@derive(std.Json)
+priv struct Sampler { input: u64, output: u64, interpolation: str = "LINEAR" }
+@derive(std.Json)
+priv struct Destination { node: u64, path: str }
+@derive(std.Json)
+priv struct Channel { sampler: u64, target: Destination }
+@derive(std.Json)
+priv struct Animation { samplers: Vec<Sampler>, channels: Vec<Channel> }
+@derive(std.Json)
+priv struct Document {
+    asset: Asset
+    scene: u64 = 0
+    scenes: Vec<Scene>
+    nodes: Vec<Node>
+    meshes: Vec<Mesh>
+    skins: Vec<Skin> = []
+    buffers: Vec<Buffer>
+    bufferViews: Vec<BufferView>
+    accessors: Vec<Accessor>
+    images: Vec<Image> = []
+    materials: Vec<Material> = []
+    textures: Vec<Texture> = []
+    samplers: Vec<Wrap> = []
+    animations: Vec<Animation> = []
+    extensionsRequired: Vec<str> = []
+}
+
+priv fn bad(message: str) -> Error { Error { message: message.clone() } }
+
+priv fn graph(doc: Document) fails { Error } {
+    if doc.scene >= doc.scenes.len() || doc.nodes.len() > 65536 || doc.meshes.len() > 8192 {
+        fail bad("Missing or oversized default scene.")
+    }
+    let queue = doc.scenes[doc.scene].nodes.clone()
+    let seen = Vec.filled<bool>(doc.nodes.len(), false)
+    let at = 0u64
+    let draws = 0u64
+    let used = Vec.filled<bool>(doc.skins.len(), false)
+    let vertices = 0u64
+    let indices = 0u64
+    let slots = 0u64
+    let influences = 0u64
+    let shapes = 0u64
+    while at < queue.len() {
+        let id = queue[at]
+        at += 1
+        if id >= seen.len() || seen[id] { fail bad("Invalid scene node or repeated parent.") }
+        seen[id] = true
+        let node = doc.nodes[id]
+        for child in node.children { queue.push(child) }
+        if node.skin is .Some(k) {
+            if k >= doc.skins.len() || node.mesh is .None { fail bad("Invalid GLB skin reference.") }
+            used[k] = true
+        }
+        if node.mesh is .Some(m) {
+            if m >= doc.meshes.len() { fail bad("Invalid GLB mesh reference.") }
+            let mesh = doc.meshes[m]
+            draws += mesh.primitives.len()
+            if draws > 4096 { fail bad("More than 4096 visible primitives.") }
+            let count = mesh.primitives[0].targets.len()
+            shapes += count
+            if shapes > 1_048_576 { fail bad("Too many shape weights.") }
+            if node.weights is .Some(w) {
+                if w.len() != count { fail bad("Incorrect node morph weight count.") }
+            }
+            for p in mesh.primitives {
+                let pos = p.attributes.lookup("POSITION") ?? fail bad("Missing positions.")
+                let n = doc.accessors[pos].count
+                let size = if p.indices is .Some(k) { doc.accessors[k].count } else { n }
+                vertices += n
+                indices += size
+                if vertices > 8_388_608 || indices > 50_331_648 { fail bad("Scene geometry budget exceeded.") }
+                if node.skin is .Some(_) {
+                    influences += n * joint_sets(doc, p)?
+                    if influences > 8_388_608 { fail bad("Skin influence budget exceeded.") }
+                    if !p.attributes.contains("JOINTS_0") {
+                        fail bad("Skinned mesh requires joint indices and weights.")
+                    }
+                }
+                if node.skin is .Some(_) || count > 0 {
+                    slots += 1
+                    if slots > 256 || n > 2_097_152 || size > 12_582_912 {
+                        fail bad("Scene exceeds Bloodshot's dynamic mesh limits.")
+                    }
+                }
+            }
+        }
+    }
+    if draws == 0 || draws > 4096 { fail bad("Expected 1 to 4096 visible triangle primitives.") }
+    let count = 0u64
+    for i in 0..doc.skins.len() {
+        let skin = doc.skins[i]
+        count += skin.joints.len()
+        if count > 1_048_576 { fail bad("Too many skin joints.") }
+        let unique = Set.new<u64>()
+        if skin.joints.is_empty() || skin.joints.len() > 65536 { fail bad("Invalid skin size.") }
+        for joint in skin.joints {
+            if joint >= doc.nodes.len() || !unique.insert(joint) || (used[i] && !seen[joint]) {
+                fail bad("Duplicate joint or joint outside the selected scene.")
+            }
+        }
+        if skin.inverseBindMatrices is .Some(id) {
+            if expect_float(doc, id, "MAT4")? != skin.joints.len() { fail bad("Invalid inverse bind matrices.") }
+        }
+    }
+}
+
+priv fn check_manifest(doc: Document, bin: u64) fails { Error } {
+    if doc.asset.version != "2.0" || doc.buffers.len() != 1 || doc.buffers[0].uri is .Some(_) ||
+        doc.buffers[0].byteLength > bin || bin - doc.buffers[0].byteLength > 3 {
+        fail bad("Use a GLB 2.0 with a single embedded buffer.")
+    }
+    let supported: Vec<str> = ["KHR_materials_transmission", "KHR_materials_ior", "KHR_materials_emissive_strength",
+            "KHR_materials_clearcoat", "KHR_materials_specular", "KHR_materials_sheen",
+            "KHR_materials_volume"]
+    for name in doc.extensionsRequired {
+        if !supported.contains(name) { fail bad("Unsupported required glTF extension.") }
+    }
+    let length = doc.buffers[0].byteLength
+    for v in doc.bufferViews {
+        if v.buffer != 0 || v.byteLength == 0 || v.byteOffset > length || v.byteLength > length - v.byteOffset ||
+            (v.byteStride != 0 && (v.byteStride > 252 || v.byteStride % 4 != 0)) {
+            fail bad("GLB buffer view out of bounds.")
+        }
+    }
+    check_materials(doc)?
+    for node in doc.nodes { check_transform(node)? }
+    check_accessors(doc)?
+    check_meshes(doc)?
+    graph(doc)?
+    check_clips(doc)?
+}
+
+priv fn validate(data: [u8], length: u64) fails { Error } {
+    if data.len() < 20 || data.len() > length || length < 32 || length > GLB_LIMIT || length % 4 != 0 ||
+        std.bytes.load_u32_le(data, 0) != 0x46546c67 || std.bytes.load_u32_le(data, 4) != 2 ||
+        std.bytes.load_u32_le(data, 8).to_u64() != length || std.bytes.load_u32_le(data, 16) != 0x4e4f534a {
+        fail bad("Expected a self-contained GLB 2.0 (up to 256 MB).")
+    }
+    let count = std.bytes.load_u32_le(data, 12).to_u64()
+    let end = 20 + count
+    if count > JSON_LIMIT || count % 4 != 0 || end + 8 >= length || end + 8 > data.len() ||
+        std.bytes.load_u32_le(data, end + 4) != 0x004e4942 ||
+        std.bytes.load_u32_le(data, end).to_u64() != length - end - 8 {
+        fail bad("Invalid GLB chunks or metadata larger than 16 MiB.")
+    }
+    let doc = std.json.decode_bytes<Document>(data[20..end]) catch {
+        std.json.Bad { .. } => fail bad("Malformed or incomplete GLB manifest."),
+    }
+    check_manifest(doc, length - end - 8)?
+}
+
+// A side view keeps the index pad and thumb contact readable. Only these
+// numeric literals enter the template; never splice arbitrary GLB metadata.
+priv fn initial_yaw(json: [u8]) -> str {
+    let doc = std.json.Cursor.new(json)
+    let extras = doc.field("extras") ?? return "0.0"
+    let hand = extras.field("bloodboit") ?? return "0.0"
+    let format_field = hand.field("format") ?? return "0.0"
+    let format = format_field.as_str() ?? return "0.0"
+    if format != "bloodboit.hand/1" { return "0.0" }
+    let side_field = hand.field("side") ?? return "0.0"
+    let side = side_field.as_str() ?? return "0.0"
+    let start_field = hand.field("preset") ?? return "0.0"
+    let start = start_field.as_str() ?? return "0.0"
+    let end_field = extras.field("motionTarget") ?? return "0.0"
+    let end = end_field.as_str() ?? return "0.0"
+    let left = side == "left"
+    if start == "pinch" || end == "pinch" { return if left { "108.0" } else { "-108.0" } }
+    if start == "fist" || end == "fist" || start == "hold" || end == "hold" {
+        return if left { "165.0" } else { "-165.0" }
+    }
+    if end == "point" { return if left { "133.0" } else { "-133.0" } }
+    "0.0"
+}
+
+/// A host may pass just the GLB header, JSON and BIN header. The payload
+/// remains opaque to the exporter and is read by the native film at load.
+pub fn film(header: [u8], length: u64, name: str) -> str fails { Error } {
+    performance(header, length, name, 0)?
+}
+
+/// Enable a recording only when the caller supplies the matching WAV.
+pub fn performance(header: [u8], length: u64, name: str, recording_frames: u64) -> str fails { Error } {
+    if !humanoit.hands.asset_id(name) { fail bad("Choose a lowercase Bloodshot film name.") }
+    validate(header, length)?
+    if recording_frames > RECORDING_FRAMES { fail bad("Use a recording up to 3 minutes.") }
+    // Preserve a partial final frame. A 60 fps exposure covers exactly 800
+    // mixer samples. Muting the take must not change the timeline.
+    let hold = if recording_frames == 0 { "" } else {
+        let frames = (recording_frames + 799) / 800
+        "    frames = std.num.max<u64>(frames, $frames)\n"
+    }
+    let text = std.text.join([IMPORTER, STREAMS, PLAYBACK, COVERAGE, SURFACE, ACTOR, STUDIO], "\n")
+    let end = 20 + std.bytes.load_u32_le(header, 12).to_u64()
+    let result = text.replace("__MODEL__", name).replace("__YAW__", initial_yaw(header[20..end]))
+        .replace("__VOICE__", if recording_frames == 0 { "false" } else { "true" })
+        .replace("__RECORDING_SPAN__", hold)
+    result.push("\n")
+    result
+}
+
+pub fn source(data: [u8], name: str) -> str fails { Error } {
+    film(data, data.len(), name)?
+}

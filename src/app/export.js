@@ -1,7 +1,7 @@
 import {request} from '../blood.js'
 import {editableFace,isCharacterFile,writeCharacterFile,writeRecords} from '../epic/package-writer.js'
 import {epicExportNotice} from '../epic/export-terms.js'
-import {confirmExport} from './download.js'
+import {confirmExport,saveFilm} from './download.js'
 import {characterNotice,usesCharacterPackage} from '../character/export-source.js'
 import {confirmHairExport,exportGroom,includeHairNotice} from '../hair-studio/export-terms.js'
 import {isRigged} from '../rig/schema.js'
@@ -41,17 +41,23 @@ export function placeAssemblyProject(files,project){
   else Object.assign(files,project)
 }
 
-export async function exportAsset(ctx,kind,save=download,{names=preference('boneNames'),textures=true,hair,cards}={}){
+export async function exportAsset(ctx,kind,save=download,{names=preference('boneNames'),textures=true,hair,cards,bloodshot=false}={}){
   if(!isCharacterFile(kind)&&!['glb','obj','assembly','animation','game','csv','maps','faceMaps','faceCurves'].includes(kind))
     throw Error('Unsupported export format.')
   const notice=characterNotice(ctx.runtime?.root,ctx.s,kind)
   if(notice&&!await confirmExport(notice))return false
   const studio=ctx.stage?.figure?.studio
-  if(!await confirmHairExport(exportGroom(ctx.s.look,studio,kind),studio?.asset,studio?.assetId))return false
+  const groom=exportGroom(ctx.s.look,studio,kind)
+  if(!await confirmHairExport(groom,studio?.asset,studio?.assetId))return false
   // Pass the decision through to the downloader. A .zip or .glb suffix
   // alone cannot identify which character resources the exporter used.
-  const deliver=(bytes,name,type)=>save(bytes,name,type,{covered:!!notice,kind:notice})
-  const run=()=>ctx.eyes ? ctx.eyes.still(()=>exportStill(ctx,kind,deliver,names,textures,hair,cards)) : exportStill(ctx,kind,deliver,names,textures,hair,cards)
+  const deliver=async(bytes,name,type)=>{
+    if(bloodshot&&['glb','game','animation'].includes(kind))
+      return saveFilm(save,bytes,name.replace(/\.glb$/i,''),{notice,groom,studio})
+    return save(bytes,name,type,{covered:!!notice,kind:notice})
+  }
+  const write=()=>exportStill(ctx,kind,deliver,names,textures,hair,cards,bloodshot)
+  const run=()=>ctx.eyes ? ctx.eyes.still(write) : write()
   const inspecting=ctx.model?.head?.inspectTeeth||ctx.drawnDentalPose
   const restoreGroom=ctx.groomInspection?.suspend()
   try{
@@ -62,7 +68,7 @@ export async function exportAsset(ctx,kind,save=download,{names=preference('bone
     if(inspecting){ctx.suspendDental=false;ctx.draw();ctx.repaint()}
   }
 }
-async function exportStill(ctx,kind,download,names,textures,hair,cards){
+async function exportStill(ctx,kind,download,names,textures,hair,cards,bloodshot){
   const options=exportOptions(ctx)
   const {s,name,clothing,posedOptions,animationReport,reports}=options
   if(kind==='animation'||kind==='game'){
@@ -94,7 +100,7 @@ async function exportStill(ctx,kind,download,names,textures,hair,cards){
   return withBakedHair(ctx,async()=>{
     if(kind==='obj')return download(await obj(ctx.stage,name,s),name+'.obj','text/plain')
     if(kind==='assembly'){
-      const {archive,hasProject,nested}=await packAssembly(ctx,options)
+      const {archive,hasProject,nested}=await packAssembly(ctx,options,{bloodshot})
       const saved=await download(archive,name+'-assembly.zip','application/zip')
       if(saved&&nested)ctx.notify('Large assembly exported. Extract character.humanoit to reopen the editable shape.')
       else if(saved&&archive.byteLength>256e6)ctx.notify('Assembly exceeds the editor’s import size. Save the editable project separately.')
@@ -120,7 +126,7 @@ function exportOptions(ctx){
 
 // Build the archive from the current still scene. The public entry point
 // owns export permissions, suspending the preview and initiating the save.
-export async function packAssembly(ctx,options=exportOptions(ctx)){
+export async function packAssembly(ctx,options=exportOptions(ctx),{bloodshot=false}={}){
   const {s,name,clothing,posedOptions,animationReport,reports}=options
   const {glb}=await import('../studio/rig-export.js')
   const state=ctx.snapshot(true)
@@ -172,13 +178,19 @@ export async function packAssembly(ctx,options=exportOptions(ctx)){
   files['state/'+name+'.body']=records.body
   if(jsonOnly())files['state/'+name+'.face.json']=(await editableFace(ctx)).bytes
   else files['state/'+name+'.face']=records.face
-  if(curves)placeAssemblyProject(files,project)
+  if(bloodshot){
+    const {assemblyStudies}=await import('../bloodshot.js')
+    Object.assign(files,assemblyStudies(files))
+  }
+  if(curves||bloodshot)placeAssemblyProject(files,project)
   else Object.assign(files,project)
   files['README.txt']=strToU8([
     s.name,'',
     files['character.humanoit']?'Extract character.humanoit and open it to edit the shape. Rebuild the animation rig in Pose if needed.':
     files['project.json']?'Open this ZIP in Humanoit to edit the shape. Rebuild the animation rig in Pose if needed.':
       'Keep the original Humanoit project to edit this imported identity. Its source files are excluded from this assembly.',
+    ...(bloodshot?['For Bloodshot, copy each .blood file and matching GLB into src/examples/studies/.',
+      'Keep their names and the accompanying notices. See bloodshot/ for commands.']:[]),
     'character.glb is a Y-up rig in metres. The visible pose is its bind pose.',
     'It has four influences per vertex and a texture atlas. Pose corrections are baked at the current pose.',
     ...(curves?['FaceHair/ contains editable facial curves and root bindings for each matching GLB.',

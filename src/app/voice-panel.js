@@ -5,6 +5,7 @@ import {readVoice,voiceSlot,voiceRate,voiceFps,maxVoiceBytes,maxVoiceSeconds,wav
 import {performanceFps,performanceSlot,readPerformance} from '../motion/performance-take.js'
 import {faceCapture} from './face-capture.js'
 import {characterNotice} from '../character/export-source.js'
+import {confirmExport,saveFilm} from './download.js'
 import './voice.css'
 
 const accept='audio/*,.wav,.mp3,.m4a,.ogg,.flac,.aac,.webm'
@@ -49,11 +50,12 @@ export function voiceLibrary(ctx){
   const settings={smoothing:.045,gain:1,calibration:.25}
   const current=()=>ctx.s.attachments[key]
   const configure=audio=>{audio.loop=loop;audio.playbackRate=rate}
-  async function load(){
-    const item=current(),read=performanceSlot(key)?readPerformance:readVoice
+  async function readTake(slot,item){
+    const read=performanceSlot(slot)?readPerformance:readVoice
     const data=new Uint8Array(await getAsset(item.id))
     return read(data,ctx.body.head.rawControls,item)
   }
+  const load=()=>readTake(key,current())
   async function exportCurves(){
     const item=current()
     await ctx.task('Reading face curves…',async()=>{
@@ -62,25 +64,34 @@ export function voiceLibrary(ctx){
       download(bytes,slug(basename(item.name))+'.csv','text/csv')
     })
   }
-  async function exportTake(){
+  async function exportTake(film){
+    const slot=key,item=current()
+    if(!item||item.duration>180)return
+    const face=performanceSlot(slot)
     const studio=ctx.stage.figure.studio
     const {confirmHairExport,exportGroom,includeHairNotice}=await import('../hair-studio/export-terms.js')
     const groom=exportGroom(ctx.s.look,studio,'voice')
+    const notice=characterNotice(ctx.runtime.root,ctx.s,face?'animation':'voice')
+    if(notice&&!await confirmExport(notice))return
     if(!await confirmHairExport(groom,studio?.asset,studio?.assetId).catch(e=>{ctx.error(e);return false}))return
-    const item=current()
+    if(key!==slot||current()?.id!==item.id)return
     ctx.motion.stop()
-    const face=performanceSlot(key)
     await ctx.task(face?'Exporting face animation…':'Exporting voice animation…',async()=>{
-      const clip=await load()
-      const {zipSync}=await import('fflate')
+      const clip=await readTake(slot,item)
+      if(key!==slot||current()?.id!==item.id)return
       const {exportVoice,exportPerformance}=await import('../rig/local.js')
       const name=slug(basename(item.name))
       const glb=await ctx.eyes.still(()=>(face?exportPerformance:exportVoice)(ctx,name,clip))
+      if(film){
+        const {decodeTake}=await import('../bloodshot.js')
+        const recording=face?undefined:await decodeTake(clip.audioBytes,clip.length)
+        return saveFilm(download,glb,name+(face?'_face':'_voice'),{notice,groom,studio,recording})
+      }
+      const {zipSync}=await import('fflate')
       const ext=item.name.match(/\.(wav|mp3|m4a|ogg|flac|aac|webm|opus|aif|aiff)$/i)?.[0]||'.audio'
       const files={[name+'.glb']:glb}
       if(!face)files[name+ext]=clip.audioBytes
       includeHairNotice(files,groom,studio?.asset,studio?.assetId)
-      const notice=characterNotice(ctx.runtime.root,ctx.s,face?'animation':'voice')
       await download(zipSync(files,{level:1}),name+(face?'-face.zip':'-voice.zip'),'application/zip',{covered:!!notice,kind:notice})
     })
   }
@@ -177,9 +188,10 @@ export function voiceLibrary(ctx){
     }
     area.append(div('motion-group voice-takes',h('h3','','Project recordings'),list,
       info(items.some(([slot])=>performanceSlot(slot))?'Save the project to keep face curves and voice recordings.':'Save the project to keep the original sound and baked animation together.')))
-    const exportButton=button(face?'Export animated GLB':'Export GLB and audio',exportTake,'Download','secondary fill')
-    exportButton.disabled=item.duration>180
-    area.append(div('pad stack',exportButton,
+    const exportButton=button(face?'Export animated GLB':'Export GLB and audio',()=>exportTake(false),'Download','secondary fill')
+    const film=button(face?'Export Bloodshot film':'Export Bloodshot film + WAV',()=>exportTake(true),'Download','secondary fill')
+    film.disabled=exportButton.disabled=item.duration>180
+    area.append(div('pad stack',exportButton,film,
       face&&button('Download face CSV',exportCurves,'Download','secondary fill'),
       info(face?'The GLB animates the fitted face. Pair the CSV with a body clip in Creator sequences.':exportButton.disabled?'GLB export supports up to 3 minutes. The full take stays in your project.':'ZIP includes the animated rig and original recording as separate files. Simulated garments are omitted.')))
     let filled=0

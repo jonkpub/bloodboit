@@ -60,6 +60,10 @@ a local release with `build:web`.
 independently of character packages. The CLI accepts a `.hand.json` recipe
 or a generated GLB with embedded controls. Use `hand bundle` for Blood
 source, a Bloodshot 3D film, a posed GLB, a timeline and a PNG in one ZIP.
+Use `hand animate IN PRESET NAME.zip` for an animated GLB, editable Blood
+source and a native film. `shot IN.glb NAME.zip` builds a film from an
+existing character, skin or rigid model. Append `--wav take.wav` to include
+a local 48 kHz recording. See [Bloodshot films and actors](bloodshot.md).
 The native and browser paths call the same [library](../blood/hands/).
 The [character editor](../src/extremities/) uses Blood for mirrored digit
 rotations, wrist support, fitted landmarks, detail deformation, nail seating,
@@ -154,6 +158,7 @@ changing a shared library.
 | --- | --- |
 | `cli/`, `project/` | Native file operations, project and ZIP codecs, attachment checks, project edits and bounded history. |
 | `hands/` | [Procedural and fitted hands](hands.md), gesture and wrist math, landmarks, nail plates, portable identities, file codecs and Bloodshot exports. |
+| `shot/` | [Bloodshot films and actors](bloodshot.md), GLB preflight, skin and shape playback, materials, shutter sampling, joint attachment transforms, recording I/O and camera framing. |
 | `handalign/` | Reference-image traces, masks, projections, arm and body silhouette scores, fitting steps and posed mesh checks. |
 | `handdetail/` | Skin, vein and cuticle color response, shader source and captured toe motion. |
 | `digitpanel/` | Hand and foot cameras, gallery lighting, nail status, lash pigments and eye playback transitions. |

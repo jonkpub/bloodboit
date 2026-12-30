@@ -1,0 +1,82 @@
+namespace humanoit.shot
+
+// Bloodshot's mesh loader expects the first UV set and repeat, mirror or
+// clamp wrapping. Reject incompatible references before creating a ZIP.
+priv fn texture_ref(doc: Document, slot: Option<TextureRef>) fails { Error } {
+    if slot is .Some(r) {
+        if r.index >= doc.textures.len() || r.texCoord != 0 {
+            fail bad("Invalid texture index or unsupported UV set.")
+        }
+    }
+}
+
+priv fn unit(x: f32) -> bool { x >= 0.0 && x <= 1.0 }
+
+priv fn check_materials(doc: Document) fails { Error } {
+    let remaining = GLB_LIMIT
+    for image in doc.images {
+        if image.uri is .Some(_) || image.bufferView >= doc.bufferViews.len() ||
+            !(image.mimeType == "image/png" || image.mimeType == "image/jpeg") {
+            fail bad("Embed PNG or JPEG textures in the GLB.")
+        }
+        let view = doc.bufferViews[image.bufferView]
+        if view.byteStride != 0 || view.byteLength < 8 || view.byteLength > remaining {
+            fail bad("Invalid or oversized image buffer views.")
+        }
+        remaining -= view.byteLength
+    }
+    for wrap in doc.samplers {
+        for mode in [wrap.wrapS, wrap.wrapT] {
+            if mode != 33071 && mode != 33648 && mode != 10497 { fail bad("Invalid texture wrap mode.") }
+        }
+    }
+    for texture in doc.textures {
+        if texture.source >= doc.images.len() { fail bad("Invalid texture source.") }
+        if texture.sampler is .Some(k) {
+            if k >= doc.samplers.len() { fail bad("Invalid texture sampler.") }
+        }
+    }
+    for m in doc.materials {
+        if !(m.alphaMode == "OPAQUE" || m.alphaMode == "MASK" || m.alphaMode == "BLEND") {
+            fail bad("Unknown material alpha mode.")
+        }
+        if m.alphaMode == "MASK" && !unit(m.alphaCutoff) { fail bad("Invalid cutout threshold.") }
+        texture_ref(doc, m.emissiveTexture)?
+        texture_ref(doc, m.normalTexture)?
+        texture_ref(doc, m.occlusionTexture)?
+        if m.pbrMetallicRoughness is .Some(p) {
+            texture_ref(doc, p.baseColorTexture)?
+            texture_ref(doc, p.metallicRoughnessTexture)?
+            if !unit(p.metallicFactor) || !unit(p.roughnessFactor) { fail bad("Invalid surface finish.") }
+            if p.baseColorFactor is .Some(c) {
+                if c.len() != 4 { fail bad("Expected four color channels.") }
+                for v in c { if !unit(v) { fail bad("Invalid base color.") } }
+            }
+        }
+    }
+}
+
+priv fn check_transform(node: Node) fails { Error } {
+    let det = 1.0f32
+    if node.matrix is .Some(m) {
+        if node.translation is .Some(_) || node.rotation is .Some(_) || node.scale is .Some(_) ||
+            m.len() != 16 || m[3] != 0.0 || m[7] != 0.0 || m[11] != 0.0 || m[15] != 1.0 {
+            fail bad("Use an affine matrix or TRS node transform.")
+        }
+        det = m[0] * (m[5] * m[10] - m[6] * m[9]) - m[4] * (m[1] * m[10] - m[2] * m[9]) +
+              m[8] * (m[1] * m[6] - m[2] * m[5])
+    }
+    if node.rotation is .Some(q) {
+        if q.len() != 4 || (q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3] - 1.0).abs() > 0.001 {
+            fail bad("Expected a unit quaternion.")
+        }
+    }
+    if node.translation is .Some(p) {
+        if p.len() != 3 { fail bad("Expected a three-component translation.") }
+    }
+    if node.scale is .Some(s) {
+        if s.len() != 3 { fail bad("Expected a three-component scale.") }
+        det = s[0] * s[1] * s[2]
+    }
+    if !det.is_finite() || det.abs() < 1e-12 { fail bad("Singular node transform.") }
+}

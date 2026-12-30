@@ -71,11 +71,21 @@ priv fn film(data: [u8], yaw: f32, orbit: f32) -> bloodshot.Scene<Study> fails {
     let rotate = bloodshot.Transform3D {}.yaw(yaw)
     let low = vec(10.0, 10.0, 10.0)
     let high = vec(-10.0, -10.0, -10.0)
-    for i in 0..g.vertices.len() / 8 {
-        let k = i * 8
-        let p = rotate.vector(vec(g.vertices[k], g.vertices[k + 1], g.vertices[k + 2]))
-        low = low.min(p)
-        high = high.max(p)
+    // Painted meshes append a second block of tint and material coordinates.
+    // Only referenced positions belong in the bounds or the camera scout.
+    let samples = Vec.new<bloodshot.V3>()
+    for i in 0..g.spans.len() / 4 {
+        let first = g.spans[4 * i].to_u64()
+        let start = g.spans[4 * i + 2].to_u64()
+        let count = g.spans[4 * i + 3].to_u64()
+        for j in 0..count {
+            let k = (first + g.indices[start + j].to_u64()) * 8
+            let v = vec(g.vertices[k], g.vertices[k + 1], g.vertices[k + 2])
+            let p = rotate.vector(v)
+            low = low.min(p)
+            high = high.max(p)
+            if j % 107 == 0 { samples.push(v) }
+        }
     }
     let size = high.sub(low)
     let span = size.y.maximum(size.x).maximum(size.z)
@@ -84,11 +94,7 @@ priv fn film(data: [u8], yaw: f32, orbit: f32) -> bloodshot.Scene<Study> fails {
     let mount = rotate.scaled(factor, factor, factor)
     mount.origin = high.add(low).mul(-0.5 * factor)
     let marks = Vec.new<bloodshot.V3>()
-    for i in 0..g.vertices.len() / 8 {
-        if i % 53 != 0 { continue }
-        let k = i * 8
-        marks.push(mount.point(vec(g.vertices[k], g.vertices[k + 1], g.vertices[k + 2])))
-    }
+    for v in samples { marks.push(mount.point(v)) }
     let study = Study {
         parts: move parts, mount, marks: move marks, orbit,
         backdrop: g.add(bloodshot.Mesh3D.cyclorama(26.0, 8.0, -4.6, 2.8, 9.0))
@@ -107,6 +113,19 @@ priv fn film(data: [u8], yaw: f32, orbit: f32) -> bloodshot.Scene<Study> fails {
     }
 }
 
+priv fn read_asset() -> std.bytes.Bytes needs { std.sys.Fs } fails { bloodshot.Error, std.sys.IoError } {
+    let stat = std.sys.Fs.stat(ASSET)?
+    if !(stat.kind is .File) || stat.len < 32 || stat.len > 33554432 {
+        fail bloodshot.err(.Io, "Expected a regular hand GLB up to 32 MiB.")
+    }
+    let fd = std.sys.Fs.open(ASSET, .Read)?
+    defer std.sys.close_quiet(move fd)
+    let bytes = std.bytes.Bytes.new()
+    if std.sys.Fs.stat_fd(fd)? != stat || std.sys.Fs.read_at(fd, 0, stat.len + 1, mut bytes)? != stat.len {
+        fail bloodshot.err(.Io, "The GLB changed while loading.")
+    }
+    bytes
+}
 pub fn main() -> u8 {
     provide { bloodshot.FilmHost } {
         let params = try { bloodshot.FilmParams.parse(std.os.args())? } catch { u => return cli.report(u) }
@@ -122,11 +141,12 @@ pub fn main() -> u8 {
             })?
             match params.finish()? {
                 .Some(opts) => {
-                    let bytes = try { std.sys.Fs.read(ASSET)? } catch {
-                        _ => fail bloodshot.err(.Io, "Run from the Bloodshot root with the GLB beside the film."),
+                    let bytes = try { read_asset()? } catch {
+                        std.sys.IoError { .. } => fail bloodshot.err(.Io, "Run from the Bloodshot root with the GLB beside the film."),
+                        _ => ?
                     }
                     let rad = std.f32.PI / 180.0
-                    bloodshot.run_scene_cli(film(bytes, yaw.to_f32() * rad, orbit.to_f32() * rad)?, opts)
+                    bloodshot.run_scene_cli(film(bytes.view_of(), yaw.to_f32() * rad, orbit.to_f32() * rad)?, opts)
                 },
                 .None => 0u8
             }

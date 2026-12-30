@@ -73,7 +73,7 @@ pub fn main() -> u8 {
             std.sys.Stdio.eprintln("Usage: blood run write_hand.main -- new.glb")
             return 2
         }
-        let .Some(bytes) = studio.__NAME___glb() else {
+        let .Some(bytes) = studio.__PRODUCER__() else {
             std.sys.Stdio.eprintln("Check the settings in studio.__NAME___design().")
             return 2
         }
@@ -95,9 +95,10 @@ test "the exported design builds a hand and survives GLB import" {
     let d = __NAME___design()
     let .Some(hand) = __NAME___model() else { assert false; return }
     assert hand.joints.len() == 21 && !hand.skin.indices.is_empty()
-    let .Some(bytes) = __NAME___glb() else { assert false; return }
-    let .Some(saved) = humanoit.hands.read_hand(bytes) else { assert false; return }
-    assert std.json.encode(d) == std.json.encode(saved)
+    let .Some(bytes) = __PRODUCER__() else { assert false; return }
+    let .Some(saved) = humanoit.hands.read_saved_hand(bytes) else { assert false; return }
+    assert std.json.encode(d) == std.json.encode(saved.design)
+    assert saved.target.is_some() == __ANIMATED__
 }
 """
 priv const HAND_README: str = """
@@ -131,19 +132,64 @@ Bloodshot timeline
   The project places the transparent still on track 0 for 144 frames at 60 fps.
 """
 
+// Both deliveries can be rebuilt without the browser or Bloodshot.
+// Keep the same exclusive-create writer, with the selected constructor.
+priv fn put_studio(mut archive: zip.Archive, name: str, source: str, motion: bool) -> bool {
+    let producer = if motion { "${name}_motion" } else { "${name}_glb" }
+    let writer = WRITE_HAND_SOURCE.replace("__PRODUCER__", producer).replace("__NAME__", name)
+    let test_code = STUDIO_TEST.replace("__PRODUCER__", producer).replace("__NAME__", name)
+        .replace("__ANIMATED__", if motion { "true" } else { "false" })
+    archive.put("native/workspace.blood", STUDIO_WORKSPACE, .Deflated) ?? return false
+    archive.put("native/package.lock", STUDIO_LOCK, .Deflated) ?? return false
+    archive.put("native/blood/write_hand/package.blood", WRITE_HAND_PACKAGE, .Deflated) ?? return false
+    archive.put("native/blood/write_hand/main.blood", writer, .Deflated) ?? return false
+    archive.put("native/blood/studio/model_tests.blood", test_code, .Deflated) ?? return false
+    archive.put("native/blood/studio/package.blood", STUDIO, .Deflated) ?? return false
+    archive.put("native/blood/studio/$name.blood", source, .Deflated) ?? return false
+    true
+}
+
+priv const MOTION_README: str = """
+Bloodboit: __NAME__ · 2.4-second gesture loop
+
+The recipe and rigged GLB both open in Hand Studio. The original design is
+the start pose. The fingers move to __TARGET__ and return to the start.
+
+Blood 0.0.26
+  In native/, run:
+    blood pkg fetch
+    blood --frozen test blood/studio --engine native
+    blood --frozen run write_hand.main -- rebuilt.glb
+
+  Edit the design and target in blood/studio/__NAME__.blood.
+  __NAME___glb() returns the static pose, __NAME___motion() the gesture.
+  Only the first command needs network access. Use a new output name.
+
+Bloodshot
+  Follow bloodshot/README.txt. Copy both files in the studies directory.
+  The film reads its adjacent GLB at startup. Use frame 72 for contact.
+"""
+
+pub fn motion_bundle(d: humanoit.hands.Design, target: str, name: str) -> Option<Vec<u8>> {
+    let .Some(source) = humanoit.hands.motion_source(d, "studio", name, target) else { return .None }
+    let .Some(mesh) = humanoit.hands.animated_glb(d, target) else { return .None }
+    let .Some(recipe) = humanoit.hands.encode_design(d) else { return .None }
+    let archive = zip.Archive.new()
+    let readme = MOTION_README.replace("__NAME__", name).replace("__TARGET__", target)
+    archive.put("README.txt", readme, .Deflated) ?? return .None
+    archive.put("$name.hand.json", recipe, .Deflated) ?? return .None
+    if !put_studio(mut archive, name, source, true) { return .None }
+    put_film(mut archive, mesh, name) ?? return .None
+    .Some(archive.to_bytes())
+}
+
 pub fn hand_bundle(d: humanoit.hands.Design, name: str) -> Option<Vec<u8>> {
     let .Some(files) = humanoit.hands.project_files(d, name) else { return .None }
     let archive = zip.Archive.new()
     let study = "bloodshot/src/examples/studies/$name"
     archive.put("README.txt", HAND_README.replace("__NAME__", name), .Deflated) ?? return .None
     archive.put("$name.hand.json", files.recipe, .Deflated) ?? return .None
-    archive.put("native/workspace.blood", STUDIO_WORKSPACE, .Deflated) ?? return .None
-    archive.put("native/package.lock", STUDIO_LOCK, .Deflated) ?? return .None
-    archive.put("native/blood/write_hand/package.blood", WRITE_HAND_PACKAGE, .Deflated) ?? return .None
-    archive.put("native/blood/write_hand/main.blood", WRITE_HAND_SOURCE.replace("__NAME__", name), .Deflated) ?? return .None
-    archive.put("native/blood/studio/model_tests.blood", STUDIO_TEST.replace("__NAME__", name), .Deflated) ?? return .None
-    archive.put("native/blood/studio/package.blood", STUDIO, .Deflated) ?? return .None
-    archive.put("native/blood/studio/$name.blood", files.source, .Deflated) ?? return .None
+    if !put_studio(mut archive, name, files.source, false) { return .None }
     archive.put("$study.blood", files.film, .Deflated) ?? return .None
     archive.put("$study.glb", files.mesh, .Deflated) ?? return .None
     archive.put("bloodshot/$name.json", files.project, .Deflated) ?? return .None

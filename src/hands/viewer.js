@@ -1,4 +1,4 @@
-import {Box3,BufferGeometry,Color,DirectionalLight,Float32BufferAttribute,Group,HemisphereLight,
+import {AnimationMixer,LoopOnce,Matrix4,Box3,BufferGeometry,Color,DirectionalLight,Float32BufferAttribute,Group,HemisphereLight,
   LineBasicMaterial,LineSegments,OrthographicCamera,PCFSoftShadowMap,Points,PointsMaterial,
   Scene,SRGBColorSpace,Vector3,WebGLRenderer} from 'three'
 import {GLTFLoader} from 'three/addons/loaders/GLTFLoader.js'
@@ -6,6 +6,7 @@ import {OrbitControls} from 'three/addons/controls/OrbitControls.js'
 
 function dispose(root){
   root.traverse(o=>{
+    o.skeleton?.dispose()
     o.geometry?.dispose()
     if(Array.isArray(o.material))o.material.forEach(m=>m.dispose())
     else o.material?.dispose()
@@ -25,11 +26,61 @@ function guides(joints){
   const geometry=values=>new BufferGeometry().setAttribute('position',new Float32BufferAttribute(values,3))
   const lines=new LineSegments(geometry(edges),new LineBasicMaterial({color:0xffefc4,depthTest:false}))
   const points=new Points(geometry(dots),new PointsMaterial({size:7,color:0xffce84,depthTest:false}))
+  lines.frustumCulled=points.frustumCulled=false
   lines.renderOrder=1
   points.renderOrder=2
   const group=new Group()
   group.add(lines,points)
   return group
+}
+
+// Read native TRS and corrective weights from the exported animation. Sample
+// the clip by absolute time so a backwards scrub and a replay are identical.
+function playback(root,clip){
+  const mixer=new AnimationMixer(root),action=mixer.clipAction(clip)
+  action.setLoop(LoopOnce,1)
+  action.clampWhenFinished=true
+  let bones
+  root.traverse(o=>{if(o.isSkinnedMesh){
+    o.frustumCulled=false
+    bones??=o.skeleton.bones
+  }})
+  function pose(t){
+    action.reset().play()
+    mixer.setTime(t)
+    root.updateMatrixWorld(true)
+  }
+  const bounds=new Box3()
+  // Fit the whole action once. Reframing a closed fist every frame would
+  // make it jump in scale relative to the initial open palm.
+  for(const frame of [0,18,33,48,60,72]){
+    pose(frame/60)
+    bounds.expandByObject(root,true)
+  }
+  pose(0)
+  const positions=bones.map(()=>new Vector3())
+  const inverse=new Matrix4()
+  return {
+    bounds,
+    sample(t,marks){
+      pose(t)
+      if(!marks.visible)return
+      inverse.copy(root.matrixWorld).invert()
+      for(const [i,bone] of bones.entries()){
+        positions[i].setFromMatrixPosition(bone.matrixWorld).applyMatrix4(inverse)
+      }
+      const [lines,dots]=marks.children.map(o=>o.geometry.attributes.position)
+      for(const [i,p] of positions.entries()){
+        dots.setXYZ(i,p.x,p.y,p.z)
+        if(i===0)continue
+        const a=positions[i%4===1?0:i-1]
+        lines.setXYZ(2*i-2,a.x,a.y,a.z)
+        lines.setXYZ(2*i-1,p.x,p.y,p.z)
+      }
+      lines.needsUpdate=dots.needsUpdate=true
+    },
+    close(){mixer.stopAllAction();mixer.uncacheRoot(root)}
+  }
 }
 
 export function viewer(canvas){
@@ -76,11 +127,12 @@ export function viewer(canvas){
     draw()
   })
   resize.observe(canvas)
-  let model,marks,wire=false,showJoints=false
+  let model,marks,motion,time=0,wire=false,showJoints=false
   const loader=new GLTFLoader()
   function material(){
     model?.traverse(o=>{if(o.isMesh)o.material.wireframe=wire})
     if(marks)marks.visible=showJoints
+    if(showJoints)motion?.sample(time,marks)
     draw()
   }
   function orient(name){
@@ -114,10 +166,18 @@ export function viewer(canvas){
     orient,zoom,
     wire(value){wire=value;material()},
     joints(value){showJoints=value;material()},
+    seek(t){
+      if(!motion)return
+      time=t
+      motion.sample(t,marks)
+      draw()
+    },
     async show(bytes){
       const gltf=await loader.parseAsync(bytes.buffer,'')
       const next=gltf.scene
-      const box=new Box3().setFromObject(next)
+      const clip=gltf.animations[0]
+      const track=clip?playback(next,clip):null
+      const box=track?.bounds??new Box3().setFromObject(next)
       const extent=box.getSize(new Vector3())
       const scale=200/Math.max(extent.x,extent.y,extent.z)
       next.scale.setScalar(scale)
@@ -131,12 +191,16 @@ export function viewer(canvas){
       marks=guides(gltf.parser.json.extras.landmarks)
       next.add(marks)
       if(model){scene.remove(model);dispose(model)}
+      motion?.close()
+      motion=track
+      time=0
       model=next
       scene.add(model)
       material()
       return {triangles,bounds:extent.toArray().map(m=>Math.round(m*1000))}
     },
     close(){
+      motion?.close()
       resize.disconnect()
       orbit.dispose()
       if(model)dispose(model)

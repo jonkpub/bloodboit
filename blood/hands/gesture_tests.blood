@@ -1,0 +1,129 @@
+namespace humanoit.hands
+
+test "a gesture reaches both hand designs, including a tilted left wrist" {
+    for side in ["left", "right"] {
+        let d = Design { side: side.clone(), preset: "pinch", scale: 1.4, resolution: 3.0 }
+        d.controls.insert("wristTurn", 47.0)
+        d.controls.insert("indexLength", 5.0)
+        d.controls.insert("middlePip", 15.0)
+        let target = finger_preset(d, "point")
+        let keys = gesture_keys(d, target)
+        assert keys.len() == 49
+        assert target.controls.lookup("middlePip") is .None
+        assert target.controls.lookup("indexLength") == .Some(5.0)
+        let a = joints(d) ?? []
+        let b = joints(target) ?? []
+        assert a.len() == 21 && b.len() == 21
+        for i in 0..21 {
+            assert keys[0][i].p.minus(a[i]).length() < 1e-10
+            assert keys[24][i].p.minus(b[i]).length() < 1e-10
+            assert keys[48][i].p.minus(a[i]).length() < 1e-10
+            for key in keys {
+                let k = key[i]
+                assert (k.x.cross(k.y).dot(k.z) - 1.0).abs() < 1e-9
+                let q = relative_spin(key[parent_joint(i)], k)
+                assert (q.v.dot(q.v) + q.w * q.w - 1.0).abs() < 1e-9
+            }
+        }
+    }
+}
+
+test "animated GLB is self-contained, reopens and has TRS keys and a real palette" {
+    let d = Design { preset: "relaxed", resolution: 3.0 }
+    assert animated_glb(d, "unknown") is .None
+    assert animated_glb(Design { scale: 0.0 }, "pinch") is .None
+    let bytes = animated_glb(d, "pinch") ?? []
+    let .Some(saved) = read_hand(bytes) else { assert false; return }
+    assert std.json.encode(saved) == std.json.encode(d)
+    let .Some(clip) = read_saved_hand(bytes) else { assert false; return }
+    let .Some(target) = clip.target else { assert false; return }
+    assert target == "pinch"
+    let end = 20 + std.bytes.load_u32_le(bytes, 12).to_u64()
+    let doc = std.json.Cursor.new(bytes[20..end])
+    assert doc.field("extras")?.field("motionTarget")?.as_str()? == "pinch"
+    assert doc.field("skins")?.index(0)?.field("joints")?.index(20)?.as_u64()? == 20
+    assert doc.field("animations")?.index(0)?.field("channels")?.index(39)?.field("target")?.field("node")?.as_u64()? == 20
+    for i in 0..2 {
+        let attrs = doc.field("meshes")?.index(0)?.field("primitives")?.index(i)?.field("attributes")?
+        let j = attrs.field("JOINTS_0")?.as_u64()?
+        assert attrs.field("WEIGHTS_0")?.as_u64()? == j + 1
+    }
+}
+
+test "the open wrist, arched knuckles and opposed pinch stay in proportion" {
+    let rays = articulate(resolved_controls(Design { preset: "open" }))
+    assert rays[2].root.y > rays[1].root.y && rays[2].root.y > rays[3].root.y
+    assert rays[2].root.z > rays[1].root.z && rays[2].root.z > rays[3].root.z
+    assert rays[4].root.z < rays[3].root.z && rays[4].root.y < rays[3].root.y
+    assert rays[0].tip.y > rays[1].root.y + 20.0 && rays[0].tip.y < rays[1].hinge.y
+    let pinch = articulate(resolved_controls(Design { preset: "pinch" }))
+    let a = fingertip(pinch[0], Map.new(), "thumb")
+    let b = fingertip(pinch[1], Map.new(), "index")
+    let separation = a.center.minus(b.center)
+    let distance = separation.length()
+    assert distance > 14.0 && distance < 17.0
+    assert separation.unit().dot(a.back) > 0.10 && separation.unit().dot(b.back) < -0.5
+}
+
+test "the closing thumb clears the curling index and a reversed seek holds the same pose" {
+    let d = Design { preset: "open" }
+    let frames = gesture_keys(d, finger_preset(d, "fist"))
+    for i in 0..=24 {
+        let pose = frames[i]
+        for k in 0..21 {
+            assert pose[k].p.minus(frames[48 - i][k].p).length() < 1e-10
+            if i > 0 { assert pose[k].p.minus(frames[i - 1][k].p).length() < 0.018 }
+        }
+        // Sample both chains, excluding only the roots within the palm.
+        for a in 2..4 {
+            for b in 5..8 {
+                for j in 0..=8 {
+                    let thumb = lerp_point(pose[a].p, pose[a + 1].p, j.to_f64() / 8.0)
+                    for k in 0..=8 {
+                        let finger = lerp_point(pose[b].p, pose[b + 1].p, k.to_f64() / 8.0)
+                        assert thumb.minus(finger).length() > 0.017
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "motion constructors can only embed recognized gestures" {
+    let d = Design { preset: "fan" }
+    let source = motion_source(d, "studio", "study", "pinch") ?? ""
+    assert source.contains("pub fn study_motion() -> Option<Vec<u8>>")
+    assert source.contains("humanoit.hands.animated_glb(study_design(), \"pinch\")")
+    assert motion_source(d, "studio", "study", "pinch\"") is .None
+    assert motion_source(d, "a.b", "../name", "pinch") is .None
+    assert motion_source(d, "test", "study", "fist") is .None
+}
+
+test "pinch morph seats the actual pads across scale, pitch and finger proportions" {
+    for i in 0..4 {
+        let d = Design { preset: "open", side: if i % 2 == 0 { "right" } else { "left" },
+            scale: [0.25f64, 1.0, 1.4, 4.0][i], resolution: [1.2f64, 1.6, 2.2, 3.0][i] }
+        d.controls.insert("wristTurn", 33.0)
+        d.controls.insert("indexPad", if i % 2 == 0 { 2.0 } else { -1.5 })
+        d.controls.insert("thumbPad", if i % 2 == 0 { 0.8 } else { -0.8 })
+        let .Some(hand) = model(d) else { assert false; return }
+        let bind = bone_frames(d, resolved_controls(d))
+        let pinch = finger_preset(d, "pinch")
+        let pose = bone_frames(pinch, resolved_controls(pinch))
+        let rays = bind_rays(hand.skin, bind, d)
+        let skin = hand.skin.clone()
+        let weights = Vec.new<Weights>()
+        let unit = 0.001 * d.scale
+        for j in 0..rays.len() {
+            weights.push(gesture_weights(coordinates(skin.positions, j), bind, d, rays[j]))
+        }
+        pinch_contact(mut skin, weights, bind, bind, unit)
+        assert skin.positions == hand.skin.positions
+        pinch_contact(mut skin, weights, bind, pose, unit)
+        let a = pad_samples(skin, weights, bind, pose, 3, unit)
+        let b = pad_samples(skin, weights, bind, pose, 7, unit)
+        let axis = pinch_axis(a, b, pose[4].p.minus(pose[8].p))
+        let gap = -pad_support(a, axis.times(-1.0)) - pad_support(b, axis)
+        assert gap / unit > -0.16 && gap / unit < 0.03
+    }
+}

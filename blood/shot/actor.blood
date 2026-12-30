@@ -1,0 +1,108 @@
+// Source emitted for Bloodshot's pinned Blood compiler.
+namespace humanoit.shot
+
+priv const ACTOR: str = """
+/// Reuse the actor in another Bloodshot film. Loading only appends geometry;
+/// it preserves the caller's meshes and textures, and rolls back on error.
+pub struct Actor {
+    graph: Graph
+    clip: Clip
+    parts: Vec<Part>
+}
+
+/// Read a self-contained GLB in its authored coordinates. Select -1 for the
+/// first animation if present, 0 for rest, or a one-based animation index.
+pub fn load_actor(mut g: bloodshot.Geometry3D, data: [u8], selected: i64) -> Actor fails { bloodshot.Error } {
+    if selected < -1 { fail invalid("Expected -1, 0 or a positive animation index.") }
+    let (doc, start) = document(data)?
+    let bin = data[start..start + doc.buffers[0].byteLength]
+    let rig = graph(doc, bin)?
+    let clip = read_clip(doc, bin, rig, selected)?
+    let bank = bloodshot.Geometry3D { map_count: g.map_count }
+    let entries = library(doc, data, bin, mut bank)?
+    let mark = g.mark()
+    errdefer { let _ = g.rewind(mark) }
+    g.maps.append_move(std.mem.take(mut bank.maps))
+    g.map_count = bank.map_count
+    let items = parts(doc, bin, rig, bank, entries, mut g)?
+    Actor { graph: move rig, clip: move clip, parts: move items }
+}
+
+/// Load this actor's companion GLB once, from the configured studies folder.
+/// Use load_actor instead when the calling film already owns the bytes.
+pub fn load_study(mut g: bloodshot.Geometry3D, selected: i64) -> Actor
+        needs { std.sys.Fs } fails { bloodshot.Error } {
+    let bytes = try { read_asset()? } catch {
+        std.sys.IoError { .. } => fail invalid("Run from the Bloodshot root with the GLB beside the film."),
+        _ => ?
+    }
+    load_actor(mut g, bytes.view_of(), selected)?
+}
+
+/// Length of the selected animation in seconds. Zero denotes a held pose.
+pub fn Actor.duration_s(r: Actor) -> f32 { r.clip.duration }
+
+/// A prop attached to a named node inherits both shutter transforms.
+/// These are scene coordinates, before multiplying the inverse bind matrix.
+pub struct Anchor {
+    pub open: bloodshot.Transform3D
+    pub close: bloodshot.Transform3D
+}
+
+pub struct Placement {
+    pub marks: Vec<bloodshot.V3>
+    pub anchors: Map<str, Anchor> = Map.new()
+}
+
+/// Reject ambiguous names up front, including two nodes with the same name.
+pub fn Actor.has_anchor(r: Actor, name: str) -> bool {
+    if r.graph.labels.get_cloned(name) is .Some(i) { i < r.graph.rest.len() } else { false }
+}
+
+/// Place once per exposure, between Scene3D.begin and the end of the draw.
+/// The caller owns the camera, lighting, transforms and absolute clip times.
+/// Times outside the track hold its nearest endpoint. Returns scout points
+/// when scouting, and an empty vector on normal exposures.
+pub fn Actor.place(r: Actor, mut stage: bloodshot.Stage, start_s: f32, end_s: f32,
+        from: bloodshot.Transform3D, to: bloodshot.Transform3D) -> Vec<bloodshot.V3> {
+    let placed = r.place_tracked(mut stage, start_s, end_s, from, to, [])
+    placed.marks
+}
+
+/// Place the actor and return the requested joint or rigid-node transforms
+/// from the same exposure. Missing or duplicate node names are omitted.
+pub fn Actor.place_tracked(r: Actor, mut stage: bloodshot.Stage, start_s: f32, end_s: f32,
+        from: bloodshot.Transform3D, to: bloodshot.Transform3D, names: [str]) -> Placement {
+    let a = pose(r.graph, r.clip, start_s)
+    let b = pose(r.graph, r.clip, end_s)
+    let marks = Vec.new<bloodshot.V3>()
+    for item in r.parts {
+        let m = placement(item, a, from)
+        let n = placement(item, b, to)
+        let finish = item.material
+        if item.dermis {
+            // Diffusion lengths are in world units. Account for a caller's
+            // scale or the studio's display normalization exactly once.
+            finish.subsurface_radius = vec(0.00075, 0.00032, 0.00019).mul(m.x.length())
+        }
+        if item.moving is .Some(slot) {
+            // The poses are already evaluated. Tag them separately even if
+            // playback is reversed or both times name the same frame.
+            let e = Exposure { open: deform(item, a), close: deform(item, b) }
+            if stage.scouting { landmarks(e.open, m, mut marks) }
+            stage.scene3d.dynamic_shutter_instance(slot, e, 0, 1, m, n, finish)
+        } else {
+            if stage.scouting { landmarks(item.rest, m, mut marks) }
+            stage.scene3d.moving_instance(item.mesh, m, n, finish)
+        }
+    }
+    let placed = Placement { marks: move marks }
+    for name in names {
+        let .Some(i) = r.graph.labels.get_cloned(name) else { continue }
+        if i < r.graph.rest.len() {
+            placed.anchors.insert(name.clone(), Anchor { open: from.compose(a.world[i]), close: to.compose(b.world[i]) })
+        }
+    }
+    placed
+}
+"""
