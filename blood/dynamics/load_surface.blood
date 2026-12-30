@@ -1,0 +1,78 @@
+namespace humanoit.dynamics
+
+/// Compute the new history before touching the caller's mutable arrays.
+/// If capacity is insufficient the editor can retry without applying the
+/// displacement twice. Result header: recovering, retained, broad, count.
+/// Each result contains id, side, kind, peak, rise and travel.
+pub fn load_surface(data: [u8], tags: [u8], anchor: [f64], rest: [f64], softness: [f64],
+        edges: [f64], previous: [f64], samples: [f64], parents: [u32], normals: [f64],
+        precision: u32, mut p: [f64], mut pressure: [f64], mut mask: [u8],
+        mut traction: [f64], mut out: [f64]) -> i32 {
+    // 0 = fitted doubles, 1 = fitted floats, 2 = refined floats.
+    if precision > 2 { return 0 }
+    let patched = precision == 2
+    let narrow = precision != 0
+    let base = tags.len()
+    let count = p.len() / 3
+    if base != mask.len() || base != pressure.len() || p.len() != 3 * count ||
+        count > 8_000_000 || (!patched && !parents.is_empty()) ||
+        !valid_parents(base, parents, count) || normals.len() != p.len() ||
+        (!traction.is_empty() && traction.len() != count) ||
+        !finite_rows(p) || !finite_rows(normals) || !finite_rows(pressure) { return 0 }
+    let d = std.json.decode_bytes<LoadInput>(data) ?? return 0
+    let frame = start_loads(d, tags, anchor, rest, softness, edges, previous) ?? return 0
+    if !read_samples(mut frame.tools, samples, base, count) { return 0 }
+    let build = frame.fields.build(frame.tools, frame.feel)
+    if !covered_samples(build, frame.tools) { return 0 }
+    for j in 0..d.patches.len() {
+        let source = frame.tools.patches[j]
+        let expected = d.patches[j].attached && frame.feel.get(source.zone) > 0.0
+        if expected == source.attached_data.is_empty() { return 0 }
+    }
+    let state = remember_loads(frame.fields)
+    if !finite_rows(state) { return 0 }
+    let tail = 4 + 6 * build.fields.len()
+    let words = tail + state.len()
+    let bytes = (8 * words).to_i32()
+    if out.len() < words { return bytes }
+    out[0] = if frame.fields.recovering() { 1.0 } else { 0.0 }
+    out[1] = if frame.fields.retained() { 1.0 } else { 0.0 }
+    out[2] = if broad_loads(build, mut mask) { 1.0 } else { 0.0 }
+    out[3] = build.fields.len().to_f64()
+    let _ = std.slice.copy_from(mut out[tail..words], state)
+    let patch: Option<PatchParents> = if patched {
+        .Some(PatchParents { id: 1, base, count, parents: parents.to_vec() })
+    } else { .None }
+    let member = Vec.filled<u8>(count, 0)
+    let coord = Vec.filled<f64>(count, 0.0)
+    let contact = Vec.filled<f64>(count, 0.0)
+    for i in 0..traction.len() { traction[i] = 0.0 }
+    let stacked = build.fields.len() > 1 || d.stacked
+    apply_loads(mut build, patch, mut p, normals, mut pressure, mut traction, mut member,
+        mut coord, mut contact, stacked, narrow)
+    for j in 0..build.fields.len() {
+        let f = build.fields[j]
+        if f.kind is .LocalRise && f.sample_offset != f.local_sample_data.len() { return 0 }
+        let k = 4 + 6 * j
+        out[k] = f.id.to_f64()
+        out[k + 1] = f.side.code().to_f64()
+        out[k + 2] = match f.kind { .Garment => 0.0, .LocalRise => 1.0, .LocalDrag => 2.0 }
+        out[k + 3] = f.result.peak
+        out[k + 4] = f.result.rise
+        out[k + 5] = f.result.travel
+    }
+    if !finite_rows(out[0..tail]) || !finite_rows(p) || !finite_rows(pressure) ||
+        !finite_rows(traction) { return 0 }
+    bytes
+}
+
+pub fn display_traction(p: [f64], triangles: [u32], traction: [f64], mut pressure: [f64]) -> bool {
+    if p.len() != 3 * traction.len() || triangles.len() % 3 != 0 ||
+        pressure.len() > traction.len() || !finite_rows(p) || !finite_rows(traction) || !finite_rows(pressure) { return false }
+    for v in triangles { if v.to_u64() >= traction.len() { return false } }
+    let field = make_pressure_field()
+    let load = Vec.filled<f64>(traction.len(), 0.0)
+    field.project(p, triangles, traction, mut load)
+    show_load(load, mut pressure, true)
+    finite_rows(pressure)
+}

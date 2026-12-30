@@ -290,8 +290,6 @@ priv fn empty_extra(kind: ExtraKind) -> ExtraField {
         probe_active: false,
         probe_travel: Vec.new(),
         probe_support: Vec.new(),
-        probe_tris: Vec.new(),
-        probe_normals: Vec.new(),
         probe_peak: 0.0,
         plane: .None,
     }
@@ -458,7 +456,7 @@ priv fn finish_ring(mut extra: ExtraField) {
     let i: u64 = 0
     while i < ring_steps {
         if extra.ring_weights[i] > 1e-5 {
-            extra.ring_radii[i] /= extra.ring_weights[i]
+            extra.ring_radii[i] = humanoit.math.stored(extra.ring_radii[i] / extra.ring_weights[i], extra.single_samples)
             populated.push(i.to_u32())
         }
         i += 1
@@ -474,9 +472,10 @@ priv fn finish_ring(mut extra: ExtraField) {
         let j = a + 1
         while j < b_raw {
             let bj = b_raw % ring_steps
-            extra.ring_radii[j % ring_steps] = extra.ring_radii[a]
+            let value = extra.ring_radii[a]
                 + (extra.ring_radii[bj] - extra.ring_radii[a])
                     * (j - a).to_f64() / (b_raw - a).to_f64()
+            extra.ring_radii[j % ring_steps] = humanoit.math.stored(value, extra.single_samples)
             j += 1
         }
         q += 1
@@ -507,13 +506,12 @@ priv fn finish_ring(mut extra: ExtraField) {
     extra.ring_loop = lp
 }
 
-priv fn finish_probe(mut extra: ExtraField, mut p: [f64]) {
+priv fn finish_probe(extra: ExtraField, tris: [u32], mut p: [f64], narrow: bool) {
     if !extra.probe_active {
         return
     }
     let lost: f64 = 0.0
     let capacity: f64 = 0.0
-    let tris = extra.probe_tris
     let k: u64 = 0
     while k < tris.len() {
         let i = tris[k].to_u64()
@@ -544,6 +542,7 @@ priv fn finish_probe(mut extra: ExtraField, mut p: [f64]) {
             p[3 * i] += extra.probe_axis.0 * amt
             p[3 * i + 1] += extra.probe_axis.1 * amt
             p[3 * i + 2] += extra.probe_axis.2 * amt
+            if narrow { round_point(mut p, i) }
         }
         i += 1
     }
@@ -587,16 +586,16 @@ priv fn extra_apply(
             let min0 = if extra.limit < a0 { extra.limit } else { a0 }
             let amount = (if min0 < a1 { min0 } else { a1 }) * (bed - 0.14 * shoulder)
             let s = amount / r
-            p[k] -= delta.0 * s
-            p[k + 1] -= delta.1 * s
-            p[k + 2] -= delta.2 * s
+            p[k] -= perp.0 * s
+            p[k + 1] -= perp.1 * s
+            p[k + 2] -= perp.2 * s
             if amount > extra.ring_peak {
                 extra.ring_peak = amount
             }
             let hcap = if extra.half * 0.68 > 0.008 { extra.half * 0.68 } else { 0.008 }
             let hfade = fade_val(h.abs(), 0.0, hcap)
             if hfade > 0.0 {
-                let ang = vec_dot(delta, extra.v).atan2(vec_dot(delta, extra.u))
+                let ang = vec_dot(perp, extra.v).atan2(vec_dot(perp, extra.u))
                 let bin = (ang / tau + 1.0) * ring_steps.to_f64()
                 let a = bin.floor().to_i64()
                 let j = a - 1
@@ -605,8 +604,8 @@ priv fn extra_apply(
                     let id0 = j % ring_steps.to_i64()
                     let id = (if id0 < 0 { id0 + ring_steps.to_i64() } else { id0 }).to_u64()
                     let w = hfade * fade_val((bj - bin).abs(), 0.0, 2.0)
-                    extra.ring_radii[id] += w * (r - amount)
-                    extra.ring_weights[id] += w
+                    extra.ring_radii[id] = humanoit.math.stored(extra.ring_radii[id] + w * (r - amount), extra.single_samples)
+                    extra.ring_weights[id] = humanoit.math.stored(extra.ring_weights[id] + w, extra.single_samples)
                     j += 1
                 }
             }
@@ -625,7 +624,7 @@ priv fn extra_apply(
                 0.0
             }
             let ratio = dist / extra.probe_radius
-            let profile = (-2.8 * ratio * ratio).exp() - 0.23 * (-0.7 * ratio * ratio).exp()
+            let profile = (-2.8 * (ratio * ratio)).exp() - 0.23 * (-0.7 * (ratio * ratio)).exp()
             let over_term = if overlap > 0.0 { overlap } else { -1.0e308 }
             let p0 = extra.probe_depth * profile / 0.77
             let max0 = if p0 > over_term { p0 } else { over_term }
@@ -637,13 +636,13 @@ priv fn extra_apply(
             if extra.probe_active {
                 let i = k / 3
                 if i < extra.probe_travel.len() {
-                    extra.probe_travel[i] = d
+                    extra.probe_travel[i] = humanoit.math.stored(d, extra.single_samples)
                     let radial = sq.sqrt() / extra.probe_radius
                     if radial <= 1.0 || radial >= 2.3 {
                         extra.probe_support[i] = 0.0
                     } else {
-                        let facing = if 3 * i + 2 < extra.probe_normals.len() {
-                            vec_dot(at3(extra.probe_normals, i), extra.probe_axis)
+                        let facing = if 3 * i + 2 < normals.len() {
+                            vec_dot(at3(normals, i), extra.probe_axis)
                         } else {
                             0.0
                         }
@@ -652,7 +651,7 @@ priv fn extra_apply(
                             * smooth_ld((2.3 - radial) / 0.6)
                             * smooth_ld((hnorm + 0.95) / 0.65)
                             * smooth_ld(facing * 2.0)
-                        extra.probe_support[i] = supp
+                        extra.probe_support[i] = humanoit.math.stored(supp, extra.single_samples)
                     }
                 }
             }
@@ -660,7 +659,7 @@ priv fn extra_apply(
             p[k + 1] -= d * extra.probe_axis.1
             p[k + 2] -= d * extra.probe_axis.2
             let used_term = if extra.probe_used != 0.0 {
-                extra.probe_used * (-2.8 * ratio * ratio).exp()
+                extra.probe_used * (-2.8 * (ratio * ratio)).exp()
             } else {
                 0.0
             }

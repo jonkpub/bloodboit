@@ -1,20 +1,18 @@
 // Port of src/dynamics/loads.js
 namespace humanoit.dynamics
 
-priv fn ind_expm1(x: f64) -> f64 {
-    if x.abs() < 1e-4 {
-        let x2 = x * x
-        x + x2 * 0.5 + x2 * x / 6.0 + x2 * x2 / 24.0
-    } else {
-        x.exp() - 1.0
-    }
+priv fn band_dimensions(waist: bool, limit: f64, half: f64, spread: f64) -> (f64, f64) {
+    let transition = if waist { std.num.max(0.022, limit * 1.4) } else { 0.022 }
+    let shoulder = clamp3_ld(half * 0.85, 0.005, transition)
+    let radius = if spread > 0.0 { half + 3.0 * spread } else { half + 2.0 * shoulder }
+    (shoulder, radius)
 }
 
 /// The load is dimensionless. The cap already includes the contact width
 /// constraint. Scaling softness therefore cannot exceed the requested travel.
 pub fn indentation(load: f64, limit: f64, softness: f64) -> f64 {
     let s = if softness > 0.0 { softness } else { 0.0 }
-    limit * (-ind_expm1(-12.0 * load * s))
+    limit * (-(-12.0 * load * s).expm1())
 }
 
 priv fn clamp01_ld(x: f64) -> f64 {
@@ -46,6 +44,19 @@ priv fn side_matches(ids: Ids, i: u64, side: FieldSide) -> bool {
         .Right => s is .Right,
         _ => true,
     }
+}
+
+// Mark the whole travel of a narrow wrap once. Animation moves the
+// weights within this strip without rebuilding its subdivision.
+priv fn sweep_path(anchor: [f64], ids: Ids, legs: [u32], side: FieldSide,
+        bounds: (f64, f64)) -> Vec<u32> {
+    let path = Vec.new<u32>()
+    for v in legs {
+        let i = v.to_u64()
+        let y = anchor[3 * i + 1]
+        if side_matches(ids, i, side) && y > bounds.0 && y < bounds.1 { path.push(v) }
+    }
+    path
 }
 
 priv fn bind_edges(
@@ -167,18 +178,20 @@ priv fn project_edge(
     }
 }
 
-pub fn create_load_fields(
-    body: Body,
-    ids: Ids,
-    regions: Regions,
-    rest_positions: Option<Vec<f64>>
+pub fn create_load_fields(body: Body, ids: Ids, regions: Regions,
+        rest_positions: Option<Vec<f64>>) -> LoadFields {
+    fitted_loads(body.clone(), ids.clone(), regions.clone(), rest_positions.clone())
+}
+
+priv fn fitted_loads(
+    move body: Body,
+    move ids: Ids,
+    move regions: Regions,
+    move rest_positions: Option<Vec<f64>>
 ) -> LoadFields {
     let local = create_local_loads(body, ids, regions)
     LoadFields {
-        body: body.clone(),
-        ids: ids.clone(),
-        regions: regions.clone(),
-        rest_positions: rest_positions.clone(),
+        body: move body, ids: move ids, regions: move regions, rest_positions: move rest_positions,
         local,
         history: Vec.new(),
         bindings: Vec.new(),
@@ -236,27 +249,12 @@ pub fn LoadFields.build(mut f: LoadFields, tools: LoadTools, softness: Softness)
             .Some(.Torso) => true,
             _ => false,
         }
-        let transition = if waist {
-            let l = c.limit * 1.4
-            if l > 0.022 { l } else { 0.022 }
-        } else {
-            0.022
-        }
-        let shoulder0 = c.half * 0.85
-        let shoulder = if transition < (if shoulder0 > 0.005 { shoulder0 } else { 0.005 }) {
-            transition
-        } else if shoulder0 > 0.005 { shoulder0 } else { 0.005 }
-        let radius = if c.spread != 0.0 && c.spread == c.spread {
-            c.half + 3.0 * c.spread
-        } else {
-            c.half + 2.0 * shoulder
-        }
+        let (shoulder, radius) = band_dimensions(waist, c.limit, c.half, c.spread)
         let path_present = false
         let path_edges: Vec<Edge> = Vec.new()
         let path_points: Vec<u32> = Vec.new()
         let path_samples: Vec<Option<EdgeSample>> = Vec.new()
         let path_id: u64 = 0
-        let path_token_found = false
         let depth_val: Vec<f64> = Vec.filled(5, 0.0)
         let depth_set: Vec<bool> = Vec.filled(5, false)
         let limit: f64 = 0.0
@@ -282,7 +280,6 @@ pub fn LoadFields.build(mut f: LoadFields, tools: LoadTools, softness: Softness)
                 continue
             }
             path_edges = edges
-            path_token_found = true
             let has_touch = false
             let eidx: u64 = 0
             while eidx < path_edges.len() {
@@ -389,7 +386,7 @@ pub fn LoadFields.build(mut f: LoadFields, tools: LoadTools, softness: Softness)
             gi += 1
             continue
         }
-        let points_in = if waist {
+        let points_in: Vec<f64> = if path_present { [] } else if waist {
             match f.rest_positions {
                 .Some(v) => v.clone(),
                 .None => f.body.anchor.clone(),
@@ -428,31 +425,18 @@ pub fn LoadFields.build(mut f: LoadFields, tools: LoadTools, softness: Softness)
             }
             let path_id_opt: Option<u64> = if path_present { .Some(path_id) } else { .None }
             let hist_idx: Option<u64> = .None
-            let response: Vec<f64> = Vec.filled(n, -1.0)
             if live {
-                let existing = history_index(f.history, key)
-                let reuse = false
-                if existing is .Some(hi) {
-                    if f.history[hi].path_id == path_id_opt {
-                        reuse = true
+                hist_idx = history_index(f.history, key)
+                if hist_idx is .Some(hi) {
+                    if f.history[hi].path_id != path_id_opt {
+                        f.history[hi].path_id = path_id_opt
+                        f.history[hi].response = Vec.filled(n, -1.0)
                     }
-                }
-                if reuse {
-                    let hi = existing ?? 0
-                    hist_idx = .Some(hi)
-                    response = f.history[hi].response.clone()
                 } else {
-                    let entry = FieldHistory { key, path_id: path_id_opt, response, dead: false }
-                    if existing is .Some(hi) {
-                        let hi = existing ?? 0
-                        f.history[hi] = entry
-                        hist_idx = .Some(hi)
-                    } else {
-                        f.history.push(entry)
-                        hist_idx = .Some(f.history.len() - 1)
-                    }
-                    let hi = hist_idx ?? 0
-                    response = f.history[hi].response.clone()
+                    hist_idx = .Some(f.history.len())
+                    f.history.push(FieldHistory {
+                        key, path_id: path_id_opt, response: Vec.filled(n, -1.0), dead: false
+                    })
                 }
             }
             let points: Vec<u32> = Vec.new()
@@ -476,8 +460,6 @@ pub fn LoadFields.build(mut f: LoadFields, tools: LoadTools, softness: Softness)
                 let d = if path_present {
                     path_distance(path_samples, i)
                 } else {
-                    let pz: Zone = if i < f.ids.zone.len() { f.ids.zone[i] } else { .Torso }
-                    let _ = pz
                     if i * 3 + 2 < points_in.len() {
                         points_in[3 * i + 1]
                             + plane.x * points_in[3 * i].abs()
@@ -503,19 +485,13 @@ pub fn LoadFields.build(mut f: LoadFields, tools: LoadTools, softness: Softness)
                         }
                         let hi = hist_idx ?? 0
                         let old = f.history[hi].response[i]
-                        let val = target
-                        if old > target + 0.001 && decay != 0.0 && decay == decay {
-                            val = target + (old - target) * decay
-                            if val - target > 0.001 {
-                                f.settling = true
-                            }
-                        } else {
-                            val = target
-                        }
-                        f.history[hi].response[i] = val
-                        if val > 0.0 {
-                            loaded = true
-                        }
+                        let val = if old > target + 0.001 && decay > 0.0 {
+                            target + (old - target) * decay
+                        } else { target }
+                        let stored = humanoit.math.stored(val, f.single_samples)
+                        if stored - target > 0.001 { f.settling = true }
+                        f.history[hi].response[i] = stored
+                        if stored > 0.0 { loaded = true }
                     }
                 }
                 ci += 1
@@ -541,37 +517,13 @@ pub fn LoadFields.build(mut f: LoadFields, tools: LoadTools, softness: Softness)
             if c.sweep is .Some(bounds) {
                 if side is .Left {
                     if !f.track_l_set {
-                        f.track_l = Vec.new()
-                        let legs = f.regions.legs.clone()
-                        let q: u64 = 0
-                        while q < legs.len() {
-                            let ii = legs[q].to_u64()
-                            let y = f.body.anchor[3 * ii + 1]
-                            if side_matches(f.ids, ii, .Left)
-                                && y > bounds.0 && y < bounds.1
-                            {
-                                f.track_l.push(legs[q])
-                            }
-                            q += 1
-                        }
+                        f.track_l = sweep_path(f.body.anchor, f.ids, f.regions.legs, side, bounds)
                         f.track_l_set = true
                     }
                     support = f.track_l.clone()
                 } else if side is .Right {
                     if !f.track_r_set {
-                        f.track_r = Vec.new()
-                        let legs = f.regions.legs.clone()
-                        let q: u64 = 0
-                        while q < legs.len() {
-                            let ii = legs[q].to_u64()
-                            let y = f.body.anchor[3 * ii + 1]
-                            if side_matches(f.ids, ii, .Right)
-                                && y > bounds.0 && y < bounds.1
-                            {
-                                f.track_r.push(legs[q])
-                            }
-                            q += 1
-                        }
+                        f.track_r = sweep_path(f.body.anchor, f.ids, f.regions.legs, side, bounds)
                         f.track_r_set = true
                     }
                     support = f.track_r.clone()
@@ -579,13 +531,13 @@ pub fn LoadFields.build(mut f: LoadFields, tools: LoadTools, softness: Softness)
             }
             let result = LoadResult { id: c.id, side, peak: 0.0, rise: 0.0, travel: 0.0 }
             fields.push(LoadField {
-                points: points.clone(),
-                support: support.clone(),
+                points: move points,
+                support: move support,
                 limit,
                 refine: true,
                 kind: .Garment,
                 has_response: live,
-                response: response_copy.clone(),
+                response: move response_copy,
                 result,
                 id: c.id,
                 side,
@@ -614,19 +566,11 @@ pub fn LoadFields.build(mut f: LoadFields, tools: LoadTools, softness: Softness)
             })
             si += 1
         }
-        let _ = path_token_found;
         gi += 1
     }
-    // Drop history for fields that were not active in this solve.
-    let hi: u64 = f.history.len()
-    while hi > 0 {
-        hi -= 1
-        let key = f.history[hi].key
-        if !active_keys.contains(key) {
-            f.history[hi].dead = true;
-        }
-    }
+    f.history.retain { item => !item.dead && active_keys.contains(item.key) }
     let shared = f.local.build(mut fields, tools, softness, dt)
+    shared.single_samples = f.single_samples
     LoadBuild { fields, shared }
 }
 

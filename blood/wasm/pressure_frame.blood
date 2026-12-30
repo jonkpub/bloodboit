@@ -1,0 +1,64 @@
+// Reconstruct, displace, project pressure, clip to the floor and finish
+// both sets of normals in one call. The dense arrays stay in WASM for
+// this entire pass. All scratch slices are owned by the calling frame.
+namespace humanoit.wasm
+
+priv fn displace(data: [u8], tags: [u8], anchor: [f64], rest: [f64], softness: [f64],
+        edges: [f64], previous: [f64], samples: [f64], plan: [f64], parents: [u32],
+        triangles: [u32], normal: [f64], precision: u32, preview: bool,
+        mut surface: [f64], mut pressure: [f64], mut mask: [u8],
+        mut guides: [f64], mut out: [f64]) -> i32 {
+    let traction: Vec<f64> = if preview && !data.is_empty() {
+        Vec.filled(surface.len() / 3, 0.0)
+    } else { [] }
+    let bytes = 32i32
+    if !data.is_empty() {
+        bytes = humanoit.dynamics.load_surface(data, tags, anchor, rest, softness, edges, previous,
+            samples, parents, normal, precision, mut surface, mut pressure, mut mask, mut traction, mut out)
+        if bytes <= 0 || bytes.to_u64() > 8 * out.len() { return bytes }
+    } else {
+        if out.len() < 4 { return bytes }
+        for j in 0..4 { out[j] = 0.0 }
+    }
+    if !plan.is_empty() && !humanoit.dynamics.apply_tools(plan, parents, triangles, normal, mut surface,
+        mut pressure, mut mask, mut guides, precision != 0) { return 0 }
+    if !traction.is_empty() && out[3] > 0.0 &&
+        !humanoit.dynamics.display_traction(surface, triangles, traction, mut pressure) { return 0 }
+    bytes
+}
+
+/// Mode bits: 1 = float positions, 2 = float coarse normals, 4 = patch.
+/// A patch has its own float positions, normals and weights. An unrefined
+/// surface is the fitted array itself, with no redundant copy of the mesh.
+@export("humanoit_pressure_frame")
+pub fn pressure_frame(data: [u8], tags: [u8], anchor: [f64], rest: [f64], softness: [f64],
+        edges: [f64], previous: [f64], samples: [f64], plan: [f64], parents: [u32],
+        triangles: [u32], faces: [u32], offsets: [u32], neighbors: [u32], fade: [f64],
+        source: [f64], mode: u32, preview: bool, mut surface: [f64], mut coarse: [f64],
+        mut shades: [f64], mut weights: [f64], mut pressure: [f64], mut mask: [u8],
+        mut guides: [f64], mut out: [f64]) -> i32 {
+    let patched = mode & 4 != 0
+    let n = tags.len()
+    if mode > 7 || coarse.len() != n * 3 || mask.len() != n || pressure.len() != n ||
+        (plan.is_empty() && data.is_empty()) || !humanoit.dynamics.finite_rows(coarse) { return 0 }
+    if patched {
+        if source.len() != 3 * n || fade.len() != n ||
+            !patch_reconstruct(parents, source, coarse, fade, mut surface, mut shades, mut weights) { return 0 }
+    } else if !source.is_empty() || !parents.is_empty() || surface.len() != 3 * n ||
+        !weights.is_empty() || !shades.is_empty() { return 0 }
+    let normal = if patched { shades[0..shades.len()] } else { coarse[0..coarse.len()] }
+    let precision = if patched { 2u32 } else { mode & 1 }
+    let bytes = displace(data, tags, anchor, rest, softness, edges, previous, samples, plan,
+        parents, triangles, normal, precision, preview, mut surface, mut pressure, mut mask, mut guides, mut out)
+    if bytes <= 0 || bytes.to_u64() > 8 * out.len() { return bytes }
+    let broad = out[2] != 0.0 || (!plan.is_empty() && plan[1] != 0.0)
+    if (patched || broad) && !humanoit.dynamics.floor_contact(tags, parents, mask, mut surface) { return 0 }
+    let narrow = mode & 2 != 0
+    if patched {
+        if !patch_finish(surface, triangles, parents, faces, offsets, neighbors, mut weights,
+            mut shades, mut coarse, mut mask, narrow) { return 0 }
+    } else if broad {
+        if !contact_normals(surface, triangles, offsets, neighbors, mut coarse, mut mask, narrow) { return 0 }
+    }
+    bytes
+}

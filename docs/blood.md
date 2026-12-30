@@ -194,7 +194,7 @@ changing a shared library.
 | `digitpanel/` | Hand and foot cameras, gallery lighting, nail status, lash pigments and eye playback transitions. |
 | `motion/`, `motioncapture/` | Shared gaze and eyelid motion, voice curves, facial CSV templates, parsing and interpolation. The host owns media attachments and playback clocks. |
 | `skin/` | Skin files, tone and identity controls, pigment optics, surface uniforms, face and body maps, texture layouts and expression detail. |
-| `dynamics/`, `footloads/` | Fitted hand contact, ankle and muscle response, whole-body momentum, ground reaction, stiffness solves, support guides and surface traction. |
+| `dynamics/`, `footloads/` | Fitted hand contact, ankle and muscle response, whole-body momentum, ground reaction, stiffness solves, support guides, surface traction, garment and probe pressure, and adaptive mesh refinement. |
 | `seated/` | Seated motion, expression binding, support and arm corrections, pose caching and hair motion packet encoding. |
 | `webcompanion/` | Browser permission decisions, service compatibility, route checks, approval timing and project request metadata. The browser holds credentials, file bodies and network handles. |
 | `autofiles/` | Active-folder checks, project pagination, save and recovery plans, export prerequisites and receipts. The editor performs file and rendering operations. |
@@ -223,7 +223,6 @@ integrations are in progress:
   `facemesh/`, `scan/` and `epicshape/` handle fitted surfaces, scan input
   and shape controls. `survey/` also provides body reports and corrections.
 - `calf/` and `footloads/` also model calf deformation and plantar loading.
-  `dynamics/` includes garment pressure and surface refinement.
 - `groomdesign/`, `hair/` and `head/` handle hair and head surfaces.
   `presets/` and `catalog/` cover preset data and catalog operations.
 - `companion/`, `services/` and `deploy/` contain host and release logic.
@@ -259,6 +258,40 @@ Run `blood --frozen test blood/dynamics blood/footloads --engine native`
 for the native calculations. After `npm run build:wasm`, run
 `node --test tests/platform/blood-{ankle,contact,support}.test.mjs` in
 Bash or Zsh to check the live bindings with synthetic rigs.
+
+### Pressure and garment contact
+
+`createPressure` binds the fitted mesh and stores the returned Blood history
+between frames. Give each garment a stable ID and each grip a stable key.
+Pass `contactTime` in milliseconds. A backward seek clears recovery, as does
+`reset()`. When the last grip lifts, keep sampling while `retained()` is true
+so its spring can settle. Removing the item from `activeSources` drops its
+grips immediately.
+
+Blood computes the cuff, ring, probe and support footprints before moving
+the surface. Its garment pass selects vertices for cloth contact, samples
+the attached rim of a grip and projects elastic edges onto the connected
+skin. The host runs the supplied cloth callbacks at those points. A tear
+also samples the refined mesh in rest space, so fine relief can appear
+between fitted vertices. The pressure preview projects the resulting load
+by triangle area and preserves stronger pressure already on the skin.
+
+The subdivision cache uses a copy of the narrow contact mask. Broad grip
+and support loads join the normal update after this lookup. The weld table
+maps UV vertices back to the deformed surface, including split seams. A
+child is inside a field only when both parents are inside. The browser
+keeps the existing position, normal and pressure arrays for rendering.
+Once the callbacks have returned, `humanoit_pressure_frame` reconstructs
+the patch, applies the loads, clips the sole and refreshes the normals in
+one call. The adapter copies the frame and saves its new history only
+after all of those steps succeed.
+
+For the standalone native solver, create `humanoit.dynamics.PressureSolver`
+with `create_pressure` and call `solve` per frame. The live editor uses
+the same field kernels through the typed exports in `blood/wasm/`. Run
+`node --test tests/platform/blood-pressure.test.mjs` after rebuilding the
+WASM module to exercise the entire callback and history path on a small
+synthetic surface.
 
 ### Fitting a rig for playback
 

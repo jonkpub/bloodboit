@@ -1,0 +1,97 @@
+// Build tool footprints against the same unmodified posed mesh. Displace
+// the selected points only after garment loads have reached the surface.
+namespace humanoit.dynamics
+
+priv fn tool_fields(body: Body, ids: Ids, regions: Regions, frame: Frame,
+        tools: PressureTools, softness: Softness) -> Vec<ExtraField> {
+    let fields = Vec.with_capacity<ExtraField>(5)
+    if tools.cuff is .Some(level) && softness.legs > 0.0 {
+        for side in [VertexSide.Left, VertexSide.Right] {
+            if cuff_field(body.anchor, ids, regions, frame.joints, side, level, softness.legs) is .Some(f) {
+                fields.push(f)
+            }
+        }
+    }
+    if tools.ring is .Some(ring) {
+        let compliance = softness.get(part_zone(ring.part))
+        if band_field(frame, ids, regions, ring, compliance) is .Some(f) { fields.push(f) }
+    }
+    if tools.probe is .Some(probe) && probe.vertex < frame.positions.len() / 3 {
+        let zone = if probe.vertex < ids.zone.len() { ids.zone[probe.vertex] } else { Zone.Torso }
+        fields.push(probe_field(frame, body, probe, softness.get(zone), tools.seated))
+    }
+    if tools.support_plane is .Some(plane) {
+        let compliance = Vec.with_capacity<f64>(frame.positions.len() / 3)
+        for i in 0..frame.positions.len() / 3 {
+            let zone = if i < ids.zone.len() { ids.zone[i] } else { Zone.Torso }
+            compliance.push(softness.get(zone))
+        }
+        if support_field(frame.positions, compliance, plane) is .Some(f) {
+            let field = empty_extra(.Plane)
+            field.limit = f.limit
+            field.points = f.points.clone()
+            field.refine = false
+            field.plane = .Some(f)
+            fields.push(move field)
+        }
+    }
+    fields
+}
+
+// The broad support disc does not invalidate a cached subdivision. Its
+// points enter the normal update mask only after a layout has been chosen.
+priv fn mark_tool(field: ExtraField, p: [f64], mut mask: [u8], mut fade: [f64]) -> bool {
+    if !field.refine || field.limit <= 0.0 { return false }
+    let gain = clamp01_ld(field.limit / 0.001)
+    for vertex in field.points {
+        let i = vertex.to_u64()
+        mask[i] = 1
+        fade[i] = std.num.max(fade[i], extra_falloff(field, p, 3 * i) * gain)
+    }
+    !field.points.is_empty()
+}
+
+priv fn round_point(mut p: [f64], i: u64) {
+    let k = 3 * i
+    for j in k..k + 3 { p[j] = p[j].to_f32().to_f64() }
+}
+
+// Children belong to the footprint only when both parents belong. This
+// prevents a force from leaking across a seam or onto an adjacent limb.
+priv fn apply_tool(mut field: ExtraField, parents: [u32], triangles: [u32], normals: [f64],
+        mut p: [f64], mut pressure: [f64], mut member: [u8], mut coord: [f64],
+        patched: bool, narrow: bool) {
+    let count = p.len() / 3
+    let base = count - parents.len() / 2
+    if field.kind is .Probe && field.probe_balance && field.probe_depth > 0.0 && patched {
+        field.probe_active = true
+        field.probe_travel = Vec.filled<f64>(count, 0.0)
+        field.probe_support = Vec.filled<f64>(count, 0.0)
+    }
+    for i in 0..base { member[i] = 0 }
+    let has_coord = extra_has_coord(field)
+    let single = field.single_samples
+    for j in 0..field.points.len() {
+        let i = field.points[j].to_u64()
+        member[i] = 1
+        let y = if has_coord { humanoit.math.stored(extra_coordinate(field, i), single) } else { 0.0 }
+        if has_coord { coord[i] = y }
+        let value = extra_apply(mut field, mut p, 3 * i, y, 1.0, normals)
+        if narrow { round_point(mut p, i) }
+        if i < pressure.len() && value > pressure[i] { pressure[i] = value }
+    }
+    for i in base..count {
+        let j = 2 * (i - base)
+        let a = parents[j].to_u64()
+        let b = parents[j + 1].to_u64()
+        let hit = member[a] & member[b]
+        member[i] = hit
+        if hit == 0 { continue }
+        let y = if has_coord { humanoit.math.stored((coord[a] + coord[b]) * 0.5, single) } else { 0.0 }
+        if has_coord { coord[i] = y }
+        let _ = extra_apply(mut field, mut p, 3 * i, y, 1.0, normals)
+        if narrow { round_point(mut p, i) }
+    }
+    if field.kind is .Ring { finish_ring(mut field) }
+    if field.kind is .Probe { finish_probe(field, triangles, mut p, narrow) }
+}

@@ -1,0 +1,103 @@
+// These boundary tests run on the native engine as well as the WASM
+// integration tests. No fitted character files are required.
+namespace humanoit.dynamics
+
+test "a seam has two UV midpoints and only one deformed midpoint" {
+    let triangles: Vec<u32> = [0, 1, 2, 2, 3, 0]
+    let mask: Vec<u8> = [1, 1, 1, 1]
+    let short: Vec<u32> = [123]
+    let need = patch_layout(2, triangles, mask, [], [], mut short)
+    assert need > 4 && short[0] == 123
+    let layout = Vec.filled<u32>(need.to_u64() / 4, 0)
+    assert patch_layout(2, triangles, mask, [], [], mut layout) == need
+    assert layout[1] == 42
+    let end = 2 + layout[0].to_u64()
+    let index = layout[2..end]
+    let uv: Vec<u32> = [0, 1, 2, 3, 4, 5]
+    let bytes = patch_layout(2, uv, mask, triangles, index, mut short)
+    assert bytes > need
+    let split = Vec.filled<u32>(bytes.to_u64() / 4, 0)
+    assert patch_layout(2, uv, mask, triangles, index, mut split) == bytes
+    assert split[1] == 48
+    let weld = end + split[1].to_u64()
+    for i in 0..index.len() { assert split[weld + split[2 + i].to_u64()] == index[i] }
+    assert patch_layout(2, [0, 1, 4], mask, [], [], mut split) == 0
+    assert patch_layout(2, uv, mask, triangles, [0, 1, 2], mut split) == 0
+}
+
+test "query capacity retries leave the original mask and positions alone" {
+    let data = std.bytes.of_str(r#"{"garments":[{"id":9,"side":1,"zone":3,"plane":[0,0,0],"load":0.2,"limit":0.01,"half":0.02,"recovery":200}],"patches":[],"live":true,"time":25}"#)
+    let mask: Vec<u8> = [0, 0]
+    let weights: Vec<f64> = [0.0, 0.0]
+    let tags: Vec<u8> = [11, 19]
+    let feel: Vec<f64> = [1.0, 1.0, 1.0, 1.0, 1.0]
+    let anchor: Vec<f64> = [0.04, 0.0, 0.0, -0.04, 0.0, 0.0]
+    let queries: Vec<u32> = [0]
+    let size = load_queries(data, tags, anchor, [], feel, [], [], mut mask, mut weights, mut queries)
+    assert size == 20 && mask[0] == 0 && weights[0] == 0.0
+    queries = Vec.filled(5, 0)
+    assert load_queries(data, tags, anchor, [], feel, [], [], mut mask, mut weights, mut queries) == size
+    assert queries[0] == 1 && queries[1] == 2 && queries[2] == 9 && queries[3] == 1 && queries[4] == 0
+    assert mask[0] == 1 && mask[1] == 0 && weights[0] == 1.0
+    let samples: Vec<f64> = [2.0, 9.0, 1.0, 0.0, 0.75]
+    let p = anchor.clone()
+    let normals: Vec<f64> = [1.0, 0.0, 0.0, -1.0, 0.0, 0.0]
+    let pressure: Vec<f64> = [0.0, 0.0]
+    let traction: Vec<f64> = []
+    let result: Vec<f64> = [0.0]
+    assert load_surface(data, tags, anchor, [], feel, [], [], [], [], normals, 0,
+        mut p, mut pressure, mut mask, mut traction, mut result) == 0
+    assert p[0] == anchor[0] && pressure[0] == 0.0
+    let bytes = load_surface(data, tags, anchor, [], feel, [], [], samples, [], normals, 0,
+        mut p, mut pressure, mut mask, mut traction, mut result)
+    assert bytes > 8 && p[0] == anchor[0] && pressure[0] == 0.0
+    result = Vec.filled(bytes.to_u64() / 8, 0.0)
+    assert load_surface(data, tags, anchor, [], feel, [], [], samples, [], normals, 0,
+        mut p, mut pressure, mut mask, mut traction, mut result) == bytes
+    assert result[3] == 1.0 && result[4] == 9.0 && result[7] > 0.0
+    assert p[0] < anchor[0] && p[3] == anchor[3] && pressure[0] > 0.0 && pressure[1] == 0.0
+    let old = result[10..result.len()].to_vec()
+    let d = std.json.decode_bytes<LoadInput>(data) ?? { assert false; return }
+    let session = start_loads(d, tags, anchor, [], feel, [], old) ?? { assert false; return }
+    assert session.fields.previous_time == .Some(25.0)
+    assert session.fields.history[0].response[0] == 0.75
+    assert session.fields.history[0].response[1] < 0.0
+    for i in 1..old.len() {
+        assert start_loads(d, tags, anchor, [], feel, [], old[0..i]).is_none()
+    }
+}
+
+test "grips serialize their velocity, source and release exactly once" {
+    let data = std.bytes.of_str(r#"{"garments":[],"patches":[{"key":6,"id":5,"center":[0,0,0],"zone":3,"support":[3,0],"side":1,"radius":0.04,"vector":[0.1,0,0],"grip":1}]}"#)
+    let d = std.json.decode_bytes<LoadInput>(data) ?? { assert false; return }
+    let anchor: Vec<f64> = [0.0, 0.0, 0.0]
+    let tags: Vec<u8> = [11]
+    let feel: Vec<f64> = [1.0, 1.0, 1.0, 1.0, 1.0]
+    let session = start_loads(d, tags, anchor, [], feel, [], []) ?? { assert false; return }
+    let first = session.fields.build(session.tools, session.feel)
+    assert first.fields.len() == 1 && first.fields[0].result.travel > 0.006
+    let releasing = session.fields.build(LoadTools.empty(), session.feel)
+    assert releasing.fields.len() == 1 && session.fields.recovering()
+    let history = remember_loads(session.fields)
+    let restored = start_loads(d, tags, anchor, [], feel, [], history) ?? { assert false; return }
+    assert restored.fields.retained()
+    assert restored.fields.local.states[0].released
+    let normal = session.fields.build(LoadTools.empty(), session.feel)
+    let replay = restored.fields.build(LoadTools.empty(), restored.feel)
+    assert normal.fields[0].result.travel == replay.fields[0].result.travel
+    for i in 8..history.len() {
+        assert start_loads(d, tags, anchor, [], feel, [], history[0..i]).is_none()
+    }
+}
+
+test "local relief callbacks see only children with two matching parents" {
+    let anchor: Vec<f64> = [0.0, 0.0, 0.0, 2.0, 0.0, 0.0, 4.0, 0.0, 0.0]
+    let parents: Vec<u32> = [0, 1, 1, 2, 1, 3, 3, 4]
+    let samples = Vec.filled<f64>(21, -1.0)
+    assert rise_points(anchor, parents, [1, 0], mut samples) == 96
+    assert samples[0] == 2.0 && samples[3] == 0.0 && samples[6] == 1.0 && samples[9] == 1.5
+    assert samples[12] == -1.0
+    assert rise_points(anchor, [0, 3], [1], mut samples) == 0
+    assert rise_points(anchor, parents, [1, 1], mut samples) == 0
+    assert rise_points(anchor, parents, [3], mut samples) == 0
+}

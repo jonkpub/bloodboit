@@ -1,0 +1,164 @@
+// A pure planning pass lists the callbacks to run on the host. The editor
+// retains its Vector3 call interface and JS closures never enter the heap.
+namespace humanoit.dynamics
+
+priv fn append_queries(mut out: Vec<u32>, kind: u32, source: u32, points: [u32]) {
+    out.push(kind)
+    out.push(source)
+    out.push(points.len().to_u32())
+    for i in points { out.push(i) }
+}
+
+/// Rows after the refine flag: callback kind, source, vertex count, indices.
+/// 1..3 are waist/left/right contact, 4 the rim of a grip, 5 a raised patch.
+pub fn load_queries(data: [u8], tags: [u8], anchor: [f64], rest: [f64], softness: [f64],
+        edges: [f64], previous: [f64], mut mask: [u8], mut fade: [f64], mut out: [u32]) -> i32 {
+    let d = std.json.decode_bytes<LoadInput>(data) ?? return 0
+    if mask.len() != tags.len() || fade.len() != mask.len() { return 0 }
+    let frame = start_loads(d, tags, anchor, rest, softness, edges, previous) ?? return 0
+    // A broad grip cannot change the subdivision, even when it is still
+    // releasing. Only gather its rim here. Integrate its spring once below.
+    let rims = Vec.new<u32>()
+    let small = Vec.new<PatchSource>()
+    for i in 0..frame.tools.patches.len() {
+        let source = frame.tools.patches[i]
+        if frame.feel.get(source.zone) == 0.0 { continue }
+        if source.vector.is_none() {
+            let patch = source.clone()
+            patch.sample_data.push(i.to_f64())
+            small.push(move patch)
+        } else if d.patches[i].attached {
+            let (_, rim) = local_footprint(anchor, frame.fields.ids, frame.fields.regions, source,
+                source_width(source), source_length(source))
+            append_queries(mut rims, 4, i.to_u32(), rim)
+        }
+    }
+    if small.is_empty() && frame.tools.garments.is_empty() {
+        let words = 1 + rims.len()
+        if out.len() >= words {
+            out[0] = 0
+            let _ = std.slice.copy_from(mut out[1..words], rims)
+        }
+        return (4 * words).to_i32()
+    }
+    frame.tools.patches = move small
+    frame.fields.local.reset()
+    frame.tools.contact_at_present = false
+    let build = frame.fields.build(frame.tools, frame.feel)
+    let queries: Vec<u32> = [0]
+    if d.live {
+        for f in build.fields {
+            if f.has_plane { append_queries(mut queries, f.side.code().to_u32(), f.id.to_u32(), f.points) }
+        }
+    }
+    for word in rims { queries.push(word) }
+    for f in build.fields {
+        if f.kind is .LocalRise { append_queries(mut queries, 5, f.local_sample_data[0].to_u32(), f.points) }
+    }
+    let bytes = (4 * queries.len()).to_i32()
+    if out.len() < queries.len() { return bytes }
+    if mark_loads(build, anchor, mut mask, mut fade) { queries[0] = 1 }
+    if !finite_rows(fade) { return 0 }
+    let _ = std.slice.copy_from(mut out, queries)
+    bytes
+}
+
+/// Return only the material-space samples inside a tear's support. The
+/// parent condition matches the subsequent load pass, including seams.
+pub fn rise_points(anchor: [f64], parents: [u32], points: [u32], mut out: [f64]) -> i32 {
+    let n = anchor.len() / 3
+    let count = n + parents.len() / 2
+    if anchor.len() != 3 * n || !valid_parents(n, parents, count) || points.is_empty() ||
+        points.len() > n || count > 8_000_000 || !finite_rows(anchor) { return 0 }
+    let member = Vec.filled<u8>(count, 0)
+    let selected = Vec.with_capacity<u32>(points.len())
+    for v in points {
+        let i = v.to_u64()
+        if i >= n || member[i] != 0 { return 0 }
+        member[i] = 1
+        selected.push(v)
+    }
+    for j in 0..parents.len() / 2 {
+        let a = parents[2 * j].to_u64()
+        let b = parents[2 * j + 1].to_u64()
+        member[n + j] = member[a] & member[b]
+        if member[n + j] != 0 { selected.push((n + j).to_u32()) }
+    }
+    let bytes = (24 * selected.len()).to_i32()
+    if out.len() < selected.len() * 3 { return bytes }
+    let reference = Vec.filled<f64>(3 * count, 0.0)
+    material_points(anchor, parents, mut reference, true)
+    for j in 0..selected.len() {
+        store3(mut out, j * 3, flat3(reference, selected[j].to_u64() * 3))
+    }
+    bytes
+}
+
+priv fn covered_samples(build: LoadBuild, tools: LoadTools) -> bool {
+    if !tools.contact_at_present { return true }
+    for f in build.fields {
+        if !f.has_plane { continue }
+        for v in f.points {
+            if !tool_sample(tools, f.id, f.side, v.to_u64()).is_finite() { return false }
+        }
+    }
+    true
+}
+
+// Plane samples carry the fitted vertex as well as the value. The rim
+// and rise callbacks are ordered lists and can be consumed sequentially.
+priv fn read_samples(mut tools: LoadTools, samples: [f64], base: u64, count: u64) -> bool {
+    if !finite_rows(samples) { return false }
+    let cursor = 0u64
+    let records = 0u64
+    while cursor < samples.len() {
+        if cursor + 3 > samples.len() { return false }
+        records += 1
+        if records > 2 * tools.garments.len() + tools.patches.len() { return false }
+        let kind = number_index(samples[cursor], 6) ?? return false
+        let source = number_index(samples[cursor + 1], 4_294_967_296) ?? return false
+        let size = number_index(samples[cursor + 2], count + 1) ?? return false
+        cursor += 3
+        if kind == 0 || size == 0 || cursor + size > samples.len() { return false }
+        if kind <= 3 {
+            if !tools.contact_at_present || size > base || cursor + 2 * size > samples.len() { return false }
+            let index = tools.samples.len()
+            for j in 0..tools.samples.len() {
+                if tools.samples[j].id == source { index = j }
+            }
+            if index == tools.samples.len() {
+                tools.samples.push(ToolSamples { id: source, waist: [], left: [], right: [] })
+            }
+            let set = tools.samples[index]
+            if (kind == 1 && !set.waist.is_empty()) || (kind == 2 && !set.left.is_empty()) ||
+                (kind == 3 && !set.right.is_empty()) { return false }
+            let values = Vec.filled<f64>(base, 0.0 / 0.0)
+            for _ in 0..size {
+                let i = number_index(samples[cursor], base) ?? return false
+                if values[i].is_finite() { return false }
+                values[i] = samples[cursor + 1]
+                cursor += 2
+            }
+            match kind {
+                1 => tools.samples[index].waist = move values,
+                2 => tools.samples[index].left = move values,
+                _ => tools.samples[index].right = move values,
+            }
+        } else {
+            if source >= tools.patches.len() { return false }
+            if kind == 4 {
+                if tools.patches[source].vector.is_none() || size > base ||
+                    !tools.patches[source].attached_data.is_empty() { return false }
+                let sum = 0.0
+                for i in cursor..cursor + size { sum += clamp01_ld(samples[i]) }
+                tools.patches[source].attached_data.push(sum / size.to_f64())
+            } else {
+                if tools.patches[source].vector.is_some() ||
+                    !tools.patches[source].sample_data.is_empty() { return false }
+                tools.patches[source].sample_data = samples[cursor..cursor + size].to_vec()
+            }
+            cursor += size
+        }
+    }
+    true
+}

@@ -200,251 +200,204 @@ pub fn PatchMaker.patch(mut pm: PatchMaker, mask: [u8]) -> PatchLayout {
     layout
 }
 
-pub fn PatchInfo.reconstruct(
-    mut patch: PatchInfo,
-    p: [f64],
-    norm: [f64],
-    fade: [f64]
-) {
-    let n = patch.base
-    let q: u64 = 0
-    while q < p.len() && q < patch.positions.len() {
-        patch.positions[q] = p[q]
-        q += 1
+/// A UV seam duplicates the local edge in texture space. Preserve both UV
+/// vertices and map them back to the same displaced geometry vertex. The
+/// header contains counts of triangle indices and parent indices; the weld
+/// table (if present) follows both arrays. Return the required byte length.
+pub fn patch_layout(levels: u32, triangles: [u32], mask: [u8], source: [u32],
+        welded: [u32], mut out: [u32]) -> i32 {
+    if (levels != 1 && levels != 2) || triangles.len() % 3 != 0 || mask.len() > 4_000_000 ||
+        source.len() > 4_000_000 || triangles.len() > 12_000_000 { return 0 }
+    let uv = !source.is_empty()
+    if !uv && !welded.is_empty() { return 0 }
+    let mapped = Vec.with_capacity<u8>(source.len())
+    for v in source {
+        if v.to_u64() >= mask.len() { return 0 }
+        mapped.push(mask[v.to_u64()])
     }
-    q = 0
-    while q < norm.len() && q < patch.normals.len() {
-        patch.normals[q] = norm[q]
-        q += 1
+    let marks = if uv { mapped.view_of() } else { mask }
+    // A marked triangle produces at most 16 triangles and 12 new points.
+    let extra: u64 = 0
+    for face in 0..triangles.len() / 3 {
+        let touched: u64 = 0
+        for i in 0..3 {
+            let v = triangles[3 * face + i].to_u64()
+            if v >= marks.len() { return 0 }
+            if marks[v] != 0 { touched += 1 }
+        }
+        if touched >= 2 { extra += if levels == 2 { 69 } else { 15 } }
     }
-    q = 0
-    while q < fade.len() && q < patch.weights.len() {
-        patch.weights[q] = fade[q]
-        q += 1
+    if triangles.len() + extra > 48_000_000 { return 0 }
+    let (index, parents) = subdivide(triangles, marks, levels.to_u64())
+    let first = 2 + index.len()
+    let last = first + parents.len()
+    let words = last + if uv { source.len() + parents.len() / 2 } else { 0u64 }
+    if uv && index.len() != welded.len() { return 0 }
+    let bytes = (4 * words).to_i32()
+    if out.len() < words { return bytes }
+    out[0] = index.len().to_u32()
+    out[1] = parents.len().to_u32()
+    let _ = std.slice.copy_from(mut out[2..first], index)
+    let _ = std.slice.copy_from(mut out[first..last], parents)
+    if uv {
+        let _ = std.slice.copy_from(mut out[last..words], source)
+        for i in last + source.len()..words { out[i] = std.u32.MAX }
+        for i in 0..index.len() {
+            let pos = last + index[i].to_u64()
+            let id = welded[i]
+            if id.to_u64() >= mask.len() + parents.len() / 2 ||
+                (out[pos] != std.u32.MAX && out[pos] != id) { return 0 }
+            out[pos] = id
+        }
     }
-    let j: u64 = 0
-    let i = n
-    while j < patch.parents.len() {
-        let pa = patch.parents[j].to_u64()
-        let pb = patch.parents[j + 1].to_u64()
-        let a = 3 * pa
-        let b = 3 * pb
+    bytes
+}
+
+priv fn valid_parents(base: u64, parents: [u32], count: u64) -> bool {
+    if count < base || parents.len() != 2 * (count - base) { return false }
+    for i in 0..parents.len() / 2 {
+        if parents[2 * i].to_u64() >= base + i || parents[2 * i + 1].to_u64() >= base + i { return false }
+    }
+    true
+}
+
+/// Phong reconstruction keeps fitted vertices as a prefix. Each destination
+/// store rounds to the precision of the patch used by the calling host.
+pub fn reconstruct_edges(parents: [u32], p: [f64], norm: [f64], fade: [f64],
+        mut v: [f64], mut g: [f64], mut weights: [f64], narrow: bool) -> bool {
+    let base = fade.len()
+    if p.len() != base * 3 || norm.len() != p.len() ||
+        v.len() != 3 * weights.len() || g.len() != v.len() ||
+        !valid_parents(base, parents, weights.len()) { return false }
+    for k in 0..p.len() {
+        v[k] = humanoit.math.stored(p[k], narrow)
+        g[k] = humanoit.math.stored(norm[k], narrow)
+    }
+    for i in 0..base { weights[i] = humanoit.math.stored(fade[i], narrow) }
+    for j in 0..parents.len() / 2 {
+        let i = base + j
+        let a = 3 * parents[2 * j].to_u64()
+        let b = 3 * parents[2 * j + 1].to_u64()
         let k = 3 * i
-        let wa = patch.weights[pa]
-        let wb = patch.weights[pb]
-        let weight = if wa < wb { wa } else { wb }
-        patch.weights[i] = weight
-        let x = patch.positions[b] - patch.positions[a]
-        let y = patch.positions[b + 1] - patch.positions[a + 1]
-        let z = patch.positions[b + 2] - patch.positions[a + 2]
-        let da = (x * patch.normals[a] + y * patch.normals[a + 1]
-            + z * patch.normals[a + 2]) * weight * 0.125
-        let db = (x * patch.normals[b] + y * patch.normals[b + 1]
-            + z * patch.normals[b + 2]) * weight * 0.125
-        let len: f64 = 0.0
-        let c: u64 = 0
-        while c < 3 {
-            patch.positions[k + c] = (patch.positions[a + c] + patch.positions[b + c]) * 0.5
-                + db * patch.normals[b + c] - da * patch.normals[a + c]
-            patch.normals[k + c] = patch.normals[a + c] + patch.normals[b + c]
-            len += patch.normals[k + c] * patch.normals[k + c]
-            c += 1
+        let w = std.num.min(weights[a / 3], weights[b / 3])
+        weights[i] = w
+        let x = v[b] - v[a]
+        let y = v[b + 1] - v[a + 1]
+        let z = v[b + 2] - v[a + 2]
+        let da = (x * g[a] + y * g[a + 1] + z * g[a + 2]) * w * 0.125
+        let db = (x * g[b] + y * g[b + 1] + z * g[b + 2]) * w * 0.125
+        let len = 0.0f64
+        for c in 0..3 {
+            v[k + c] = humanoit.math.stored((v[a + c] + v[b + c]) * 0.5 + db * g[b + c] - da * g[a + c], narrow)
+            g[k + c] = humanoit.math.stored(g[a + c] + g[b + c], narrow)
+            len += g[k + c] * g[k + c]
         }
-        let inv = if len > 0.0 { 1.0 / len.sqrt() } else { 1.0 }
-        c = 0
-        while c < 3 {
-            patch.normals[k + c] *= inv
-            c += 1
-        }
-        i += 1
-        j += 2
+        let length = if len > 0.0 { len.sqrt() } else { 1.0 }
+        for c in 0..3 { g[k + c] = humanoit.math.stored(g[k + c] / length, narrow) }
     }
+    finite_rows(v) && finite_rows(g) && finite_rows(weights)
+}
+
+pub fn PatchInfo.reconstruct(mut patch: PatchInfo, p: [f64], norm: [f64], fade: [f64]) {
+    let _ = reconstruct_edges(patch.parents, p, norm, fade, mut patch.positions,
+        mut patch.normals, mut patch.weights, false)
 }
 
 pub fn normals_into(p: [f64], triangles: [u32], mut out: [f64]) {
-    let q: u64 = 0
-    while q < out.len() {
-        out[q] = 0.0
-        q += 1
-    }
-    let k: u64 = 0
-    while k < triangles.len() {
-        let i = 3 * triangles[k].to_u64()
-        let j = 3 * triangles[k + 1].to_u64()
-        let l = 3 * triangles[k + 2].to_u64()
-        let ax = p[j] - p[i]
-        let ay = p[j + 1] - p[i + 1]
-        let az = p[j + 2] - p[i + 2]
-        let bx = p[l] - p[i]
-        let by = p[l + 1] - p[i + 1]
-        let bz = p[l + 2] - p[i + 2]
-        let x = ay * bz - az * by
-        let y = az * bx - ax * bz
-        let z = ax * by - ay * bx
-        out[i] += x
-        out[i + 1] += y
-        out[i + 2] += z
-        out[j] += x
-        out[j + 1] += y
-        out[j + 2] += z
-        out[l] += x
-        out[l + 1] += y
-        out[l + 2] += z
-        k += 3
-    }
-    let i2: u64 = 0
-    while i2 + 2 < out.len() {
-        let x = out[i2]
-        let y = out[i2 + 1]
-        let z = out[i2 + 2]
-        let len = (x * x + y * y + z * z).sqrt()
-        let inv = if len > 0.0 { 1.0 / len } else { 1.0 }
-        out[i2] = x * inv
-        out[i2 + 1] = y * inv
-        out[i2 + 2] = z * inv
-        i2 += 3
-    }
+    humanoit.math.normals_into(p, triangles, mut out, false)
 }
 
-pub fn refresh_contact_normals(
-    p: [f64],
-    mut out: [f64],
-    body: Body,
-    mut mask: [u8]
-) {
-    if !body.has_topology() {
-        normals_into(p, body.triangles, mut out)
-        return
+priv fn valid_neighbors(n: u64, offsets: [u32], neighbors: [u32]) -> bool {
+    if offsets.len() != n + 1 || offsets[0] != 0 || offsets[n].to_u64() != neighbors.len() { return false }
+    for i in 0..n {
+        if offsets[i] > offsets[i + 1] || offsets[i + 1] % 2 != 0 { return false }
     }
-    let offsets = body.offsets
-    let neighbors = body.neighbors
+    for v in neighbors { if v.to_u64() >= n { return false } }
+    true
+}
+
+/// Neighbor pairs follow triangle winding. Extend the mask by one ring in
+/// place, leaving the pre-existing normals on unaffected vertices intact.
+pub fn refresh_neighbors(p: [f64], offsets: [u32], neighbors: [u32], mut out: [f64],
+        mut mask: [u8], narrow: bool) -> bool {
     let n = mask.len()
-    let i: u64 = 0
-    while i < n {
-        if mask[i] == 1 {
-            let j = offsets[i].to_u64()
-            let end = offsets[i + 1].to_u64()
-            while j < end {
-                let nb = neighbors[j].to_u64()
-                if nb < n && mask[nb] == 0 {
-                    mask[nb] = 2
-                }
-                j += 1
-            }
+    if p.len() != 3 * n || out.len() != p.len() || !valid_neighbors(n, offsets, neighbors) { return false }
+    for i in 0..n {
+        if mask[i] != 1 { continue }
+        for j in offsets[i].to_u64()..offsets[i + 1].to_u64() {
+            let nb = neighbors[j].to_u64()
+            if mask[nb] == 0 { mask[nb] = 2 }
         }
-        i += 1
     }
-    i = 0
-    while i < n {
-        if mask[i] != 0 {
-            let k = 3 * i
-            let x = p[k]
-            let y = p[k + 1]
-            let z = p[k + 2]
-            out[k] = 0.0
-            out[k + 1] = 0.0
-            out[k + 2] = 0.0
-            let j = offsets[i].to_u64()
-            let end = offsets[i + 1].to_u64()
-            while j + 1 < end {
-                let a = 3 * neighbors[j].to_u64()
-                let b = 3 * neighbors[j + 1].to_u64()
-                let ax = p[a] - x
-                let ay = p[a + 1] - y
-                let az = p[a + 2] - z
-                let bx = p[b] - x
-                let by = p[b + 1] - y
-                let bz = p[b + 2] - z
-                out[k] += ay * bz - az * by
-                out[k + 1] += az * bx - ax * bz
-                out[k + 2] += ax * by - ay * bx
-                j += 2
-            }
-            let len = (out[k] * out[k] + out[k + 1] * out[k + 1]
-                + out[k + 2] * out[k + 2]).sqrt()
-            let inv = if len > 0.0 { 1.0 / len } else { 1.0 }
-            out[k] *= inv
-            out[k + 1] *= inv
-            out[k + 2] *= inv
+    for i in 0..n {
+        if mask[i] == 0 { continue }
+        let k = 3 * i
+        let pt = flat3(p, k)
+        store3(mut out, k, (0.0, 0.0, 0.0))
+        let j = offsets[i].to_u64()
+        while j < offsets[i + 1].to_u64() {
+            let a = sub3(at3(p, neighbors[j].to_u64()), pt)
+            let b = sub3(at3(p, neighbors[j + 1].to_u64()), pt)
+            let delta = cross3(a, b)
+            out[k] = humanoit.math.stored(out[k] + delta.0, narrow)
+            out[k + 1] = humanoit.math.stored(out[k + 1] + delta.1, narrow)
+            out[k + 2] = humanoit.math.stored(out[k + 2] + delta.2, narrow)
+            j += 2
         }
-        i += 1
+        humanoit.math.normalize(mut out, k, narrow)
+    }
+    true
+}
+
+pub fn refresh_contact_normals(p: [f64], mut out: [f64], body: Body, mut mask: [u8]) {
+    if body.has_topology() {
+        let _ = refresh_neighbors(p, body.offsets, body.neighbors, mut out, mut mask, false)
+    } else {
+        normals_into(p, body.triangles, mut out)
     }
 }
 
-pub fn finish_patch(
-    move patch: PatchInfo,
-    mut frame: Frame,
-    body: Body,
-    mut mask: [u8]
-) -> PatchInfo {
-    let out = patch
-    let q: u64 = 0
-    while q < frame.positions.len() && q < out.positions.len() {
-        frame.positions[q] = out.positions[q]
-        q += 1
+/// Fade to the coarse surface along the boundary of a changing patch.
+/// Propagate parent normals in creation order so the second subdivision
+/// sees the first pass's already blended normals.
+pub fn blend_patch(parents: [u32], mut weights: [f64], mut shades: [f64],
+        mut coarse: [f64], narrow: bool) -> bool {
+    let base = coarse.len() / 3
+    if coarse.len() % 3 != 0 || shades.len() != 3 * weights.len() ||
+        !valid_parents(base, parents, weights.len()) { return false }
+    for j in 0..parents.len() / 2 {
+        let i = base + j
+        let a = parents[2 * j].to_u64()
+        let b = parents[2 * j + 1].to_u64()
+        let w = std.num.min(weights[a], weights[b])
+        weights[i] = w
+        if w == 1.0 { continue }
+        let k = 3 * i
+        for c in 0..3 {
+            let x = if a < base { coarse[3 * a + c] } else { shades[3 * a + c] }
+            let y = if b < base { coarse[3 * b + c] } else { shades[3 * b + c] }
+            shades[k + c] = humanoit.math.stored(shades[k + c] * w + 0.5 * (x + y) * (1.0 - w), narrow)
+        }
+        humanoit.math.normalize(mut shades, k, narrow)
     }
+    for i in 0..base {
+        let w = weights[i]
+        if w == 1.0 { continue }
+        let k = 3 * i
+        for c in 0..3 {
+            shades[k + c] = humanoit.math.stored(coarse[k + c] * (1.0 - w) + shades[k + c] * w, narrow)
+        }
+        if w > 0.0 { humanoit.math.normalize(mut shades, k, narrow) }
+    }
+    let _ = std.slice.copy_from(mut coarse, shades)
+    finite_rows(shades)
+}
+
+pub fn finish_patch(move patch: PatchInfo, mut frame: Frame, body: Body, mut mask: [u8]) -> PatchInfo {
+    let out = patch
+    let _ = std.slice.copy_from(mut frame.positions, out.positions)
     normals_into(out.positions, out.triangles, mut out.normals)
     refresh_contact_normals(frame.positions, mut frame.normals, body, mut mask)
-    let base = out.base
-    let j: u64 = 0
-    let i = base
-    while j < out.parents.len() {
-        let pa = out.parents[j].to_u64()
-        let pb = out.parents[j + 1].to_u64()
-        let wa = out.weights[pa]
-        let wb = out.weights[pb]
-        let weight = if wa < wb { wa } else { wb }
-        out.weights[i] = weight
-        if weight != 1.0 {
-            let k = 3 * i
-            let a = 3 * pa
-            let b = 3 * pb
-            let c: u64 = 0
-            while c < 3 {
-                let x = if pa < base { frame.normals[a + c] } else { out.normals[a + c] }
-                let y = if pb < base { frame.normals[b + c] } else { out.normals[b + c] }
-                out.normals[k + c] = out.normals[k + c] * weight
-                    + 0.5 * (x + y) * (1.0 - weight)
-                c += 1
-            }
-            let len = (out.normals[k] * out.normals[k]
-                + out.normals[k + 1] * out.normals[k + 1]
-                + out.normals[k + 2] * out.normals[k + 2]).sqrt()
-            let inv = if len > 0.0 { 1.0 / len } else { 1.0 }
-            out.normals[k] *= inv
-            out.normals[k + 1] *= inv
-            out.normals[k + 2] *= inv
-        }
-        i += 1
-        j += 2
-    }
-    let ci: u64 = 0
-    while ci < base {
-        let weight = out.weights[ci]
-        if weight != 1.0 {
-            let k = 3 * ci
-            let c: u64 = 0
-            while c < 3 {
-                out.normals[k + c] = frame.normals[k + c] * (1.0 - weight)
-                    + out.normals[k + c] * weight
-                c += 1
-            }
-            if weight > 0.0 {
-                let len = (out.normals[k] * out.normals[k]
-                    + out.normals[k + 1] * out.normals[k + 1]
-                    + out.normals[k + 2] * out.normals[k + 2]).sqrt()
-                let inv = if len > 0.0 { 1.0 / len } else { 1.0 }
-                out.normals[k] *= inv
-                out.normals[k + 1] *= inv
-                out.normals[k + 2] *= inv
-            }
-        }
-        ci += 1
-    }
-    q = 0
-    while q < frame.normals.len() && q < out.normals.len() {
-        frame.normals[q] = out.normals[q]
-        q += 1
-    }
+    let _ = blend_patch(out.parents, mut out.weights, mut out.normals, mut frame.normals, false)
     out
 }

@@ -106,3 +106,22 @@ export function invoke(fn,...fields){
     }
   })
 }
+
+// For variable-size typed results the last pair is the destination pointer
+// and its element count. The export returns bytes, as for receive(). A
+// retry reuses the input buffers. Only an owned copy escapes the heap.
+export function collect(fn,Type,capacity,...fields){
+  let result
+  const size=Type.BYTES_PER_ELEMENT
+  invoke((...args)=>{
+    result=receive(size*capacity,
+      (start,bytes)=>fn(...args,start,bytes/size),
+      bytes=>{
+        if(bytes.length%size)throw RangeError('Misaligned engine result.')
+        return new Type(bytes.buffer,bytes.byteOffset,bytes.length/size).slice()
+      },
+      ()=>RangeError('Invalid mesh dimensions or indices.'))
+    return true
+  },...fields)
+  return result
+}

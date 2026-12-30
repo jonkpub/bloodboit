@@ -1,0 +1,125 @@
+// Frame history is specific to a fitted mesh. Each sparse response entry
+// stores only vertices which have been sampled at least once. The remaining
+// records are the live/releasing grips, in their original insertion order.
+namespace humanoit.dynamics
+
+priv fn remember_loads(fields: LoadFields) -> Vec<f64> {
+    let data: Vec<f64> = [
+        fields.ids.zone.len().to_f64(), if fields.previous_time.is_some() { 1.0 } else { 0.0 },
+        fields.previous_time ?? 0.0,
+        if fields.track_l_set { fields.track_l.len().to_f64() } else { -1.0 },
+        if fields.track_r_set { fields.track_r.len().to_f64() } else { -1.0 },
+        0.0, 0.0
+    ]
+    for v in fields.track_l { data.push(v.to_f64()) }
+    for v in fields.track_r { data.push(v.to_f64()) }
+    for item in fields.history {
+        if item.dead { continue }
+        data[5] += 1.0
+        data.push(item.key.to_f64())
+        data.push((item.path_id ?? 0).to_f64())
+        let count = data.len()
+        data.push(0.0)
+        for i in 0..item.response.len() {
+            if item.response[i] < 0.0 { continue }
+            data[count] += 1.0
+            data.push(i.to_f64())
+            data.push(item.response[i])
+        }
+    }
+    for state in fields.local.states {
+        if state.dead { continue }
+        let .Some(g) = state.source else { continue }
+        data[6] += 1.0
+        data.push(state.key.to_f64())
+        data.push(state.value.0)
+        data.push(state.value.1)
+        data.push(state.value.2)
+        data.push(state.velocity.0)
+        data.push(state.velocity.1)
+        data.push(state.velocity.2)
+        data.push(if state.released { 1.0 } else { 0.0 })
+        data.push(g.id.to_f64())
+        data.push(g.center.0)
+        data.push(g.center.1)
+        data.push(g.center.2)
+        data.push(match g.side { .Left => 1.0, .Right => 2.0, .None => 0.0 })
+        data.push(g.zone.code().to_f64())
+        data.push(g.radius)
+        data.push(g.support.len().to_f64())
+        for zone in g.support { data.push(zone.code().to_f64()) }
+    }
+    data
+}
+
+priv fn restore_loads(mut fields: LoadFields, data: [f64]) -> bool {
+    if data.is_empty() { return true }
+    let n = fields.ids.zone.len()
+    if data.len() < 7 || data[0] != n.to_f64() || (data[1] != 1.0 && data[1] != 0.0) { return false }
+    if data[1] == 1.0 { fields.previous_time = .Some(data[2]) }
+    let groups = number_index(data[5], 1025) ?? return false
+    let states = number_index(data[6], 1025) ?? return false
+    if !valid_load_size(n, groups + states) { return false }
+    let cursor = 7u64
+    for k in 3..5 {
+        if data[k] == -1.0 { continue }
+        let count = number_index(data[k], n + 1) ?? return false
+        if cursor + count > data.len() { return false }
+        let track = Vec.with_capacity<u32>(count)
+        for j in cursor..cursor + count {
+            let i = number_index(data[j], n) ?? return false
+            track.push(i.to_u32())
+        }
+        if k == 3 {
+            fields.track_l_set = true
+            fields.track_l = move track
+        } else {
+            fields.track_r_set = true
+            fields.track_r = move track
+        }
+        cursor += count
+    }
+    for _ in 0..groups {
+        if cursor + 3 > data.len() { return false }
+        let key = number_index(data[cursor], 8 * 4_294_967_296) ?? return false
+        let path = number_index(data[cursor + 1], 4_294_967_296) ?? return false
+        let count = number_index(data[cursor + 2], n + 1) ?? return false
+        cursor += 3
+        if cursor + 2 * count > data.len() { return false }
+        let response = Vec.filled<f64>(n, -1.0)
+        for _ in 0..count {
+            let i = number_index(data[cursor], n) ?? return false
+            let v = data[cursor + 1]
+            if v < 0.0 || v > 1.0 || response[i] >= 0.0 { return false }
+            response[i] = v
+            cursor += 2
+        }
+        let path_id: Option<u64> = if path > 0 { .Some(path) } else { .None }
+        fields.history.push(FieldHistory { key, path_id, response: move response, dead: false })
+    }
+    for _ in 0..states {
+        if cursor + 16 > data.len() { return false }
+        let key = number_index(data[cursor], 4_294_967_296) ?? return false
+        let value = flat3(data, cursor + 1)
+        let velocity = flat3(data, cursor + 4)
+        let released = data[cursor + 7] == 1.0
+        let id = number_index(data[cursor + 8], 4_294_967_296) ?? return false
+        let center = flat3(data, cursor + 9)
+        let side = load_side(number_index(data[cursor + 12], 3) ?? return false) ?? return false
+        let zone = Zone.from_code(number_index(data[cursor + 13], 5) ?? return false)
+        let radius = data[cursor + 14]
+        let count = number_index(data[cursor + 15], 6) ?? return false
+        cursor += 16
+        if radius <= 0.0 || cursor + count > data.len() { return false }
+        let support = Vec.with_capacity<Zone>(count)
+        for k in cursor..cursor + count {
+            support.push(Zone.from_code(number_index(data[k], 5) ?? return false))
+        }
+        cursor += count
+        let geom = SourceGeom { id, center, side, support: move support, radius, zone }
+        fields.local.states.push(LocalState {
+            key, value, velocity, source: .Some(move geom), held: false, released, dead: false
+        })
+    }
+    cursor == data.len()
+}

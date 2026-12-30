@@ -1,0 +1,182 @@
+// Fitted mesh metadata shared by the pressure tools and the garment solver.
+// One tag per vertex carries the zone, side and digit of its strongest joint.
+namespace humanoit.dynamics
+
+@derive(std.Json)
+priv struct JointSlot { name: str, index: u64 }
+
+@derive(std.Json)
+priv struct BandInput {
+    part: str
+    side: str = ""
+    t: f64
+    width: f64
+    depth: f64
+    tilt: f64 = 0.0
+}
+
+@derive(std.Json)
+priv struct ToolInput {
+    slots: Vec<JointSlot>
+    cuff: Option<f64> = .None
+    ring: Option<BandInput> = .None
+    probe: Option<ProbeTool> = .None
+    plane: Option<DiscInput> = .None
+    seated: f64 = 0.0
+}
+
+priv fn surface_ids(tags: [u8]) -> Option<Ids> {
+    let n = tags.len()
+    let ids = Ids {
+        zone: Vec.with_capacity<Zone>(n), side: Vec.with_capacity<VertexSide>(n),
+        digit: Vec.with_capacity<Digit>(n), joint_names: []
+    }
+    for tag in tags {
+        let zone = tag % 8
+        if zone > 4 { return .None }
+        ids.zone.push(Zone.from_code(zone.to_u64()))
+        ids.side.push(match tag / 8 % 4 {
+            0 => VertexSide.None, 1 => .Left, 2 => .Right, _ => return .None,
+        })
+        ids.digit.push(match tag / 32 {
+            0 => Digit.None, 1 => .Thumb, 2 => .Index, 3 => .Middle, 4 => .Ring,
+            5 => .Pinky, _ => return .None,
+        })
+    }
+    .Some(move ids)
+}
+
+priv fn surface_regions(ids: Ids) -> Regions {
+    let regions = Regions.empty()
+    for i in 0..ids.zone.len() {
+        match ids.zone[i] {
+            .Feet => regions.feet.push(i.to_u32()),
+            .Hands => regions.hands.push(i.to_u32()),
+            .Arms => regions.arms.push(i.to_u32()),
+            .Legs => regions.legs.push(i.to_u32()),
+            .Torso => regions.torso.push(i.to_u32()),
+        }
+    }
+    regions
+}
+
+priv fn surface_softness(values: [f64]) -> Option<Softness> {
+    if values.len() != 5 { return .None }
+    for v in values { if v < 0.0 || !v.is_finite() { return .None } }
+    .Some(Softness { feet: values[0], hands: values[1], arms: values[2], legs: values[3], torso: values[4] })
+}
+
+priv fn surface_tools(d: ToolInput, count: u64) -> Option<PressureTools> {
+    let tools = PressureTools.empty()
+    tools.cuff = d.cuff
+    tools.seated = d.seated
+    if d.ring is .Some(r) {
+        let side: Option<VertexSide> = match r.side {
+            "l" => .Some(.Left), "r" => .Some(.Right), "" => .None,
+            _ => return .None,
+        }
+        if segment_endpoints(r.part, side).is_none() || r.width <= 0.0 || r.depth < 0.0 { return .None }
+        tools.ring = .Some(BandTool { part: r.part.clone(), side, t: r.t, width: r.width, depth: r.depth, tilt: r.tilt })
+    }
+    if d.probe is .Some(probe) {
+        if probe.vertex >= count || probe.radius <= 0.0 || probe.depth < 0.0 { return .None }
+        tools.probe = .Some(probe)
+    }
+    if d.plane is .Some(p) { tools.support_plane = .Some(disc_tool(p) ?? return .None) }
+    .Some(move tools)
+}
+
+/// Each field has a 20-value header and an ordered list of vertex indices.
+/// A cuff or disc also stores one coordinate per selected vertex. The plan
+/// captures where the tools were placed before any other field moves skin.
+priv fn encode_tool(field: ExtraField, mut out: [f64]) {
+    let tag: f64 = match field.kind { .Cuff => 1.0, .Ring => 2.0, .Probe => 3.0, .Plane => 4.0 }
+    for i in 0..20 { out[i] = 0.0 }
+    out[0] = tag
+    out[1] = field.points.len().to_f64()
+    out[2] = field.limit
+    match field.kind {
+        .Cuff => {
+            store3(mut out, 3, field.origin)
+            store3(mut out, 6, field.axis)
+        },
+        .Ring => {
+            store3(mut out, 3, field.center)
+            store3(mut out, 6, field.axis)
+            store3(mut out, 9, field.u)
+            store3(mut out, 12, field.v)
+            out[15] = field.half
+            out[16] = field.radius
+        },
+        .Probe => {
+            store3(mut out, 3, field.probe_base)
+            store3(mut out, 6, field.probe_axis)
+            store3(mut out, 9, field.probe_center)
+            out[12] = field.probe_radius
+            out[13] = field.probe_depth
+            out[14] = field.probe_used
+            out[15] = if field.probe_balance { 1.0 } else { 0.0 }
+        },
+        .Plane => {
+            if field.plane is .Some(plane) {
+                store3(mut out, 3, plane.center)
+                store3(mut out, 6, plane.axis)
+                out[9] = plane.radius
+            }
+        },
+    }
+    for j in 0..field.points.len() {
+        let i = field.points[j].to_u64()
+        out[20 + j] = i.to_f64()
+        if extra_has_coord(field) {
+            out[20 + field.points.len() + j] = extra_coordinate(field, i)
+        }
+    }
+}
+
+priv fn field_words(field: ExtraField) -> u64 {
+    20 + field.points.len() * (if extra_has_coord(field) { 2u64 } else { 1u64 })
+}
+
+pub fn plan_tools(data: [u8], tags: [u8], compliance: [f64], anchor: [f64],
+        offsets: [u32], neighbors: [u32], p: [f64], normals: [f64], joints: [f64],
+        mut mask: [u8], mut weights: [f64], mut plan: [f64]) -> i32 {
+    let n = tags.len()
+    if n > 4_000_000 || p.len() != 3 * n || anchor.len() != p.len() || normals.len() != p.len() ||
+        mask.len() != n || weights.len() != n || joints.len() % 3 != 0 || !finite_rows(joints) ||
+        !finite_rows(p) || !finite_rows(normals) || !finite_rows(anchor) { return 0 }
+    let d = std.json.decode_bytes<ToolInput>(data) ?? return 0
+    let controls = surface_tools(d, n) ?? return 0
+    let softness = surface_softness(compliance) ?? return 0
+    let ids = surface_ids(tags) ?? return 0
+    if d.slots.len() > 128 { return 0 }
+    for slot in d.slots {
+        if slot.index >= joints.len() / 3 { return 0 }
+        ids.joint_names.push((slot.name.clone(), slot.index))
+    }
+    if !offsets.is_empty() || !neighbors.is_empty() {
+        if !valid_neighbors(n, offsets, neighbors) { return 0 }
+    }
+    let body = Body { anchor: anchor.to_vec(), triangles: [], offsets: offsets.to_vec(), neighbors: neighbors.to_vec() }
+    let regions = surface_regions(ids)
+    let frame = Frame { positions: p.to_vec(), normals: normals.to_vec(), joints: joints.to_vec(),
+        refinement: .None, garment_pressure: .None }
+    let fields = tool_fields(body, ids, regions, frame, controls, softness)
+    let words = 3u64
+    for f in fields { words += field_words(f) }
+    let bytes = (8 * words).to_i32()
+    if plan.len() < words { return bytes }
+    plan[0] = 0.0
+    plan[1] = 0.0
+    plan[2] = n.to_f64()
+    let k = 3u64
+    for f in fields {
+        let end = k + field_words(f)
+        if mark_tool(f, p, mut mask, mut weights) { plan[0] = 1.0 }
+        if !f.refine && f.limit > 0.0 { plan[1] = 1.0 }
+        encode_tool(f, mut plan[k..end])
+        k = end
+    }
+    if !finite_rows(plan[0..words]) || !finite_rows(weights) { return 0 }
+    bytes
+}

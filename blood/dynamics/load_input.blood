@@ -1,0 +1,236 @@
+// Small controls cross the editor boundary as JSON. Fitted vertices,
+// cached elastic edge projections, callback samples and frame history use
+// typed arrays. The solver owns no pointers into a previous invocation.
+namespace humanoit.dynamics
+
+@derive(std.Json)
+priv struct BandLoad {
+    id: u32
+    side: u32
+    zone: Option<u32> = .None
+    plane: Vec<f64> = []
+    load: f64
+    limit: f64
+    half: f64
+    spread: f64 = 0.0
+    bulge: f64 = 0.0
+    recovery: f64 = 0.0
+    sweep: Vec<f64> = []
+    binding: u32 = 0
+    edges: u32 = 0
+}
+
+@derive(std.Json)
+priv struct LocalInput {
+    id: u32
+    key: u32 = 0
+    center: Vec<f64>
+    side: u32
+    radius: f64 = 0.0
+    width: Option<f64> = .None
+    length: Option<f64> = .None
+    zone: u32
+    support: Vec<u32> = []
+    limit: f64 = 0.0
+    vector: Vec<f64> = []
+    grip: f64 = 0.0
+    attached: bool = false
+}
+
+@derive(std.Json)
+priv struct LoadInput {
+    garments: Vec<BandLoad>
+    patches: Vec<LocalInput>
+    time: Option<f64> = .None
+    active: Option<Vec<u64>> = .None
+    damping: Option<f64> = .None
+    elasticity: Option<f64> = .None
+    live: bool = false
+    stacked: bool = false
+}
+
+priv fn valid_load_size(n: u64, groups: u64) -> bool {
+    n > 0 && n <= 4_000_000 && groups <= 1024 && groups * n <= 16_000_000
+}
+
+priv fn read_band(band: BandLoad) -> Option<GarmentLoad> {
+    let side: GarmentSide = match band.side {
+        0 => .Both, 1 => .Left, 2 => .Right, _ => return .None,
+    }
+    let zone: Option<Zone> = .None
+    if band.zone is .Some(z) {
+        if z > 4 { return .None }
+        zone = .Some(Zone.from_code(z.to_u64()))
+    }
+    let plane: Option<Plane> = .None
+    if !band.plane.is_empty() {
+        if zone.is_none() || band.plane.len() != 3 || band.edges != 0 || band.binding != 0 { return .None }
+        plane = .Some(Plane { x: band.plane[0], z: band.plane[1], level: band.plane[2] })
+    } else if band.binding == 0 || band.edges == 0 || band.edges > 1_000_000 { return .None }
+    let sweep: Option<(f64, f64)> = .None
+    if !band.sweep.is_empty() {
+        if band.sweep.len() != 2 { return .None }
+        sweep = .Some((band.sweep[0], band.sweep[1]))
+    }
+    if band.half <= 0.0 || band.limit < 0.0 || band.spread < 0.0 || band.load < 0.0 { return .None }
+    .Some(GarmentLoad {
+        id: band.id.to_u64(), side, zone, plane, sweep, load: band.load, limit: band.limit,
+        half: band.half, spread: band.spread, bulge: band.bulge, recovery: band.recovery
+    })
+}
+
+priv fn read_local(row: LocalInput) -> Option<PatchSource> {
+    if row.zone > 4 || row.center.len() != 3 || row.limit < 0.0 || row.radius < 0.0 ||
+        row.support.len() > 5 || (row.width ?? row.radius) <= 0.0 ||
+        (row.length ?? row.radius) <= 0.0 { return .None }
+    let vector: Option<(f64, f64, f64)> = .None
+    if !row.vector.is_empty() {
+        if row.radius <= 0.0 || row.vector.len() != 3 { return .None }
+        vector = .Some(flat3(row.vector, 0))
+    } else if row.attached { return .None }
+    let support = Vec.new<Zone>()
+    for v in row.support {
+        if v > 4 || support.contains(Zone.from_code(v.to_u64())) { return .None }
+        support.push(Zone.from_code(v.to_u64()))
+    }
+    let side = load_side(row.side.to_u64()) ?? return .None
+    .Some(PatchSource {
+        id: row.id.to_u64(), key: row.key.to_u64(), center: flat3(row.center, 0), side,
+        radius: row.radius, width: row.width, length: row.length, zone: Zone.from_code(row.zone.to_u64()),
+        support: move support, limit: row.limit, vector, grip: row.grip,
+        attached: .None, attached_data: [], sample: .None, sample_data: []
+    })
+}
+
+priv fn load_side(code: u64) -> Option<VertexSide> {
+    match code {
+        0 => .Some(.None), 1 => .Some(.Left), 2 => .Some(.Right), _ => .None,
+    }
+}
+
+priv fn load_endpoint(row: [f64], n: u64) -> Option<EdgeEndpoint> {
+    let a = number_index(row[0], n) ?? return .None
+    let b = number_index(row[1], n) ?? return .None
+    let c = number_index(row[2], n) ?? return .None
+    .Some(EdgeEndpoint {
+        triangle: (a.to_u32(), b.to_u32(), c.to_u32()),
+        x: row[3], y: row[4], z: row[5], touch: row[6]
+    })
+}
+
+priv fn read_edges(data: [f64], n: u64) -> Option<Vec<Edge>> {
+    if data.len() % 15 != 0 || !finite_rows(data) { return .None }
+    let edges = Vec.with_capacity<Edge>(data.len() / 15)
+    for i in 0..data.len() / 15 {
+        let j = i * 15
+        let a = load_endpoint(data[j..j + 7], n) ?? return .None
+        let b = load_endpoint(data[j + 7..j + 14], n) ?? return .None
+        edges.push(Edge { a, b, load: data[j + 14] })
+    }
+    .Some(move edges)
+}
+
+/// Bind once per cut. Cache only the vertices reachable from the authored
+/// pin triangles; the edge touch values can change on every frame.
+pub fn bind_elastic(anchor: [f64], offsets: [u32], neighbors: [u32], data: [f64],
+        dimensions: [f64], mut out: [f64]) -> i32 {
+    let n = anchor.len() / 3
+    if !valid_load_size(n, 1) || anchor.len() != 3 * n || !finite_rows(anchor) ||
+        !valid_neighbors(n, offsets, neighbors) || dimensions.len() != 4 ||
+        !finite_rows(dimensions) || dimensions[1] < 0.0 || dimensions[2] <= 0.0 ||
+        dimensions[3] < 0.0 || data.is_empty() || data.len() > 15_000_000 { return 0 }
+    let edges = read_edges(data, n) ?? return 0
+    let (_, radius) = band_dimensions(dimensions[0] != 0.0, dimensions[1], dimensions[2], dimensions[3])
+    let (points, samples) = bind_edges(anchor, offsets, neighbors, edges, radius)
+    let words = 2 + points.len() * 4
+    let bytes = (8 * words).to_i32()
+    if out.len() < words { return bytes }
+    out[0] = radius
+    out[1] = points.len().to_f64()
+    for j in 0..points.len() {
+        let i = points[j].to_u64()
+        let sample = samples[i] ?? return 0
+        let k = 2 + j * 4
+        out[k] = i.to_f64()
+        out[k + 1] = sample.distance
+        out[k + 2] = sample.edge.to_f64()
+        out[k + 3] = sample.t
+    }
+    if !finite_rows(out[0..words]) { return 0 }
+    bytes
+}
+
+priv fn restore_edge(mut fields: LoadFields, c: GarmentLoad, token: u64, edges: u64,
+        data: [f64]) -> Option<u64> {
+    let n = fields.ids.zone.len()
+    if data.len() < 2 { return .None }
+    let (_, radius) = band_dimensions(c.zone is .Some(.Torso), c.limit, c.half, c.spread)
+    if radius != data[0] { return .None }
+    let count = number_index(data[1], n + 1) ?? return .None
+    let words = 2 + count * 4
+    if words > data.len() || !finite_rows(data[0..words]) { return .None }
+    let points = Vec.with_capacity<u32>(count)
+    let samples = Vec.filled<Option<EdgeSample>>(n, .None)
+    for j in 0..count {
+        let k = 2 + 4 * j
+        let i = number_index(data[k], n) ?? return .None
+        let distance = data[k + 1]
+        let edge = number_index(data[k + 2], edges) ?? return .None
+        let t = data[k + 3]
+        if samples[i].is_some() || t < 0.0 || t > 1.0 || distance < 0.0 { return .None }
+        let (x, y, z) = flat3(fields.body.anchor, 3 * i)
+        points.push(i.to_u32())
+        samples[i] = .Some(EdgeSample { x, y, z, distance, edge, t })
+    }
+    fields.bindings.push(EdgeBinding { token, radius, path_id: token, points, samples })
+    .Some(words)
+}
+
+priv struct LoadSession {
+    fields: LoadFields
+    tools: LoadTools
+    feel: Softness
+}
+
+priv fn start_loads(d: LoadInput, tags: [u8], anchor: [f64], rest: [f64], softness: [f64],
+        edges: [f64], previous: [f64]) -> Option<LoadSession> {
+    let n = tags.len()
+    if !valid_load_size(n, 2 * d.garments.len() + d.patches.len()) || anchor.len() != n * 3 ||
+        (!rest.is_empty() && rest.len() != anchor.len()) || !finite_rows(anchor) ||
+        !finite_rows(rest) || !finite_rows(previous) { return .None }
+    let feel = surface_softness(softness) ?? return .None
+    let ids = surface_ids(tags) ?? return .None
+    let regions = surface_regions(ids)
+    let body = Body { anchor: anchor.to_vec(), offsets: [], neighbors: [], triangles: [] }
+    let original: Option<Vec<f64>> = if rest.is_empty() { .None } else { .Some(rest.to_vec()) }
+    let fields = fitted_loads(move body, move ids, move regions, move original)
+    fields.single_samples = true
+    if !restore_loads(mut fields, previous) { return .None }
+    let tools = LoadTools.empty()
+    tools.contact_time = d.time
+    tools.contact_at_present = d.live
+    tools.active_sources = d.active.clone()
+    tools.damping = d.damping
+    tools.elasticity = d.elasticity
+    let cursor = 0u64
+    for row in d.garments {
+        let c = read_band(row) ?? return .None
+        for prior in tools.garments { if prior.id == c.id { return .None } }
+        if c.plane.is_none() {
+            let token = row.binding.to_u64()
+            let count = row.edges.to_u64()
+            let end = cursor + 15 * count
+            if end > edges.len() { return .None }
+            for set in tools.elastic_edges {
+                if set.token == token { return .None }
+            }
+            let pins = read_edges(edges[cursor..end], n) ?? return .None
+            tools.elastic_edges.push(ElasticEdgeSet { id: c.id, token, edges: move pins })
+            cursor = end + (restore_edge(mut fields, c, token, count, edges[end..edges.len()]) ?? return .None)
+        }
+        tools.garments.push(c)
+    }
+    if cursor != edges.len() { return .None }
+    for source in d.patches { tools.patches.push(read_local(source) ?? return .None) }
+    .Some(LoadSession { fields: move fields, tools: move tools, feel })
+}

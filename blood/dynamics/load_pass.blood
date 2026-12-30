@@ -1,0 +1,104 @@
+// Both the native solver and the editor adapter use this order: mark small
+// footprints, choose a subdivision, add broad loads to the normal mask,
+// then apply loads on the same reconstructed surface, oldest layer first.
+namespace humanoit.dynamics
+
+priv fn mark_loads(build: LoadBuild, p: [f64], mut mask: [u8], mut weights: [f64]) -> bool {
+    let refine = false
+    for j in 0..build.fields.len() {
+        let field = build.fields[j]
+        if field.limit <= 0.0 || !field.refine { continue }
+        for v in field.support { mask[v.to_u64()] = 1 }
+        let gain = clamp01_ld(field.limit / 0.001)
+        for v in field.points {
+            let i = v.to_u64()
+            mask[i] = 1
+            weights[i] = std.num.max(weights[i], gain * build.falloff(j, p, 3 * i))
+            refine = true
+        }
+    }
+    refine
+}
+
+priv fn broad_loads(build: LoadBuild, mut mask: [u8]) -> bool {
+    let broad = false
+    for f in build.fields {
+        if f.refine || f.limit <= 0.0 { continue }
+        broad = true
+        for v in f.points { mask[v.to_u64()] = 1 }
+    }
+    broad
+}
+
+priv fn load_point(mut build: LoadBuild, index: u64, i: u64, y: f64, weight: f64,
+        mut p: [f64], normal: [f64], mut stack: [f64], mut pressure: [f64],
+        mut traction: [f64], narrow: bool) {
+    let value = build.apply_field(index, mut p, 3 * i, y, weight, normal, mut stack)
+    if narrow { round_point(mut p, i) }
+    let single = build.shared.single_samples
+    if i < stack.len() { stack[i] = humanoit.math.stored(stack[i], single) }
+    if !traction.is_empty() {
+        traction[i] = humanoit.math.stored(traction[i] + value, single)
+    } else if i < pressure.len() {
+        pressure[i] = std.num.max(pressure[i], 1.0 - (-12.0 * value).exp())
+    }
+}
+
+// Coordinates are interpolated only inside a footprint. Edge distances
+// instead come from incident edge projections in the undeformed mesh.
+priv fn apply_loads(mut build: LoadBuild, patch: Option<PatchParents>, mut p: [f64],
+        normal: [f64], mut pressure: [f64], mut traction: [f64], mut member: [u8],
+        mut coord: [f64], mut contact: [f64], stacked: bool, narrow: bool) {
+    if build.fields.is_empty() { return }
+    let count = p.len() / 3
+    let base = build.shared.anchor.len() / 3
+    let single = build.shared.single_samples
+    let stack: Vec<f64> = if stacked { Vec.filled(count, 0.0) } else { [] }
+    for j in 0..build.fields.len() {
+        if build.fields[j].path_present || build.fields[j].prepare_local {
+            build.prepare_field(j, patch)
+        }
+        for i in 0..base { member[i] = 0 }
+        let plane = build.fields[j].has_plane
+        let response = build.fields[j].has_response
+        for q in 0..build.fields[j].points.len() {
+            let i = build.fields[j].points[q].to_u64()
+            member[i] = 1
+            let y = if plane { humanoit.math.stored(build.fields[j].coordinate(i), single) } else { 0.0 }
+            if plane { coord[i] = y }
+            let weight = if response { build.fields[j].response[i] } else { 1.0 }
+            if response { contact[i] = weight }
+            load_point(mut build, j, i, y, weight, mut p, normal, mut stack, mut pressure,
+                mut traction, narrow)
+        }
+        if patch is .Some(layout) {
+            for i in base..count {
+                let k = 2 * (i - base)
+                let a = layout.parents[k].to_u64()
+                let b = layout.parents[k + 1].to_u64()
+                member[i] = member[a] & member[b]
+                if member[i] == 0 { continue }
+                let y = if plane { humanoit.math.stored((coord[a] + coord[b]) * 0.5, single) } else { 0.0 }
+                if plane { coord[i] = y }
+                let weight = if response {
+                    humanoit.math.stored((contact[a] + contact[b]) * 0.5, single)
+                } else { 1.0 }
+                if response { contact[i] = weight }
+                load_point(mut build, j, i, y, weight, mut p, normal, mut stack, mut pressure,
+                    mut traction, narrow)
+            }
+        }
+    }
+}
+
+priv fn material_points(anchor: [f64], parents: [u32], mut out: [f64], single: bool) {
+    let base = anchor.len() / 3
+    for k in 0..anchor.len() { out[k] = humanoit.math.stored(anchor[k], single) }
+    for j in 0..parents.len() / 2 {
+        let a = 3 * parents[2 * j].to_u64()
+        let b = 3 * parents[2 * j + 1].to_u64()
+        for k in 0..3 {
+            out[3 * (base + j) + k] = humanoit.math.stored((out[a + k] + out[b + k]) * 0.5, single)
+        }
+    }
+}
