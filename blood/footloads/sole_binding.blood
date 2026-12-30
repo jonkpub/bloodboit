@@ -1,0 +1,134 @@
+// Bind once to a fitted body. Neither the pose nor a pointer into the
+// allocation used for binding escapes the call.
+namespace humanoit.footloads
+
+priv fn finite_samples(values: [f64]) -> bool {
+    for value in values { if !value.is_finite() { return false } }
+    true
+}
+
+pub fn sole_names() -> Vec<str> {
+    let names = Vec.new<str>()
+    for i in 0..12 { names.push(sole_pad_name(i)) }
+    names
+}
+
+@derive(std.Json)
+priv struct SoleSlots {
+    foot: u64
+    ball: u64
+    right: bool
+    names: Vec<str>
+}
+
+/// Header: vertex count, scale, digital separation flag, twelve cell
+/// counts. Each cell then holds paired xyz offsets and projected areas.
+pub fn bind_sole(data: [u8], anchor: [f64], triangles: [u32], vertices: [u32],
+        p: [f64], joints: [f64], mut out: [f64]) -> i32 {
+    let slots = std.json.decode_bytes<SoleSlots>(data) ?? return 0
+    let n = anchor.len() / 3
+    let count = joints.len() / 3
+    if n > 4_000_000 || anchor.len() != 3 * n || p.len() != anchor.len() ||
+        joints.len() != 3 * count || slots.names.len() > count || slots.foot >= count || slots.ball >= count ||
+        triangles.len() % 3 != 0 || !valid_group(triangles, n) || !valid_group(vertices, n) ||
+        !finite_samples(anchor) || !finite_samples(p) || !finite_samples(joints) { return 0 }
+    let indices = Vec.with_capacity<u64>(triangles.len())
+    for v in triangles { indices.push(v.to_u64()) }
+    let map = Vec.with_capacity<u64>(vertices.len())
+    let seen = Vec.filled<u8>(n, 0)
+    for v in vertices {
+        let i = v.to_u64()
+        if seen[i] != 0 { return 0 }
+        seen[i] = 1
+        map.push(i)
+    }
+    let body = SoleBody { anchor: anchor.to_vec(), triangles: indices, joint_names: slots.names.clone() }
+    let rest = SoleRest { positions: p.to_vec(), joints: joints.to_vec() }
+    let leg = SoleLeg { foot: slots.foot, ball: slots.ball, map, basis_out: vec3_zero() }
+    let sampler = fit_sole(body, rest, leg, slots.right)
+    let words = 15u64
+    for cell in sampler.cells {
+        for entry in cell { if !entry.w.is_finite() || entry.w <= 0.0 { return 0 } }
+        words += 2 * cell.len()
+    }
+    let bytes = (8 * words).to_i32()
+    if out.len() < words { return bytes }
+    out[0] = n.to_f64()
+    out[1] = sampler.size
+    out[2] = if sampler.digital { 1.0 } else { 0.0 }
+    let at = 15u64
+    for i in 0..12 {
+        let cell = sampler.cells[i]
+        out[3 + i] = cell.len().to_f64()
+        for entry in cell {
+            out[at] = entry.k.to_f64()
+            out[at + 1] = entry.w
+            at += 2
+        }
+    }
+    bytes
+}
+
+/// The editor holds only one rest quaternion and one posed quaternion.
+/// A six-word joint sample supplies the fallback ankle and ball positions.
+pub fn fitted_axis(side: [f64], right: bool, rest: [f64], pose: [f64], joints: [f64],
+        mut out: [f64]) -> bool {
+    if side.len() != 3 || out.len() != 3 || !finite_samples(side) || !finite_samples(rest) ||
+        !finite_samples(pose) || !finite_samples(joints) { return false }
+    let inverse: Option<Quat> = .None
+    let rotation: Option<Quat> = .None
+    if !rest.is_empty() && !pose.is_empty() {
+        if rest.len() != 4 || pose.len() != 4 { return false }
+        inverse = .Some(quat(rest[0], rest[1], rest[2], rest[3]).normalize().invert())
+        rotation = .Some(quat(pose[0], pose[1], pose[2], pose[3]))
+    } else if joints.len() != 6 { return false }
+    let lateral = read_vec3(side, 0).scale(if right { -1.0 } else { 1.0 })
+    let axis = transverse_axis(lateral, inverse, rotation, 0, 1, joints)
+    if !axis.x.is_finite() || !axis.y.is_finite() || !axis.z.is_finite() { return false }
+    out[0] = axis.x
+    out[1] = axis.y
+    out[2] = axis.z
+    true
+}
+
+/// The floor of an empty sole is +infinity, with zero contact patches.
+pub fn fitted_sole(plan: [f64], p: [f64], mut out: [f64]) -> bool {
+    let n = p.len() / 3
+    if n > 4_000_000 || p.len() != n * 3 || plan.len() < 15 || plan.len() > 15 + 2 * n ||
+        plan[0] != n.to_f64() || plan[1] < 0.42 || plan[1] > 2.3 ||
+        (plan[2] != 0.0 && plan[2] != 1.0) || out.len() != 62 || !finite_samples(plan) { return false }
+    let at = 15u64
+    let cells = Vec.new<Vec<SoleCell>>()
+    for i in 0..12 {
+        let size = plan[3 + i]
+        if size < 0.0 || size > n.to_f64() || size.floor() != size ||
+            at + 2 * size.to_u64() > plan.len() { return false }
+        let cell = Vec.with_capacity<SoleCell>(size.to_u64())
+        for _ in 0..size.to_u64() {
+            let value = plan[at]
+            let w = plan[at + 1]
+            if value < 0.0 || value >= p.len().to_f64() || value.floor() != value ||
+                value.to_u64() % 3 != 0 || w <= 0.0 { return false }
+            let k = value.to_u64()
+            if !finite_samples(p[k..k + 3]) { return false }
+            cell.push(SoleCell { k, w })
+            at += 2
+        }
+        cells.push(move cell)
+    }
+    if at != plan.len() { return false }
+    let (patches, floor) = sample_cells(cells, plan[2] != 0.0, plan[1], p)
+    for x in patches { if !x.x.is_finite() || !x.z.is_finite() { return false } }
+    out[0] = floor
+    out[1] = patches.len().to_f64()
+    for j in 0..patches.len() {
+        let patch = patches[j]
+        let k = 2 + j * 5
+        out[k] = patch.id.to_f64()
+        out[k + 1] = patch.y
+        out[k + 2] = patch.k
+        out[k + 3] = patch.x
+        out[k + 4] = patch.z
+    }
+    true
+}

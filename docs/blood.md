@@ -194,7 +194,7 @@ changing a shared library.
 | `digitpanel/` | Hand and foot cameras, gallery lighting, nail status, lash pigments and eye playback transitions. |
 | `motion/`, `motioncapture/` | Shared gaze and eyelid motion, voice curves, facial CSV templates, parsing and interpolation. The host owns media attachments and playback clocks. |
 | `skin/` | Skin files, tone and identity controls, pigment optics, surface uniforms, face and body maps, texture layouts and expression detail. |
-| `dynamics/`, `footloads/` | Fitted hand contact, ankle and muscle response, whole-body momentum, ground reaction, stiffness solves, support guides, surface traction, garment and probe pressure, and adaptive mesh refinement. |
+| `dynamics/`, `footloads/` | Fitted hand contact, ankle and muscle response, sole sampling, arch loading, plantar chambers, toe springs, whole-body momentum, ground reaction, stiffness solves, support guides, surface traction, garment and probe pressure, and adaptive mesh refinement. |
 | `seated/` | Seated motion, expression binding, support and arm corrections, pose caching and hair motion packet encoding. |
 | `webcompanion/` | Browser permission decisions, service compatibility, route checks, approval timing and project request metadata. The browser holds credentials, file bodies and network handles. |
 | `autofiles/` | Active-folder checks, project pagination, save and recovery plans, export prerequisites and receipts. The editor performs file and rendering operations. |
@@ -222,7 +222,8 @@ integrations are in progress:
 - `assembly/` reads body and face models with the shared `dna/` parser.
   `facemesh/`, `scan/` and `epicshape/` handle fitted surfaces, scan input
   and shape controls. `survey/` also provides body reports and corrections.
-- `calf/` and `footloads/` also model calf deformation and plantar loading.
+- `calf/` models calf deformation. The fitted toe and airborne pose passes in
+  `footloads/` still have separate editor implementations.
 - `groomdesign/`, `hair/` and `head/` handle hair and head surfaces.
   `presets/` and `catalog/` cover preset data and catalog operations.
 - `companion/`, `services/` and `deploy/` contain host and release logic.
@@ -258,6 +259,33 @@ Run `blood --frozen test blood/dynamics blood/footloads --engine native`
 for the native calculations. After `npm run build:wasm`, run
 `node --test tests/platform/blood-{ankle,contact,support}.test.mjs` in
 Bash or Zsh to check the live bindings with synthetic rigs.
+
+### Soles, arches and toe support
+
+Bind the sole once per rest shape with `footloads.bind_sole`. It assigns
+weighted surface samples to twelve contact cells. `fitted_sole` reads a new
+set of positions without reassigning the cells. An empty foot returns no
+patches and its floor is positive infinity. The editor transports the
+transverse axis using the ankle rotation, with a positional fallback when
+the clip only has joint centres.
+
+The arch lab uses `bind_arch` and `deform_arch` on a separate display mesh.
+`footloads.arch_links` fits the five metatarsal heads; `arch_solve` and
+`arch_energy` accept that fitted model including edits to pad positions
+and restraints. The five loads are in newtons. A new solve starts at rest
+so changing a slider and then undoing it gives the original equilibrium.
+
+`bind_pads` fits eleven plantar chambers. On each contact step, Blood
+clears pressure, solves the chambers and blends in the remaining classic
+compression. An unloading foot retains strain while dropping its load.
+The host writes the result back to the same surface only on success.
+
+Recorded toe support has six floats per lesser toe at 24 Hz. The editor
+keeps the original track views and caches each 240 Hz spring trajectory
+separately. Blood selects the sample pair on both clocks, including when
+seeking backwards through the start of the take. A zero authored joint
+angle locks that toe. `tests/platform/blood-sole.test.mjs` covers the live
+bindings with synthetic feet.
 
 ### Pressure and garment contact
 

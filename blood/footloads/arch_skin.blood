@@ -1,0 +1,169 @@
+// One fitted foot in its material frame. The render mesh stays unchanged
+// while the arch lab solves and displays a new equilibrium.
+namespace humanoit.footloads
+
+const arch_header: u64 = 26
+const arch_stride: u64 = 15
+
+priv fn material_point(axes: FootAxes, p: Vec3) -> Vec3 {
+    vec3(p.dot(axes.out), p.dot(axes.up), p.dot(axes.forward))
+}
+
+priv fn arch_weight(value: f64, fade: f64) -> f64 {
+    if value > 1e-6 { value * fade } else { 0.0 }
+}
+
+// Each row stores the original point, followed by influences for the
+// heel, talus, midfoot, three cuneiforms and five metatarsals.
+priv fn arch_row(model: ArchModel, p: Vec3, fade: f64, mut row: [f64]) {
+    row[0] = p.x
+    row[1] = p.y
+    row[2] = p.z
+    let t = p.z / model.span
+    let lateral = smooth_range(0.005, 0.28, p.x / model.width)
+    let rear = smooth_range(0.37, 0.025, t)
+    let talus = rear * smooth_range(-0.62, -0.18, p.y / model.height)
+    let mid = (1.0 - rear) * smooth_range(0.68, 0.34, t)
+    let distal = 1.0 - rear - mid
+    row[3] = arch_weight(rear - talus, fade)
+    row[4] = arch_weight(talus, fade)
+    row[5] = arch_weight(mid * (1.0 - lateral), fade)
+    row[6] = arch_weight(mid * lateral, fade)
+    for k in 7..arch_stride { row[k] = 0.0 }
+    if distal <= 0.0 { return }
+    let bridge = smooth_range(0.72, 0.395, t) * (1.0 - lateral)
+    let blend = clamp01((t - 0.3) / 0.65)
+    let weights: [f64; 5] = [0.0, 0.0, 0.0, 0.0, 0.0]
+    let total = 0.0
+    for j in 0..5 {
+        let x = model.head[j].x * blend + (j.to_f64() - 2.0) * 0.128 * model.width * (1.0 - blend)
+        let d = (p.x - x) / (model.width * (0.145 + 0.052 * (1.0 - blend)))
+        weights[j] = (-(d * d)).exp()
+        total += weights[j]
+    }
+    if total == 0.0 { return }
+    for j in 0..5 {
+        let w = weights[j] * distal / total
+        let b = if j < 3 { bridge } else { 0.0 }
+        row[10 + j] = arch_weight(w * (1.0 - b), fade)
+        if j < 3 { row[7 + j] = arch_weight(w * b, fade) }
+    }
+}
+
+/// Slots are the ankle, ball and five optional toe joints. Missing toe
+/// joints are -1 and select the reduced-rig fallback for all five rays.
+pub fn bind_arch(anchor: [f64], triangles: [u32], p: [f64], joints: [f64],
+        slots: [i32], right: bool, mut out: [f64]) -> i32 {
+    let n = p.len() / 3
+    if n > 4_000_000 || anchor.len() != p.len() || p.len() != n * 3 ||
+        joints.len() % 3 != 0 || slots.len() != 7 || slots[0] < 0 || slots[1] < 0 ||
+        triangles.len() % 3 != 0 || !valid_group(triangles, n) ||
+        !finite_samples(p) || !finite_samples(anchor) || !finite_samples(joints) { return 0 }
+    for slot in slots {
+        if slot < -1 || (slot >= 0 && slot.to_u64() >= joints.len() / 3) { return 0 }
+    }
+    let ankle = read_vec3(joints, slots[0].to_u64())
+    let pivot = read_vec3(joints, slots[1].to_u64())
+    let axes = foot_axes(ankle, pivot, right)
+    let span = axes.length
+    let centres = Vec.new<Option<Vec3>>()
+    for i in 2..7 {
+        if slots[i] < 0 {
+            centres.push(.None)
+        } else {
+            let point = read_vec3(joints, slots[i].to_u64()).sub(ankle)
+            centres.push(.Some(material_point(axes, point)))
+        }
+    }
+    let heads = fitted_heads(centres, span)
+    let width = if heads is .Some(h) {
+        clamp(1.35 * (h[4].x - h[0].x), span * 0.45, span * 1.12)
+    } else { axes.width }
+    let sign = if right { -1.0 } else { 1.0 }
+    let map = Vec.filled<u64>(n, n)
+    let points = Vec.new<Vec3>()
+    let fade = Vec.new<f64>()
+    let floor = std.f64.INFINITY
+    for i in 0..n {
+        let y = anchor[3 * i + 1]
+        if sign * anchor[3 * i] <= 0.0 || y > 0.143 { continue }
+        let point = material_point(axes, read_vec3(p, i).sub(ankle))
+        map[i] = points.len()
+        points.push(point)
+        fade.push(smooth_range(0.136, 0.068, y))
+        floor = floor.min(point.y)
+    }
+    let index = Vec.new<u64>()
+    for i in 0..triangles.len() / 3 {
+        let a = map[triangles[3 * i].to_u64()]
+        let b = map[triangles[3 * i + 1].to_u64()]
+        let c = map[triangles[3 * i + 2].to_u64()]
+        if a == n || b == n || c == n { continue }
+        index.push(a)
+        index.push(b)
+        index.push(c)
+    }
+    let words = arch_header + index.len() + arch_stride * points.len()
+    if index.is_empty() || words > 64_000_000 { return 0 }
+    let bytes = (8 * words).to_i32()
+    if out.len() < words { return bytes }
+    let height = clamp(-floor, 0.32 * span, 0.92 * span)
+    let model = foot_links(span, width, height, heads)
+    out[0] = points.len().to_f64()
+    out[1] = index.len().to_f64()
+    out[2] = sign
+    out[3] = span
+    out[4] = width
+    out[5] = height
+    for i in 0..5 {
+        let h = model.head[i]
+        out[6 + 3 * i] = h.x
+        out[7 + 3 * i] = h.y
+        out[8 + 3 * i] = h.z
+        // Seat each pad at its own local low point on the unloaded mesh.
+        let bottom = std.f64.INFINITY
+        let radius = 0.1 * span
+        for point in points {
+            let x = point.x - h.x
+            let z = point.z - h.z
+            if x * x + z * z < radius * radius { bottom = bottom.min(point.y) }
+        }
+        out[21 + i] = if bottom.is_finite() { bottom } else { -height }
+    }
+    for i in 0..index.len() { out[arch_header + i] = index[i].to_f64() }
+    for i in 0..points.len() {
+        let k = arch_header + index.len() + arch_stride * i
+        arch_row(model, points[i], fade[i], mut out[k..k + arch_stride])
+    }
+    if !finite_samples(out[0..words]) { return 0 }
+    bytes
+}
+
+/// An empty set of transforms returns the neutral display mesh. Link
+/// transforms are (quaternion, shift) in the same order as ArchModel.bones.
+pub fn deform_arch(rows: [f64], transforms: [f64], sign: f64, mut out: [f64]) -> bool {
+    let count = rows.len() / arch_stride
+    if rows.len() != count * arch_stride || out.len() != 3 * count ||
+        (sign != 1.0 && sign != -1.0) || (!transforms.is_empty() && transforms.len() != 84) ||
+        !finite_samples(rows) || !finite_samples(transforms) { return false }
+    let order: [u64; 12] = [1, 0, 2, 3, 7, 4, 8, 5, 9, 6, 10, 11]
+    for i in 0..count {
+        let k = i * arch_stride
+        let point = vec3(rows[k], rows[k + 1], rows[k + 2])
+        let change = vec3_zero()
+        if !transforms.is_empty() {
+            for j in order {
+                let weight = rows[k + 3 + j]
+                if weight == 0.0 { continue }
+                let l = 7 * j
+                let q = quat(transforms[l], transforms[l + 1], transforms[l + 2], transforms[l + 3])
+                let s = vec3(transforms[l + 4], transforms[l + 5], transforms[l + 6])
+                change = change.add_scaled(point.rotate(q).add(s).sub(point), weight)
+            }
+        }
+        out[3 * i] = ((point.x * sign).to_f32().to_f64() + change.x * sign).to_f32().to_f64()
+        out[3 * i + 1] = (point.y.to_f32().to_f64() + change.y).to_f32().to_f64()
+        out[3 * i + 2] = (point.z.to_f32().to_f64() + change.z).to_f32().to_f64()
+    }
+    finite_samples(out)
+}

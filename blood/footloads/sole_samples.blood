@@ -109,27 +109,27 @@ pub fn foot_axis_at(
     frame_joints: [f64]
 ) -> Vec3 {
     let side = basis_out.scale(if index { -1.0 } else { 1.0 })
-    let inv: Option<Quat> = if rest_rotations is .Some(rr) && foot < rr.len() {
-        Option.Some(rr[foot].normalize().invert())
-    } else {
-        Option.None
-    }
-    if inv is .Some(inverse) && frame_rotations is .Some(fr) && foot < fr.len() {
-        let posed = fr[foot].normalize()
-        let rel = posed.mul(inverse)
-        return side.rotate(rel)
+    let inverse: Option<Quat> = if rest_rotations is .Some(rr) && foot < rr.len() {
+        .Some(rr[foot].normalize().invert())
+    } else { .None }
+    let posed: Option<Quat> = if frame_rotations is .Some(fr) && foot < fr.len() {
+        .Some(fr[foot])
+    } else { .None }
+    transverse_axis(side, inverse, posed, foot, ball, frame_joints)
+}
+
+priv fn transverse_axis(side: Vec3, inverse: Option<Quat>, posed: Option<Quat>,
+        foot: u64, ball: u64, frame_joints: [f64]) -> Vec3 {
+    if inverse is .Some(inv) && posed is .Some(q) {
+        return side.rotate(q.normalize().mul(inv))
     }
     // Positions alone cannot distinguish a flipped foot from a turn.
-    // Follow the posed toes, falling back to the bind axis at vertical.
-    let fi = 3 * foot
-    let bi = 3 * ball
-    if fi + 2 < frame_joints.len() && bi + 2 < frame_joints.len() {
-        let x = frame_joints[bi] - frame_joints[fi]
-        let z = frame_joints[bi + 2] - frame_joints[fi + 2]
+    // Follow the toes and keep the bind axis when the foot is vertical.
+    if foot < frame_joints.len() / 3 && ball < frame_joints.len() / 3 {
+        let x = frame_joints[3 * ball] - frame_joints[3 * foot]
+        let z = frame_joints[3 * ball + 2] - frame_joints[3 * foot + 2]
         let span = hypot2(x, z)
-        if span > 0.001 {
-            return vec3(z / span, 0.0, -x / span)
-        }
+        if span > 0.001 { return vec3(z / span, 0.0, -x / span) }
     }
     side
 }
@@ -163,7 +163,8 @@ pub fn fit_sole(
     let span = 0.035f64.max(hypot2(dx, dz))
     let fx = dx / span
     let fz = dz / span
-    let skin = Vec.filled<f64>(p.len() / 3, 0.0)
+    // The projected area at each vertex is a Float32 material attribute.
+    let skin = Vec.filled<f32>(p.len() / 3, 0.0)
     let tri = body.triangles
     let ti: u64 = 0
     while ti + 2 < tri.len() {
@@ -173,9 +174,9 @@ pub fn fit_sole(
         if body.anchor[a + 1] <= 0.044 {
             let w = ((p[b] - p[a]) * (p[c + 2] - p[a + 2]) -
                 (p[c] - p[a]) * (p[b + 2] - p[a + 2])).abs()
-            skin[a / 3] += w
-            skin[b / 3] += w
-            skin[c / 3] += w
+            skin[a / 3] = (skin[a / 3].to_f64() + w).to_f32()
+            skin[b / 3] = (skin[b / 3].to_f64() + w).to_f32()
+            skin[c / 3] = (skin[c / 3].to_f64() + w).to_f32()
         }
         ti += 3
     }
@@ -232,7 +233,7 @@ pub fn fit_sole(
             } else {
                 id
             }
-            cells[cell_id].push(SoleCell { k, w: skin[vi] })
+            cells[cell_id].push(SoleCell { k, w: skin[vi].to_f64() })
         }
         mi += 1
     }
@@ -253,13 +254,12 @@ pub fn fit_sole(
     }
 }
 
-pub fn sole_sample(sampler: SoleSampler, frame: SoleFrame) -> SoleSample {
-    let p = frame.positions
+priv fn sample_cells(cells: Vec<Vec<SoleCell>>, digital: bool, size: f64, p: [f64]) -> (Vec<SolePatch>, f64) {
     let mut_floor: f64 = std.f64.INFINITY
     let patches: Vec<SolePatch> = Vec.new()
     let id: u64 = 0
-    while id < sampler.cells.len() {
-        let cell = sampler.cells[id]
+    while id < cells.len() {
+        let cell = cells[id]
         if cell.len() != 0 {
             let mut_y: f64 = std.f64.INFINITY
             let i: u64 = 0
@@ -281,36 +281,27 @@ pub fn sole_sample(sampler: SoleSampler, frame: SoleFrame) -> SoleSample {
                 mut_sum += a
                 j += 1
             }
-            let stiffness = if id == 8 && !sampler.digital { 0.33 } else { sole_pad_stiffness(id) }
-            let kk = stiffness * sampler.size
-            let inv = if mut_sum != 0.0 { 1.0 / mut_sum } else { 0.0 }
+            let stiffness = if id == 8 && !digital { 0.33 } else { sole_pad_stiffness(id) }
+            let kk = stiffness * size
             patches.push(SolePatch {
                 id
                 name: sole_pad_name(id)
                 y: mut_y
                 k: kk
-                x: mut_x * inv
-                z: mut_z * inv
+                x: mut_x / mut_sum
+                z: mut_z / mut_sum
             })
         }
         id += 1
     }
-    let axis = if sampler.inverse is .Some(inv) && frame.rotations.len() > sampler.foot {
-        let posed = frame.rotations[sampler.foot].normalize()
-        sampler.side.rotate(posed.mul(inv))
-    } else {
-        let fi = 3 * sampler.foot
-        let bi = 3 * sampler.ball
-        let mut_axis = sampler.side
-        if fi + 2 < frame.joints.len() && bi + 2 < frame.joints.len() {
-            let x = frame.joints[bi] - frame.joints[fi]
-            let z = frame.joints[bi + 2] - frame.joints[fi + 2]
-            let span = hypot2(x, z)
-            if span > 0.001 {
-                mut_axis = vec3(z / span, 0.0, -x / span)
-            }
-        }
-        mut_axis
-    }
-    SoleSample { patches, floor: mut_floor, axis }
+    (patches, mut_floor)
+}
+
+pub fn sole_sample(sampler: SoleSampler, frame: SoleFrame) -> SoleSample {
+    let (patches, floor) = sample_cells(sampler.cells, sampler.digital, sampler.size, frame.positions)
+    let posed: Option<Quat> = if sampler.foot < frame.rotations.len() {
+        .Some(frame.rotations[sampler.foot])
+    } else { .None }
+    let axis = transverse_axis(sampler.side, sampler.inverse, posed, sampler.foot, sampler.ball, frame.joints)
+    SoleSample { patches, floor, axis }
 }

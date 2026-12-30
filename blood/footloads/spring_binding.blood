@@ -1,0 +1,156 @@
+// Keep track ownership in the caller. A seek touches only two adjacent
+// angle samples at 240 Hz and two pad samples at 24 Hz per active ray.
+namespace humanoit.footloads
+
+pub fn support_layout(meta: [u8], buffer: [u8], mut out: [f64]) -> bool {
+    if out.len() != 5 { return false }
+    let info = std.json.decode_bytes<SupportMeta>(meta) ?? return false
+    let data = support_data(info, buffer, false) ?? return false
+    out[0] = data.count.to_f64()
+    out[1] = info.left.offset.to_f64()
+    out[2] = info.right.offset.to_f64()
+    out[3] = info.left.length.to_f64()
+    out[4] = data.preset.adipose
+    true
+}
+
+@derive(std.Json)
+priv struct RayPlan {
+    digit: u64
+    id: str
+    offset: Option<u64>
+    extension: u64
+}
+
+@derive(std.Json)
+priv struct SpringPlan {
+    profile: SpringProfile
+    rays: Vec<RayPlan>
+    frames: u64
+    fps: f64
+    stride: u64
+    substeps: u64
+}
+
+@derive(std.Json)
+priv struct SpringClip {
+    digits: Digits
+    side: str
+    preset: Option<AdiposePreset> = .None
+    frames: u64 = 120
+    measured: bool = false
+}
+
+// Only the lesser toes have individual recorded pressure tracks.
+// A missing track schedules an aggregate sample from the motion reader.
+priv fn spring_plan(doc: std.json.Cursor) -> Option<str> fails { std.json.Bad } {
+    let clip = doc.decode<SpringClip>()?
+    if clip.frames == 0 || clip.frames > 2_000_000 { return .None }
+    let profile = spring_profile(clip.digits, clip.side, clip.preset) ?? return .Some("null")
+    let rays = Vec.new<RayPlan>()
+    for d in 0..5 {
+        if profile.rest[d] == 0.0 { continue }
+        let offset: Option<u64> = if d > 0 && clip.measured {
+            .Some((d - 1) * clip.frames * stride)
+        } else { .None }
+        rays.push(RayPlan { digit: d, id: toe_name(d), offset, extension: 64 + d })
+    }
+    .Some(std.json.encode(SpringPlan { profile, rays, frames: clip.frames, fps, stride, substeps }))
+}
+
+priv fn write_support(load: f64, gap: f64, extension: f64, mut row: [f64]) {
+    row[0] = load.to_f32().to_f64()
+    row[1] = gap.to_f32().to_f64()
+    row[2] = 0.021f64.to_f32().to_f64()
+    row[3] = 0.009f64.to_f32().to_f64()
+    row[4] = 0.0
+    row[5] = extension.to_f32().to_f64()
+}
+
+pub fn spring_curve(data: [u8], digit: u32, samples: [f32], aggregate: bool, mut out: [f32]) -> bool {
+    let d = digit.to_u64()
+    let frames = out.len() / substeps
+    let width = if aggregate { 3u64 } else { stride }
+    if frames < 1 || frames > 2_000_000 || frames * substeps != out.len() ||
+        d >= 5 || samples.len() != frames * width { return false }
+    let p = std.json.decode_bytes<SpringProfile>(data) ?? return false
+    if p.rest.len() != 5 || !finite_samples(p.rest) || p.k <= 0.0 ||
+        p.damping < 0.0 || p.yield_m <= 0.0 { return false }
+    for x in samples { if !x.is_finite() { return false } }
+    let track = Vec.filled<f64>(frames * stride, 0.0)
+    if aggregate {
+        for i in 0..frames {
+            write_support(samples[3 * i].to_f64(), samples[3 * i + 1].to_f64(),
+                samples[3 * i + 2].to_f64(), mut track[i * stride..(i + 1) * stride])
+        }
+    } else {
+        for i in 0..samples.len() { track[i] = samples[i].to_f64() }
+    }
+    let curve = periodic(p, d, track, 0, frames)
+    if !finite_samples(curve) { return false }
+    for i in 0..curve.len() { out[i] = curve[i].to_f32() }
+    true
+}
+
+@derive(Copy)
+priv struct SpringTime {
+    i: u64
+    next: u64
+    fraction: f64
+    frame: u64
+    following: u64
+    mix: f64
+}
+
+priv fn spring_time(time: f64, frames: u64) -> SpringTime {
+    let count = frames * substeps
+    let n = count.to_f64()
+    let u = ((time * 240.0) % n + n) % n
+    let i = u.floor().to_u64()
+    let frame = i / substeps
+    SpringTime {
+        i, next: (i + 1) % count, fraction: u - i.to_f64(),
+        frame, following: (frame + 1) % frames, mix: u / substeps.to_f64() - frame.to_f64()
+    }
+}
+
+/// Four sample addresses, followed by interpolation fractions.
+pub fn spring_indices(time: f64, count: u32, mut out: [f64]) -> bool {
+    if out.len() != 6 || count == 0 || count > 2_000_000 || !(time * 240.0).is_finite() { return false }
+    let t = spring_time(time, count.to_u64())
+    out[0] = t.i.to_f64()
+    out[1] = t.next.to_f64()
+    out[2] = (stride * t.frame + 1).to_f64()
+    out[3] = (stride * t.following + 1).to_f64()
+    out[4] = t.fraction
+    out[5] = t.mix
+    true
+}
+
+priv fn spring_angles(d: u64, strength: f64, fraction: f64, mix: f64,
+        a: f64, b: f64, low: f64, next: f64) -> (f64, f64, f64) {
+    let ip = toe_travel(strength, d, a + fraction * (b - a))
+    let gap = low + mix * (next - low)
+    let contact = smooth_range(0.003, 0.001, gap)
+    let mtp = ip * (if d != 0 { 0.42 } else { 0.48 }) * contact
+    let dip = if d != 0 { ip * (0.06 - 0.34 * contact) } else { 0.0 }
+    (ip, mtp, dip)
+}
+
+/// Rows: digit, two IP angles and two pad clearances. Angles at the
+/// boundary are degrees, as in the rest of the editor.
+pub fn sample_springs(rows: [f64], strength: f64, phase: [f64], mut out: [f64]) -> bool {
+    let n = rows.len() / 5
+    if rows.len() != n * 5 || n > 5 || out.len() != n * 3 || phase.len() != 6 ||
+        !finite_samples(rows) || !finite_samples(phase) || !strength.is_finite() { return false }
+    for i in 0..n {
+        let k = 5 * i
+        let d = pad_slot(rows[k], 5) ?? return false
+        let (ip, mtp, dip) = spring_angles(d, strength, phase[4], phase[5],
+            rows[k + 1], rows[k + 2], rows[k + 3], rows[k + 4])
+        out[3 * i] = ip
+        out[3 * i + 1] = mtp
+        out[3 * i + 2] = dip
+    }
+    finite_samples(out)
+}

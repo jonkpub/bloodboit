@@ -1,0 +1,93 @@
+// The editor may move a pad to the local skin surface after fitting, or
+// edit a restraint. Keep those values in virtual work and equilibrium.
+namespace humanoit.footloads
+
+@derive(std.Json)
+priv struct ArchFit {
+    span: f64
+    width: f64
+    height: f64
+    heads: Option<Vec<Vec3>> = .None
+}
+
+@derive(std.Json)
+priv struct HeadFit {
+    span: f64
+    heads: Vec<Option<Vec3>>
+}
+
+@derive(std.Json)
+priv struct ArchProblem {
+    span: f64
+    width: f64
+    height: f64
+    model: Option<ArchModel> = .None
+    loads: Vec<f64>
+    firmness: f64 = 1.0
+    q: Vec<f64> = []
+}
+
+priv fn checked_arch(model: ArchModel) -> bool {
+    if !valid_arch_setup(model.span, model.width, model.height) ||
+        model.bones.len() != 12 || model.ties.len() > 128 || model.pads.len() != 5 ||
+        model.head.len() != 5 || model.scale <= 0.0 || !model.scale.is_finite() ||
+        !vec3_finite(model.heel) { return false }
+    let ids = std.Set.new<str>()
+    for bone in model.bones {
+        if bone.parent is .Some(parent) && !ids.contains(parent) { return false }
+        if !ids.insert(bone.id.clone()) || !vec3_finite(bone.origin) || bone.turns.len() > LINK_COUNT {
+            return false
+        }
+        for turn in bone.turns {
+            if turn.j >= LINK_COUNT || !vec3_finite(turn.axis) || !turn.ratio.is_finite() { return false }
+        }
+    }
+    for name in ["calcaneus", "talus", "navicular", "cuboid"] {
+        if !ids.contains(name) { return false }
+    }
+    for i in 0..3 { if !ids.contains(cuneiform_id(i)) { return false } }
+    for i in 0..5 {
+        if !ids.contains(ray_id(i)) || !vec3_finite(model.head[i]) || !vec3_finite(model.pads[i]) { return false }
+    }
+    for tie in model.ties {
+        if !ids.contains(tie.a) || !ids.contains(tie.b) || tie.length <= 0.0 || tie.free < 0.0 ||
+            tie.k < 0.0 || !tie.length.is_finite() || !tie.free.is_finite() || !tie.k.is_finite() ||
+            !vec3_finite(tie.from) || !vec3_finite(tie.to) { return false }
+    }
+    true
+}
+
+priv fn arch_request(op: str, doc: std.json.Cursor) -> Option<str> fails { std.json.Bad } {
+    if op == "arch_links" {
+        let spec = doc.decode<ArchFit>()?
+        if !valid_arch_setup(spec.span, spec.width, spec.height) { return .None }
+        if spec.heads is .Some(h) {
+            if h.len() != 5 { return .None }
+            for point in h { if !vec3_finite(point) { return .None } }
+        }
+        let links = foot_links(spec.span, spec.width, spec.height, spec.heads)
+        if !checked_arch(links) { return .None }
+        return .Some(std.json.encode(links))
+    }
+    if op == "arch_heads" {
+        let spec = doc.decode<HeadFit>()?
+        return .Some(std.json.encode(fitted_heads(spec.heads, spec.span)))
+    }
+    let req = doc.decode<ArchProblem>()?
+    if !valid_arch_setup(req.span, req.width, req.height) || req.loads.len() != 5 ||
+        !finite_samples(req.loads) || req.firmness <= 0.0 || !req.firmness.is_finite() { return .None }
+    let model = if req.model is .Some(value) {
+        if !checked_arch(value) { return .None }
+        value.clone()
+    } else {
+        foot_links(req.span, req.width, req.height, .None)
+    }
+    if op == "arch_energy" {
+        if req.q.len() != LINK_COUNT || !finite_samples(req.q) { return .None }
+        return .Some(std.json.encode(arch_energy(model, req.loads, req.firmness, req.q)))
+    }
+    let solved = solve_arch(model, req.loads, req.firmness) catch {
+        ArchError.InvalidInput => return .None
+    }
+    .Some(std.json.encode(solved))
+}

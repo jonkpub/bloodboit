@@ -1,0 +1,162 @@
+// Nodes are grouped in sole-local order. Keep the layout valid across
+// independent frame buffers without storing pointers to host memory.
+namespace humanoit.footloads
+
+const pad_header: u64 = 9
+const pad_stride: u64 = 11
+
+pub fn patch_names() -> Vec<str> {
+    let names = Vec.new<str>()
+    for i in 0..8 { names.push(patch_name(i)) }
+    names
+}
+
+@derive(Copy, std.Json)
+priv struct PadStep {
+    share: f64
+    previous: Option<f64> = .None
+    manual: Option<f64> = .None
+    response: Option<f64> = .None
+}
+
+// No pressure survives liftoff. A return sample may still be needed to
+// release strain accumulated during the previous step.
+priv fn pad_step(data: std.json.Cursor) -> Option<str> fails { std.json.Bad } {
+    let s = data.decode<PadStep>()?
+    let load = clamp(s.share, 0.0, 1.0)
+    if load == 0.0 && !recover_pad(s.previous, s.response) { return .Some("null") }
+    let classic = if load > 0.0 && s.manual is .Some(percent) { percent * 0.01 } else { load }
+    .Some(std.json.encode(PadContactOptions { share: load, classic: .Some(classic), previous: s.previous }))
+}
+
+priv fn recover_pad(previous: Option<f64>, response: Option<f64>) -> bool {
+    (previous ?? 0.0) > 0.0 && plantar_fraction(response, 0.0) > 0.0
+}
+
+/// The first nine values are the fitted size and the eight region sizes.
+/// A row holds one plantar node plus the weight of its arch attachment.
+pub fn bind_pads(rest: [f64], lengths: [u32], indices: [u32], freedom: [f64],
+        heel: [f64], mut out: [f64]) -> i32 {
+    let n = freedom.len()
+    if n > 2_000_000 || rest.len() != 3 * n || lengths.len() != 8 || indices.len() > n ||
+        (!heel.is_empty() && heel.len() != n) || !finite_samples(rest) ||
+        !finite_samples(freedom) || !finite_samples(heel) { return 0 }
+    let seen = Vec.filled<u8>(n, 0)
+    let groups = Vec.new<Vec<u64>>()
+    let at = 0u64
+    for len in lengths {
+        let end = at + len.to_u64()
+        if end > indices.len() { return 0 }
+        let group = Vec.with_capacity<u64>(len.to_u64())
+        for j in at..end {
+            let k = indices[j].to_u64()
+            if k % 3 != 0 || k >= rest.len() || seen[k / 3] != 0 { return 0 }
+            seen[k / 3] = 1
+            group.push(k)
+        }
+        groups.push(move group)
+        at = end
+    }
+    if at != indices.len() { return 0 }
+    let words = pad_header + pad_stride * at
+    let bytes = (words * 8).to_i32()
+    if out.len() < words { return bytes }
+    let weights: Option<Vec<f64>> = if heel.is_empty() { Option.None } else { .Some(heel.to_vec()) }
+    let field = create_plantar_field(rest, groups, freedom, weights)
+    out[0] = n.to_f64()
+    for i in 0..8 { out[i + 1] = lengths[i].to_f64() }
+    let bridge = 0u64
+    for i in 0..field.nodes.len() {
+        let v = field.nodes[i]
+        let k = pad_header + pad_stride * i
+        out[k] = v.k.to_f64()
+        out[k + 1] = v.a.to_f64()
+        out[k + 2] = v.b.to_f64()
+        out[k + 3] = v.t
+        out[k + 4] = v.rear
+        out[k + 5] = v.mobility
+        out[k + 6] = v.witness.to_f64()
+        out[k + 7] = v.tip
+        out[k + 8] = v.digit.to_f64()
+        out[k + 9] = v.band
+        out[k + 10] = 0.0
+        if bridge < field.arch.len() && field.arch[bridge].k == v.k {
+            out[k + 10] = field.arch[bridge].w
+            bridge += 1
+        }
+    }
+    if !finite_samples(out[0..words]) { return 0 }
+    bytes
+}
+
+priv fn pad_slot(value: f64, count: u64) -> Option<u64> {
+    if value < 0.0 || value >= count.to_f64() || value.floor() != value { return .None }
+    .Some(value.to_u64())
+}
+
+priv fn read_pads(plan: [f64], n: u64) -> Option<(PlantarField, Vec<Vec<u64>>)> {
+    if plan.len() < pad_header || plan[0] != n.to_f64() ||
+        plan.len() > pad_header + pad_stride * n || !finite_samples(plan) { return .None }
+    let groups = Vec.new<Vec<u64>>()
+    let seen = Vec.filled<u8>(n, 0)
+    let field = PlantarField { nodes: Vec.with_capacity(n), arch: [] }
+    let row = pad_header
+    for i in 0..8 {
+        let size = pad_slot(plan[1 + i], n + 1) ?? return .None
+        if row + size * pad_stride > plan.len() { return .None }
+        let group = Vec.with_capacity<u64>(size)
+        for _ in 0..size {
+            let k = pad_slot(plan[row], 3 * n) ?? return .None
+            if k % 3 != 0 || seen[k / 3] != 0 { return .None }
+            seen[k / 3] = 1
+            let a = pad_slot(plan[row + 1], 6) ?? return .None
+            let b = pad_slot(plan[row + 2], 6) ?? return .None
+            let witness = pad_slot(plan[row + 6] + 1.0, 12) ?? return .None
+            let digit = pad_slot(plan[row + 8], 11) ?? return .None
+            let t = plan[row + 3]
+            let tip = plan[row + 7]
+            if t < 0.0 || t > 1.0 || tip < 0.0 || tip > 1.0 || plan[row + 9] <= 0.0 { return .None }
+            group.push(k)
+            field.nodes.push(PlantarNode {
+                k, a, b, t, rear: plan[row + 4], mobility: plan[row + 5],
+                witness: witness.to_i64() - 1, tip, digit, band: plan[row + 9]
+            })
+            if plan[row + 10] != 0.0 { field.arch.push(PlantarArch { k, w: plan[row + 10] }) }
+            row += pad_stride
+        }
+        groups.push(move group)
+    }
+    if row != plan.len() { return .None }
+    .Some((field, groups))
+}
+
+@derive(std.Json)
+priv struct PadFrame {
+    side: DigitValues
+    step: PadContactOptions
+}
+
+/// Mode flags: apply classic contact, store float positions, store float
+/// pressure. Each chamber reports clearance, motion and instantaneous load.
+pub fn fitted_pads(plan: [f64], freedom: [f64], data: [u8], mode: u32, mut p: [f64],
+        mut pressure: [f64], mut out: [f64]) -> bool {
+    let n = pressure.len()
+    if mode > 7 || n > 2_000_000 || p.len() != 3 * n || freedom.len() != n || out.len() != 34 ||
+        !finite_samples(freedom) || !finite_samples(p) || !finite_samples(pressure) { return false }
+    let frame = std.json.decode_bytes<PadFrame>(data) ?? return false
+    let (field, groups) = read_pads(plan, n) ?? return false
+    let chambers = pad_frame(field, groups, freedom, frame.side, frame.step, mode, mut p, mut pressure)
+    if !finite_samples(p) || !finite_samples(pressure) { return false }
+    out[0] = 0.0
+    if chambers is .Some(rows) {
+        out[0] = rows.len().to_f64()
+        for i in 0..rows.len() {
+            let c = rows[i]
+            if !c.travel.is_finite() || !c.pressure.is_finite() { return false }
+            out[3 * i + 1] = c.gap
+            out[3 * i + 2] = c.travel
+            out[3 * i + 3] = c.pressure
+        }
+    }
+    true
+}

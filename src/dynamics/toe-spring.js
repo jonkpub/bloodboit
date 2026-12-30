@@ -1,170 +1,118 @@
-// The ordinary poser and captured clips share the same flexor, extensor
-// and pad response. Loads are relative, distances metres, angles radians
-// internally. Constants are animation parameters, not measured tissue.
-import {toes} from '../extremities/controls.js'
-import {clamp,smooth} from '../math/mesh.js'
+// Blood owns the joint locks, spring integration and periodic sampling.
+// The host keeps views of captured tracks and calls the editor's sampler.
+import {engine,input,invoke,output,request} from '../blood.js'
+import {digitSettings} from './digit-settings.js'
 
-const sides=['left','right']
-const rad=Math.PI/180,inertia=1.55e-5,step=1/240
-const bends=toes.map(name=>[name+'Mtp',name+'Ip',name+'Dip'])
-export const bendKeys=['toeCurl','toeLift',...bends.flat()]
-export const springKeys=['toeSpring','restCurl','springStiffness','springDamping','tipSoftness','soleFriction',
-  ...toes.map(id=>id+'RestCurl')]
+export const bendKeys=request('footloads.bend_keys')
+export const springKeys=request('footloads.spring_keys')
+const keys=[...springKeys,...bendKeys]
+const encoder=new TextEncoder()
+const json=value=>input(Uint8Array,encoder.encode(JSON.stringify(value)))
+const settings=(digits,side)=>({digits:digitSettings(digits,keys),side})
+const presetFor=p=>Number.isFinite(p?.adipose)?{adipose:p.adipose}:undefined
 
-const get=(digits,side,key)=>digits?.[side]?.[key]??digits?.[key]
-export const hasSpring=(digits,side)=>get(digits,side,'toeSpring')>0
+export function hasSpring(digits,side){
+  return request('footloads.has_spring',{digits:digitSettings(digits,['toeSpring']),side})
+}
 
-// An explicit zero joint angle is a lock. Zero gesture amounts are neutral.
 export function toeBendLocks(digits,side){
-  const value=key=>get(digits,side,key)
-  const all=!!(value('toeCurl')||value('toeLift'))
-  return bends.map(keys=>all||keys.some(key=>Number.isFinite(value(key))))
+  return request('footloads.toe_locks',settings(digits,side))
 }
 
 export function springProfile(digits,side,preset){
-  if(!hasSpring(digits,side))return
-  const value=(key,initial=100,max=200)=>clamp(get(digits,side,key)??initial,0,max)*.01
-  const strength=value('toeSpring',0,100)
-  const rest=value('restCurl',40,100)*40
-  const stiffness=value('springStiffness')
-  const k=.014+.174*(stiffness<=1?.15*stiffness:.15+.85*(stiffness-1))**1.55
-  const lock=toeBendLocks(digits,side)
-  return {
-    strength,k,
-    damping:2*Math.sqrt(inertia*k)*(.55+1.38*.6*value('springDamping')),
-    friction:.32*value('soleFriction'),
-    yieldM:.00165*(1+.13*(preset?.adipose??0)+.22*(value('tipSoftness')-1)),
-    // The hallux has a single IP hinge. Give it a short excursion.
-    rest:toes.map((id,i)=>lock[i]?0:rad*Math.min(35,rest*value(id+'RestCurl'))*(i?1:.2))
-  }
+  const profile=request('footloads.spring_profile',{...settings(digits,side),preset:presetFor(preset)})
+  if(!profile)return
+  const {yield_m,...rest}=profile
+  return {...rest,yieldM:yield_m}
 }
 
-function torque(p,rest,a,v,load,gap,arm,depth,speed,extension){
-  const sn=Math.sin(a),cs=Math.cos(a)
-  const lever=Math.max(0,arm*cs-depth*sn)
-  const approach=Math.max(0,arm*sn-depth*(1-cs)-Math.max(0,gap-.0004))
-  const normal=5.7*load*approach/(p.yieldM+approach)
-  const slip=speed-v*(depth*cs+arm*sn)
-  const friction=p.friction*normal*Math.tanh(slip/.018)
-  const tendon=.32*p.k*(Math.max(0,rest-a)-Math.max(0,a-rest+.12*rad*Math.max(0,extension)))
-  return p.k*(rest-a)+tendon-normal*lever+friction*depth
-}
-
-function travel(p,d,a){
-  const degrees=a/rad
-  const limited=d===4&&degrees>13?13+10*Math.tanh((degrees-13)/10):degrees
-  return limited*p.strength
-}
-
-// For an isolated static pose solve for zero net moment. Untracked swing
-// uses a release envelope parameterized by distance from the support plane.
-// This keeps a seek independent of which frames happened to be rendered.
 export function supportedCurl(p,d,load,gap,arm,depth,extension,moving=false){
-  const rest=p.rest[d]
-  if(!rest)return 0
-  let lo=0,hi=rest
-  for(let n=0;n<14;n++){
-    const a=(lo+hi)*.5
-    if(torque(p,rest,a,0,load,gap,arm,depth,0,extension)>0)lo=a
-    else hi=a
-  }
-  const release=moving?smooth(0,.003+p.damping/p.k*.12,gap):1
-  return travel(p,d,hi*(.65+.35*release))
+  const {yieldM,...profile}=p
+  return request('footloads.supported_curl',{p:{...profile,yield_m:yieldM},
+    d,load,gap,arm,depth,extension,moving})
 }
 
-// One six-channel sample per interval, with no duplicate closing key.
-// The motion loader verifies the take digest and matching interval count.
-const fps=24,substeps=10,stride=6
 export function loadToeSupport(meta,buffer){
-  const invalid=()=>{throw Error('Invalid Footsie toe support data')}
-  const frames=meta?.count
-  if(meta?.version!==1||meta.fps!==fps||!Number.isSafeInteger(frames)||frames<1||meta.stride!==stride||
-    !(buffer instanceof ArrayBuffer)||buffer.byteLength!==meta.length)invalid()
-  const data={count:frames}
-  for(const side of sides){
-    const entry=meta[side]
-    if(!Array.isArray(entry)||entry[0]!=='f4'||entry[2]!==frames*4*stride||
-      !Number.isSafeInteger(entry[1])||entry[1]<0||entry[1]%4||entry[1]+4*entry[2]>meta.length)invalid()
-    const track=data[side]=new Float32Array(buffer,entry[1],entry[2])
-    if(!track.every(Number.isFinite))invalid()
+  const invalid='Invalid Footsie toe support data'
+  if(!(buffer instanceof ArrayBuffer))throw Error(invalid)
+  const entry=value=>{
+    if(!Array.isArray(value))throw Error(invalid)
+    const [tag,offset,length]=value
+    return {tag,offset,length}
   }
-  const adipose=meta.preset?.adipose
-  data.preset={adipose:Number.isFinite(adipose)?clamp(adipose,-1,1):0}
-  return data
+  const {version,fps,count,stride,length,left,right,preset}=meta??{}
+  const spec={version,fps,count,stride,length,left:entry(left),right:entry(right),preset:presetFor(preset)}
+  const layout=new Float64Array(5)
+  try{
+    invoke(engine.humanoit_support_layout,json(spec),input(Uint8Array,new Uint8Array(buffer)),
+      output(Float64Array,layout))
+  }catch(cause){
+    throw Error(invalid,{cause})
+  }
+  const track=offset=>new Float32Array(buffer,offset,layout[3])
+  return {count:layout[0],left:track(layout[1]),right:track(layout[2]),preset:{adipose:layout[4]}}
 }
 
-function periodic(p,d,track,offset,frames){
-  const count=frames*substeps
-  const out=new Float32Array(count)
-  const rest=p.rest[d]
-  let a=rest,v=0
-  // Warm up for one period. Integrate at 240 Hz with implicit viscous
-  // damping. Both random seeks and worker slices read the same trajectory.
-  for(let i=-count;i<count;i++){
-    const j=(i+count)%count,f=Math.floor(j/substeps),t=(j%substeps)/substeps
-    const l=offset+f*stride,h=offset+(f+1)%frames*stride
-    const at=k=>track[l+k]+t*(track[h+k]-track[l+k])
-    if(i>=0)out[i]=a
-    const moment=torque(p,rest,a,v,at(0),at(1),at(2),at(3),at(4),at(5))
-    v=(inertia*v+step*moment)/(inertia+step*p.damping)
-    a+=v*step
-    if(a<0||a>35*rad){a=clamp(a,0,35*rad);v=0}
-  }
-  return out
-}
-
-// Cache by the private contact table, so edits to one ray reuse the rest.
-// Weak ownership lets switching takes release all the associated curves.
+// Cache by the private contact table. A single ray edit can reuse all
+// other trajectories, and changing takes releases the old cache.
 const caches=new WeakMap()
-function curve(p,d,track,offset,frames){
+function curve(track,samples,plan,ray){
   if(!caches.has(track))caches.set(track,new Map())
   const cache=caches.get(track)
-  const key=[offset,p.rest[d],p.k,p.damping,p.friction,p.yieldM].join('/')
+  const {profile:p,frames,substeps}=plan
+  const key=[ray.offset,frames,p.rest[ray.digit],p.k,p.damping,p.friction,p.yield_m].join('/')
   if(!cache.has(key)){
+    const angles=new Float32Array(frames*substeps)
+    invoke(engine.humanoit_spring_curve,json(p),ray.digit,input(Float32Array,samples),
+      +(ray.offset==null),output(Float32Array,angles))
     if(cache.size>=24)cache.delete(cache.keys().next().value)
-    cache.set(key,periodic(p,d,track,offset,frames))
+    cache.set(key,angles)
   }
   return cache.get(key)
 }
 
+function bindRay(plan,ray,track,sample,side){
+  const {frames,fps,stride}=plan
+  let samples
+  if(ray.offset==null){
+    samples=new Float32Array(3*frames)
+    track=new Float32Array(stride*frames)
+    for(let i=0;i<frames;i++){
+      const values=sample(i/fps).feet[side]
+      samples.set([values[88],values[89],values[ray.extension]],3*i)
+      track[i*stride+1]=samples[3*i+1]
+    }
+  }else samples=track.subarray(ray.offset,ray.offset+stride*frames)
+  return {...ray,track,angles:curve(track,samples,plan,ray)}
+}
+
 export function footsieSprings(sample,digits,support){
-  const frames=support?.count??120,count=frames*substeps
-  const active={}
-  for(const side of sides){
-    const p=springProfile(digits,side,support?.preset)
-    if(!p)continue
-    // The measured pad tracks cover the four lesser toes. Estimate hallux
-    // support from the capture's aggregate foot contact and IP lever.
-    active[side]=toes.map((id,d)=>{
-      if(!p.rest[d])return
-      let track=support?.[side],offset=(d-1)*frames*stride
-      if(!d||!track){
-        track=new Float32Array(frames*stride)
-        offset=0
-        for(let i=0;i<frames;i++){
-          const q=sample(i/fps).feet[side]
-          track.set([q[88],q[89],.021,.009,0,q[64+d]],i*stride)
-        }
+  const active=new Map()
+  const phase=new Float64Array(6)
+  for(const side of ['left','right']){
+    const track=support?.[side]
+    const plan=request('footloads.spring_plan',{...settings(digits,side),preset:presetFor(support?.preset),
+      frames:support?.count,measured:!!track})
+    if(!plan?.rays.length)continue
+    const rays=plan.rays.map(ray=>bindRay(plan,ray,track,sample,side))
+    const rows=new Float64Array(rays.length*5),out=new Float64Array(rays.length*3)
+    active.set(side,time=>{
+      invoke(engine.humanoit_spring_indices,time,plan.frames,output(Float64Array,phase))
+      const [i,j,low,next]=phase
+      for(const [k,{digit,track,angles,offset}] of rays.entries()){
+        const base=offset??0
+        rows.set([digit,angles[i],angles[j],track[base+low],track[base+next]],5*k)
       }
-      return {id,d,track,offset,p,angles:curve(p,d,track,offset,frames)}
+      invoke(engine.humanoit_sample_springs,input(Float64Array,rows),plan.profile.strength,
+        input(Float64Array,phase),output(Float64Array,out))
+      const result={}
+      for(const [k,{id,digit}] of rays.entries()){
+        result[id+'Ip']=out[3*k]
+        result[id+'Mtp']=out[3*k+1]
+        if(digit)result[id+'Dip']=out[3*k+2]
+      }
+      return result
     })
   }
-  return (time,side)=>{
-    const result={}
-    const u=((time*240)%count+count)%count,i=Math.floor(u)
-    for(const ray of active[side]??[]){
-      if(!ray)continue
-      const {id,d,p,angles,track,offset}=ray
-      const ip=travel(p,d,angles[i]+(u-i)*(angles[(i+1)%count]-angles[i]))
-      const frame=Math.floor(u/substeps),fraction=u/substeps-frame
-      const low=track[offset+frame*stride+1],next=track[offset+((frame+1)%frames)*stride+1]
-      const gap=low+fraction*(next-low),contact=smooth(.003,.001,gap)
-      // Counter-rotate at the MTP as the pad seats. The standing solver
-      // rechecks the actual fitted surface against the common plane.
-      result[id+'Ip']=ip
-      result[id+'Mtp']=ip*(d?.42:.48)*contact
-      if(d)result[id+'Dip']=ip*(.06-.34*contact)
-    }
-    return result
-  }
+  return (time,side)=>active.get(side)?.(time)??{}
 }

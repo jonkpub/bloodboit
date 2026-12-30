@@ -163,14 +163,14 @@ priv fn toe_torque(
     p.k * (rest - a) + tendon - normal * lever + friction * depth
 }
 
-priv fn toe_travel(p: SpringProfile, d: u64, a: f64) -> f64 {
+priv fn toe_travel(strength: f64, d: u64, a: f64) -> f64 {
     let degrees = a / rad
     let limited = if d == 4 && degrees > 13.0 {
         13.0 + 10.0 * ((degrees - 13.0) / 10.0).tanh()
     } else {
         degrees
     }
-    limited * p.strength
+    limited * strength
 }
 
 // For an isolated static pose solve for zero net moment. Untracked swing
@@ -210,7 +210,7 @@ pub fn supported_curl(
     } else {
         1.0
     }
-    toe_travel(p, d, hi * (0.65 + 0.35 * release))
+    toe_travel(p.strength, d, hi * (0.65 + 0.35 * release))
 }
 
 @derive(std.Json)
@@ -240,27 +240,28 @@ pub struct ToeSupport {
     pub preset: AdiposePreset
 }
 
+@derive(Copy)
 pub enum ToeSupportError {
     InvalidData
 }
 
-priv fn read_track(buffer: [u8], entry: SupportEntry, frames: u64) -> Vec<f64> fails { ToeSupportError } {
+// Inspection for a browser view and native decoding check identical byte
+// ranges. A browser can retain the two input views without decoding a
+// second, full pair of f64 tracks in the WebAssembly heap.
+priv fn read_track(buffer: [u8], entry: SupportEntry, frames: u64,
+        keep: bool) -> Vec<f64> fails { ToeSupportError } {
     let expected = frames * 4 * stride
     if entry.tag != "f4" || entry.length != expected ||
         entry.offset % 4 != 0 || entry.offset > buffer.len() ||
         entry.length > (buffer.len() - entry.offset) / 4 {
         fail ToeSupportError.InvalidData
     }
-    let out = Vec.filled<f64>(entry.length, 0.0)
-    let i: u64 = 0
-    while i < entry.length {
+    let out = Vec.with_capacity<f64>(if keep { entry.length } else { 0 })
+    for i in 0..entry.length {
         let bits = std.bytes.load_u32_le(buffer, entry.offset + 4 * i)
         let value = std.f32.from_bits(bits).to_f64()
-        if !value.is_finite() {
-            fail ToeSupportError.InvalidData
-        }
-        out[i] = value
-        i += 1
+        if !value.is_finite() { fail ToeSupportError.InvalidData }
+        if keep { out.push(value) }
     }
     out
 }
@@ -271,13 +272,17 @@ pub fn load_toe_support(
     meta: SupportMeta,
     buffer: [u8]
 ) -> ToeSupport fails { ToeSupportError } {
+    support_data(meta, buffer, true)?
+}
+
+priv fn support_data(meta: SupportMeta, buffer: [u8], keep: bool) -> ToeSupport fails { ToeSupportError } {
     let frames = meta.count
     if meta.version != 1 || meta.fps != 24 || frames < 1 || frames > 9007199254740991 ||
         meta.stride != 6 || buffer.len() != meta.length {
         fail ToeSupportError.InvalidData
     }
-    let left = read_track(buffer, meta.left, frames)?
-    let right = read_track(buffer, meta.right, frames)?
+    let left = read_track(buffer, meta.left, frames, keep)?
+    let right = read_track(buffer, meta.right, frames, keep)?
     let adipose = if meta.preset is .Some(p) && p.adipose.is_finite() {
         clamp(p.adipose, -1.0, 1.0)
     } else {
@@ -371,12 +376,7 @@ priv fn make_track(
         let q89 = sample_value(frame, side, 89)
         let qd = sample_value(frame, side, 64 + d)
         let base = i * stride
-        track[base] = q88
-        track[base + 1] = q89
-        track[base + 2] = 0.021
-        track[base + 3] = 0.009
-        track[base + 4] = 0.0
-        track[base + 5] = qd
+        write_support(q88, q89, qd, mut track[base..base + stride])
         i += 1
     }
     track
@@ -441,39 +441,22 @@ pub struct SpringAngle {
 }
 
 pub fn footsie_at(player: FootsiePlayer, time: f64, side: str) -> Vec<SpringAngle> {
-    let count = player.frames * substeps
-    let count_f = count.to_f64()
-    let u = ((time * 240.0) % count_f + count_f) % count_f
-    let idx = u.floor().to_u64()
-    let next_idx = (idx + 1) % count
+    let out = Vec.new<SpringAngle>()
+    if player.frames == 0 || player.frames > 9007199254740991 || !(time * 240.0).is_finite() { return out }
+    let t = spring_time(time, player.frames)
     let rays = if side == "left" { player.left } else { player.right }
-    let out: Vec<SpringAngle> = Vec.new()
-    let ri: u64 = 0
-    while ri < rays.len() {
-        let maybe_ray = rays[ri].clone()
-        if maybe_ray is .Some(ray) {
-            let r = ray.clone()
-            if idx < r.angles.len() && next_idx < r.angles.len() {
-                let interpolated = r.angles[idx] + (u - idx.to_f64()) * (r.angles[next_idx] - r.angles[idx])
-                let ip = toe_travel(r.p, r.d, interpolated)
-                let frame = u.floor().to_u64() / substeps
-                let fraction = u / substeps.to_f64() - frame.to_f64()
-                let base_low = r.offset + frame * stride + 1
-                let base_next = r.offset + ((frame + 1) % player.frames) * stride + 1
-                if base_low < r.track.len() && base_next < r.track.len() {
-                    let low = r.track[base_low]
-                    let next = r.track[base_next]
-                    let gap = low + fraction * (next - low)
-                    let contact = smooth_range(0.003, 0.001, gap)
-                    out.push(SpringAngle { id: "${r.id}Ip", value: ip })
-                    out.push(SpringAngle { id: "${r.id}Mtp", value: ip * (if r.d != 0 { 0.42 } else { 0.48 }) * contact })
-                    if r.d != 0 {
-                        out.push(SpringAngle { id: "${r.id}Dip", value: ip * (0.06 - 0.34 * contact) })
-                    }
-                }
-            }
+    for ray in rays {
+        if ray is .Some(r) {
+            if t.i >= r.angles.len() || t.next >= r.angles.len() || r.offset > r.track.len() { continue }
+            let low = r.offset + t.frame * stride + 1
+            let next = r.offset + t.following * stride + 1
+            if low >= r.track.len() || next >= r.track.len() { continue }
+            let (ip, mtp, dip) = spring_angles(r.d, r.p.strength, t.fraction, t.mix,
+                r.angles[t.i], r.angles[t.next], r.track[low], r.track[next])
+            out.push(SpringAngle { id: "${r.id}Ip", value: ip })
+            out.push(SpringAngle { id: "${r.id}Mtp", value: mtp })
+            if r.d != 0 { out.push(SpringAngle { id: "${r.id}Dip", value: dip }) }
         }
-        ri += 1
     }
     out
 }
